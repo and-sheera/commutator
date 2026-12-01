@@ -32,6 +32,6 @@ MUST: отвечать кратко и по делу
 MUST: после изменений swift build и make test — без ошибок
 MUST: держать актуальными AGENTS.md, README.md и DEVELOP.md
 MUST NOT: подключать новые пакеты (SwiftPM, brew) без обсуждения
-MUST NOT: выполнять любые команды git
+Для задач используйте `git status` и `git diff`. После проверок создайте отдельный локальный коммит через `git add` и `git commit` только с изменениями этой задачи. `git push` выполняйте по отдельной явной просьбе.
 MUST NOT: открывать личные VPN-профили и ключи (.ovpn, .conf, ссылки подписок) — спрашивай пользователя
 MUST NOT: без явной просьбы запускать то, что меняет сеть или систему (sudo, pfctl, route, networksetup, make install, сам daemon)
