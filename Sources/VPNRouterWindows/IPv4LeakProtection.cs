@@ -1,0 +1,271 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+
+namespace Commutator
+{
+    internal sealed class IPv4LeakProtection
+    {
+        private const string Name = "Commutator IPv4";
+        private const uint Permit = 0x1002, Block = 0x1001;
+        private const uint Equal = 0, FlagsAllSet = 6, NotEqual = 10;
+        private const uint UInt8 = 1, UInt16 = 2, UInt32 = 3, UInt64 = 4, ByteBlob = 12;
+        private const uint DynamicSession = 1, LoopbackFlag = 1, ClearActionRight = 8, RpcAuthWinNT = 10;
+        private const byte DefaultWeight = 0, DirectWeight = 4, DnsBlockWeight = 8, EssentialWeight = 12;
+        private const ushort DnsPort = 53;
+        private static readonly Guid Connect = new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82");
+        private static readonly Guid Receive = new Guid("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
+        private static readonly Guid OutboundPacket = new Guid("1e5c9fae-8a84-4135-a331-950b54229ecd");
+        private static readonly Guid AppId = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
+        private static readonly Guid Flags = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
+        private static readonly Guid InterfaceIndex = new Guid("667fd755-d695-434a-8af5-d3835a1259bc");
+        private static readonly Guid LocalInterface = new Guid("4cd62a49-59c3-4969-b7f3-bda5d32890a4");
+        private static readonly Guid RemoteAddress = new Guid("b235ae9a-1d64-49b8-a44c-5ff3d9095045");
+        private static readonly Guid RemotePort = new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b");
+        private static readonly Guid LocalPort = new Guid("0c1ba1af-5765-453f-af22-a8f791ac775b");
+        private static readonly Guid Protocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
+        private static readonly Guid[] AleLayers = { Connect, Receive };
+        private readonly Guid sublayer = Guid.NewGuid();
+        private readonly ulong networkLuid;
+        private readonly HashSet<IPAddress> directAddresses = new HashSet<IPAddress>();
+        private IntPtr engine;
+
+        public IPv4LeakProtection(uint networkIndex)
+        {
+            Check(ConvertInterfaceIndexToLuid(networkIndex, out networkLuid));
+            var session = new Session { Display = new DisplayData { Name = Name }, Flags = DynamicSession };
+            Check(FwpmEngineOpen0(IntPtr.Zero, RpcAuthWinNT, IntPtr.Zero, ref session, out engine));
+        }
+
+        public void Install(uint tunnelIndex, IPAddress[] networkDns, string openVpnPath, string proxyPath)
+        {
+            ulong tunnelLuid;
+            Check(ConvertInterfaceIndexToLuid(tunnelIndex, out tunnelLuid));
+            IntPtr openVpn = IntPtr.Zero, dnsProxy = IntPtr.Zero;
+            try
+            {
+                Check(FwpmGetAppIdFromFileName0(openVpnPath, out openVpn));
+                Check(FwpmGetAppIdFromFileName0(proxyPath, out dnsProxy));
+                Update(() =>
+                {
+                    var layer = new Sublayer { Key = sublayer, Display = new DisplayData { Name = Name }, Weight = ushort.MaxValue };
+                    Check(FwpmSubLayerAdd0(engine, ref layer, IntPtr.Zero));
+                    foreach (Guid ale in AleLayers)
+                    {
+                        Add(ale, EssentialWeight, Permit, Scalar(Flags, UInt32, LoopbackFlag, FlagsAllSet));
+                        Add(ale, EssentialWeight, Permit, Number(LocalInterface, tunnelLuid));
+                        Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Pointer(AppId, ByteBlob, openVpn));
+                        Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Scalar(Protocol, UInt8, (uint)ProtocolType.Udp),
+                            Scalar(LocalPort, UInt16, 68), Scalar(RemotePort, UInt16, 67));
+                        foreach (var server in networkDns)
+                            Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Address(server),
+                                Scalar(RemotePort, UInt16, DnsPort), Pointer(AppId, ByteBlob, dnsProxy));
+                        Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
+                        Add(ale, DefaultWeight, Block);
+                    }
+
+                    // An already authorized flow with a tunnel source must never leave via another interface.
+                    Add(OutboundPacket, DefaultWeight, Block, Number(LocalInterface, tunnelLuid),
+                        Scalar(InterfaceIndex, UInt32, tunnelIndex, NotEqual));
+                });
+            }
+            finally
+            {
+                if (openVpn != IntPtr.Zero)
+                    FwpmFreeMemory0(ref openVpn);
+                if (dnsProxy != IntPtr.Zero)
+                    FwpmFreeMemory0(ref dnsProxy);
+            }
+        }
+
+        public void AllowDirect(IPAddress[] addresses)
+        {
+            var added = addresses.Distinct().Where(address => !directAddresses.Contains(address)).ToArray();
+            if (added.Length == 0)
+                return;
+
+            Update(() =>
+            {
+                foreach (var address in added)
+                    foreach (Guid layer in AleLayers)
+                        Add(layer, DirectWeight, Permit, Number(LocalInterface, networkLuid), Address(address));
+            });
+            directAddresses.UnionWith(added);
+        }
+
+        public void Close()
+        {
+            Check(FwpmEngineClose0(engine));
+            engine = IntPtr.Zero;
+        }
+
+        private void Update(Action changes)
+        {
+            Check(FwpmTransactionBegin0(engine, 0));
+            try
+            {
+                changes();
+                Check(FwpmTransactionCommit0(engine));
+            }
+            catch
+            {
+                FwpmTransactionAbort0(engine);
+                throw;
+            }
+        }
+
+        private void Add(Guid layer, byte weight, uint action, params Condition[] conditions)
+        {
+            uint result;
+            var filter = new Filter
+            {
+                Display = new DisplayData { Name = Name }, Flags = action == Block ? ClearActionRight : 0u,
+                Layer = layer, Sublayer = sublayer, Weight = new Value { Type = UInt8, Data = new IntPtr(weight) },
+                ConditionCount = (uint)conditions.Length, Action = new FilterAction { Type = action }
+            };
+            var pinned = GCHandle.Alloc(conditions, GCHandleType.Pinned);
+            var numbers = new List<IntPtr>();
+            try
+            {
+                // FWP_UINT64 holds a pointer. The remaining condition values are inline or already pointers.
+                for (int i = 0; i < conditions.Length; i++)
+                {
+                    if (conditions[i].Value.Type != UInt64)
+                        continue;
+                    IntPtr number = Marshal.AllocHGlobal(sizeof(ulong));
+                    numbers.Add(number);
+                    Marshal.WriteInt64(number, conditions[i].Value.Data.ToInt64());
+                    conditions[i].Value.Data = number;
+                }
+                if (conditions.Length != 0)
+                    filter.Conditions = pinned.AddrOfPinnedObject();
+                ulong id;
+                result = FwpmFilterAdd0(engine, ref filter, IntPtr.Zero, out id);
+            }
+            finally
+            {
+                foreach (IntPtr number in numbers)
+                    Marshal.FreeHGlobal(number);
+                pinned.Free();
+            }
+            Check(result);
+        }
+
+        private static Condition Address(IPAddress address)
+        {
+            return Scalar(RemoteAddress, UInt32, unchecked((uint)IPAddress.NetworkToHostOrder(
+                BitConverter.ToInt32(address.GetAddressBytes(), 0))));
+        }
+
+        private static Condition Scalar(Guid key, uint type, uint value, uint match = Equal)
+        {
+            return new Condition { Key = key, Match = match, Value = new Value { Type = type, Data = new IntPtr(value) } };
+        }
+
+        private static Condition Number(Guid key, ulong value)
+        {
+            return Pointer(key, UInt64, new IntPtr(unchecked((long)value)));
+        }
+
+        private static Condition Pointer(Guid key, uint type, IntPtr value)
+        {
+            return new Condition { Key = key, Match = Equal, Value = new Value { Type = type, Data = value } };
+        }
+
+        private static void Check(uint result)
+        {
+            if (result != 0)
+                throw new OpenVpnSessionException("Ошибка фильтрации IPv4 Windows (0x" + result.ToString("X8") + ").");
+        }
+
+        // The WFP structures use the 64-bit Windows ABI of the stand build.
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DisplayData { public string Name, Description; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct Session
+        {
+            public Guid Key;
+            public DisplayData Display;
+            public uint Flags, Timeout, ProcessId;
+            public IntPtr Sid;
+            public string Username;
+            public int KernelMode;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Blob { public uint Size; public IntPtr Data; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Sublayer
+        {
+            public Guid Key;
+            public DisplayData Display;
+            public uint Flags;
+            public IntPtr Provider;
+            public Blob ProviderData;
+            public ushort Weight;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Value { public uint Type; public IntPtr Data; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Condition { public Guid Key; public uint Match; public Value Value; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FilterAction { public uint Type; public Guid Key; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Filter
+        {
+            public Guid Key;
+            public DisplayData Display;
+            public uint Flags;
+            public IntPtr Provider;
+            public Blob ProviderData;
+            public Guid Layer, Sublayer;
+            public Value Weight;
+            public uint ConditionCount;
+            public IntPtr Conditions;
+            public FilterAction Action;
+            public ulong RawContext, ContextPadding;
+            public IntPtr Reserved;
+            public ulong Id;
+            public Value EffectiveWeight;
+        }
+
+        [DllImport("iphlpapi.dll")]
+        private static extern uint ConvertInterfaceIndexToLuid(uint index, out ulong luid);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmEngineOpen0(IntPtr server, uint authentication, IntPtr identity, ref Session session, out IntPtr engine);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmEngineClose0(IntPtr engine);
+
+        [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint FwpmGetAppIdFromFileName0(string path, out IntPtr appId);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern void FwpmFreeMemory0(ref IntPtr memory);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerAdd0(IntPtr engine, ref Sublayer sublayer, IntPtr security);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterAdd0(IntPtr engine, ref Filter filter, IntPtr security, out ulong id);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmTransactionBegin0(IntPtr engine, uint flags);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmTransactionCommit0(IntPtr engine);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmTransactionAbort0(IntPtr engine);
+    }
+}

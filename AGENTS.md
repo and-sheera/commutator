@@ -2,8 +2,11 @@
 Commutator — оконное приложение для macOS 14+ со значком в строке меню (Apple Silicon): сколько угодно VPN (OpenVPN, AmneziaWG, Xray) одновременно. Трафик раскладывается по направлениям: у каждого своё название, свой VPN и свои правила, а приоритет задаёт порядок направлений. Пользователи — не разработчики. Раздаётся неподписанным .pkg через GitHub Releases, без Apple Developer ID.
 README.md — для пользователей, DEVELOP.md — сборка, релизы, устройство.
 
+На Windows есть отдельная стендовая сборка `Sources/VPNRouterWindows` для одного OpenVPN TUN, остального IPv4-трафика и одного домена в «Напрямую». OpenVPN Interactive Service настраивает туннель. Для «Напрямую» приложение с правами администратора стенда временно добавляет политику системного DNS, маршруты и фильтры Windows Filtering Platform для IPv4. Фильтры действуют при обрыве и переподключении вплоть до выключения маршрутизации. Проверку на живой сети проводят на отдельном стенде.
+
 # Commands
-Тесты: make test. Сборка: make app. Пакет: make installer.
+macOS и VPNRouterCore — после изменений выполните `swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
+Windows — выполните [сборку и подходящую проверку стенда](DEVELOP.md#стенд-windows). Для локальных ВМ VMware используйте `local/windows-stand/README.md`, если стенд подготовлен в этой рабочей копии.
 make release публикует релиз — агенту не запускать.
 make app требует полный Xcode: actool собирает Config/Symbols.xcassets (свои SF Symbols: kommutator.bar.* — строка меню, kommutator.off — «Обзор»).
 После замены Config/IconArtwork.png или правки scripts/make-icon.swift — make icon, результат коммитится.
@@ -12,7 +15,7 @@ make app требует полный Xcode: actool собирает Config/Symbo
 - Имя в интерфейсе и текстах — «Коммутатор» (склоняется), его задаёт Config/ru.lproj/InfoPlist.strings. Латиницей — Commutator: файл .app, pkg, репозиторий. CFBundleDisplayName в AppInfo.plist совпадает с именем файла, иначе Finder не подставит русское имя.
 - Не переименовывать, иначе сломается обновление установленных копий: com.vpnrouter.*, VPNRouter*, VPNROUTER_*, PF-anchor com.apple/vpn-router, /var/log/vpn-router.log, /var/run/vpn-router-pf.conf.
 - Specs, планы, todo, разборы кладём в local/ (в .gitignore).
-- VPNRouterCore — чистая логика без системных вызовов, всё тестируемое здесь. Маршруты, PF и DNS меняет только VPNRouterDaemon (root) и только через CommandRunner. VPNRouterApp — UI и XPC-клиент без root.
+- VPNRouterCore — чистая логика без системных вызовов, всё тестируемое здесь. На macOS маршруты, PF и DNS меняет только VPNRouterDaemon (root) и только через CommandRunner. VPNRouterApp — UI и XPC-клиент без root.
 - Тексты для пользователя — по-русски, комментарии в коде — по-английски и объясняют «почему».
 - Интерфейс — по максимуму из готового SwiftUI: стандартные контролы, стили и раскладки (Form, List, Table, Picker, Toggle, `.bordered`/`.borderedProminent`, системные листы и меню). Своё — только если готового нет: без самодельных кнопок, значков-бейджей, хитбоксов (`contentShape`), подобранных вручную размеров и отступов. Прежде чем писать своё, объясни, почему стандартное не подходит. В одной Form id строк во всех ForEach должны быть уникальны на всю страницу: Form — одна таблица, и совпавшие id разных секций ломают раскладку.
 - Версия живёт в Config/AppInfo.plist и VPNRouterVersion.current, меняет обе make version. Разойдутся — приложение будет просить пароль при каждом запуске.
@@ -29,7 +32,6 @@ make app требует полный Xcode: actool собирает Config/Symbo
 
 # Boundaries
 MUST: отвечать кратко и по делу
-MUST: после изменений swift build и make test — без ошибок
 MUST: держать актуальными AGENTS.md, README.md и DEVELOP.md
 MUST NOT: подключать новые пакеты (SwiftPM, brew) без обсуждения
 Для задач используйте `git status` и `git diff`. После проверок создайте отдельный локальный коммит через `git add` и `git commit` только с изменениями этой задачи. `git push` выполняйте по отдельной явной просьбе.
