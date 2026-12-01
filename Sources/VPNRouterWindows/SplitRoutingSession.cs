@@ -90,6 +90,8 @@ namespace Commutator
                 "if (-not (Get-DnsClientNrptPolicy -Effective | Where-Object { " +
                 "$_.Namespace -eq '.' -and $_.NameServers -contains '127.0.0.1' })) { exit 3 }; " +
                 "Clear-DnsClientCache", "Не удалось включить системный DNS Коммутатора. Проверьте политики DNS стенда.");
+            if (!proxy.IsRunning)
+                throw new OpenVpnSessionException("Системный DNS Коммутатора остановился при настройке.");
             IsActive = true;
         }
 

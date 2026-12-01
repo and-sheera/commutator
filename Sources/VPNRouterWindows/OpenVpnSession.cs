@@ -36,36 +36,33 @@ namespace Commutator
 
         public static Task RunAsync(string profile, CancellationToken stop, Action<string> showStatus)
         {
-            return RunSessionAsync(profile, null, "", "", stop, showStatus);
+            return RunConfiguredAsync(profile, null, "", "", stop, (text, personal, work) => showStatus(text));
         }
 
         public static Task RunWithDirectDomainAsync(string profile, string domain, CancellationToken stop,
             Action<string> showStatus)
         {
-            return RunSplitAsync(profile, null, "", domain, stop, showStatus);
+            return RunConfiguredAsync(profile, null, "", domain, stop, (text, personal, work) => showStatus(text));
         }
 
-        public static Task RunWithWorkAsync(string personalProfile, string workProfile, string workDomain, string directDomain,
-            CancellationToken stop, Action<string> showStatus)
+        public static async Task RunConfiguredAsync(string personalProfile, string workProfile, string workDomain, string directDomain,
+            CancellationToken stop, Action<string, bool, bool> showStatus)
         {
-            return RunSplitAsync(personalProfile, workProfile, workDomain, directDomain, stop, showStatus);
-        }
+            if (workProfile != null || directDomain.Length != 0)
+            {
+                using (var identity = WindowsIdentity.GetCurrent())
+                    if (!identity.IsSystem && !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                        throw new OpenVpnSessionException("Для настройки DNS и маршрутов нужны права службы Коммутатора.");
 
-        private static async Task RunSplitAsync(string personalProfile, string workProfile, string workDomain, string directDomain,
-            CancellationToken stop, Action<string> showStatus)
-        {
-            using (var identity = WindowsIdentity.GetCurrent())
-                if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
-                    throw new OpenVpnSessionException("Для маршрутизации по доменам запустите Коммутатор от имени администратора стенда.");
-
-            // Recover the application's rule before OpenVPN tries to resolve its endpoint.
-            await SplitRoutingSession.ClearPreviousDnsRuleAsync();
+                // Recover the application's rule before OpenVPN tries to resolve its endpoint.
+                await SplitRoutingSession.ClearPreviousDnsRuleAsync();
+            }
             if (!stop.IsCancellationRequested)
                 await RunSessionAsync(personalProfile, workProfile, workDomain, directDomain, stop, showStatus);
         }
 
         private static async Task RunSessionAsync(string personalProfile, string workProfile, string workDomain, string directDomain,
-            CancellationToken stop, Action<string> showStatus)
+            CancellationToken stop, Action<string, bool, bool> showStatus)
         {
             using (var personal = new Tunnel(TrafficDirection.Personal, PersonalAdapter))
             using (var work = workProfile == null ? null : new Tunnel(TrafficDirection.Work, WorkAdapter))
@@ -86,6 +83,8 @@ namespace Commutator
                         // Bring up the work transport before installing the personal tunnel's /1 routes.
                         await work.StartAsync(workProfile, servicePid, stop, useDnsProxy: true, dual: true);
                         await WaitForWorkAsync(work, stop);
+                        if (!stop.IsCancellationRequested)
+                            showStatus("Подключение к OpenVPN…", false, true);
                     }
                     if (!stop.IsCancellationRequested)
                     {
@@ -99,7 +98,7 @@ namespace Commutator
                 }
                 if (failure != null && routing != null && routing.IsActive && !stop.IsCancellationRequested)
                 {
-                    showStatus("Не удалось проверить состояние VPN. Защита трафика действует.");
+                    showStatus("Не удалось проверить состояние VPN. Защита трафика действует.", false, false);
                     await WaitForStopAsync(stop);
                 }
 
@@ -122,13 +121,23 @@ namespace Commutator
                 }
                 catch (Exception error)
                 {
-                    string message = error is OpenVpnSessionException ? error.Message
+                    string cleanupMessage = error is OpenVpnSessionException ? error.Message
                         : "Не удалось очистить DNS, маршруты или сетевые фильтры Коммутатора.";
+                    string message = failure == null ? cleanupMessage : FailureMessage(failure.SourceException) + " " + cleanupMessage;
                     throw new OpenVpnSessionException(message, cleanup);
                 }
                 if (failure != null)
                     failure.Throw();
             }
+        }
+
+        public static string FailureMessage(Exception error)
+        {
+            if (error is OpenVpnSessionException)
+                return error.Message;
+            if (error is TimeoutException)
+                return "Служба OpenVPN не ответила. Проверьте, что она запущена.";
+            return "Ошибка Windows при работе с OpenVPN (0x" + error.HResult.ToString("X8") + ").";
         }
 
         private static async Task WaitForWorkAsync(Tunnel work, CancellationToken stop)
@@ -146,10 +155,11 @@ namespace Commutator
         }
 
         private static async Task TrackConnectionAsync(Tunnel personal, Tunnel work, SplitRoutingSession routing,
-            CancellationToken stop, Action<string> showStatus)
+            CancellationToken stop, Action<string, bool, bool> showStatus)
         {
             var startup = Stopwatch.StartNew();
             string previousStatus = null;
+            bool previousPersonal = false, previousWork = work != null;
             while (!stop.IsCancellationRequested)
             {
                 bool active = routing != null && routing.IsActive;
@@ -170,7 +180,8 @@ namespace Commutator
                 }
                 if (active && !routing.IsRunning)
                 {
-                    showStatus("Системный DNS Коммутатора остановился. Защита трафика действует.");
+                    showStatus("Системный DNS Коммутатора остановился. Защита трафика действует.",
+                        personalDns != null, workDns != null);
                     break;
                 }
                 if (active)
@@ -184,10 +195,14 @@ namespace Commutator
 
                 string status = ready ? "Маршрутизация IPv4 включена"
                     : active ? DisconnectedStatus(work, workDns, personalDns) : "Подключение к OpenVPN…";
-                if (status != previousStatus && !stop.IsCancellationRequested)
+                bool personalReady = personalDns != null, workReady = workDns != null;
+                if (!stop.IsCancellationRequested &&
+                    (status != previousStatus || personalReady != previousPersonal || workReady != previousWork))
                 {
                     previousStatus = status;
-                    showStatus(status);
+                    previousPersonal = personalReady;
+                    previousWork = workReady;
+                    showStatus(status, personalReady, workReady);
                 }
                 if (ready)
                     startup.Restart();

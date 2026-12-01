@@ -1,0 +1,121 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.ServiceProcess;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+namespace Commutator
+{
+    internal sealed class RoutingService : ServiceBase
+    {
+        private const string NameInScm = "CommutatorRouting";
+        private const string OperatorGroup = "Commutator Operators";
+        private readonly RoutingController controller = new RoutingController(
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Profiles"), OpenVpnSession.RunConfiguredAsync);
+        private CancellationTokenSource stopPipe;
+        private Task listener;
+
+        public RoutingService()
+        {
+            ServiceName = NameInScm;
+            CanShutdown = true;
+        }
+
+        protected override void OnStart(string[] args)
+        {
+            var operators = (SecurityIdentifier)new NTAccount(Environment.MachineName, OperatorGroup)
+                .Translate(typeof(SecurityIdentifier));
+            var pipe = RoutingPipe.Create(RoutingPipe.Name, operators);
+            try
+            {
+                // NRPT survives a reboot even if Windows cut off the previous shutdown cleanup.
+                WaitForPendingOperation(SplitRoutingSession.ClearPreviousDnsRuleAsync());
+                stopPipe = new CancellationTokenSource();
+                listener = RoutingPipe.ListenAsync(pipe, operators, controller, stopPipe.Token);
+            }
+            catch
+            {
+                pipe.Dispose();
+                throw;
+            }
+        }
+
+        protected override void OnStop()
+        {
+            WaitForPendingOperation(controller.BeginShutdown());
+            controller.ConfirmShutdown();
+            stopPipe.Cancel();
+            try { listener.GetAwaiter().GetResult(); }
+            finally { stopPipe.Dispose(); }
+        }
+
+        protected override void OnShutdown()
+        {
+            controller.BeginShutdown().Wait(8000);
+            stopPipe.Cancel();
+        }
+
+        private void WaitForPendingOperation(Task operation)
+        {
+            while (!operation.Wait(1000))
+                RequestAdditionalTime(5000);
+        }
+
+        public static Task<string[]> SendAsync(params string[] request)
+        {
+            return RoutingPipe.SendAsync(RoutingPipe.Name, VerifyServer, request);
+        }
+
+        private static bool VerifyServer(SafePipeHandle pipe)
+        {
+            uint pipePid;
+            if (!GetNamedPipeServerProcessId(pipe, out pipePid) || pipePid == 0)
+                return false;
+            const uint connect = 1, queryStatus = 4, running = 4;
+            using (var scm = OpenSCManager(null, null, connect))
+            {
+                if (scm.IsInvalid)
+                    return false;
+                using (var service = OpenService(scm, NameInScm, queryStatus))
+                {
+                    ServiceStatus status;
+                    uint needed;
+                    return !service.IsInvalid &&
+                        QueryServiceStatusEx(service, 0, out status, Marshal.SizeOf(typeof(ServiceStatus)), out needed) &&
+                        status.State == running && status.ProcessId == pipePid;
+                }
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ServiceStatus
+        {
+            public uint Type, State, Controls, Win32ExitCode, ServiceExitCode, CheckPoint, WaitHint, ProcessId, Flags;
+        }
+
+        private sealed class ScmHandle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            private ScmHandle() : base(true) { }
+            protected override bool ReleaseHandle() { return CloseServiceHandle(handle); }
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern ScmHandle OpenSCManager(string computer, string database, uint access);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern ScmHandle OpenService(ScmHandle manager, string name, uint access);
+
+        [DllImport("advapi32.dll")]
+        private static extern bool QueryServiceStatusEx(ScmHandle service, int level, out ServiceStatus status,
+            int size, out uint needed);
+
+        [DllImport("advapi32.dll")]
+        private static extern bool CloseServiceHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint processId);
+    }
+}

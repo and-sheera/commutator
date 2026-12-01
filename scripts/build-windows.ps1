@@ -1,4 +1,6 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([switch]$Test)
+
+$ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $outputDirectory = Join-Path $projectRoot 'Build\Windows'
 $output = Join-Path $outputDirectory 'Commutator.exe'
@@ -19,6 +21,7 @@ $arguments = @(
     '/reference:System.Windows.Forms.dll'
     '/reference:System.Drawing.dll'
     '/reference:System.Management.dll'
+    '/reference:System.ServiceProcess.dll'
     "/out:$output"
     (Join-Path $sources 'Program.cs')
     (Join-Path $sources 'OpenVpnSession.cs')
@@ -27,9 +30,23 @@ $arguments = @(
     (Join-Path $sources 'LeakProtection.cs')
     (Join-Path $sources 'SplitDnsProxy.cs')
     (Join-Path $sources 'WindowsIPv4.cs')
+    (Join-Path $sources 'RoutingController.cs')
+    (Join-Path $sources 'RoutingPipe.cs')
+    (Join-Path $sources 'RoutingService.cs')
 )
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) {
     throw "Сборка Commutator завершилась с кодом $LASTEXITCODE."
 }
 Write-Output $output
+
+if ($Test) {
+    $testOutput = Join-Path $outputDirectory 'ServiceTests.exe'
+    $testSource = Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\ServiceTests.cs'
+    # Override the entry point, output and subsystem while keeping the application build settings.
+    $testArguments = @($arguments | Where-Object { $_ -notlike '/out:*' -and $_ -ne '/target:winexe' })
+    & $compiler /target:exe /main:Commutator.ServiceTests "/out:$testOutput" @testArguments $testSource
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать проверки службы Коммутатора.' }
+    & $testOutput
+    if ($LASTEXITCODE -ne 0) { throw 'Проверки службы Коммутатора завершились ошибкой.' }
+}

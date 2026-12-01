@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.ServiceProcess;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -9,8 +10,15 @@ namespace Commutator
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--service")
+            {
+                using (var service = new RoutingService())
+                    ServiceBase.Run(service);
+                return;
+            }
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool firstInstance;
@@ -37,19 +45,20 @@ namespace Commutator
 
     internal sealed class MainWindow : Form
     {
-        private readonly Button chooseProfile = new Button { AutoSize = true, Text = "Выбрать профиль OpenVPN…" };
-        private readonly Button toggleRouting = new Button { AutoSize = true, Text = "Включить маршрутизацию", Enabled = false };
-        private readonly Label selectedProfile = new Label { AutoSize = true, Text = "Профиль не выбран" };
-        private readonly Button chooseWorkProfile = new Button { AutoSize = true, Text = "Выбрать рабочий профиль OpenVPN…" };
-        private readonly Button clearWorkProfile = new Button { AutoSize = true, Text = "Убрать рабочий профиль", Enabled = false };
-        private readonly Label selectedWorkProfile = new Label { AutoSize = true, Text = "Профиль не выбран" };
-        private readonly Label status = new Label { AutoSize = true, Text = "Маршрутизация выключена" };
-        private readonly TextBox workDomain = new TextBox { Dock = DockStyle.Top, AccessibleName = "Домен для направления «Работа»", Enabled = false };
+        private const string NoProfile = "Профиль не выбран";
+        private readonly ComboBox personalProfile = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList };
+        private readonly ComboBox workProfile = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList };
+        private readonly TextBox workDomain = new TextBox { Dock = DockStyle.Top, AccessibleName = "Домен для направления «Работа»" };
         private readonly TextBox directDomain = new TextBox { Dock = DockStyle.Top, AccessibleName = "Домен для направления «Напрямую»" };
-        private string profile, workProfile;
-        private CancellationTokenSource session;
-        private Func<Task> retryCleanup;
-        private bool closeAfterStop;
+        private readonly Button toggleRouting = new Button { AutoSize = true, Text = "Включить маршрутизацию" };
+        private readonly Label status = new Label { AutoSize = true, Text = "Проверка службы Коммутатора…" };
+        private readonly Label personalStatus = new Label { AutoSize = true, Visible = false };
+        private readonly Label workStatus = new Label { AutoSize = true, Visible = false };
+        private readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer { Interval = 750 };
+        private string phase = RoutingController.Off;
+        private string commandError;
+        private Task pollRequest = Task.FromResult(0);
+        private bool serviceAvailable, actionPending, closeAfterStop;
 
         public MainWindow()
         {
@@ -61,202 +70,198 @@ namespace Commutator
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
             var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Dock = DockStyle.Fill };
-            layout.Controls.Add(new Label { AutoSize = true, Text = "Работа" });
-            layout.Controls.Add(chooseWorkProfile);
-            layout.Controls.Add(selectedWorkProfile);
-            layout.Controls.Add(clearWorkProfile);
+            layout.Controls.Add(new Label { AutoSize = true, Text = "Рабочий профиль OpenVPN (необязательно)" });
+            layout.Controls.Add(workProfile);
             layout.Controls.Add(new Label { AutoSize = true, Text = "Домен для «Работы»" });
             layout.Controls.Add(workDomain);
-            layout.Controls.Add(new Label { AutoSize = true, Text = "Личный IPv4-трафик (остальные сайты)" });
-            layout.Controls.Add(chooseProfile);
-            layout.Controls.Add(selectedProfile);
+            layout.Controls.Add(new Label { AutoSize = true, Text = "Личный профиль OpenVPN (остальные сайты)" });
+            layout.Controls.Add(personalProfile);
             layout.Controls.Add(new Label { AutoSize = true, Text = "Домен для «Напрямую» (необязательно)" });
             layout.Controls.Add(directDomain);
             layout.Controls.Add(toggleRouting);
             layout.Controls.Add(status);
+            layout.Controls.Add(personalStatus);
+            layout.Controls.Add(workStatus);
             Controls.Add(layout);
             AcceptButton = toggleRouting;
-            chooseProfile.Click += ChooseProfile;
-            chooseWorkProfile.Click += ChooseProfile;
-            clearWorkProfile.Click += (sender, args) =>
+            personalProfile.Items.Add(NoProfile);
+            workProfile.Items.Add(NoProfile);
+            personalProfile.SelectedIndex = workProfile.SelectedIndex = 0;
+            personalProfile.SelectedIndexChanged += (sender, args) => RestoreControls();
+            workProfile.SelectedIndexChanged += (sender, args) => RestoreControls();
+            toggleRouting.Click += async (sender, args) => await ToggleAsync();
+            poll.Tick += async (sender, args) => await PollAsync();
+            Shown += async (sender, args) =>
             {
-                workProfile = null;
-                selectedWorkProfile.Text = "Профиль не выбран";
-                RestoreControls();
+                poll.Start();
+                await PollAsync();
             };
-            toggleRouting.Click += ToggleRouting;
+            RestoreControls();
         }
 
-        private void ChooseProfile(object sender, EventArgs args)
+        private async Task ToggleAsync()
         {
-            using (var dialog = new OpenFileDialog
-            {
-                Title = "Выберите доверенный тестовый профиль OpenVPN",
-                Filter = "Профили OpenVPN (*.ovpn)|*.ovpn",
-                CheckFileExists = true,
-                RestoreDirectory = true
-            })
-            {
-                if (dialog.ShowDialog(this) != DialogResult.OK)
-                    return;
-                if (sender == chooseWorkProfile)
-                {
-                    workProfile = dialog.FileName;
-                    selectedWorkProfile.Text = Path.GetFileName(workProfile);
-                }
-                else
-                {
-                    profile = dialog.FileName;
-                    selectedProfile.Text = Path.GetFileName(profile);
-                }
-                RestoreControls();
-            }
-        }
-
-        private async void ToggleRouting(object sender, EventArgs args)
-        {
-            if (retryCleanup != null)
-            {
-                await RetryCleanupAsync();
+            if (actionPending)
                 return;
-            }
-
-            if (session != null)
-            {
-                StopRouting();
-                return;
-            }
-
-            string domain, work = "";
-            TextBox domainField = workProfile == null ? directDomain : workDomain;
+            string work = ProfileName(workProfile);
+            var request = phase == RoutingController.Off
+                ? new[] { "start", ProfileName(personalProfile), work, work.Length == 0 ? "" : workDomain.Text, directDomain.Text }
+                : new[] { "stop" };
+            actionPending = true;
+            RestoreControls();
             try
             {
-                if (workProfile != null)
-                {
-                    work = DomainRules.Normalize(workDomain.Text);
-                    if (work.Length == 0)
-                        throw new OpenVpnSessionException("Укажите домен для «Работы».");
-                    if (string.Equals(profile, workProfile, StringComparison.OrdinalIgnoreCase))
-                        throw new OpenVpnSessionException("Выберите отдельные профили для «Работы» и «Личного».");
-                }
-                domainField = directDomain;
-                domain = DomainRules.Normalize(directDomain.Text);
-            }
-            catch (OpenVpnSessionException error)
-            {
-                status.Text = error.Message;
-                domainField.Focus();
-                return;
-            }
-
-            session = new CancellationTokenSource();
-            EnableSettings(false);
-            toggleRouting.Text = "Выключить маршрутизацию";
-            status.Text = "Подключение к OpenVPN…";
-            bool stoppedCleanly = false;
-            try
-            {
-                Action<string> showStatus = message => status.Text = message;
-                if (workProfile != null)
-                    await OpenVpnSession.RunWithWorkAsync(profile, workProfile, work, domain, session.Token, showStatus);
-                else if (domain.Length == 0)
-                    await OpenVpnSession.RunAsync(profile, session.Token, showStatus);
-                else
-                    await OpenVpnSession.RunWithDirectDomainAsync(profile, domain, session.Token, showStatus);
-                status.Text = "Маршрутизация выключена";
-                stoppedCleanly = true;
-            }
-            catch (OpenVpnSessionException error)
-            {
-                status.Text = error.Message;
-                retryCleanup = error.RetryCleanup;
-            }
-            catch (TimeoutException)
-            {
-                status.Text = "Служба OpenVPN не ответила. Проверьте, что она запущена.";
-            }
-            catch (Exception error)
-            {
-                status.Text = "Ошибка Windows при работе с OpenVPN (0x" + error.HResult.ToString("X8") + ").";
+                await pollRequest;
+                if (!IsDisposed && serviceAvailable)
+                    await ExchangeAsync(request);
             }
             finally
             {
-                session.Dispose();
-                session = null;
-                RestoreControls();
-                bool shouldClose = closeAfterStop && stoppedCleanly;
-                closeAfterStop = false;
-                if (shouldClose)
-                    Close();
+                actionPending = false;
+                if (!IsDisposed)
+                    UpdateWindow();
             }
+        }
+
+        private Task PollAsync()
+        {
+            if (!actionPending && pollRequest.IsCompleted)
+            {
+                bool stop = closeAfterStop && (phase == RoutingController.Active || phase == RoutingController.CleanupRequired);
+                pollRequest = ExchangeAsync(stop ? "stop" : "status");
+            }
+            return pollRequest;
+        }
+
+        private async Task ExchangeAsync(params string[] request)
+        {
+            if (request[0] != "status")
+                commandError = null;
+            try
+            {
+                var response = await RoutingService.SendAsync(request);
+                if (IsDisposed)
+                    return;
+                if (response.Length != 4)
+                    throw new InvalidDataException();
+                if (!serviceAvailable)
+                    await LoadProfilesAsync();
+                if (IsDisposed)
+                    return;
+                serviceAvailable = true;
+                phase = response[0];
+                status.Text = phase == RoutingController.Off && commandError != null ? commandError : response[1];
+                SetTunnelStatus(personalStatus, "Личный VPN", response[2]);
+                SetTunnelStatus(workStatus, "Рабочий VPN", response[3]);
+                if (phase == RoutingController.CleanupRequired)
+                    closeAfterStop = false;
+            }
+            catch (OpenVpnSessionException error)
+            {
+                if (!IsDisposed)
+                    status.Text = commandError = error.Message;
+                closeAfterStop = false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                ShowUnavailable("Доступ к службе закрыт. Попросите администратора проверить группу Commutator Operators.");
+            }
+            catch (Exception)
+            {
+                ShowUnavailable("Служба Коммутатора недоступна. Попросите администратора проверить её запуск.");
+            }
+            finally
+            {
+                if (!IsDisposed)
+                    UpdateWindow();
+            }
+        }
+
+        private async Task LoadProfilesAsync()
+        {
+            var response = await RoutingService.SendAsync("profiles");
+            if (IsDisposed)
+                return;
+            if (response[0] != "profiles")
+                throw new InvalidDataException();
+            foreach (var list in new[] { personalProfile, workProfile })
+            {
+                object selected = list.SelectedItem;
+                list.Items.Clear();
+                list.Items.Add(NoProfile);
+                for (int i = 1; i < response.Length; i++)
+                    list.Items.Add(response[i]);
+                int index = selected == null ? -1 : list.Items.IndexOf(selected);
+                list.SelectedIndex = Math.Max(0, index);
+            }
+        }
+
+        private void ShowUnavailable(string message)
+        {
+            if (IsDisposed)
+                return;
+            serviceAvailable = false;
+            closeAfterStop = false;
+            status.Text = message;
+            personalStatus.Visible = workStatus.Visible = false;
+        }
+
+        private static string ProfileName(ComboBox selection)
+        {
+            return selection.SelectedIndex <= 0 ? "" : (string)selection.SelectedItem;
+        }
+
+        private static void SetTunnelStatus(Label label, string direction, string state)
+        {
+            label.Text = direction + " — " + state;
+            label.Visible = state.Length != 0;
+        }
+
+        private void RestoreControls()
+        {
+            bool canEdit = serviceAvailable && !actionPending && phase == RoutingController.Off;
+            personalProfile.Enabled = workProfile.Enabled = directDomain.Enabled = canEdit;
+            workDomain.Enabled = canEdit && workProfile.SelectedIndex > 0;
+            toggleRouting.Enabled = serviceAvailable && !actionPending && phase != RoutingController.Stopping &&
+                (phase != RoutingController.Off || personalProfile.SelectedIndex > 0);
+            switch (phase)
+            {
+                case RoutingController.Active:
+                case RoutingController.Stopping:
+                    toggleRouting.Text = "Выключить маршрутизацию";
+                    break;
+                case RoutingController.CleanupRequired:
+                    toggleRouting.Text = "Повторить выключение";
+                    break;
+                default:
+                    toggleRouting.Text = "Включить маршрутизацию";
+                    break;
+            }
+        }
+
+        private void UpdateWindow()
+        {
+            RestoreControls();
+            if (closeAfterStop && !actionPending && phase == RoutingController.Off)
+                Close();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs args)
         {
             base.OnFormClosing(args);
-            if (session != null)
+            if (!args.Cancel && serviceAvailable && (phase != RoutingController.Off || actionPending))
             {
                 args.Cancel = true;
                 closeAfterStop = true;
-                StopRouting();
-            }
-            else if (retryCleanup != null)
-            {
-                args.Cancel = true;
-                closeAfterStop = true;
-                if (toggleRouting.Enabled)
-                    BeginInvoke(new Action(toggleRouting.PerformClick));
+                BeginInvoke(new Action(async () => await PollAsync()));
             }
         }
 
-        private async Task RetryCleanupAsync()
+        protected override void Dispose(bool disposing)
         {
-            toggleRouting.Enabled = false;
-            status.Text = "Выключение маршрутизации…";
-            try
-            {
-                await retryCleanup();
-                retryCleanup = null;
-                status.Text = "Маршрутизация выключена";
-            }
-            catch (OpenVpnSessionException error)
-            {
-                status.Text = error.Message;
-            }
-            catch (Exception error)
-            {
-                status.Text = "Ошибка Windows при восстановлении DNS и маршрутов (0x" + error.HResult.ToString("X8") + ").";
-            }
-            finally
-            {
-                RestoreControls();
-                if (closeAfterStop && retryCleanup == null)
-                    Close();
-            }
-        }
-
-        private void RestoreControls()
-        {
-            bool cleanupPending = retryCleanup != null;
-            EnableSettings(!cleanupPending);
-            toggleRouting.Enabled = cleanupPending || profile != null;
-            toggleRouting.Text = cleanupPending ? "Повторить выключение" : "Включить маршрутизацию";
-        }
-
-        private void EnableSettings(bool enabled)
-        {
-            chooseProfile.Enabled = enabled;
-            chooseWorkProfile.Enabled = enabled;
-            clearWorkProfile.Enabled = enabled && workProfile != null;
-            workDomain.Enabled = enabled && workProfile != null;
-            directDomain.Enabled = enabled;
-        }
-
-        private void StopRouting()
-        {
-            toggleRouting.Enabled = false;
-            status.Text = "Выключение маршрутизации…";
-            session.Cancel();
+            if (disposing)
+                poll.Dispose();
+            base.Dispose(disposing);
         }
     }
 }

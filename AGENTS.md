@@ -2,13 +2,13 @@
 Commutator — оконное приложение для macOS 14+ со значком в строке меню (Apple Silicon): сколько угодно VPN (OpenVPN, AmneziaWG, Xray) одновременно. Трафик раскладывается по направлениям: у каждого своё название, свой VPN и свои правила, а приоритет задаёт порядок направлений. Пользователи — не разработчики. Раздаётся неподписанным .pkg через GitHub Releases, без Apple Developer ID.
 README.md — для пользователей, DEVELOP.md — сборка, релизы, устройство.
 
-Стендовая сборка `Sources/VPNRouterWindows` поддерживает OpenVPN TUN для «Личного» и необязательный второй OpenVPN TUN для «Работы». Системный DNS и IPv4 идут по правилам «Работа», «Напрямую», «Личный» в этом порядке. Туннели настраивает OpenVPN Interactive Service. Для доменной маршрутизации приложение с правами администратора стенда временно добавляет политику DNS, маршруты IPv4 и фильтры Windows Filtering Platform. Фильтры блокируют исходящий IPv6 вне loopback до штатного выключения маршрутизации. Живую сеть проверяйте на отдельном стенде.
+Стендовая сборка `Sources/VPNRouterWindows` поддерживает OpenVPN TUN для «Личного» и необязательный второй OpenVPN TUN для «Работы». Системный DNS и IPv4 идут по правилам «Работа», «Напрямую», «Личный» в этом порядке. Системная служба Коммутатора управляет OpenVPN Interactive Service, временной политикой DNS, маршрутами IPv4 и фильтрами Windows Filtering Platform. Фильтры блокируют исходящий IPv6 вне loopback до штатного выключения доменной маршрутизации. Обычное окно обращается к службе через локальный именованный канал. Служба принимает только команды управления маршрутизацией от группы `Commutator Operators` и использует подготовленные администратором профили из защищённого каталога. Живую сеть проверяйте на отдельном стенде.
 
 Для инженерных навыков Matt Pocock читайте [Agent skills](CLAUDE.md#agent-skills).
 
 # Commands
 macOS и VPNRouterCore — после изменений выполните `swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
-Windows — выполните [сборку и подходящую проверку стенда](DEVELOP.md#стенд-windows). Для локальных ВМ VMware используйте `local/windows-stand/README.md`, если стенд подготовлен в этой рабочей копии.
+Windows — выполните [сборку и подходящую проверку стенда](DEVELOP.md#стенд-windows). Проверки службы запускает `scripts/build-windows.ps1 -Test` из Windows PowerShell. Если в рабочей копии подготовлены локальные ВМ VMware, топология и прошлые прогоны описаны в `local/windows-stand/README.md`.
 make release публикует релиз — агенту не запускать.
 make app требует полный Xcode: actool собирает Config/Symbols.xcassets (свои SF Symbols: kommutator.bar.* — строка меню, kommutator.off — «Обзор»).
 После замены Config/IconArtwork.png или правки scripts/make-icon.swift — make icon, результат коммитится.
@@ -30,7 +30,7 @@ make app требует полный Xcode: actool собирает Config/Symbo
 - Обновление из приложения ставит daemon без пароля (RouterDaemon.installUpdate): только та же подпись и только новее, скрипты pkg не выполняются, работает scripts/install-update.sh из проверенного бандла. Эти проверки не ослаблять. Удаление без пароля (RouterDaemon.uninstall) проверяется так же и запускает uninstall.sh только из /Library/PrivilegedHelperTools/com.vpnrouter. Новый daemon обязан читать /var/db/com.vpnrouter/state.json старого: новые поля только необязательные. Настройки из версий до направлений переводятся под фиксированные LegacyIDs — не менять их, иначе приложение и daemon разойдутся.
 - Режим один. Новая установка начинается с трёх направлений под LegacyIDs work/personal/direct (RouterSettings()): «Работа» и «Личный» без VPN — .unset и выключены, не «напрямую». Список направления для остального трафика не применяется и живёт в UserDefaults simple-parked, не в RouterSettings.
 - Версии движков меняются синхронно в scripts/build-vpn-tools.sh и THIRD_PARTY_NOTICES.md.
-- Тесты — swift-testing, все в Tests/VPNRouterCoreTests/CoreTests.swift.
+- Тесты VPNRouterCore — swift-testing, все в Tests/VPNRouterCoreTests/CoreTests.swift. Проверки службы Windows находятся в Tests/VPNRouterWindowsTests/ServiceTests.cs.
 
 # Boundaries
 MUST: отвечать кратко и по делу
