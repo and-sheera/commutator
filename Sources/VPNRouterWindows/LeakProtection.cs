@@ -7,18 +7,19 @@ using System.Runtime.InteropServices;
 
 namespace Commutator
 {
-    internal sealed class IPv4LeakProtection
+    internal sealed class LeakProtection
     {
-        private const string Name = "Commutator IPv4";
+        private const string Name = "Commutator";
         private const uint Permit = 0x1002, Block = 0x1001;
-        private const uint Equal = 0, FlagsAllSet = 6, NotEqual = 10;
+        private const uint Equal = 0, FlagsAllSet = 6, FlagsNoneSet = 8, NotEqual = 10;
         private const uint UInt8 = 1, UInt16 = 2, UInt32 = 3, UInt64 = 4, ByteBlob = 12;
         private const uint DynamicSession = 1, LoopbackFlag = 1, ClearActionRight = 8, RpcAuthWinNT = 10;
         private const byte DefaultWeight = 0, DirectWeight = 4, DnsBlockWeight = 8, EssentialWeight = 12;
         private const ushort DnsPort = 53;
         private static readonly Guid Connect = new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82");
         private static readonly Guid Receive = new Guid("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
-        private static readonly Guid OutboundPacket = new Guid("1e5c9fae-8a84-4135-a331-950b54229ecd");
+        private static readonly Guid OutboundPacketV4 = new Guid("1e5c9fae-8a84-4135-a331-950b54229ecd");
+        private static readonly Guid OutboundPacketV6 = new Guid("a3b3ab6b-3564-488c-9117-f34e82142763");
         private static readonly Guid AppId = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
         private static readonly Guid Flags = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
         private static readonly Guid InterfaceIndex = new Guid("667fd755-d695-434a-8af5-d3835a1259bc");
@@ -33,7 +34,7 @@ namespace Commutator
         private readonly HashSet<IPAddress> directAddresses = new HashSet<IPAddress>();
         private IntPtr engine;
 
-        public IPv4LeakProtection(uint networkIndex)
+        public LeakProtection(uint networkIndex)
         {
             Check(ConvertInterfaceIndexToLuid(networkIndex, out networkLuid));
             var session = new Session { Display = new DisplayData { Name = Name }, Flags = DynamicSession };
@@ -68,8 +69,10 @@ namespace Commutator
                     }
 
                     // An already authorized flow with a tunnel source must never leave via another interface.
-                    Add(OutboundPacket, DefaultWeight, Block, Number(LocalInterface, tunnelLuid),
+                    Add(OutboundPacketV4, DefaultWeight, Block, Number(LocalInterface, tunnelLuid),
                         Scalar(InterfaceIndex, UInt32, tunnelIndex, NotEqual));
+                    // This IPv4-only tunnel has no IPv6 route. Block even packets from pre-existing flows.
+                    Add(OutboundPacketV6, DefaultWeight, Block, Scalar(Flags, UInt32, LoopbackFlag, FlagsNoneSet));
                 });
             }
             finally
@@ -178,7 +181,7 @@ namespace Commutator
         private static void Check(uint result)
         {
             if (result != 0)
-                throw new OpenVpnSessionException("Ошибка фильтрации IPv4 Windows (0x" + result.ToString("X8") + ").");
+                throw new OpenVpnSessionException("Ошибка сетевой фильтрации Windows (0x" + result.ToString("X8") + ").");
         }
 
         // The WFP structures use the 64-bit Windows ABI of the stand build.

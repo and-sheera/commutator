@@ -21,7 +21,7 @@ namespace Commutator
         private IPAddress[] lastVpnDns;
         private bool policyAttempted;
         private SplitDnsProxy proxy;
-        private IPv4LeakProtection protection;
+        private LeakProtection protection;
 
         public DirectDomainSession(string domain, NetworkInterface tunnel, IPv4Route[] gateways)
         {
@@ -64,7 +64,7 @@ namespace Commutator
                 string executable = openVpn.MainModule.FileName;
                 if (!string.Equals(Path.GetFileName(executable), "openvpn.exe", StringComparison.OrdinalIgnoreCase))
                     throw new OpenVpnSessionException("Не удалось подтвердить исполняемый файл OpenVPN.");
-                protection = new IPv4LeakProtection(gateway.InterfaceIndex);
+                protection = new LeakProtection(gateway.InterfaceIndex);
                 protection.Install(tunnelIndex, networkDns, executable, current.MainModule.FileName);
             }
             InstallRoutes(networkDns);

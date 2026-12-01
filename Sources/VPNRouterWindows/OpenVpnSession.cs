@@ -29,8 +29,8 @@ namespace Commutator
     internal static class OpenVpnSession
     {
         private const string AdapterName = "Commutator";
-        private const string TunnelBlocked = "Туннель недоступен. Защищённый IPv4-трафик заблокирован.";
-        private const string TunnelReconnecting = "Восстановление VPN… Защищённый IPv4-трафик заблокирован.";
+        private const string TunnelBlocked = "Туннель недоступен. Защищённый трафик заблокирован.";
+        private const string TunnelReconnecting = "Восстановление VPN… Защищённый трафик заблокирован.";
         private const int ServiceHexFieldBytes = 20;
         private const uint EntireIPv4 = 0;
         private const uint SingleHostMask = uint.MaxValue;
@@ -94,7 +94,7 @@ namespace Commutator
                     }
                     if (failure != null && direct != null && direct.IsActive && !stop.IsCancellationRequested)
                     {
-                        showStatus("Не удалось проверить состояние туннеля. Защита IPv4 действует.");
+                        showStatus("Не удалось проверить состояние туннеля. Защита трафика действует.");
                         await WaitForStopAsync(stop);
                     }
 
@@ -126,7 +126,7 @@ namespace Commutator
                         if (direct == null)
                             throw;
                         var message = error is OpenVpnSessionException ? error.Message
-                            : "Не удалось очистить DNS, маршруты или фильтры IPv4 Коммутатора.";
+                            : "Не удалось очистить DNS, маршруты или сетевые фильтры Коммутатора.";
                         throw new OpenVpnSessionException(message, cleanup);
                     }
                     if (failure != null)
@@ -200,7 +200,7 @@ namespace Commutator
                     if (!dnsProxyReady)
                         throw new OpenVpnSessionException(await finished ?? "OpenVPN завершил подключение.");
 
-                    // A terminal OpenVPN exit must not turn off routing or release the IPv4 filters.
+                    // A terminal OpenVPN exit must not turn off routing or release the filters.
                     direct.UpdateTunnelDns(null);
                     showStatus(TunnelBlocked);
                     break;
@@ -218,7 +218,7 @@ namespace Commutator
                 }
                 if (dnsProxyReady && !direct.IsRunning)
                 {
-                    showStatus("Системный DNS Коммутатора остановился. Защита IPv4 действует.");
+                    showStatus("Системный DNS Коммутатора остановился. Защита трафика действует.");
                     break;
                 }
                 if (dnsProxyReady)

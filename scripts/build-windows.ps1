@@ -24,7 +24,7 @@ $arguments = @(
     (Join-Path $sources 'OpenVpnSession.cs')
     (Join-Path $sources 'DirectDomain.cs')
     (Join-Path $sources 'DirectDomainSession.cs')
-    (Join-Path $sources 'IPv4LeakProtection.cs')
+    (Join-Path $sources 'LeakProtection.cs')
     (Join-Path $sources 'SplitDnsProxy.cs')
     (Join-Path $sources 'WindowsIPv4.cs')
 )
