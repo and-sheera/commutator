@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Commutator
@@ -15,6 +17,11 @@ namespace Commutator
         private const int MaxProfiles = 128;
         private static readonly Regex ManagedId = new Regex(@"\Amanaged-[0-9a-f]{32}\.ovpn\z");
         private static readonly Regex RuntimeName = new Regex(@"\Arun-[0-9a-f]{32}\z");
+        private static readonly Regex TrustedRemote = new Regex(
+            @"^(?<prefix>[ \t]*(?:--)?remote[ \t]+)(?<host>[a-zA-Z0-9._-]+)(?<suffix>[ \t][^\r\n]*)?(?=\r?$)",
+            RegexOptions.Multiline | RegexOptions.CultureInvariant);
+        private static readonly Regex TrustedRemoteDirective = new Regex(@"^[ \t]*(?:--)?remote[ \t]+",
+            RegexOptions.Multiline | RegexOptions.CultureInvariant);
         private const string RuntimeConfigFile = "client.ovpn";
         private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile };
         private readonly string catalog;
@@ -68,20 +75,50 @@ namespace Commutator
             File.Delete(ExistingPath(id));
         }
 
-        public string Prepare(string id, ICollection<string> runtimeDirectories)
+        public string Prepare(string id, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve)
         {
             var saved = Read(id);
             var profile = OpenVpnProfile.Parse(saved.Source);
-            string directory = Path.Combine(catalog, "run-" + Guid.NewGuid().ToString("N"));
-            runtimeDirectories.Add(directory);
-            Directory.CreateDirectory(directory);
+            var endpoints = resolve(profile.Servers[saved.Server].Split(' ')[0]);
+            string directory = CreateRuntimeDirectory(runtimeDirectories);
             string path = Path.Combine(directory, RuntimeConfigFile);
-            File.WriteAllText(path, profile.RuntimeConfig(saved.Server), OpenVpnProfile.Utf8);
+            File.WriteAllText(path, profile.RuntimeConfig(saved.Server, endpoints), OpenVpnProfile.Utf8);
             if (profile.NeedsLogin)
                 File.WriteAllText(Path.Combine(directory, OpenVpnProfile.AuthFile), saved.Username + "\n" + saved.Password + "\n", OpenVpnProfile.Utf8);
             if (profile.NeedsKeyPassword)
                 File.WriteAllText(Path.Combine(directory, OpenVpnProfile.KeyFile), saved.KeyPassword + "\n", OpenVpnProfile.Utf8);
             return path;
+        }
+
+        public string PrepareTrusted(string path, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve)
+        {
+            // Keep advanced administrator configurations intact. For ordinary remote lines, use the same
+            // transport path as imported profiles, without changing the trusted file or its working directory.
+            if (new FileInfo(path).Length > OpenVpnProfile.MaxBytes)
+                return path;
+            string source;
+            try { source = OpenVpnProfile.ReadSource(path); }
+            catch (DecoderFallbackException) { return path; }
+            int remoteCount = TrustedRemoteDirective.Matches(source).Count;
+            if (remoteCount == 0 || TrustedRemote.Matches(source).Count != remoteCount ||
+                source.IndexOf("<connection>", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                Regex.IsMatch(source, @"(?m)^[ \t]*(?:--)?config[ \t]+", RegexOptions.CultureInvariant))
+                return path;
+
+            string prepared = TrustedRemote.Replace(source, match =>
+                string.Join("\n", resolve(match.Groups["host"].Value).Select(endpoint =>
+                    match.Groups["prefix"].Value + endpoint + match.Groups["suffix"].Value)));
+            string runtime = Path.Combine(CreateRuntimeDirectory(runtimeDirectories), RuntimeConfigFile);
+            File.WriteAllText(runtime, prepared, OpenVpnProfile.Utf8);
+            return runtime;
+        }
+
+        private string CreateRuntimeDirectory(ICollection<string> runtimeDirectories)
+        {
+            string directory = Path.Combine(catalog, "run-" + Guid.NewGuid().ToString("N"));
+            runtimeDirectories.Add(directory);
+            Directory.CreateDirectory(directory);
+            return directory;
         }
 
         public void ClearStaleRuntimeFiles()

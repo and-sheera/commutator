@@ -25,6 +25,7 @@ $arguments = @(
     '/reference:System.Security.dll'
     "/out:$output"
     (Join-Path $sources 'Program.cs')
+    (Join-Path $sources 'MainWindow.cs')
     (Join-Path $sources 'ProfilesWindow.cs')
     (Join-Path $sources 'OpenVpnSession.cs')
     (Join-Path $sources 'OpenVpnProfile.cs')
@@ -35,6 +36,7 @@ $arguments = @(
     (Join-Path $sources 'SplitDnsProxy.cs')
     (Join-Path $sources 'WindowsIPv4.cs')
     (Join-Path $sources 'RoutingController.cs')
+    (Join-Path $sources 'RoutingDirections.cs')
     (Join-Path $sources 'RoutingPipe.cs')
     (Join-Path $sources 'RoutingService.cs')
 )

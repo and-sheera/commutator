@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Net;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text;
@@ -18,8 +21,11 @@ namespace Commutator
             {
                 File.WriteAllText(Path.Combine(catalog, "personal.ovpn"), "");
                 File.WriteAllText(Path.Combine(catalog, "work.ovpn"), "");
+                File.WriteAllText(Path.Combine(catalog, "third.ovpn"), "");
                 RejectsPathsAndUnknownCommands(catalog);
                 Console.WriteLine("OK: service accepts only installed profiles and supported commands.");
+                AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(catalog);
+                Console.WriteLine("OK: directions keep existing tunnels, share profiles, preserve priority and persist the fallback.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
                 Console.WriteLine("OK: both tunnel states are visible and failed cleanup can be retried.");
                 ReportsStartupErrorAfterRollback(catalog);
@@ -34,31 +40,121 @@ namespace Commutator
             {
                 File.Delete(Path.Combine(catalog, "personal.ovpn"));
                 File.Delete(Path.Combine(catalog, "work.ovpn"));
+                File.Delete(Path.Combine(catalog, "third.ovpn"));
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(string catalog)
+        {
+            var pool = new TunnelPool<object>();
+            int started = 0, stopped = 0, applied = 0;
+            RoutingDirections observed = null;
+            RunDirections run = async (updates, stop, report) =>
+            {
+                RoutingDirections previous = null;
+                while (!stop.IsCancellationRequested)
+                {
+                    var current = updates.Current;
+                    if (current != previous)
+                    {
+                        await pool.ApplyAsync(current.TunnelProfiles,
+                            profile => { started++; return Task.FromResult(new object()); },
+                            tunnel => { stopped++; return Task.FromResult(0); });
+                        observed = previous = current;
+                        Interlocked.Increment(ref applied);
+                    }
+                    Thread.Sleep(10);
+                }
+            };
+            var service = new RoutingController(catalog, run);
+            var first = new[] { "directions.apply", "home",
+                "office", "Работа", "1", "work.ovpn", "work.test",
+                "home", "Личный", "1", "personal.ovpn", "",
+                "shared", "Общий VPN", "1", "WORK.ovpn", "shared.test" };
+            service.Dispatch(first);
+            service.Dispatch(new[] { "directions.start" });
+            WaitUntil(() => Volatile.Read(ref applied) == 1);
+            Equal("2", started.ToString());
+            Equal(Path.Combine(catalog, "work.ovpn"), observed.Classify("www.work.test"));
+            Equal(Path.Combine(catalog, "personal.ovpn"), observed.Classify("outside.test"));
+            var home = pool.Items[Path.Combine(catalog, "personal.ovpn")];
+
+            var office = pool.Items[Path.Combine(catalog, "work.ovpn")];
+            var changed = (string[])first.Clone();
+            changed[8] = "Дом";
+            changed[16] = "new.test";
+            service.Dispatch(changed);
+            WaitUntil(() => Volatile.Read(ref applied) == 2);
+            Equal("2", started.ToString());
+            Equal("0", stopped.ToString());
+
+            if (!ReferenceEquals(home, pool.Items[Path.Combine(catalog, "personal.ovpn")]) ||
+                !ReferenceEquals(office, pool.Items[Path.Combine(catalog, "work.ovpn")]))
+                throw new Exception("Unchanged tunnels must keep their identity.");
+
+            changed[15] = "third.ovpn";
+            service.Dispatch(changed);
+            WaitUntil(() => Volatile.Read(ref applied) == 3);
+            Equal("3", started.ToString());
+            Equal("0", stopped.ToString());
+            Equal(Path.Combine(catalog, "third.ovpn"), observed.Classify("new.test"));
+            var third = pool.Items[Path.Combine(catalog, "third.ovpn")];
+
+            changed[5] = RoutingDirections.Direct;
+            changed[6] = "new.test";
+            service.Dispatch(changed);
+            WaitUntil(() => Volatile.Read(ref applied) == 4);
+            Equal("1", stopped.ToString());
+            Equal(RoutingDirections.Direct, observed.Classify("new.test"));
+            if (!ReferenceEquals(home, pool.Items[Path.Combine(catalog, "personal.ovpn")]) ||
+                !ReferenceEquals(third, pool.Items[Path.Combine(catalog, "third.ovpn")]))
+                throw new Exception("Both unaffected tunnels must keep their identity.");
+
+            changed[1] = "office";
+            changed[14] = "0";
+            service.Dispatch(changed);
+            WaitUntil(() => Volatile.Read(ref applied) == 5);
+            Equal("2", stopped.ToString());
+            Equal(RoutingDirections.Direct, observed.Classify("outside.test"));
+            service.BeginShutdown().GetAwaiter().GetResult();
+            service.ConfirmShutdown();
+            var reopened = new RoutingController(catalog, run).Dispatch(new[] { "directions.get" });
+            Equal("office", reopened[1]);
+            Equal("Дом", reopened[8]);
+            File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
         }
 
         private static void SavesProfilesAcrossServiceRestarts(string catalog)
         {
             const string config = "client\ndev tun\npersist-tun\nauth-nocache\nremote first.example 1194\nremote second.example 443 tcp\nauth-user-pass\n"
                 + "<key>\n-----BEGIN ENCRYPTED PRIVATE KEY-----\n-----END ENCRYPTED PRIVATE KEY-----\n</key>\n";
-            string launched = null;
-            bool retryNetworkCleanup = false;
-            RunRouting run = (personal, work, workDomain, directDomain, stop, status) =>
+            RunDirections run = (updates, stop, status) =>
             {
-                string runtime = File.ReadAllText(personal);
-                if (!runtime.Contains("remote second.example 443 tcp4-client\n") || runtime.Contains("remote first.example"))
-                    throw new InvalidOperationException("OpenVPN must use the selected server for this session.");
-                if (!runtime.Contains("persist-key\n") || !runtime.Contains("pull-filter ignore persist-tun\n") ||
-                    runtime.Contains("\npersist-tun\n"))
-                    throw new InvalidOperationException("A soft restart must keep the key and reopen the adapter.");
-                string directory = Path.GetDirectoryName(personal);
-                Equal("login\nupdated-password\n", File.ReadAllText(Path.Combine(directory, "auth.txt")));
-                Equal("key-password\n", File.ReadAllText(Path.Combine(directory, "key.txt")));
-                launched = personal;
-                if (retryNetworkCleanup)
-                    throw new OpenVpnSessionException("DNS cleanup failed", () => Task.FromResult(0));
-                return Task.FromResult(0);
+                var files = new List<string>();
+                string personal = new OpenVpnProfiles(catalog).Prepare(updates.Current.TunnelProfiles.Single(), files, host =>
+                {
+                    Equal("second.example", host);
+                    return new[] { IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.2") };
+                });
+                try
+                {
+                    string runtime = File.ReadAllText(personal);
+                    if (!runtime.Contains("remote 192.0.2.1 443 tcp4-client\nremote 192.0.2.2 443 tcp4-client\n") ||
+                        runtime.Contains("remote first.example"))
+                        throw new InvalidOperationException("OpenVPN must use the selected server for this session.");
+                    if (!runtime.Contains("persist-key\n") || !runtime.Contains("pull-filter ignore persist-tun\n") ||
+                        runtime.Contains("\npersist-tun\n"))
+                        throw new InvalidOperationException("A soft restart must keep the key and reopen the adapter.");
+                    string directory = Path.GetDirectoryName(personal);
+                    Equal("login\nupdated-password\n", File.ReadAllText(Path.Combine(directory, "auth.txt")));
+                    Equal("key-password\n", File.ReadAllText(Path.Combine(directory, "key.txt")));
+                    status("Prepared profile", Array.Empty<string>());
+                    stop.WaitHandle.WaitOne();
+                    return Task.FromResult(0);
+                }
+                finally { OpenVpnProfiles.ClearRuntimeDirectories(files); }
             };
             var service = new RoutingController(catalog, run);
             Reject(() => service.Dispatch(new[] { "profile.inspect", config + "plugin unsafe.dll\n" }));
@@ -85,21 +181,11 @@ namespace Commutator
                 service.Dispatch(new[] { "profile.update", id, "Новый VPN", "1", "", "updated-password", "" });
                 service = new RoutingController(catalog, run);
                 Equal("Новый VPN", service.Dispatch(new[] { "profile.details", id })[3]);
-                for (int attempt = 0; attempt < 2; attempt++)
-                {
-                    launched = null;
-                    service.Dispatch(new[] { "start", id, "", "", "" });
-                    WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
-                    if (launched == null || Directory.Exists(Path.GetDirectoryName(launched)))
-                        throw new InvalidOperationException("Profile failed to start or left decrypted files after stopping.");
-                }
-                retryNetworkCleanup = true;
                 service.Dispatch(new[] { "start", id, "", "", "" });
-                WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "cleanup");
-                if (Directory.Exists(Path.GetDirectoryName(launched)))
-                    throw new InvalidOperationException("A failed network cleanup left decrypted profile files.");
+                WaitUntil(() => service.Dispatch(new[] { "status" })[1] == "Prepared profile");
                 service.Dispatch(new[] { "stop" });
                 WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
+                Equal("0", Directory.GetDirectories(catalog, "run-*").Length.ToString());
             }
             finally
             {
@@ -112,13 +198,12 @@ namespace Commutator
         private static void ReportsBothTunnelsAndRetriesCleanup(string catalog)
         {
             int retries = 0;
-            var service = new RoutingController(catalog, async (personal, work, workDomain, directDomain, stop, status) =>
+            var service = new RoutingController(catalog, async (updates, stop, status) =>
             {
-                Equal(Path.Combine(catalog, "personal.ovpn"), personal);
-                Equal(Path.Combine(catalog, "work.ovpn"), work);
-                Equal("work.test", workDomain);
-                Equal("direct.test", directDomain);
-                status("Ready", true, true);
+                Equal(Path.Combine(catalog, "personal.ovpn"), updates.Current.Classify("other.test"));
+                Equal(Path.Combine(catalog, "work.ovpn"), updates.Current.Classify("work.test"));
+                Equal(RoutingDirections.Direct, updates.Current.Classify("direct.test"));
+                status("Ready", new[] { "work", "Подключён", "direct", "Подключён", "personal", "Подключён" });
                 try { await Task.Delay(Timeout.Infinite, stop); }
                 catch (OperationCanceledException) { }
                 throw new OpenVpnSessionException("Cleanup error", () =>
@@ -150,7 +235,7 @@ namespace Commutator
         private static void ReportsStartupErrorAfterRollback(string catalog)
         {
             int outstanding = 0;
-            var service = new RoutingController(catalog, (personal, work, workDomain, directDomain, stop, status) =>
+            var service = new RoutingController(catalog, (updates, stop, status) =>
             {
                 try
                 {
@@ -167,7 +252,7 @@ namespace Commutator
 
         private static async Task AuthenticatesPipeAndRecoversAfterStalledClient(string catalog)
         {
-            var service = new RoutingController(catalog, (personal, work, workDomain, directDomain, stop, status) =>
+            var service = new RoutingController(catalog, (updates, stop, status) =>
             {
                 throw new InvalidOperationException("The pipe test must never start routing.");
             });
@@ -225,7 +310,7 @@ namespace Commutator
 
         private static void RejectsPathsAndUnknownCommands(string catalog)
         {
-            var service = new RoutingController(catalog, (personal, work, workDomain, directDomain, stop, status) =>
+            var service = new RoutingController(catalog, (updates, stop, status) =>
             {
                 throw new InvalidOperationException("Rejected commands must never start routing.");
             });
@@ -233,6 +318,12 @@ namespace Commutator
             Reject(() => service.Dispatch(new[] { "start", "missing.ovpn", "", "", "" }));
             Reject(() => service.Dispatch(new[] { "start", "personal.ovpn", "work.ovpn", "", "" }));
             Reject(() => service.Dispatch(new[] { "start", "personal.ovpn", "PERSONAL.ovpn", "work.test", "" }));
+            Reject(() => service.Dispatch(new[] { "directions.apply", "home",
+                "home", "Дом", "1", @"..\personal.ovpn", "" }));
+            Reject(() => service.Dispatch(new[] { "directions.apply", "home",
+                "home", "Дом", "1", "personal.ovpn", "", "home", "Другое", "1", "direct", "" }));
+            Reject(() => service.Dispatch(new[] { "directions.apply", "missing",
+                "home", "Дом", "1", "personal.ovpn", "" }));
             Reject(() => service.Dispatch(new[] { "route", "delete", "0.0.0.0" }));
             Equal("off", service.Dispatch(new[] { "status" })[0]);
         }

@@ -11,6 +11,7 @@ namespace Commutator
 {
     internal static class WindowsIPv4
     {
+        private const uint ManagedMetric = 2718, NetManagementProtocol = 3;
         public static IEnumerable<IPAddress> DnsServers(IPInterfaceProperties properties)
         {
             return properties.DnsAddresses.Where(address => address.AddressFamily == AddressFamily.InterNetwork);
@@ -53,19 +54,22 @@ namespace Commutator
             return GetBestRoute(destination, 0, out route) == 0 && route.InterfaceIndex == index && (route.Mask & mask) == mask;
         }
 
-        public static uint AddHostRoute(IPAddress address, uint index, uint nextHop)
+        public static uint AddRoute(IPAddress address, uint index, uint nextHop, byte prefix)
         {
-            var route = HostRoute(address, index, nextHop);
+            var route = Route(address, index, nextHop, prefix);
             return CreateIpForwardEntry2(ref route);
         }
 
-        public static uint RemoveHostRoute(IPAddress address, uint index, uint nextHop)
+        public static uint RemoveOwnedRoute(IPAddress address, uint index, uint nextHop, byte prefix)
         {
-            var route = HostRoute(address, index, nextHop);
+            var route = Route(address, index, nextHop, prefix);
+            uint result = GetIpForwardEntry2(ref route);
+            if (result != 0 || route.Protocol != NetManagementProtocol || route.Metric != ManagedMetric)
+                return result;
             return DeleteIpForwardEntry2(ref route);
         }
 
-        private static ForwardRow HostRoute(IPAddress address, uint index, uint nextHop)
+        private static ForwardRow Route(IPAddress address, uint index, uint nextHop, byte prefix)
         {
             ForwardRow route;
             InitializeIpForwardEntry(out route);
@@ -73,13 +77,14 @@ namespace Commutator
             route.Destination = new AddressPrefix
             {
                 Address = new SocketAddress { Family = 2, IPv4 = BitConverter.ToUInt32(address.GetAddressBytes(), 0) },
-                Length = 32
+                Length = prefix
             };
             // Wintun is a layer-3 interface. An unspecified next hop declares the route on-link.
             route.NextHop = new SocketAddress { Family = 2, IPv4 = nextHop };
-            route.SitePrefixLength = 32;
-            route.Metric = 0;
-            route.Protocol = 3; // MIB_IPPROTO_NETMGMT
+            route.SitePrefixLength = prefix;
+            // A distinct metric lets recovery distinguish an owned row from a replacement for the same prefix.
+            route.Metric = ManagedMetric;
+            route.Protocol = NetManagementProtocol;
             route.Loopback = route.AutoconfigureAddress = route.Publish = route.Immortal = 0;
             return route;
         }
@@ -115,6 +120,9 @@ namespace Commutator
 
         [DllImport("iphlpapi.dll")]
         private static extern uint CreateIpForwardEntry2(ref ForwardRow route);
+
+        [DllImport("iphlpapi.dll")]
+        private static extern uint GetIpForwardEntry2(ref ForwardRow route);
 
         [DllImport("iphlpapi.dll")]
         private static extern uint DeleteIpForwardEntry2(ref ForwardRow route);

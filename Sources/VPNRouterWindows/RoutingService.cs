@@ -13,13 +13,17 @@ namespace Commutator
     {
         private const string NameInScm = "CommutatorRouting";
         private const string OperatorGroup = "Commutator Operators";
-        private readonly RoutingController controller = new RoutingController(
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Profiles"), OpenVpnSession.RunConfiguredAsync);
+        private readonly RoutingController controller;
+        private readonly string catalog;
         private CancellationTokenSource stopPipe;
         private Task listener;
 
         public RoutingService()
         {
+            catalog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Profiles");
+            var profiles = new OpenVpnProfiles(catalog);
+            controller = new RoutingController(catalog, (updates, stop, status) =>
+                OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status));
             ServiceName = NameInScm;
             CanShutdown = true;
         }
@@ -31,7 +35,11 @@ namespace Commutator
             var pipe = RoutingPipe.Create(RoutingPipe.Name, operators);
             try
             {
-                try { controller.ClearStaleProfileFiles(); }
+                try
+                {
+                    SplitRoutingSession.ClearPreviousRoutes(catalog);
+                    controller.ClearStaleProfileFiles();
+                }
                 finally
                 {
                     // NRPT survives a reboot even if Windows cut off the previous shutdown cleanup.

@@ -14,6 +14,7 @@ namespace Commutator
     {
         private volatile IPAddress[] servers = Array.Empty<IPAddress>();
         public readonly uint Index;
+        public readonly SemaphoreSlim Requests = new SemaphoreSlim(16);
 
         public DnsUpstream(uint index) { Index = index; }
 
@@ -28,32 +29,26 @@ namespace Commutator
     {
         private const int DnsPort = 53;
         private const int TimeoutMilliseconds = 2000;
-        private const int RequestsPerDirection = 16;
+        private const int ConcurrentRequests = 256;
         private static readonly IPEndPoint LocalEndpoint = new IPEndPoint(IPAddress.Loopback, DnsPort);
         private readonly UdpClient udp = new UdpClient(AddressFamily.InterNetwork);
         private readonly TcpListener tcp = new TcpListener(LocalEndpoint);
         private readonly Task udpLoop, tcpLoop;
-        private readonly DomainRules rules;
-        private readonly Dictionary<TrafficDirection, DnsUpstream> upstreams;
-        private readonly Action<TrafficDirection, IPAddress[], IPAddress[]> acceptAnswers;
+        private readonly Func<string, DnsUpstream> selectUpstream;
+        private readonly Action<string, DnsUpstream, IPAddress[], IPAddress[]> acceptAnswers;
         private readonly CancellationTokenSource shutdown = new CancellationTokenSource();
-        private readonly Dictionary<TrafficDirection, SemaphoreSlim> requests;
-        private readonly int concurrentRequests;
 
-        public SplitDnsProxy(DomainRules rules, Dictionary<TrafficDirection, DnsUpstream> upstreams,
-            Action<TrafficDirection, IPAddress[], IPAddress[]> acceptAnswers)
+        public SplitDnsProxy(Func<string, DnsUpstream> selectUpstream,
+            Action<string, DnsUpstream, IPAddress[], IPAddress[]> acceptAnswers)
         {
-            this.rules = rules;
-            this.upstreams = upstreams;
+            this.selectUpstream = selectUpstream;
             this.acceptAnswers = acceptAnswers;
-            requests = upstreams.Keys.ToDictionary(direction => direction, direction => new SemaphoreSlim(RequestsPerDirection));
-            concurrentRequests = requests.Count * RequestsPerDirection;
             try
             {
                 udp.ExclusiveAddressUse = true;
                 udp.Client.Bind(LocalEndpoint);
                 tcp.ExclusiveAddressUse = true;
-                tcp.Start(concurrentRequests);
+                tcp.Start(ConcurrentRequests);
             }
             catch (SocketException)
             {
@@ -74,12 +69,7 @@ namespace Commutator
                 shutdown.Cancel();
                 udp.Close();
                 tcp.Stop();
-                try { await Task.WhenAll(udpLoop, tcpLoop); }
-                finally
-                {
-                    foreach (var limit in requests.Values)
-                        limit.Dispose();
-                }
+                await Task.WhenAll(udpLoop, tcpLoop);
             }
         }
 
@@ -103,7 +93,7 @@ namespace Commutator
                         throw;
                     }
                     active.RemoveAll(task => task.IsCompleted);
-                    if (active.Count < concurrentRequests)
+                    if (active.Count < ConcurrentRequests)
                         active.Add(Task.Run(() => ReplyUdp(request)));
                 }
             }
@@ -121,7 +111,7 @@ namespace Commutator
                 {
                     var client = await tcp.AcceptTcpClientAsync().ConfigureAwait(false);
                     active.RemoveAll(task => task.IsCompleted);
-                    if (active.Count < concurrentRequests)
+                    if (active.Count < ConcurrentRequests)
                         active.Add(Task.Run(() => ReplyTcp(client)));
                     else
                         client.Close();
@@ -178,14 +168,12 @@ namespace Commutator
             var question = DnsQuestion.Read(query);
             if ((query[2] & 0x80) != 0)
                 throw new InvalidDataException();
-            var direction = rules.Classify(question.Name);
+            var upstream = selectUpstream(question.Name);
             // A resolver that times out must leave capacity for the other directions.
-            var limit = requests[direction];
-            if (!limit.Wait(0))
+            if (upstream == null || !upstream.Requests.Wait(0))
                 return question.Failure(query);
             try
             {
-                var upstream = upstreams[direction];
                 var servers = upstream.Servers;
                 foreach (var server in servers)
                 {
@@ -193,12 +181,11 @@ namespace Commutator
                         break;
                     try
                     {
-                        byte[] answer = QueryServer(server, upstream.Index, query, overTcp);
+                        byte[] answer = QueryServer(server, upstream.Index, query, overTcp, shutdown.Token);
                         question.ValidateResponse(query, answer);
                         if (shutdown.IsCancellationRequested || !ReferenceEquals(servers, upstream.Servers))
                             break;
-                        if (direction != TrafficDirection.Personal || upstreams.ContainsKey(TrafficDirection.Work))
-                            acceptAnswers(direction, servers, question.IPv4Answers(answer));
+                        acceptAnswers(question.Name, upstream, servers, question.IPv4Answers(answer));
                         return answer;
                     }
                     catch (IOException) { }
@@ -212,17 +199,59 @@ namespace Commutator
             }
             finally
             {
-                limit.Release();
+                upstream.Requests.Release();
             }
         }
 
-        private byte[] QueryServer(IPAddress server, uint index, byte[] query, bool overTcp)
+        public static IPAddress[] ResolveEndpoints(string name, uint index, IPAddress[] servers, CancellationToken stop)
+        {
+            IPAddress address;
+            if (IPAddress.TryParse(name, out address) && address.AddressFamily == AddressFamily.InterNetwork)
+                return new[] { address };
+            var query = new List<byte>(Guid.NewGuid().ToByteArray().Take(2));
+            query.AddRange(new byte[] { 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
+            foreach (string label in name.TrimEnd('.').Split('.'))
+            {
+                if (label.Length == 0 || label.Length > 63)
+                    throw new OpenVpnSessionException("Некорректное имя сервера OpenVPN.");
+                query.Add((byte)label.Length);
+                query.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
+            }
+            query.AddRange(new byte[] { 0, 0, 1, 0, 1 });
+            var request = query.ToArray();
+            var question = DnsQuestion.Read(request);
+            foreach (var server in servers)
+            {
+                stop.ThrowIfCancellationRequested();
+                try
+                {
+                    var answer = QueryServer(server, index, request, false, stop);
+                    question.ValidateResponse(request, answer);
+                    if ((answer[2] & 2) != 0)
+                    {
+                        answer = QueryServer(server, index, request, true, stop);
+                        question.ValidateResponse(request, answer);
+                    }
+                    var addresses = question.IPv4Answers(answer).Distinct().ToArray();
+                    if (addresses.Length != 0)
+                        return addresses;
+                }
+                catch (IOException) { }
+                catch (InvalidDataException) { }
+                catch (SocketException) { }
+                catch (ObjectDisposedException) { }
+                catch (Win32Exception) { }
+            }
+            throw new OpenVpnSessionException("Не удалось разрешить имя сервера OpenVPN через обычную сеть.");
+        }
+
+        private static byte[] QueryServer(IPAddress server, uint index, byte[] query, bool overTcp, CancellationToken stop)
         {
             var endpoint = new IPEndPoint(server, DnsPort);
             if (overTcp)
             {
                 using (var client = new TcpClient(AddressFamily.InterNetwork))
-                using (shutdown.Token.Register(client.Close))
+                using (stop.Register(client.Close))
                 {
                     BindToInterface(client.Client, index);
                     var connection = client.BeginConnect(endpoint.Address, endpoint.Port, null, null);
@@ -244,7 +273,7 @@ namespace Commutator
             }
 
             using (var client = new UdpClient(AddressFamily.InterNetwork))
-            using (shutdown.Token.Register(client.Close))
+            using (stop.Register(client.Close))
             {
                 BindToInterface(client.Client, index);
                 client.Connect(endpoint);

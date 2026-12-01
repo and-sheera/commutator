@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -34,101 +35,187 @@ namespace Commutator
         private const uint EntireIPv4 = 0;
         private static readonly uint HalfMask = BitConverter.ToUInt32(new byte[] { 128, 0, 0, 0 }, 0);
 
-        public static Task RunAsync(string profile, CancellationToken stop, Action<string> showStatus)
+        public static async Task RunDirectionsAsync(string catalog, OpenVpnProfiles profiles, RoutingUpdates updates, CancellationToken stop,
+            Action<string, string[]> showStatus)
         {
-            return RunConfiguredAsync(profile, null, "", "", stop, (text, personal, work) => showStatus(text));
-        }
+            using (var identity = WindowsIdentity.GetCurrent())
+                if (!identity.IsSystem)
+                    throw new OpenVpnSessionException("Для настройки DNS и маршрутов нужны права службы Коммутатора.");
+            var baseline = WindowsIPv4.ReadRoutes();
+            var gateways = CheckBaseline(baseline);
+            var routing = new SplitRoutingSession(catalog, gateways);
+            var pool = new TunnelPool<Tunnel>();
+            var pendingCleanup = new List<Tunnel>();
+            var cleanedAdapters = new Dictionary<uint, Tunnel>();
+            var adapterNames = Enumerable.Range(1, RoutingDirections.MaxDirections).Select(number => number == 1 ? PersonalAdapter :
+                number == 2 ? WorkAdapter : "Commutator " + number.ToString(CultureInfo.InvariantCulture)).ToArray();
+            uint servicePid = await Task.Run(() => FindInteractiveService());
+            string executable;
+            using (var service = Process.GetProcessById((int)servicePid))
+                executable = Path.Combine(Path.GetDirectoryName(service.MainModule.FileName), "openvpn.exe");
 
-        public static Task RunWithDirectDomainAsync(string profile, string domain, CancellationToken stop,
-            Action<string> showStatus)
-        {
-            return RunConfiguredAsync(profile, null, "", domain, stop, (text, personal, work) => showStatus(text));
-        }
-
-        public static async Task RunConfiguredAsync(string personalProfile, string workProfile, string workDomain, string directDomain,
-            CancellationToken stop, Action<string, bool, bool> showStatus)
-        {
-            if (workProfile != null || directDomain.Length != 0)
+            Func<string, Task<Tunnel>> startTunnel = async profile =>
             {
-                using (var identity = WindowsIdentity.GetCurrent())
-                    if (!identity.IsSystem && !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
-                        throw new OpenVpnSessionException("Для настройки DNS и маршрутов нужны права службы Коммутатора.");
-
-                // Recover the application's rule before OpenVPN tries to resolve its endpoint.
-                await SplitRoutingSession.ClearPreviousDnsRuleAsync();
-            }
-            if (!stop.IsCancellationRequested)
-                await RunSessionAsync(personalProfile, workProfile, workDomain, directDomain, stop, showStatus);
-        }
-
-        private static async Task RunSessionAsync(string personalProfile, string workProfile, string workDomain, string directDomain,
-            CancellationToken stop, Action<string, bool, bool> showStatus)
-        {
-            using (var personal = new Tunnel(TrafficDirection.Personal, PersonalAdapter))
-            using (var work = workProfile == null ? null : new Tunnel(TrafficDirection.Work, WorkAdapter))
-            {
-                var tunnels = work == null ? new[] { personal } : new[] { work, personal };
-                var baseline = WindowsIPv4.ReadRoutes();
-                var gateways = CheckBaseline(baseline);
-                var routing = work == null && directDomain.Length == 0 ? null
-                    : new SplitRoutingSession(new DomainRules(workDomain, directDomain), gateways, personal.Index,
-                        work == null ? 0 : work.Index, directDomain.Length != 0);
-
-                ExceptionDispatchInfo failure = null;
-                try
+                var existing = Tunnel.AdapterNames();
+                string adapter = adapterNames.FirstOrDefault(name => existing.Contains(name) &&
+                    pendingCleanup.All(tunnelInUse => tunnelInUse.AdapterName != name));
+                if (adapter == null)
+                    throw new OpenVpnSessionException("Подготовьте дополнительный свободный адаптер Wintun для Коммутатора.");
+                var tunnel = new Tunnel(adapter);
+                pendingCleanup.Add(tunnel);
+                cleanedAdapters[tunnel.Index] = tunnel;
+                Func<string, IPAddress[]> resolve = host =>
                 {
-                    uint servicePid = await Task.Run(() => FindInteractiveService());
-                    if (work != null)
+                    var endpoints = routing.ResolveEndpoints(host, stop);
+                    foreach (var endpoint in endpoints.Where(candidate => !tunnel.Endpoints.Contains(candidate)))
                     {
-                        // Bring up the work transport before installing the personal tunnel's /1 routes.
-                        await work.StartAsync(workProfile, servicePid, stop, useDnsProxy: true, dual: true);
-                        await WaitForWorkAsync(work, stop);
-                        if (!stop.IsCancellationRequested)
-                            showStatus("Подключение к OpenVPN…", false, true);
+                        routing.ReserveEndpoint(endpoint);
+                        tunnel.Endpoints.Add(endpoint);
                     }
-                    if (!stop.IsCancellationRequested)
-                    {
-                        await personal.StartAsync(personalProfile, servicePid, stop, useDnsProxy: routing != null, dual: work != null);
-                        await TrackConnectionAsync(personal, work, routing, stop, showStatus);
-                    }
-                }
-                catch (Exception error)
-                {
-                    failure = ExceptionDispatchInfo.Capture(error);
-                }
-                if (failure != null && routing != null && routing.IsActive && !stop.IsCancellationRequested)
-                {
-                    showStatus("Не удалось проверить состояние VPN. Защита трафика действует.", false, false);
-                    await WaitForStopAsync(stop);
-                }
-
-                // Signal both processes before waiting, and keep filtering until DNS and routes have been restored.
-                foreach (var tunnel in tunnels)
-                    tunnel.SignalStop();
-                Func<Task> cleanup = async () =>
-                {
-                    await Task.WhenAll(tunnels.Select(tunnel => tunnel.WaitForExitAsync()));
-                    if (routing != null)
-                        await routing.StopAsync();
-                    if (tunnels.Any(tunnel => tunnel.WasRequested))
-                        VerifyCleanup(baseline, gateways, tunnels);
-                    if (routing != null)
-                        routing.RemoveProtection();
+                    return endpoints;
                 };
-                try
+                bool trusted = Path.IsPathRooted(profile);
+                string path = trusted ? profiles.PrepareTrusted(profile, tunnel.RuntimeDirectories, resolve)
+                    : profiles.Prepare(profile, tunnel.RuntimeDirectories, resolve);
+                string workingDirectory = trusted ? Path.GetDirectoryName(profile) : Path.GetDirectoryName(path);
+                await tunnel.StartAsync(path, workingDirectory, servicePid, stop);
+                return tunnel;
+            };
+            Func<Tunnel, Task> stopTunnel = async tunnel =>
+            {
+                tunnel.SignalStop();
+                await tunnel.WaitForExitAsync();
+                if (tunnel.WasRequested && !tunnel.IsRestored())
+                    throw new OpenVpnSessionException("Не удалось восстановить DNS адаптера OpenVPN.");
+                foreach (var endpoint in tunnel.Endpoints.ToArray())
                 {
-                    await cleanup();
+                    routing.ReleaseEndpoint(endpoint);
+                    tunnel.Endpoints.Remove(endpoint);
                 }
-                catch (Exception error)
+                OpenVpnProfiles.ClearRuntimeDirectories(tunnel.RuntimeDirectories);
+                tunnel.Dispose();
+                pendingCleanup.Remove(tunnel);
+            };
+            Func<IEnumerable<KeyValuePair<string, DnsUpstream>>> paths = () => pool.Items.Select(pair =>
+                new KeyValuePair<string, DnsUpstream>(pair.Key, pair.Value.Upstream));
+
+            ExceptionDispatchInfo failure = null;
+            bool configured = false;
+            try
+            {
+                RoutingDirections applied = null;
+                string applicationError = null;
+                var startup = Stopwatch.StartNew();
+                while (!stop.IsCancellationRequested)
                 {
-                    string cleanupMessage = error is OpenVpnSessionException ? error.Message
-                        : "Не удалось очистить DNS, маршруты или сетевые фильтры Коммутатора.";
-                    string message = failure == null ? cleanupMessage : FailureMessage(failure.SourceException) + " " + cleanupMessage;
-                    throw new OpenVpnSessionException(message, cleanup);
+                    var settings = updates.Current;
+                    if (settings != applied)
+                    {
+                        try
+                        {
+                            var desired = new HashSet<string>(settings.TunnelProfiles, StringComparer.OrdinalIgnoreCase);
+                            int adapters = adapterNames.Count(Tunnel.AdapterNames().Contains);
+                            if (desired.Count > adapters)
+                                throw new OpenVpnSessionException("Для каждого одновременного подключения нужен свободный адаптер Wintun.");
+                            if (configured && pool.Items.Keys.Any(profile => !desired.Contains(profile)))
+                                routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key)));
+                            await pool.ApplyAsync(desired, startTunnel, stopTunnel);
+                            if (!configured)
+                            {
+                                // Installed profiles can contain hostnames that need the original system DNS at startup.
+                                startup.Restart();
+                                while (settings == updates.Current && !stop.IsCancellationRequested &&
+                                    pool.Items.Values.Any(tunnel => tunnel.ReadDns() == null))
+                                {
+                                    foreach (var tunnel in pool.Items.Values)
+                                        await tunnel.CheckStartupAsync();
+                                    if (startup.Elapsed >= TimeSpan.FromSeconds(45))
+                                        throw new OpenVpnSessionException("OpenVPN не настроил IPv4 и DNS VPN. Проверьте подключения.");
+                                    await Task.Delay(500, stop);
+                                }
+                                stop.ThrowIfCancellationRequested();
+                                if (settings != updates.Current)
+                                    continue;
+                                routing.InstallProtection(executable);
+                            }
+                            routing.Configure(settings, paths());
+                            if (!configured)
+                                await routing.StartDnsAsync();
+                            else
+                                await SplitRoutingSession.FlushDnsAsync();
+                            configured = true;
+                            applicationError = null;
+                        }
+                        catch (Exception error)
+                        {
+                            if (!configured || stop.IsCancellationRequested)
+                                throw;
+                            applicationError = FailureMessage(error);
+                            // A failed new tunnel never grants access via a different direction.
+                            var retained = new HashSet<string>(settings.TunnelProfiles, StringComparer.OrdinalIgnoreCase);
+                            routing.Configure(settings, paths().Where(pair => retained.Contains(pair.Key)));
+                        }
+                        foreach (var orphan in pendingCleanup.Where(tunnel => !pool.Items.Values.Contains(tunnel)).ToArray())
+                            await stopTunnel(orphan);
+                        applied = settings;
+                    }
+
+                    if (!routing.IsRunning)
+                        throw new OpenVpnSessionException("Системный DNS Коммутатора остановился.");
+                    bool directReady = routing.UpdateDirectDns();
+                    var states = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var pair in pool.Items)
+                    {
+                        if (!applied.TunnelProfiles.Contains(pair.Key, StringComparer.OrdinalIgnoreCase))
+                            continue;
+                        var tunnel = pair.Value;
+                        bool ready = routing.UpdateDns(tunnel.Upstream, tunnel.ReadDns());
+                        states[pair.Key] = ready ? "Подключён" : tunnel.Finished.IsCompleted
+                            ? await tunnel.ExitMessageAsync() : "Нет подключения";
+                    }
+                    string directState = directReady ? "Подключён" : "Нет DNS обычной сети";
+                    states[RoutingDirections.Direct] = directState;
+                    string[] required = applied.Items.Where(item => item.Enabled).Select(item => item.Profile)
+                        .Concat(new[] { applied.FallbackProfile }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    bool available = required.All(profile => states.ContainsKey(profile) && states[profile] == "Подключён");
+                    showStatus(applicationError ?? (available ? "Маршрутизация IPv4 включена"
+                        : "Некоторые подключения недоступны. Их трафик заблокирован."), applied.Items.Where(item => item.Enabled)
+                        .SelectMany(item => new[] { item.Id, states.ContainsKey(item.Profile) ? states[item.Profile] : "Нет подключения" }).ToArray());
+                    await Task.Delay(500, stop);
                 }
-                if (failure != null)
-                    failure.Throw();
             }
+            catch (Exception error)
+            {
+                if (!(error is OperationCanceledException) || !stop.IsCancellationRequested)
+                    failure = ExceptionDispatchInfo.Capture(error);
+            }
+            if (failure != null && configured && !stop.IsCancellationRequested)
+            {
+                showStatus(FailureMessage(failure.SourceException) + " Защита трафика действует.", Array.Empty<string>());
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+            }
+
+            Func<Task> cleanup = async () =>
+            {
+                foreach (var tunnel in pendingCleanup)
+                    tunnel.SignalStop();
+                foreach (var tunnel in pendingCleanup.ToArray())
+                    await stopTunnel(tunnel);
+                await routing.StopAsync();
+                VerifyCleanup(baseline, gateways, cleanedAdapters.Values.Where(tunnel => tunnel.WasRequested).ToArray());
+                routing.RemoveProtection();
+            };
+            try { await cleanup(); }
+            catch (Exception error)
+            {
+                string message = FailureMessage(error);
+                if (failure != null)
+                    message = FailureMessage(failure.SourceException) + " " + message;
+                throw new OpenVpnSessionException(message, cleanup);
+            }
+            if (failure != null)
+                failure.Throw();
         }
 
         public static string FailureMessage(Exception error)
@@ -140,107 +227,8 @@ namespace Commutator
             return "Ошибка Windows при работе с OpenVPN (0x" + error.HResult.ToString("X8") + ").";
         }
 
-        private static async Task WaitForWorkAsync(Tunnel work, CancellationToken stop)
-        {
-            var startup = Stopwatch.StartNew();
-            while (!stop.IsCancellationRequested)
-            {
-                await work.CheckStartupAsync();
-                if (work.ReadDns() != null)
-                    return;
-                if (startup.Elapsed >= TimeSpan.FromSeconds(45))
-                    throw new OpenVpnSessionException("Рабочий OpenVPN не настроил IPv4 и DNS VPN. Проверьте стенд.");
-                await Task.WhenAny(work.Finished, Task.Delay(500, stop));
-            }
-        }
-
-        private static async Task TrackConnectionAsync(Tunnel personal, Tunnel work, SplitRoutingSession routing,
-            CancellationToken stop, Action<string, bool, bool> showStatus)
-        {
-            var startup = Stopwatch.StartNew();
-            string previousStatus = null;
-            bool previousPersonal = false, previousWork = work != null;
-            while (!stop.IsCancellationRequested)
-            {
-                bool active = routing != null && routing.IsActive;
-                if (!active)
-                {
-                    await personal.CheckStartupAsync();
-                    if (work != null)
-                        await work.CheckStartupAsync();
-                }
-
-                var personalDns = personal.ReadDns();
-                var workDns = work == null ? null : work.ReadDns();
-                bool ready = personalDns != null && (work == null || workDns != null);
-                if (ready && routing != null && !active)
-                {
-                    await routing.StartAsync(personalDns, workDns, await personal.Started);
-                    active = true;
-                }
-                if (active && !routing.IsRunning)
-                {
-                    showStatus("Системный DNS Коммутатора остановился. Защита трафика действует.",
-                        personalDns != null, workDns != null);
-                    break;
-                }
-                if (active)
-                {
-                    if (!routing.TryUpdateTunnelDns(TrafficDirection.Personal, personalDns))
-                        personalDns = null;
-                    if (work != null && !routing.TryUpdateTunnelDns(TrafficDirection.Work, workDns))
-                        workDns = null;
-                    ready = personalDns != null && (work == null || workDns != null);
-                }
-
-                string status = ready ? "Маршрутизация IPv4 включена"
-                    : active ? DisconnectedStatus(work, workDns, personalDns) : "Подключение к OpenVPN…";
-                if (active && !ready)
-                {
-                    if (personal.Finished.IsCompleted)
-                        status += Environment.NewLine + "Личный VPN — " + await personal.ExitMessageAsync();
-                    if (work != null && work.Finished.IsCompleted)
-                        status += Environment.NewLine + "Рабочий VPN — " + await work.ExitMessageAsync();
-                }
-                bool personalReady = personalDns != null, workReady = workDns != null;
-                if (!stop.IsCancellationRequested &&
-                    (status != previousStatus || personalReady != previousPersonal || workReady != previousWork))
-                {
-                    previousStatus = status;
-                    previousPersonal = personalReady;
-                    previousWork = workReady;
-                    showStatus(status, personalReady, workReady);
-                }
-                if (ready)
-                    startup.Restart();
-                if (!ready && !active && startup.Elapsed >= TimeSpan.FromSeconds(45))
-                    throw new OpenVpnSessionException("OpenVPN не настроил маршруты IPv4 и DNS VPN. Проверьте стенд.");
-
-                try { await Task.Delay(500, stop); }
-                catch (OperationCanceledException) { return; }
-            }
-            await WaitForStopAsync(stop);
-        }
-
-        private static string DisconnectedStatus(Tunnel work, IPAddress[] workDns, IPAddress[] personalDns)
-        {
-            if (work == null)
-                return "Туннель недоступен. Защищённый трафик заблокирован.";
-            if (workDns == null && personalDns == null)
-                return "Оба VPN недоступны. Их трафик заблокирован.";
-            return workDns == null ? "Рабочий VPN недоступен. Его трафик заблокирован."
-                : "Личный VPN недоступен. Его трафик заблокирован.";
-        }
-
-        private static async Task WaitForStopAsync(CancellationToken stop)
-        {
-            try { await Task.Delay(Timeout.Infinite, stop); }
-            catch (OperationCanceledException) { }
-        }
-
         private sealed class Tunnel : IDisposable
         {
-            private readonly TrafficDirection direction;
             private readonly string adapterName, adapterId;
             private readonly string eventName = "Commutator-" + Guid.NewGuid().ToString("N");
             private readonly TaskCompletionSource<int> started = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -248,24 +236,27 @@ namespace Commutator
             private NamedPipeClientStream pipe;
             private CancellationTokenRegistration stopRegistration;
             public uint Index { get; private set; }
-            public Task<int> Started { get { return started.Task; } }
+            public string AdapterName { get { return adapterName; } }
+            public readonly DnsUpstream Upstream;
+            public readonly List<string> RuntimeDirectories = new List<string>();
+            public readonly HashSet<IPAddress> Endpoints = new HashSet<IPAddress>();
             public Task<string> Finished { get; private set; }
             public bool WasRequested { get; private set; }
 
-            public Tunnel(TrafficDirection direction, string adapterName)
+            public Tunnel(string adapterName)
             {
-                this.direction = direction;
                 this.adapterName = adapterName;
-                var adapter = FindAdapter();
+                var adapter = FindAdapter(adapterName);
                 if (adapter == null)
                     throw new OpenVpnSessionException("На стенде нужен адаптер Wintun «" + adapterName + "».");
                 adapterId = adapter.Id;
                 Index = AdapterIndex(adapter);
+                Upstream = new DnsUpstream(Index);
                 if (WindowsIPv4.DnsServers(adapter.GetIPProperties()).Any())
                     throw new OpenVpnSessionException("На адаптере «" + adapterName + "» уже настроен DNS. Нужен свободный адаптер стенда.");
             }
 
-            public async Task StartAsync(string profile, uint servicePid, CancellationToken stop, bool useDnsProxy, bool dual)
+            public async Task StartAsync(string profile, string workingDirectory, uint servicePid, CancellationToken stop)
             {
                 exit = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
                 pipe = new NamedPipeClientStream(".", @"openvpn\service", PipeDirection.InOut,
@@ -284,7 +275,7 @@ namespace Commutator
                     return;
                 }
 
-                byte[] request = BuildRequest(profile, useDnsProxy, dual);
+                byte[] request = BuildRequest(profile, workingDirectory);
                 WasRequested = true;
                 await pipe.WriteAsync(request, 0, request.Length);
                 Finished = ReadServiceAsync(pipe, started);
@@ -306,33 +297,34 @@ namespace Commutator
             {
                 if (!started.Task.IsCompleted || Finished.IsCompleted)
                     return null;
-                var adapter = FindAdapter();
+                var adapter = FindAdapter(adapterName);
                 if (adapter == null || adapter.Id != adapterId || adapter.OperationalStatus != OperationalStatus.Up)
                     return null;
                 var properties = adapter.GetIPProperties();
                 if (AdapterIndex(adapter) != Index)
                     return null;
 
-                var routes = WindowsIPv4.ReadRoutes().Where(route => route.InterfaceIndex == Index).ToArray();
-                var halves = routes.Where(route => route.Mask == HalfMask).ToArray();
-                if (direction == TrafficDirection.Personal &&
-                    (!halves.Any(route => route.Destination == 0) || !halves.Any(route => route.Destination == HalfMask)))
-                    return null;
-                if (direction == TrafficDirection.Work && (halves.Length != 0 || routes.Any(route => route.Mask == EntireIPv4)))
-                    throw new OpenVpnSessionException("Рабочий профиль OpenVPN установил маршрут для остального трафика.");
-
+                var routes = WindowsIPv4.ReadRoutes();
+                if (routes.Any(route => route.InterfaceIndex == Index && route.Mask == EntireIPv4))
+                    throw new OpenVpnSessionException("Профиль OpenVPN установил собственный шлюз IPv4.");
                 var dns = WindowsIPv4.DnsServers(properties).Distinct().ToArray();
-                return dns.Length > 0 && (direction == TrafficDirection.Work || dns.All(address => WindowsIPv4.UsesAdapter(address, Index)))
-                    ? dns : null;
+                return dns.Length == 0 ? null : dns;
             }
 
             public bool IsRestored()
             {
-                var adapter = FindAdapter();
+                var adapter = FindAdapter(adapterName);
                 return adapter != null && adapter.Id == adapterId && !WindowsIPv4.DnsServers(adapter.GetIPProperties()).Any();
             }
 
-            private NetworkInterface FindAdapter()
+            public static HashSet<string> AdapterNames()
+            {
+                return new HashSet<string>(NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4))
+                    .Select(adapter => adapter.Name), StringComparer.OrdinalIgnoreCase);
+            }
+
+            private static NetworkInterface FindAdapter(string adapterName)
             {
                 return NetworkInterface.GetAllNetworkInterfaces().SingleOrDefault(adapter =>
                     string.Equals(adapter.Name, adapterName, StringComparison.OrdinalIgnoreCase) &&
@@ -344,19 +336,18 @@ namespace Commutator
                 return (uint)adapter.GetIPProperties().GetIPv4Properties().Index;
             }
 
-            private byte[] BuildRequest(string profile, bool useDnsProxy, bool dual)
+            private byte[] BuildRequest(string profile, string workingDirectory)
             {
-                // Keep the original IPv4 default route and pin each OpenVPN transport via the original network.
-                string redirect = direction == TrafficDirection.Work ? " --redirect-private autolocal"
-                    : dual ? " --redirect-gateway def1 autolocal" : " --redirect-gateway def1";
+                // Managed endpoints are pinned by the service; trusted installed profiles let OpenVPN pin them.
+                string redirect = Endpoints.Count == 0 ? " --redirect-private autolocal" : "";
                 string options = "--config \"" + profile + "\"" +
                     " --dev tun --windows-driver wintun --dev-node \"" + adapterName + "\"" + redirect +
-                    (useDnsProxy ? " --pull-filter ignore block-outside-dns --persist-remote-ip" +
-                        " --ping-restart 30 --connect-retry 1 10 --connect-retry-max 0" : " --block-outside-dns") +
+                    " --pull-filter ignore block-outside-dns --persist-remote-ip" +
+                    " --ping-restart 30 --connect-retry 1 10 --connect-retry-max 0" +
                     " --pull-filter ignore redirect-gateway --pull-filter ignore redirect-private" +
                     " --pull-filter ignore \"route \" --pull-filter ignore route-ipv6 --pull-filter ignore ifconfig-ipv6" +
                     " --pull-filter ignore route-method --script-security 0 --service " + eventName + " 0";
-                return Encoding.Unicode.GetBytes(Path.GetDirectoryName(profile) + "\0" + options + "\0\0");
+                return Encoding.Unicode.GetBytes(workingDirectory + "\0" + options + "\0\0");
             }
 
             public void SignalStop()
@@ -370,6 +361,8 @@ namespace Commutator
                 if (Finished == null)
                     return;
                 // The service normally closes the pipe after stopping OpenVPN and undoing its changes.
+                if (await Task.WhenAny(Finished, Task.Delay(10000)) != Finished)
+                    throw new OpenVpnSessionException("OpenVPN ещё не завершился. Повторите выключение.");
                 try { await Finished; }
                 catch (IOException)
                 {

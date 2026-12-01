@@ -1,17 +1,12 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Commutator
 {
-    internal delegate Task RunRouting(string personal, string work, string workDomain, string directDomain,
-        CancellationToken stop, Action<string, bool, bool> showStatus);
-
     internal sealed class RoutingController
     {
         public const string Off = "off", Active = "active", Stopping = "stopping", CleanupRequired = "cleanup";
@@ -22,19 +17,77 @@ namespace Commutator
         private readonly object gate = new object();
         private readonly string catalog;
         private readonly OpenVpnProfiles savedProfiles;
-        private readonly RunRouting run;
+        private readonly RunDirections runDirections;
+        private RoutingUpdates directionUpdates;
+        private string[] directionStates = Array.Empty<string>();
         private string phase = Off, message = OffMessage;
-        private string personalState = "", workState = "";
+
         private CancellationTokenSource stop;
         private Task operation = Task.FromResult(0);
         private Func<Task> retryCleanup;
         private bool shuttingDown;
 
-        public RoutingController(string catalog, RunRouting run)
+        public RoutingController(string catalog, RunDirections run)
         {
             this.catalog = catalog;
             savedProfiles = new OpenVpnProfiles(catalog);
-            this.run = run;
+            runDirections = run;
+        }
+
+        private string SettingsPath { get { return Path.Combine(catalog, RoutingDirections.FileName); } }
+
+        private RoutingDirections LoadDirections()
+        {
+            return File.Exists(SettingsPath)
+                ? RoutingDirections.Parse(File.ReadAllText(SettingsPath, OpenVpnProfile.Utf8).Split('\0'), profile => profile)
+                : RoutingDirections.Default();
+        }
+
+        private RoutingDirections SaveDirections(string[] request)
+        {
+            if (shuttingDown || (phase != Off && (phase != Active || directionUpdates == null)))
+                throw new OpenVpnSessionException("Дождитесь выключения текущей маршрутизации.");
+            var profiles = Profiles();
+            var settings = RoutingDirections.Parse(request, profile =>
+            {
+                string resolvedProfile = ResolveProfile(profiles, profile);
+                return Path.GetFileName(resolvedProfile);
+            });
+            var resolved = settings.Resolve(profile => ResolveProfile(profiles, profile));
+            string temporary = SettingsPath + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, string.Join("\0", settings.Fields("directions")), OpenVpnProfile.Utf8);
+                if (File.Exists(SettingsPath))
+                    File.Replace(temporary, SettingsPath, null);
+                else
+                    File.Move(temporary, SettingsPath);
+            }
+            finally { File.Delete(temporary); }
+            if (directionUpdates != null)
+                directionUpdates.Current = resolved;
+            return settings;
+        }
+
+        private void StartDirections(RoutingDirections settings)
+        {
+            RequireOff();
+            phase = Active;
+            message = "Включение маршрутизации…";
+            directionUpdates = new RoutingUpdates(settings);
+            stop = new CancellationTokenSource();
+            var updates = directionUpdates;
+            var token = stop.Token;
+            operation = Task.Run(() => CompleteAsync(() => runDirections(updates, token, (text, states) =>
+            {
+                lock (gate)
+                {
+                    if (phase != Active)
+                        return;
+                    message = text;
+                    directionStates = states;
+                }
+            })));
         }
 
         public string[] Dispatch(string[] request)
@@ -45,6 +98,18 @@ namespace Commutator
                 {
                     switch (request[0])
                     {
+                        case "directions.get":
+                            return LoadDirections().Fields("directions");
+                        case "directions.start":
+                            var profiles = Profiles();
+                            StartDirections(LoadDirections().Resolve(profile => ResolveProfile(profiles, profile)));
+                            return DirectionSnapshot();
+                        case "directions.stop":
+                            if (!shuttingDown)
+                                Stop();
+                            return DirectionSnapshot();
+                        case "directions.status":
+                            return DirectionSnapshot();
                         case "status":
                             return Snapshot();
                         case "profiles":
@@ -59,6 +124,8 @@ namespace Commutator
                             return Snapshot();
                     }
                 }
+                if (request.Length != 0 && request[0] == "directions.apply")
+                    return SaveDirections(request).Fields("directions");
                 if (request.Length == 5 && request[0] == "start")
                 {
                     Start(request[1], request[2], request[3], request[4]);
@@ -79,6 +146,8 @@ namespace Commutator
                 if (request.Length == 2 && request[0] == "profile.delete")
                 {
                     RequireOff();
+                    if (LoadDirections().Items.Any(item => string.Equals(item.Profile, request[1], StringComparison.OrdinalIgnoreCase)))
+                        throw new OpenVpnSessionException("Сначала уберите этот профиль из направлений и примените изменения.");
                     savedProfiles.Delete(request[1]);
                     return new[] { "deleted", request[1] };
                 }
@@ -104,13 +173,12 @@ namespace Commutator
             if (work == null && workDomain.Length != 0)
                 throw new OpenVpnSessionException("Выберите рабочий профиль OpenVPN.");
 
-            phase = Active;
-            message = "Подключение к OpenVPN…";
-            personalState = "Подключение…";
-            workState = work == null ? "" : "Подключение…";
-            stop = new CancellationTokenSource();
-            var token = stop.Token;
-            operation = Task.Run(() => CompleteAsync(() => RunWithProfilesAsync(personal, work, workDomain, directDomain, token)));
+            StartDirections(new RoutingDirections("personal", new[]
+            {
+                new RoutingDirection("work", "Работа", work != null, work ?? "", workDomain),
+                new RoutingDirection("direct", "Напрямую", directDomain.Length != 0, RoutingDirections.Direct, directDomain),
+                new RoutingDirection("personal", "Личный", true, personal, "")
+            }));
         }
 
         private void RequireOff()
@@ -122,52 +190,6 @@ namespace Commutator
         public void ClearStaleProfileFiles()
         {
             savedProfiles.ClearStaleRuntimeFiles();
-        }
-
-        private async Task RunWithProfilesAsync(string personal, string work, string workDomain, string directDomain, CancellationToken token)
-        {
-            var runtimeDirectories = new List<string>();
-            ExceptionDispatchInfo failure = null;
-            try
-            {
-                if (!Path.IsPathRooted(personal))
-                    personal = savedProfiles.Prepare(personal, runtimeDirectories);
-                if (work != null && !Path.IsPathRooted(work))
-                    work = savedProfiles.Prepare(work, runtimeDirectories);
-                await run(personal, work, workDomain, directDomain, token,
-                    (text, personalReady, workReady) => ShowStatus(text, personalReady, work != null, workReady));
-            }
-            catch (Exception error)
-            {
-                failure = ExceptionDispatchInfo.Capture(error);
-            }
-
-            var routingError = failure == null ? null : failure.SourceException as OpenVpnSessionException;
-            var retryRouting = routingError == null ? null : routingError.RetryCleanup;
-            Func<Task> finish = async () =>
-            {
-                OpenVpnSessionException fileError = null;
-                try { OpenVpnProfiles.ClearRuntimeDirectories(runtimeDirectories); }
-                catch (OpenVpnSessionException error) { fileError = error; }
-                if (retryRouting != null)
-                {
-                    await retryRouting();
-                    retryRouting = null;
-                }
-                if (fileError != null)
-                    throw fileError;
-            };
-            // Routing recovery can still need a retry after both OpenVPN processes stop.
-            try { OpenVpnProfiles.ClearRuntimeDirectories(runtimeDirectories); }
-            catch (OpenVpnSessionException error)
-            {
-                string message = failure == null ? error.Message : OpenVpnSession.FailureMessage(failure.SourceException) + " " + error.Message;
-                throw new OpenVpnSessionException(message, finish);
-            }
-            if (retryRouting != null)
-                throw new OpenVpnSessionException(routingError.Message, finish);
-            if (failure != null)
-                failure.Throw();
         }
 
         private void Stop()
@@ -234,25 +256,27 @@ namespace Commutator
                 retryCleanup = cleanup;
                 phase = cleanup == null ? Off : CleanupRequired;
                 message = result;
-                personalState = workState = "";
-            }
-        }
-
-        private void ShowStatus(string text, bool personalReady, bool hasWork, bool workReady)
-        {
-            lock (gate)
-            {
-                if (phase != Active)
-                    return;
-                message = text;
-                personalState = personalReady ? "Подключён" : "Нет подключения";
-                workState = !hasWork ? "" : workReady ? "Подключён" : "Нет подключения";
+                directionStates = Array.Empty<string>();
+                directionUpdates = null;
             }
         }
 
         private string[] Snapshot()
         {
-            return new[] { phase, message, personalState, workState };
+            string personal = "", work = "";
+            for (int i = 0; i < directionStates.Length; i += 2)
+            {
+                if (directionStates[i] == "personal")
+                    personal = directionStates[i + 1];
+                else if (directionStates[i] == "work")
+                    work = directionStates[i + 1];
+            }
+            return new[] { phase, message, personal, work };
+        }
+
+        private string[] DirectionSnapshot()
+        {
+            return new[] { phase, message }.Concat(directionStates).ToArray();
         }
 
         private string[] Profiles()

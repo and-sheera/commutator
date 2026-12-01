@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -175,11 +176,17 @@ namespace Commutator
             return protocol.StartsWith("tcp", StringComparison.Ordinal) ? "tcp4-client" : "udp4";
         }
 
-        public string RuntimeConfig(int selectedServer)
+        public string RuntimeConfig(int selectedServer, IEnumerable<IPAddress> endpoints = null)
         {
             var config = new StringBuilder(options);
             // A soft restart must reuse the selected endpoint while protected DNS is unavailable.
-            config.Append("remote ").Append(Servers[selectedServer]).Append('\n');
+            string server = Servers[selectedServer];
+            int separator = server.IndexOf(' ');
+            if (endpoints == null)
+                config.Append("remote ").Append(server).Append('\n');
+            else
+                foreach (var endpoint in endpoints)
+                    config.Append("remote ").Append(endpoint).Append(separator < 0 ? "" : server.Substring(separator)).Append('\n');
             if (NeedsLogin)
                 config.Append("auth-user-pass ").Append(AuthFile).Append('\n');
             if (NeedsKeyPassword)

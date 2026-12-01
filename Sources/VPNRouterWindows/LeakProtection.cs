@@ -30,33 +30,28 @@ namespace Commutator
         private static readonly Guid Protocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
         private static readonly Guid[] AleLayers = { Connect, Receive };
         private readonly Guid sublayer = Guid.NewGuid();
-        private readonly uint networkIndex, personalIndex, workIndex;
+        private readonly uint networkIndex;
         private readonly ulong networkLuid;
-        private ulong workLuid;
-        private readonly HashSet<IPAddress> filteredAddresses = new HashSet<IPAddress>();
-        private readonly HashSet<IPAddress> directAddresses = new HashSet<IPAddress>();
+        private readonly HashSet<uint> guardedAdapters = new HashSet<uint>();
+        private readonly List<ulong> policy = new List<ulong>();
+        private readonly Dictionary<IPAddress, ulong[]> paths = new Dictionary<IPAddress, ulong[]>();
         private IntPtr engine;
 
-        public LeakProtection(uint networkIndex, uint personalIndex, uint workIndex)
+        public LeakProtection(uint networkIndex)
         {
             this.networkIndex = networkIndex;
-            this.personalIndex = personalIndex;
-            this.workIndex = workIndex;
-            Check(ConvertInterfaceIndexToLuid(networkIndex, out networkLuid));
+            networkLuid = Luid(networkIndex);
             var session = new Session { Display = new DisplayData { Name = Name }, Flags = DynamicSession };
             Check(FwpmEngineOpen0(IntPtr.Zero, RpcAuthWinNT, IntPtr.Zero, ref session, out engine));
         }
 
         public void Install(IPAddress[] networkDns, string openVpnPath, string proxyPath)
         {
-            ulong personalLuid;
-            Check(ConvertInterfaceIndexToLuid(personalIndex, out personalLuid));
-            if (workIndex != 0)
-                Check(ConvertInterfaceIndexToLuid(workIndex, out workLuid));
             IntPtr openVpn = IntPtr.Zero, dnsProxy = IntPtr.Zero;
             try
             {
-                Check(FwpmGetAppIdFromFileName0(openVpnPath, out openVpn));
+                if (openVpnPath != null)
+                    Check(FwpmGetAppIdFromFileName0(openVpnPath, out openVpn));
                 Check(FwpmGetAppIdFromFileName0(proxyPath, out dnsProxy));
                 Update(() =>
                 {
@@ -65,8 +60,8 @@ namespace Commutator
                     foreach (Guid ale in AleLayers)
                     {
                         Add(ale, EssentialWeight, Permit, Scalar(Flags, UInt32, LoopbackFlag, FlagsAllSet));
-                        Add(ale, EssentialWeight, Permit, Number(LocalInterface, personalLuid));
-                        Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Pointer(AppId, ByteBlob, openVpn));
+                        if (openVpn != IntPtr.Zero)
+                            Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Pointer(AppId, ByteBlob, openVpn));
                         Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Scalar(Protocol, UInt8, (uint)ProtocolType.Udp),
                             Scalar(LocalPort, UInt16, 68), Scalar(RemotePort, UInt16, 67));
                         foreach (var server in networkDns)
@@ -75,14 +70,6 @@ namespace Commutator
                         Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
                         Add(ale, DefaultWeight, Block);
                     }
-
-                    BlockTunnelSourceOnOtherInterfaces(personalLuid, personalIndex);
-                    if (workIndex != 0)
-                    {
-                        BlockTunnelSourceOnOtherInterfaces(workLuid, workIndex);
-                        Add(OutboundPacketV4, DefaultWeight, Block, Scalar(InterfaceIndex, UInt32, workIndex));
-                    }
-                    // This IPv4-only tunnel has no IPv6 route. Block even packets from pre-existing flows.
                     Add(OutboundPacketV6, DefaultWeight, Block, Scalar(Flags, UInt32, LoopbackFlag, FlagsNoneSet));
                 });
             }
@@ -95,44 +82,88 @@ namespace Commutator
             }
         }
 
-        private void BlockTunnelSourceOnOtherInterfaces(ulong luid, uint index)
+        public void SetPolicy(uint fallback, IEnumerable<uint> tunnels, IEnumerable<IPAddress> invalidate)
         {
-            // ALE can authorize a flow before its final outbound interface is known.
-            Add(OutboundPacketV4, EssentialWeight, Block, Number(LocalInterface, luid),
-                Scalar(InterfaceIndex, UInt32, index, NotEqual));
-        }
-
-        public void AllowDestinations(TrafficDirection direction, IPAddress[] addresses, bool dns = false)
-        {
-            var pinned = workIndex == 0 ? Array.Empty<IPAddress>()
-                : addresses.Where(address => !filteredAddresses.Contains(address)).ToArray();
-            var direct = direction == TrafficDirection.Direct && !dns
-                ? addresses.Where(address => !directAddresses.Contains(address)).ToArray() : Array.Empty<IPAddress>();
-            if (pinned.Length == 0 && direct.Length == 0)
-                return;
-
-            uint index = direction == TrafficDirection.Work ? workIndex :
-                direction == TrafficDirection.Direct ? networkIndex : personalIndex;
+            var next = new List<ulong>();
+            var newAdapters = tunnels.Where(index => !guardedAdapters.Contains(index)).ToArray();
+            var blocked = new Dictionary<IPAddress, ulong[]>();
             Update(() =>
             {
-                foreach (var address in direct)
-                    foreach (Guid layer in AleLayers)
-                        Add(layer, DirectWeight, Permit, Number(LocalInterface, networkLuid), Address(address));
-                foreach (var address in pinned)
-                {
-                    if (direction == TrafficDirection.Work)
-                    {
-                        foreach (Guid layer in AleLayers)
-                            Add(layer, EssentialWeight, Permit, Number(LocalInterface, workLuid), Address(address));
-                        Add(OutboundPacketV4, DirectWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
-                    }
-                    // Retain the selected path even if Windows removes a route during reconnect.
-                    Add(OutboundPacketV4, EssentialWeight, Block, Address(address),
+                Delete(policy);
+                if (fallback != 0)
+                    foreach (Guid ale in AleLayers)
+                        next.Add(Add(ale, DirectWeight, Permit, Number(LocalInterface, Luid(fallback))));
+                // Keep the source guard until shutdown, including while a removed tunnel is closing.
+                foreach (uint index in newAdapters)
+                    Add(OutboundPacketV4, EssentialWeight, Block, Number(LocalInterface, Luid(index)),
                         Scalar(InterfaceIndex, UInt32, index, NotEqual));
+                foreach (uint index in guardedAdapters.Concat(newAdapters).Where(candidate => candidate != fallback))
+                    next.Add(Add(OutboundPacketV4, DefaultWeight, Block, Scalar(InterfaceIndex, UInt32, index)));
+                foreach (var address in invalidate)
+                {
+                    Delete(paths[address]);
+                    blocked.Add(address, AddPath(address, 0, false, false).ToArray());
                 }
             });
-            filteredAddresses.UnionWith(pinned);
-            directAddresses.UnionWith(direct);
+            guardedAdapters.UnionWith(newAdapters);
+            policy.Clear();
+            policy.AddRange(next);
+            foreach (var pair in blocked)
+                paths[pair.Key] = pair.Value;
+        }
+
+        public void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false,
+            bool allowTraffic = true)
+        {
+            var addresses = destinations.ToArray();
+            if (addresses.Length == 0)
+                return;
+            var next = new Dictionary<IPAddress, ulong[]>();
+            Update(() =>
+            {
+                foreach (var address in addresses)
+                {
+                    ulong[] previous;
+                    if (paths.TryGetValue(address, out previous))
+                        Delete(previous);
+                    next.Add(address, AddPath(address, index, resolver, allowTraffic).ToArray());
+                }
+            });
+            foreach (var pair in next)
+                paths[pair.Key] = pair.Value;
+        }
+
+        private IEnumerable<ulong> AddPath(IPAddress address, uint index, bool resolver, bool allowTraffic)
+        {
+            if (index != 0)
+            {
+                ulong luid = Luid(index);
+                foreach (Guid ale in AleLayers)
+                {
+                    if (allowTraffic)
+                        yield return Add(ale, DirectWeight, Permit, Number(LocalInterface, luid), Address(address));
+                    if (resolver && index != networkIndex)
+                        yield return Add(ale, EssentialWeight, Permit, Number(LocalInterface, luid), Address(address),
+                            Scalar(RemotePort, UInt16, DnsPort));
+                }
+                yield return Add(OutboundPacketV4, DirectWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
+            }
+            // This also blocks previously authorized flows when the chosen path changes.
+            yield return index == 0 ? Add(OutboundPacketV4, EssentialWeight, Block, Address(address)) :
+                Add(OutboundPacketV4, EssentialWeight, Block, Address(address), Scalar(InterfaceIndex, UInt32, index, NotEqual));
+        }
+
+        private void Delete(IEnumerable<ulong> filters)
+        {
+            foreach (ulong filter in filters)
+                Check(FwpmFilterDeleteById0(engine, filter));
+        }
+
+        private static ulong Luid(uint index)
+        {
+            ulong luid;
+            Check(ConvertInterfaceIndexToLuid(index, out luid));
+            return luid;
         }
 
         public void Close()
@@ -156,9 +187,10 @@ namespace Commutator
             }
         }
 
-        private void Add(Guid layer, byte weight, uint action, params Condition[] conditions)
+        private ulong Add(Guid layer, byte weight, uint action, params Condition[] conditions)
         {
             uint result;
+            ulong id;
             var filter = new Filter
             {
                 Display = new DisplayData { Name = Name }, Flags = action == Block ? ClearActionRight : 0u,
@@ -181,7 +213,6 @@ namespace Commutator
                 }
                 if (conditions.Length != 0)
                     filter.Conditions = pinned.AddrOfPinnedObject();
-                ulong id;
                 result = FwpmFilterAdd0(engine, ref filter, IntPtr.Zero, out id);
             }
             finally
@@ -191,6 +222,7 @@ namespace Commutator
                 pinned.Free();
             }
             Check(result);
+            return id;
         }
 
         private static Condition Address(IPAddress address)
@@ -276,6 +308,9 @@ namespace Commutator
             public ulong Id;
             public Value EffectiveWeight;
         }
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterDeleteById0(IntPtr engine, ulong id);
 
         [DllImport("iphlpapi.dll")]
         private static extern uint ConvertInterfaceIndexToLuid(uint index, out ulong luid);
