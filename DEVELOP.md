@@ -10,7 +10,9 @@
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\build-windows.ps1
 ```
 
-Сборка Windows считает предупреждения компилятора ошибками. Добавьте `-Test`, чтобы проверить команды службы, повтор очистки и доступ к временному именованному каналу. Эти проверки запускаются из обычной учётной записи Windows и обходятся без установки службы. После правок сценариев стенда проверьте синтаксис скриптов в Windows PowerShell. Маршрутизацию, DNS и блокировку проверяйте на отдельном стенде.
+Сборка Windows считает предупреждения компилятора ошибками. Добавьте `-Test`, чтобы проверить команды службы, повтор очистки и доступ к временному именованному каналу. Эту же команду запускает [Windows CI](.github/workflows/windows.yml). Если в песочнице Codex тест канала завершится тайм-аутом, повторите `-Test` вне песочницы. Для проверок достаточно обычной учётной записи Windows. После правок сценариев стенда проверьте их синтаксис в Windows PowerShell.
+
+Маршрутизацию, DNS и блокировку проверяйте на отдельном стенде. На подготовленных ВМ VMware перед первым прогоном запустите `.\scripts\test-windows-stand-readiness.ps1`. Сценарий проверяет VMware Tools и лицензию гостевой Windows. Для проверки окна с обычного рабочего стола добавьте `-CheckWindow`. Топология и доступные прогоны описаны в [инструкции локального стенда](local/windows-stand/README.md).
 
 На отдельной Windows 10/11 x64 или ВМ с OpenVPN Community 2.6 подготовьте службу OpenVPN Interactive Service и свободный адаптер Wintun с именем `Commutator`. Если такого адаптера ещё нет, администратор стенда может создать его установленной утилитой `tapctl.exe create --hwid wintun --name Commutator`. Для двух туннелей подготовьте также `Commutator Work`. [OpenVPN Interactive Service](https://raw.githubusercontent.com/OpenVPN/openvpn/release/2.6/doc/interactive-service-notes.rst) · [Параметры tapctl](https://github.com/OpenVPN/openvpn/blob/release/2.6/src/tapctl/main.c)
 
