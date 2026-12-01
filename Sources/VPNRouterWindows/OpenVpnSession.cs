@@ -195,6 +195,13 @@ namespace Commutator
 
                 string status = ready ? "Маршрутизация IPv4 включена"
                     : active ? DisconnectedStatus(work, workDns, personalDns) : "Подключение к OpenVPN…";
+                if (active && !ready)
+                {
+                    if (personal.Finished.IsCompleted)
+                        status += Environment.NewLine + "Личный VPN — " + await personal.ExitMessageAsync();
+                    if (work != null && work.Finished.IsCompleted)
+                        status += Environment.NewLine + "Рабочий VPN — " + await work.ExitMessageAsync();
+                }
                 bool personalReady = personalDns != null, workReady = workDns != null;
                 if (!stop.IsCancellationRequested &&
                     (status != previousStatus || personalReady != previousPersonal || workReady != previousWork))
@@ -286,7 +293,13 @@ namespace Commutator
             public async Task CheckStartupAsync()
             {
                 if (Finished.IsCompleted)
-                    throw new OpenVpnSessionException(await Finished ?? "OpenVPN завершил подключение.");
+                    throw new OpenVpnSessionException(await ExitMessageAsync());
+            }
+
+            public async Task<string> ExitMessageAsync()
+            {
+                try { return await Finished ?? "OpenVPN завершил подключение. Проверьте профиль и учётные данные."; }
+                catch (Exception error) { return FailureMessage(error); }
             }
 
             public IPAddress[] ReadDns()
@@ -411,7 +424,7 @@ namespace Commutator
                                 started.TrySetResult(pid);
                         }
                         else if (code != 0)
-                            error = "OpenVPN завершился с ошибкой 0x" + code.ToString("X8") + ". Проверьте стенд и тестовый профиль.";
+                            error = "OpenVPN завершился с ошибкой 0x" + code.ToString("X8") + ". Проверьте профиль и учётные данные.";
                     }
                 }
                 firstChunk = pipe.IsMessageComplete;

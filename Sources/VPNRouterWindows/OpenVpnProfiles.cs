@@ -1,0 +1,238 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+
+namespace Commutator
+{
+    internal sealed class OpenVpnProfiles
+    {
+        // Leave room for the line ending and terminator in OpenVPN's 128-byte credential buffer.
+        public const int MaxCredentialBytes = 126;
+        private const int MaxProfiles = 128;
+        private static readonly Regex ManagedId = new Regex(@"\Amanaged-[0-9a-f]{32}\.ovpn\z");
+        private static readonly Regex RuntimeName = new Regex(@"\Arun-[0-9a-f]{32}\z");
+        private const string RuntimeConfigFile = "client.ovpn";
+        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile };
+        private readonly string catalog;
+
+        public OpenVpnProfiles(string catalog)
+        {
+            this.catalog = catalog;
+        }
+
+        public IEnumerable<string> Ids()
+        {
+            return Directory.EnumerateFiles(catalog, "managed-*.profile")
+                .Where(path => (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
+                .Select(path => Path.GetFileNameWithoutExtension(path) + ".ovpn").Where(id => ManagedId.IsMatch(id))
+                .OrderBy(id => id, StringComparer.Ordinal);
+        }
+
+        public string Name(string id)
+        {
+            try { return Read(id).Name; }
+            catch (OpenVpnSessionException) { return "Профиль не читается (" + id.Substring("managed-".Length, 8) + ")"; }
+        }
+
+        public static string[] Inspect(string source)
+        {
+            return Describe(OpenVpnProfile.Parse(source), "", 0);
+        }
+
+        public string[] Details(string id)
+        {
+            var profile = Read(id);
+            return Describe(OpenVpnProfile.Parse(profile.Source), profile.Name, profile.Server);
+        }
+
+        public string Import(string name, string source, string server, string username, string password, string keyPassword)
+        {
+            if (Ids().Count() >= MaxProfiles)
+                throw new OpenVpnSessionException("Можно сохранить до 128 профилей OpenVPN.");
+            string id = "managed-" + Guid.NewGuid().ToString("N") + ".ovpn";
+            Save(id, new SavedProfile { Source = source }, name, server, username, password, keyPassword, replacing: false);
+            return id;
+        }
+
+        public void Update(string id, string name, string server, string username, string password, string keyPassword)
+        {
+            Save(id, Read(id), name, server, username, password, keyPassword, replacing: true);
+        }
+
+        public void Delete(string id)
+        {
+            File.Delete(ExistingPath(id));
+        }
+
+        public string Prepare(string id, ICollection<string> runtimeDirectories)
+        {
+            var saved = Read(id);
+            var profile = OpenVpnProfile.Parse(saved.Source);
+            string directory = Path.Combine(catalog, "run-" + Guid.NewGuid().ToString("N"));
+            runtimeDirectories.Add(directory);
+            Directory.CreateDirectory(directory);
+            string path = Path.Combine(directory, RuntimeConfigFile);
+            File.WriteAllText(path, profile.RuntimeConfig(saved.Server), OpenVpnProfile.Utf8);
+            if (profile.NeedsLogin)
+                File.WriteAllText(Path.Combine(directory, OpenVpnProfile.AuthFile), saved.Username + "\n" + saved.Password + "\n", OpenVpnProfile.Utf8);
+            if (profile.NeedsKeyPassword)
+                File.WriteAllText(Path.Combine(directory, OpenVpnProfile.KeyFile), saved.KeyPassword + "\n", OpenVpnProfile.Utf8);
+            return path;
+        }
+
+        public void ClearStaleRuntimeFiles()
+        {
+            ClearRuntimeDirectories(Directory.GetDirectories(catalog, "run-*").Where(directory =>
+                RuntimeName.IsMatch(Path.GetFileName(directory))));
+            // Interrupted atomic saves leave only a DPAPI-protected temporary file.
+            foreach (string path in Directory.EnumerateFiles(catalog, "managed-*.profile.tmp"))
+                if (ManagedId.IsMatch(Path.GetFileName(path).Replace(".profile.tmp", ".ovpn")))
+                    File.Delete(path);
+        }
+
+        public static void ClearRuntimeDirectories(IEnumerable<string> directories)
+        {
+            bool failed = false;
+            foreach (string directory in directories)
+            {
+                try { ClearRuntimeDirectory(directory); }
+                catch (IOException) { failed = true; }
+                catch (UnauthorizedAccessException) { failed = true; }
+            }
+            if (failed)
+                throw new OpenVpnSessionException("Не удалось удалить временные файлы профиля OpenVPN. Повторите выключение.");
+        }
+
+        private static void ClearRuntimeDirectory(string directory)
+        {
+            if (!Directory.Exists(directory))
+                return;
+            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException();
+            bool failed = false;
+            foreach (string file in RuntimeFiles)
+            {
+                try { File.Delete(Path.Combine(directory, file)); }
+                catch (IOException) { failed = true; }
+                catch (UnauthorizedAccessException) { failed = true; }
+            }
+            if (failed)
+                throw new IOException();
+            Directory.Delete(directory);
+        }
+
+        private static string[] Describe(OpenVpnProfile profile, string name, int server)
+        {
+            return new[] { "profile", profile.NeedsLogin ? "1" : "0", profile.NeedsKeyPassword ? "1" : "0", name }
+                .Concat(profile.Servers).Concat(new[] { server.ToString(CultureInfo.InvariantCulture) }).ToArray();
+        }
+
+        private void Save(string id, SavedProfile saved, string name, string server, string username, string password,
+            string keyPassword, bool replacing)
+        {
+            var profile = OpenVpnProfile.Parse(saved.Source);
+            saved.Name = name.Trim();
+            if (saved.Name.Length == 0 || saved.Name.Length > 80 || saved.Name.Any(char.IsControl))
+                throw new OpenVpnSessionException("Укажите название профиля длиной до 80 символов.");
+            if (!int.TryParse(server, NumberStyles.None, CultureInfo.InvariantCulture, out saved.Server) ||
+                saved.Server >= profile.Servers.Length)
+                throw new OpenVpnSessionException("Выберите сервер OpenVPN из списка.");
+            saved.Username = profile.NeedsLogin ? Credential(username, saved.Username, "логин") : "";
+            saved.Password = profile.NeedsLogin ? Credential(password, saved.Password, "пароль учётной записи") : "";
+            saved.KeyPassword = profile.NeedsKeyPassword ? Credential(keyPassword, saved.KeyPassword, "пароль ключа") : "";
+
+            string target = PathFor(id), temporary = target + ".tmp";
+            byte[] data;
+            using (var buffer = new MemoryStream())
+            using (var writer = new BinaryWriter(buffer, OpenVpnProfile.Utf8))
+            {
+                writer.Write(saved.Name);
+                writer.Write(saved.Server);
+                writer.Write(saved.Username);
+                writer.Write(saved.Password);
+                writer.Write(saved.KeyPassword);
+                writer.Write(saved.Source);
+                data = buffer.ToArray();
+                Array.Clear(buffer.GetBuffer(), 0, (int)buffer.Length);
+            }
+            try
+            {
+                byte[] encrypted = ProtectedData.Protect(data, null, DataProtectionScope.CurrentUser);
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(encrypted, 0, encrypted.Length);
+                    stream.Flush(true);
+                }
+                if (replacing)
+                    File.Replace(temporary, target, null);
+                else
+                    File.Move(temporary, target);
+            }
+            finally
+            {
+                Array.Clear(data, 0, data.Length);
+                File.Delete(temporary);
+            }
+        }
+
+        private static string Credential(string input, string previous, string label)
+        {
+            string value = input.Length == 0 ? previous : input;
+            if (string.IsNullOrEmpty(value) || value.Any(char.IsControl) || OpenVpnProfile.Utf8.GetByteCount(value) > MaxCredentialBytes)
+                throw new OpenVpnSessionException("Введите " + label + " OpenVPN (до " + MaxCredentialBytes + " байт, без управляющих символов).");
+            return value;
+        }
+
+        private SavedProfile Read(string id)
+        {
+            try
+            {
+                byte[] encrypted = File.ReadAllBytes(ExistingPath(id));
+                byte[] data = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
+                try
+                {
+                    using (var buffer = new MemoryStream(data))
+                    using (var reader = new BinaryReader(buffer, OpenVpnProfile.Utf8))
+                        return new SavedProfile
+                        {
+                            Name = reader.ReadString(), Server = reader.ReadInt32(), Username = reader.ReadString(),
+                            Password = reader.ReadString(), KeyPassword = reader.ReadString(), Source = reader.ReadString()
+                        };
+                }
+                finally { Array.Clear(data, 0, data.Length); }
+            }
+            catch (CryptographicException) { throw Unreadable(); }
+            catch (IOException) { throw Unreadable(); }
+        }
+
+        private static OpenVpnSessionException Unreadable()
+        {
+            return new OpenVpnSessionException("Не удалось прочитать сохранённый профиль OpenVPN.");
+        }
+
+        private string ExistingPath(string id)
+        {
+            string path = PathFor(id);
+            if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new OpenVpnSessionException("Сохранённый профиль OpenVPN отсутствует.");
+            return path;
+        }
+
+        private string PathFor(string id)
+        {
+            if (!ManagedId.IsMatch(id))
+                throw new OpenVpnSessionException("Изменить можно только профиль, импортированный через окно Коммутатора.");
+            return Path.Combine(catalog, Path.ChangeExtension(id, ".profile"));
+        }
+
+        private sealed class SavedProfile
+        {
+            public string Name, Source, Username, Password, KeyPassword;
+            public int Server;
+        }
+    }
+}

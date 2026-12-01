@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory)][string]$Operator,
-    [Parameter(Mandatory)][string[]]$Profile
+    [string[]]$Profile = @()
 )
 
 $ErrorActionPreference = 'Stop'

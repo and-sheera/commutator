@@ -31,8 +31,12 @@ namespace Commutator
             var pipe = RoutingPipe.Create(RoutingPipe.Name, operators);
             try
             {
-                // NRPT survives a reboot even if Windows cut off the previous shutdown cleanup.
-                WaitForPendingOperation(SplitRoutingSession.ClearPreviousDnsRuleAsync());
+                try { controller.ClearStaleProfileFiles(); }
+                finally
+                {
+                    // NRPT survives a reboot even if Windows cut off the previous shutdown cleanup.
+                    WaitForPendingOperation(SplitRoutingSession.ClearPreviousDnsRuleAsync());
+                }
                 stopPipe = new CancellationTokenSource();
                 listener = RoutingPipe.ListenAsync(pipe, operators, controller, stopPipe.Token);
             }

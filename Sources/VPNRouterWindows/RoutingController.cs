@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,6 +21,7 @@ namespace Commutator
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private readonly object gate = new object();
         private readonly string catalog;
+        private readonly OpenVpnProfiles savedProfiles;
         private readonly RunRouting run;
         private string phase = Off, message = OffMessage;
         private string personalState = "", workState = "";
@@ -30,6 +33,7 @@ namespace Commutator
         public RoutingController(string catalog, RunRouting run)
         {
             this.catalog = catalog;
+            savedProfiles = new OpenVpnProfiles(catalog);
             this.run = run;
         }
 
@@ -44,7 +48,11 @@ namespace Commutator
                         case "status":
                             return Snapshot();
                         case "profiles":
-                            return new[] { "profiles" }.Concat(Profiles().Select(Path.GetFileName)).ToArray();
+                            return new[] { "profiles" }.Concat(Profiles().Select(Path.GetFileName)).Concat(savedProfiles.Ids()).ToArray();
+                        case "profiles.list":
+                            return new[] { "profiles" }.Concat(Profiles().SelectMany(path =>
+                                new[] { Path.GetFileName(path), Path.GetFileName(path), "0" })).Concat(savedProfiles.Ids().SelectMany(id =>
+                                new[] { id, savedProfiles.Name(id), "1" })).ToArray();
                         case "stop":
                             if (!shuttingDown)
                                 Stop();
@@ -56,14 +64,31 @@ namespace Commutator
                     Start(request[1], request[2], request[3], request[4]);
                     return Snapshot();
                 }
+                if (request.Length == 2 && request[0] == "profile.inspect")
+                    return OpenVpnProfiles.Inspect(request[1]);
+                if (request.Length == 2 && request[0] == "profile.details")
+                    return savedProfiles.Details(request[1]);
+                if (request.Length == 7 && (request[0] == "profile.import" || request[0] == "profile.update"))
+                {
+                    RequireOff();
+                    if (request[0] == "profile.import")
+                        return new[] { "saved", savedProfiles.Import(request[1], request[2], request[3], request[4], request[5], request[6]) };
+                    savedProfiles.Update(request[1], request[2], request[3], request[4], request[5], request[6]);
+                    return new[] { "saved", request[1] };
+                }
+                if (request.Length == 2 && request[0] == "profile.delete")
+                {
+                    RequireOff();
+                    savedProfiles.Delete(request[1]);
+                    return new[] { "deleted", request[1] };
+                }
                 throw new OpenVpnSessionException("Служба Коммутатора не распознала команду.");
             }
         }
 
         private void Start(string personalName, string workName, string workRule, string directRule)
         {
-            if (shuttingDown || phase != Off)
-                throw new OpenVpnSessionException("Дождитесь выключения текущей маршрутизации.");
+            RequireOff();
             if (!ProfileName.IsMatch(personalName) || (workName.Length != 0 && !ProfileName.IsMatch(workName)))
                 throw new OpenVpnSessionException("Выберите профиль из каталога службы Коммутатора.");
             if (workName.Equals(personalName, StringComparison.OrdinalIgnoreCase))
@@ -85,8 +110,64 @@ namespace Commutator
             workState = work == null ? "" : "Подключение…";
             stop = new CancellationTokenSource();
             var token = stop.Token;
-            operation = Task.Run(() => CompleteAsync(() => run(personal, work, workDomain, directDomain, token,
-                (text, personalReady, workReady) => ShowStatus(text, personalReady, work != null, workReady))));
+            operation = Task.Run(() => CompleteAsync(() => RunWithProfilesAsync(personal, work, workDomain, directDomain, token)));
+        }
+
+        private void RequireOff()
+        {
+            if (shuttingDown || phase != Off)
+                throw new OpenVpnSessionException("Дождитесь выключения текущей маршрутизации.");
+        }
+
+        public void ClearStaleProfileFiles()
+        {
+            savedProfiles.ClearStaleRuntimeFiles();
+        }
+
+        private async Task RunWithProfilesAsync(string personal, string work, string workDomain, string directDomain, CancellationToken token)
+        {
+            var runtimeDirectories = new List<string>();
+            ExceptionDispatchInfo failure = null;
+            try
+            {
+                if (!Path.IsPathRooted(personal))
+                    personal = savedProfiles.Prepare(personal, runtimeDirectories);
+                if (work != null && !Path.IsPathRooted(work))
+                    work = savedProfiles.Prepare(work, runtimeDirectories);
+                await run(personal, work, workDomain, directDomain, token,
+                    (text, personalReady, workReady) => ShowStatus(text, personalReady, work != null, workReady));
+            }
+            catch (Exception error)
+            {
+                failure = ExceptionDispatchInfo.Capture(error);
+            }
+
+            var routingError = failure == null ? null : failure.SourceException as OpenVpnSessionException;
+            var retryRouting = routingError == null ? null : routingError.RetryCleanup;
+            Func<Task> finish = async () =>
+            {
+                OpenVpnSessionException fileError = null;
+                try { OpenVpnProfiles.ClearRuntimeDirectories(runtimeDirectories); }
+                catch (OpenVpnSessionException error) { fileError = error; }
+                if (retryRouting != null)
+                {
+                    await retryRouting();
+                    retryRouting = null;
+                }
+                if (fileError != null)
+                    throw fileError;
+            };
+            // Routing recovery can still need a retry after both OpenVPN processes stop.
+            try { OpenVpnProfiles.ClearRuntimeDirectories(runtimeDirectories); }
+            catch (OpenVpnSessionException error)
+            {
+                string message = failure == null ? error.Message : OpenVpnSession.FailureMessage(failure.SourceException) + " " + error.Message;
+                throw new OpenVpnSessionException(message, finish);
+            }
+            if (retryRouting != null)
+                throw new OpenVpnSessionException(routingError.Message, finish);
+            if (failure != null)
+                failure.Throw();
         }
 
         private void Stop()
@@ -182,8 +263,11 @@ namespace Commutator
                 .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase).ToArray();
         }
 
-        private static string ResolveProfile(string[] profiles, string name)
+        private string ResolveProfile(string[] profiles, string name)
         {
+            string id = savedProfiles.Ids().FirstOrDefault(candidate => name.Equals(candidate, StringComparison.OrdinalIgnoreCase));
+            if (id != null)
+                return id;
             string profile = profiles.FirstOrDefault(path => name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase));
             if (profile == null)
                 throw new OpenVpnSessionException("Профиль отсутствует в каталоге службы Коммутатора.");

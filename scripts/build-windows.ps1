@@ -22,9 +22,13 @@ $arguments = @(
     '/reference:System.Drawing.dll'
     '/reference:System.Management.dll'
     '/reference:System.ServiceProcess.dll'
+    '/reference:System.Security.dll'
     "/out:$output"
     (Join-Path $sources 'Program.cs')
+    (Join-Path $sources 'ProfilesWindow.cs')
     (Join-Path $sources 'OpenVpnSession.cs')
+    (Join-Path $sources 'OpenVpnProfile.cs')
+    (Join-Path $sources 'OpenVpnProfiles.cs')
     (Join-Path $sources 'DomainRules.cs')
     (Join-Path $sources 'SplitRoutingSession.cs')
     (Join-Path $sources 'LeakProtection.cs')

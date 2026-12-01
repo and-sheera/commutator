@@ -15,7 +15,7 @@ namespace Commutator
     internal static class RoutingPipe
     {
         public const string Name = "Commutator.Windows.Routing.v1";
-        private const int MaxFrame = 16384;
+        private const int MaxFrame = OpenVpnProfile.MaxBytes + 32768;
         internal const PipeAccessRights ClientRights = PipeAccessRights.Read | PipeAccessRights.WriteData |
             PipeAccessRights.Synchronize;
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);

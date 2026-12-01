@@ -1,0 +1,234 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Commutator
+{
+    internal sealed class OpenVpnProfile
+    {
+        public const int MaxBytes = 256 * 1024;
+        public const string AuthFile = "auth.txt";
+        public const string KeyFile = "key.txt";
+        public static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+        // The imported profile runs as LocalSystem. Only these options can reach OpenVPN.
+        private static readonly HashSet<string> Options = new HashSet<string>((
+            "nobind disable-dco proto port rport float remote-random-hostname resolv-retry connect-retry connect-retry-max " +
+            "connect-timeout explicit-exit-notify tun-mtu mssfix ping ping-restart keepalive reneg-sec " +
+            "cipher data-ciphers data-ciphers-fallback auth auth-nocache tls-version-min tls-version-max " +
+            "tls-cipher tls-ciphersuites tls-groups remote-cert-tls remote-cert-ku remote-cert-eku verify-x509-name " +
+            "peer-fingerprint key-direction allow-compression compress comp-lzo").Split(' '));
+        private static readonly HashSet<string> Inline = new HashSet<string>(
+            "ca cert key tls-auth tls-crypt tls-crypt-v2 crl-verify extra-certs".Split(' '));
+        private static readonly HashSet<string> Protocols = new HashSet<string>(
+            "udp udp4 tcp tcp4 tcp-client tcp4-client".Split(' '));
+        private static readonly Regex Token = new Regex("\\G[ \\t]*(?:\"([^\"\\\\]+)\"|'([^'\\\\]+)'|([^ \\t\"'\\\\#;]+))(?=[ \\t]|$)");
+        private static readonly Regex Host = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9.-]*\z");
+        private static readonly Regex Tun = new Regex(@"\Atun[0-9]*\z");
+        private readonly string options;
+        public string[] Servers { get; private set; }
+        public bool NeedsLogin { get; private set; }
+        public bool NeedsKeyPassword { get; private set; }
+
+        private OpenVpnProfile(string options, string[] servers, bool needsLogin, bool needsKeyPassword)
+        {
+            this.options = options;
+            Servers = servers;
+            NeedsLogin = needsLogin;
+            NeedsKeyPassword = needsKeyPassword;
+        }
+
+        public static string ReadSource(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            {
+                if (stream.Length > MaxBytes)
+                    throw TooLarge();
+                int length = (int)stream.Length;
+                using (var reader = new BinaryReader(stream))
+                {
+                    byte[] bytes = reader.ReadBytes(length);
+                    if (bytes.Length != length || stream.ReadByte() != -1)
+                        throw new OpenVpnSessionException("Файл профиля изменился при чтении. Выберите его ещё раз.");
+                    return Utf8.GetString(bytes).TrimStart('\uFEFF');
+                }
+            }
+        }
+
+        public static OpenVpnProfile Parse(string source)
+        {
+            if (Utf8.GetByteCount(source) > MaxBytes)
+                throw TooLarge();
+            // Reuse the loaded key on soft restart. OpenVPN reads askpass from its file only at startup.
+            var canonical = new StringBuilder("client\ndev tun\nproto udp4\npersist-key\npull-filter ignore persist-tun\n");
+            var servers = new List<string>();
+            string block = null;
+            bool needsLogin = false, needsKeyPassword = false;
+            int number = 0;
+            using (var reader = new StringReader(source.TrimStart('\uFEFF')))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    number++;
+                    string trimmed = line.Trim(' ', '\t');
+                    if (block == null && (trimmed.Length == 0 || trimmed[0] == '#' || trimmed[0] == ';'))
+                        continue;
+                    if (line.Length > 240 || line.Any(ch => ch != '\t' && (ch < 32 || ch > 126)))
+                        throw Unsupported(number);
+                    if (block != null)
+                    {
+                        if (trimmed == "</" + block + ">")
+                            block = null;
+                        else if (trimmed.IndexOfAny(new[] { '<', '>' }) >= 0)
+                            throw Unsupported(number);
+                        else if (block == "key" && (trimmed == "-----BEGIN ENCRYPTED PRIVATE KEY-----" ||
+                            trimmed == "Proc-Type: 4,ENCRYPTED"))
+                            needsKeyPassword = true;
+                        canonical.Append(trimmed).Append('\n');
+                        continue;
+                    }
+                    if (trimmed[0] == '<' && trimmed.EndsWith(">", StringComparison.Ordinal))
+                    {
+                        block = trimmed.Substring(1, trimmed.Length - 2);
+                        if (!Inline.Contains(block))
+                            throw Unsupported(number);
+                        canonical.Append(trimmed).Append('\n');
+                        continue;
+                    }
+                    string[] fields = Fields(trimmed, number);
+                    string option = fields[0];
+                    switch (option)
+                    {
+                        case "dev":
+                            if (fields.Length != 2 || !Tun.IsMatch(fields[1]))
+                                throw new OpenVpnSessionException("Поддерживаются только профили OpenVPN TUN.");
+                            break;
+                        case "dev-type":
+                            if (fields.Length != 2 || fields[1] != "tun")
+                                throw new OpenVpnSessionException("Поддерживаются только профили OpenVPN TUN.");
+                            break;
+                        case "client":
+                        case "pull":
+                        case "tls-client":
+                        case "remote-random":
+                        case "block-outside-dns":
+                        case "persist-key":
+                            RequireFlag(fields, number);
+                            break;
+                        case "persist-tun":
+                            // Closing the adapter on a soft restart lets routing observe the outage.
+                            RequireFlag(fields, number);
+                            break;
+                        case "auth-user-pass":
+                            RequireFlag(fields, number);
+                            needsLogin = true;
+                            break;
+                        case "askpass":
+                            RequireFlag(fields, number);
+                            needsKeyPassword = true;
+                            break;
+                        case "remote":
+                            ushort port;
+                            if (fields.Length < 2 || fields.Length > 4 || !Host.IsMatch(fields[1]) ||
+                                (fields.Length >= 3 && (!ushort.TryParse(fields[2], out port) || port == 0)) ||
+                                (fields.Length == 4 && !Protocols.Contains(fields[3])) || servers.Count == 64)
+                                throw Unsupported(number);
+                            if (fields.Length == 4)
+                                fields[3] = IPv4Protocol(fields[3]);
+                            servers.Add(string.Join(" ", fields.Skip(1)));
+                            break;
+                        case "verb":
+                        case "mute":
+                            // Logging is configured by the service.
+                            if (fields.Length != 2 || !fields[1].All(ch => ch >= '0' && ch <= '9'))
+                                throw Unsupported(number);
+                            break;
+                        default:
+                            if (!Options.Contains(option))
+                                throw Unsupported(number);
+                            if (option == "proto")
+                            {
+                                if (fields.Length != 2 || !Protocols.Contains(fields[1]))
+                                    throw Unsupported(number);
+                                fields[1] = IPv4Protocol(fields[1]);
+                            }
+                            string normalized = option + string.Concat(fields.Skip(1).Select(value => " \"" + value + "\""));
+                            if (normalized.Length > 240)
+                                throw Unsupported(number);
+                            canonical.Append(normalized).Append('\n');
+                            break;
+                    }
+                }
+            }
+            if (block != null)
+                throw Unsupported(number);
+            if (servers.Count == 0)
+                throw new OpenVpnSessionException("В профиле OpenVPN нет сервера (remote).");
+            return new OpenVpnProfile(canonical.ToString(), servers.ToArray(), needsLogin, needsKeyPassword);
+        }
+
+        private static string IPv4Protocol(string protocol)
+        {
+            return protocol.StartsWith("tcp", StringComparison.Ordinal) ? "tcp4-client" : "udp4";
+        }
+
+        public string RuntimeConfig(int selectedServer)
+        {
+            var config = new StringBuilder(options);
+            // A soft restart must reuse the selected endpoint while protected DNS is unavailable.
+            config.Append("remote ").Append(Servers[selectedServer]).Append('\n');
+            if (NeedsLogin)
+                config.Append("auth-user-pass ").Append(AuthFile).Append('\n');
+            if (NeedsKeyPassword)
+                config.Append("askpass ").Append(KeyFile).Append('\n');
+            // Interactive Service already redirects OpenVPN's output to NUL.
+            return config.Append("verb 0\n").ToString();
+        }
+
+        private static string[] Fields(string line, int number)
+        {
+            if (line.StartsWith("--", StringComparison.Ordinal))
+                line = line.Substring(2);
+            var fields = new List<string>();
+            int offset = 0;
+            while (offset < line.Length)
+            {
+                string rest = line.Substring(offset).TrimStart(' ', '\t');
+                if (rest.Length == 0 || rest[0] == '#' || rest[0] == ';')
+                    break;
+                Match match = Token.Match(line, offset);
+                if (!match.Success || fields.Count == 15)
+                    throw Unsupported(number);
+                string value = match.Groups.Cast<Group>().Skip(1).Single(group => group.Success).Value;
+                // Emit only tokens that can be quoted without escaping in OpenVPN's parser.
+                if (value.IndexOfAny(new[] { '"', '\\', '\t' }) >= 0)
+                    throw Unsupported(number);
+                fields.Add(value);
+                offset += match.Length;
+            }
+            if (fields.Count == 0)
+                throw Unsupported(number);
+            return fields.ToArray();
+        }
+
+        private static void RequireFlag(string[] fields, int number)
+        {
+            if (fields.Length != 1)
+                throw Unsupported(number);
+        }
+
+        private static OpenVpnSessionException Unsupported(int number)
+        {
+            return new OpenVpnSessionException("Строка " + number + ": неподдерживаемая настройка OpenVPN. " +
+                "Нужен автономный профиль TUN без внешних файлов, скриптов и плагинов.");
+        }
+
+        private static OpenVpnSessionException TooLarge()
+        {
+            return new OpenVpnSessionException("Файл профиля OpenVPN превышает 256 КиБ.");
+        }
+    }
+}

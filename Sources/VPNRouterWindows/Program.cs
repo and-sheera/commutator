@@ -51,6 +51,7 @@ namespace Commutator
         private readonly TextBox workDomain = new TextBox { Dock = DockStyle.Top, AccessibleName = "Домен для направления «Работа»" };
         private readonly TextBox directDomain = new TextBox { Dock = DockStyle.Top, AccessibleName = "Домен для направления «Напрямую»" };
         private readonly Button toggleRouting = new Button { AutoSize = true, Text = "Включить маршрутизацию" };
+        private readonly Button manageProfiles = new Button { AutoSize = true, Text = "Профили OpenVPN…" };
         private readonly Label status = new Label { AutoSize = true, Text = "Проверка службы Коммутатора…" };
         private readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer { Interval = 750 };
         private string phase = RoutingController.Off;
@@ -76,6 +77,7 @@ namespace Commutator
             layout.Controls.Add(personalProfile);
             layout.Controls.Add(new Label { AutoSize = true, Text = "Домен для «Напрямую» (необязательно)" });
             layout.Controls.Add(directDomain);
+            layout.Controls.Add(manageProfiles);
             layout.Controls.Add(toggleRouting);
             layout.Controls.Add(status);
             Controls.Add(layout);
@@ -86,6 +88,7 @@ namespace Commutator
             personalProfile.SelectedIndexChanged += (sender, args) => RestoreControls();
             workProfile.SelectedIndexChanged += (sender, args) => RestoreControls();
             toggleRouting.Click += async (sender, args) => await ToggleAsync();
+            manageProfiles.Click += async (sender, args) => await ManageProfilesAsync();
             poll.Tick += async (sender, args) => await PollAsync();
             Shown += async (sender, args) =>
             {
@@ -178,20 +181,46 @@ namespace Commutator
 
         private async Task LoadProfilesAsync()
         {
-            var response = await RoutingService.SendAsync("profiles");
+            var profiles = await ProfileChoice.ListAsync();
             if (IsDisposed)
                 return;
-            if (response[0] != "profiles")
-                throw new InvalidDataException();
             foreach (var list in new[] { personalProfile, workProfile })
             {
-                object selected = list.SelectedItem;
+                string selected = ProfileName(list);
                 list.Items.Clear();
                 list.Items.Add(NoProfile);
-                for (int i = 1; i < response.Length; i++)
-                    list.Items.Add(response[i]);
-                int index = selected == null ? -1 : list.Items.IndexOf(selected);
-                list.SelectedIndex = Math.Max(0, index);
+                int index = 0;
+                foreach (var profile in profiles)
+                {
+                    int added = list.Items.Add(profile.Editable ? (object)profile : profile.Id);
+                    if (profile.Id == selected)
+                        index = added;
+                }
+                list.SelectedIndex = index;
+            }
+        }
+
+        private async Task ManageProfilesAsync()
+        {
+            if (actionPending)
+                return;
+            actionPending = true;
+            RestoreControls();
+            try
+            {
+                await pollRequest;
+                if (IsDisposed || !serviceAvailable || phase != RoutingController.Off)
+                    return;
+                using (var window = new ProfilesWindow())
+                    window.ShowDialog(this);
+                await LoadProfilesAsync();
+            }
+            catch (Exception error) { ProfilesWindow.ShowError(this, error); }
+            finally
+            {
+                actionPending = false;
+                if (!IsDisposed)
+                    UpdateWindow();
             }
         }
 
@@ -206,13 +235,16 @@ namespace Commutator
 
         private static string ProfileName(ComboBox selection)
         {
-            return selection.SelectedIndex <= 0 ? "" : (string)selection.SelectedItem;
+            if (selection.SelectedIndex <= 0)
+                return "";
+            var profile = selection.SelectedItem as ProfileChoice;
+            return profile == null ? (string)selection.SelectedItem : profile.Id;
         }
 
         private void RestoreControls()
         {
             bool canEdit = serviceAvailable && !actionPending && phase == RoutingController.Off;
-            personalProfile.Enabled = workProfile.Enabled = directDomain.Enabled = canEdit;
+            personalProfile.Enabled = workProfile.Enabled = directDomain.Enabled = manageProfiles.Enabled = canEdit;
             workDomain.Enabled = canEdit && workProfile.SelectedIndex > 0;
             toggleRouting.Enabled = serviceAvailable && !actionPending && phase != RoutingController.Stopping &&
                 (phase != RoutingController.Off || personalProfile.SelectedIndex > 0);

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -23,6 +24,8 @@ namespace Commutator
                 Console.WriteLine("OK: both tunnel states are visible and failed cleanup can be retried.");
                 ReportsStartupErrorAfterRollback(catalog);
                 Console.WriteLine("OK: connection errors are reported after rollback.");
+                SavesProfilesAcrossServiceRestarts(catalog);
+                Console.WriteLine("OK: OpenVPN profiles can be imported, edited, selected and deleted.");
                 AuthenticatesPipeAndRecoversAfterStalledClient(catalog).GetAwaiter().GetResult();
                 Console.WriteLine("OK: pipe enforces operator access, verifies the server, and recovers after timeout.");
                 return 0;
@@ -33,6 +36,77 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, "work.ovpn"));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void SavesProfilesAcrossServiceRestarts(string catalog)
+        {
+            const string config = "client\ndev tun\npersist-tun\nauth-nocache\nremote first.example 1194\nremote second.example 443 tcp\nauth-user-pass\n"
+                + "<key>\n-----BEGIN ENCRYPTED PRIVATE KEY-----\n-----END ENCRYPTED PRIVATE KEY-----\n</key>\n";
+            string launched = null;
+            bool retryNetworkCleanup = false;
+            RunRouting run = (personal, work, workDomain, directDomain, stop, status) =>
+            {
+                string runtime = File.ReadAllText(personal);
+                if (!runtime.Contains("remote second.example 443 tcp4-client\n") || runtime.Contains("remote first.example"))
+                    throw new InvalidOperationException("OpenVPN must use the selected server for this session.");
+                if (!runtime.Contains("persist-key\n") || !runtime.Contains("pull-filter ignore persist-tun\n") ||
+                    runtime.Contains("\npersist-tun\n"))
+                    throw new InvalidOperationException("A soft restart must keep the key and reopen the adapter.");
+                string directory = Path.GetDirectoryName(personal);
+                Equal("login\nupdated-password\n", File.ReadAllText(Path.Combine(directory, "auth.txt")));
+                Equal("key-password\n", File.ReadAllText(Path.Combine(directory, "key.txt")));
+                launched = personal;
+                if (retryNetworkCleanup)
+                    throw new OpenVpnSessionException("DNS cleanup failed", () => Task.FromResult(0));
+                return Task.FromResult(0);
+            };
+            var service = new RoutingController(catalog, run);
+            Reject(() => service.Dispatch(new[] { "profile.inspect", config + "plugin unsafe.dll\n" }));
+            Reject(() => service.Dispatch(new[] { "profile.inspect", config + "ca external.crt\n" }));
+            Reject(() => service.Dispatch(new[] { "profile.inspect", "client\ndev tap\nremote first.example\n" }));
+            Reject(() => service.Dispatch(new[] { "profile.inspect", config.Replace("</key>", "</key> extra") }));
+            var draft = service.Dispatch(new[] { "profile.inspect", config });
+            Equal("1", draft[1]);
+            Equal("1", draft[2]);
+            Equal("second.example 443 tcp4-client", draft[5]);
+            string id = service.Dispatch(new[] { "profile.import", "Мой VPN", config, "0", "login", "initial-password", "key-password" })[1];
+            try
+            {
+                string path = Path.Combine(catalog, Path.ChangeExtension(id, ".profile"));
+                string encrypted = Encoding.UTF8.GetString(File.ReadAllBytes(path));
+                if (encrypted.Contains("first.example") || encrypted.Contains("key-password") || encrypted.Contains("initial-password"))
+                    throw new InvalidOperationException("The saved profile contains unencrypted credentials or configuration.");
+                service = new RoutingController(catalog, run);
+                var details = service.Dispatch(new[] { "profile.details", id });
+                Equal("Мой VPN", details[3]);
+                if (string.Join("|", details).Contains("key-password") || string.Join("|", details).Contains("initial-password"))
+                    throw new InvalidOperationException("Profile details disclosed credentials.");
+                Reject(() => service.Dispatch(new[] { "profile.update", id, "Новый VPN", "99", "", "invalid-change", "" }));
+                service.Dispatch(new[] { "profile.update", id, "Новый VPN", "1", "", "updated-password", "" });
+                service = new RoutingController(catalog, run);
+                Equal("Новый VPN", service.Dispatch(new[] { "profile.details", id })[3]);
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    launched = null;
+                    service.Dispatch(new[] { "start", id, "", "", "" });
+                    WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
+                    if (launched == null || Directory.Exists(Path.GetDirectoryName(launched)))
+                        throw new InvalidOperationException("Profile failed to start or left decrypted files after stopping.");
+                }
+                retryNetworkCleanup = true;
+                service.Dispatch(new[] { "start", id, "", "", "" });
+                WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "cleanup");
+                if (Directory.Exists(Path.GetDirectoryName(launched)))
+                    throw new InvalidOperationException("A failed network cleanup left decrypted profile files.");
+                service.Dispatch(new[] { "stop" });
+                WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
+            }
+            finally
+            {
+                service.Dispatch(new[] { "profile.delete", id });
+            }
+            Reject(() => new RoutingController(catalog, run).Dispatch(new[] { "profile.details", id }));
+            Equal("0", Directory.GetFiles(catalog, "*.profile").Length.ToString());
         }
 
         private static void ReportsBothTunnelsAndRetriesCleanup(string catalog)
@@ -136,6 +210,9 @@ namespace Commutator
                         var status = await RoutingPipe.SendAsync(pipeName, handle => true, "status");
                         Equal("off", status[0]);
                     }
+                    string large = "client\ndev tun\nremote test.example\n#" + new string('x', 64 * 1024);
+                    var draft = await RoutingPipe.SendAsync(pipeName, handle => true, "profile.inspect", large);
+                    Equal("test.example", draft[4]);
                 }
                 finally
                 {

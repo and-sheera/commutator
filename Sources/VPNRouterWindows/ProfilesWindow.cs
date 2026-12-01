@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace Commutator
+{
+    internal sealed class ProfileChoice
+    {
+        public string Id { get; private set; }
+        public string Name { get; private set; }
+        public bool Editable { get; private set; }
+
+        private ProfileChoice(string id, string name, bool editable)
+        {
+            Id = id;
+            Name = name;
+            Editable = editable;
+        }
+
+        public override string ToString()
+        {
+            return Name;
+        }
+
+        public static async Task<ProfileChoice[]> ListAsync()
+        {
+            var reply = await RoutingService.SendAsync("profiles.list");
+            if (reply.Length % 3 != 1 || reply[0] != "profiles")
+                throw new InvalidDataException();
+            var profiles = new List<ProfileChoice>();
+            for (int i = 1; i < reply.Length; i += 3)
+                profiles.Add(new ProfileChoice(reply[i], reply[i + 1], reply[i + 2] == "1"));
+            return profiles.OrderBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        }
+    }
+
+    internal sealed class ProfilesWindow : Form
+    {
+        private readonly ListBox profiles = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Профили OpenVPN" };
+        private readonly Button add = new Button { AutoSize = true, Text = "Импортировать…" };
+        private readonly Button edit = new Button { AutoSize = true, Text = "Изменить…" };
+        private readonly Button delete = new Button { AutoSize = true, Text = "Удалить…" };
+        private bool busy;
+
+        public ProfilesWindow()
+        {
+            Text = "Профили OpenVPN";
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Font;
+            MinimizeBox = MaximizeBox = false;
+            var close = new Button { AutoSize = true, Text = "Закрыть", DialogResult = DialogResult.Cancel };
+            var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom };
+            buttons.Controls.AddRange(new Control[] { add, edit, delete, close });
+            Controls.Add(profiles);
+            Controls.Add(buttons);
+            CancelButton = close;
+            profiles.SelectedIndexChanged += (sender, args) => UpdateControls();
+            Shown += async (sender, args) => await RunAsync(() => LoadAsync(null));
+            add.Click += async (sender, args) => await RunAsync(ImportAsync);
+            edit.Click += async (sender, args) => await RunAsync(EditAsync);
+            delete.Click += async (sender, args) => await RunAsync(DeleteAsync);
+            FormClosing += (sender, args) => args.Cancel |= busy;
+            UpdateControls();
+        }
+
+        private async Task RunAsync(Func<Task> action)
+        {
+            if (busy)
+                return;
+            busy = true;
+            UpdateControls();
+            try { await action(); }
+            catch (Exception error) { ShowError(this, error); }
+            finally
+            {
+                busy = false;
+                UpdateControls();
+            }
+        }
+
+        private async Task LoadAsync(string selectedId)
+        {
+            var choices = await ProfileChoice.ListAsync();
+            profiles.Items.Clear();
+            foreach (var choice in choices)
+                profiles.Items.Add(choice);
+            profiles.SelectedItem = choices.FirstOrDefault(choice => choice.Id == selectedId);
+        }
+
+        private async Task ImportAsync()
+        {
+            using (var file = new OpenFileDialog { Filter = "Профиль OpenVPN (*.ovpn)|*.ovpn", CheckFileExists = true })
+                if (file.ShowDialog(this) == DialogResult.OK)
+                    await ImportFileAsync(file.FileName);
+        }
+
+        private async Task ImportFileAsync(string path)
+        {
+            if (!Path.GetExtension(path).Equals(".ovpn", StringComparison.OrdinalIgnoreCase))
+                throw new OpenVpnSessionException("Выберите файл .ovpn.");
+            string source;
+            try { source = OpenVpnProfile.ReadSource(path); }
+            catch (DecoderFallbackException) { throw new OpenVpnSessionException("Сохраните файл .ovpn в кодировке UTF-8."); }
+            catch (IOException) { throw new OpenVpnSessionException("Не удалось прочитать файл .ovpn."); }
+            catch (UnauthorizedAccessException) { throw new OpenVpnSessionException("Нет доступа к файлу .ovpn."); }
+            var details = await RoutingService.SendAsync("profile.inspect", source);
+            await OpenEditorAsync(details, Path.GetFileNameWithoutExtension(path), source, null);
+        }
+
+        private async Task EditAsync()
+        {
+            var selected = profiles.SelectedItem as ProfileChoice;
+            if (selected == null || !selected.Editable)
+                return;
+            var details = await RoutingService.SendAsync("profile.details", selected.Id);
+            await OpenEditorAsync(details, details[3], null, selected.Id);
+        }
+
+        private async Task OpenEditorAsync(string[] details, string name, string source, string id)
+        {
+            using (var editor = new ProfileEditor(details, name, source, id))
+                if (editor.ShowDialog(this) == DialogResult.OK)
+                    await LoadAsync(editor.SavedId);
+        }
+
+        private async Task DeleteAsync()
+        {
+            var selected = profiles.SelectedItem as ProfileChoice;
+            if (selected == null || !selected.Editable ||
+                MessageBox.Show(this, "Удалить профиль «" + selected.Name + "» и его учётные данные?",
+                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+            await RoutingService.SendAsync("profile.delete", selected.Id);
+            await LoadAsync(null);
+        }
+
+        private void UpdateControls()
+        {
+            var selected = profiles.SelectedItem as ProfileChoice;
+            add.Enabled = profiles.Enabled = !busy;
+            edit.Enabled = delete.Enabled = !busy && selected != null && selected.Editable;
+        }
+
+        internal static void ShowError(IWin32Window owner, Exception error)
+        {
+            string message = error is OpenVpnSessionException ? error.Message :
+                "Не удалось выполнить операцию с профилем. Проверьте доступ к службе Коммутатора.";
+            MessageBox.Show(owner, message, "Профили OpenVPN", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    internal sealed class ProfileEditor : Form
+    {
+        private readonly TextBox name = new TextBox { Dock = DockStyle.Top, MaxLength = 80 };
+        private readonly ComboBox servers = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList };
+        private readonly TextBox login = new TextBox { Dock = DockStyle.Top, MaxLength = OpenVpnProfiles.MaxCredentialBytes };
+        private readonly TextBox password = new TextBox { Dock = DockStyle.Top, MaxLength = OpenVpnProfiles.MaxCredentialBytes, UseSystemPasswordChar = true };
+        private readonly TextBox keyPassword = new TextBox { Dock = DockStyle.Top, MaxLength = OpenVpnProfiles.MaxCredentialBytes, UseSystemPasswordChar = true };
+        private readonly string source, id;
+        private readonly TableLayoutPanel fields = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Dock = DockStyle.Fill };
+        private bool saving;
+        public string SavedId { get; private set; }
+
+        public ProfileEditor(string[] details, string profileName, string source, string id)
+        {
+            if (details.Length < 6 || details[0] != "profile")
+                throw new InvalidDataException();
+            this.source = source;
+            this.id = id;
+            bool needsLogin = details[1] == "1", needsKeyPassword = details[2] == "1";
+            Text = id == null ? "Импорт OpenVPN" : "Профиль OpenVPN";
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Font;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MinimizeBox = MaximizeBox = false;
+            name.Text = profileName;
+            AddField("Название", name);
+            for (int i = 4; i < details.Length - 1; i++)
+                servers.Items.Add(details[i]);
+            servers.SelectedIndex = int.Parse(details[details.Length - 1], CultureInfo.InvariantCulture);
+            AddField("Сервер", servers);
+            if (needsLogin)
+            {
+                AddField("Логин", login);
+                AddField("Пароль учётной записи", password);
+            }
+            if (needsKeyPassword)
+                AddField("Пароль ключа", keyPassword);
+            if (id != null && (needsLogin || needsKeyPassword))
+                fields.Controls.Add(new Label { AutoSize = true, Text = "Пустые поля сохранят прежние учётные данные." });
+            var save = new Button { AutoSize = true, Text = "Сохранить" };
+            var cancel = new Button { AutoSize = true, Text = "Отмена", DialogResult = DialogResult.Cancel };
+            var buttons = new FlowLayoutPanel { AutoSize = true };
+            buttons.Controls.AddRange(new Control[] { save, cancel });
+            fields.Controls.Add(buttons);
+            Controls.Add(fields);
+            AcceptButton = save;
+            CancelButton = cancel;
+            save.Click += async (sender, args) => await SaveAsync();
+            FormClosing += (sender, args) => args.Cancel |= saving;
+        }
+
+        private void AddField(string label, Control field)
+        {
+            fields.Controls.Add(new Label { AutoSize = true, Text = label });
+            field.AccessibleName = label;
+            fields.Controls.Add(field);
+        }
+
+        private async Task SaveAsync()
+        {
+            if (saving)
+                return;
+            saving = true;
+            fields.Enabled = false;
+            try
+            {
+                string server = servers.SelectedIndex.ToString(CultureInfo.InvariantCulture);
+                var reply = id == null
+                    ? await RoutingService.SendAsync("profile.import", name.Text, source, server, login.Text, password.Text, keyPassword.Text)
+                    : await RoutingService.SendAsync("profile.update", id, name.Text, server, login.Text, password.Text, keyPassword.Text);
+                if (reply.Length != 2 || reply[0] != "saved")
+                    throw new InvalidDataException();
+                SavedId = reply[1];
+            }
+            catch (Exception error) { ProfilesWindow.ShowError(this, error); }
+            finally
+            {
+                fields.Enabled = true;
+                saving = false;
+            }
+            if (SavedId != null)
+                DialogResult = DialogResult.OK;
+        }
+    }
+}
