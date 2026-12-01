@@ -52,8 +52,6 @@ namespace Commutator
         private readonly TextBox directDomain = new TextBox { Dock = DockStyle.Top, AccessibleName = "Домен для направления «Напрямую»" };
         private readonly Button toggleRouting = new Button { AutoSize = true, Text = "Включить маршрутизацию" };
         private readonly Label status = new Label { AutoSize = true, Text = "Проверка службы Коммутатора…" };
-        private readonly Label personalStatus = new Label { AutoSize = true, Visible = false };
-        private readonly Label workStatus = new Label { AutoSize = true, Visible = false };
         private readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer { Interval = 750 };
         private string phase = RoutingController.Off;
         private string commandError;
@@ -80,8 +78,6 @@ namespace Commutator
             layout.Controls.Add(directDomain);
             layout.Controls.Add(toggleRouting);
             layout.Controls.Add(status);
-            layout.Controls.Add(personalStatus);
-            layout.Controls.Add(workStatus);
             Controls.Add(layout);
             AcceptButton = toggleRouting;
             personalProfile.Items.Add(NoProfile);
@@ -150,9 +146,12 @@ namespace Commutator
                     return;
                 serviceAvailable = true;
                 phase = response[0];
-                status.Text = phase == RoutingController.Off && commandError != null ? commandError : response[1];
-                SetTunnelStatus(personalStatus, "Личный VPN", response[2]);
-                SetTunnelStatus(workStatus, "Рабочий VPN", response[3]);
+                string message = phase == RoutingController.Off && commandError != null ? commandError : response[1];
+                if (response[2].Length != 0)
+                    message += Environment.NewLine + "Личный VPN — " + response[2];
+                if (response[3].Length != 0)
+                    message += Environment.NewLine + "Рабочий VPN — " + response[3];
+                status.Text = message;
                 if (phase == RoutingController.CleanupRequired)
                     closeAfterStop = false;
             }
@@ -203,18 +202,11 @@ namespace Commutator
             serviceAvailable = false;
             closeAfterStop = false;
             status.Text = message;
-            personalStatus.Visible = workStatus.Visible = false;
         }
 
         private static string ProfileName(ComboBox selection)
         {
             return selection.SelectedIndex <= 0 ? "" : (string)selection.SelectedItem;
-        }
-
-        private static void SetTunnelStatus(Label label, string direction, string state)
-        {
-            label.Text = direction + " — " + state;
-            label.Visible = state.Length != 0;
         }
 
         private void RestoreControls()
