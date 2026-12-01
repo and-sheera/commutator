@@ -13,6 +13,7 @@ namespace Commutator
     internal sealed class SplitRoutingSession
     {
         private const string DnsRule = "Commutator-Windows-DirectDomain-68df57e8";
+        private const string RouteNotSelected = "Windows не выбрала маршрут нужного направления.";
         private readonly DomainRules rules;
         private readonly IPv4Route gateway;
         private readonly Dictionary<TrafficDirection, DnsUpstream> upstreams;
@@ -76,10 +77,10 @@ namespace Commutator
                 protection = new LeakProtection(gateway.InterfaceIndex, upstreams[TrafficDirection.Personal].Index, workIndex);
                 protection.Install(networkDns, executable, current.MainModule.FileName);
             }
-            RegisterResolvers(TrafficDirection.Direct, networkDns);
-            UpdateTunnelDns(TrafficDirection.Personal, personalDns);
-            if (work != null)
-                UpdateTunnelDns(TrafficDirection.Work, workDns);
+            if (!TryRegisterResolvers(TrafficDirection.Direct, networkDns) ||
+                !TryUpdateTunnelDns(TrafficDirection.Personal, personalDns) ||
+                (work != null && !TryUpdateTunnelDns(TrafficDirection.Work, workDns)))
+                throw new OpenVpnSessionException(RouteNotSelected);
 
             proxy = new SplitDnsProxy(rules, upstreams, AcceptAnswers);
             policyAttempted = true;
@@ -92,27 +93,44 @@ namespace Commutator
             IsActive = true;
         }
 
-        public void UpdateTunnelDns(TrafficDirection direction, IPAddress[] servers)
+        public bool TryUpdateTunnelDns(TrafficDirection direction, IPAddress[] servers)
         {
             lock (routes)
             {
                 var upstream = upstreams[direction];
                 servers = servers ?? Array.Empty<IPAddress>();
-                if (upstream.Servers.SequenceEqual(servers))
-                    return;
+                if (upstream.Servers.SequenceEqual(servers) &&
+                    (direction != TrafficDirection.Work || WorkRoutesArePresent(upstream)))
+                    return true;
 
                 upstream.Servers = null;
-                RegisterResolvers(direction, servers);
-                if (direction == TrafficDirection.Work && servers.Length != 0)
-                    EnsureRoutes(direction, addresses.Where(pair => pair.Value == direction).Select(pair => pair.Key));
+                if (!TryRegisterResolvers(direction, servers))
+                    return false;
                 upstream.Servers = servers;
+                return true;
             }
         }
 
-        private void RegisterResolvers(TrafficDirection direction, IPAddress[] servers)
+        private bool WorkRoutesArePresent(DnsUpstream upstream)
+        {
+            if (upstream.Servers.Length == 0)
+                return true;
+            if (upstream.Servers.Any(server => !WindowsIPv4.UsesAdapter(server, upstream.Index, 2)))
+                return false;
+
+            // Windows can remove the managed routes even when the DNS list is unchanged between polls.
+            var installed = new HashSet<uint>(WindowsIPv4.ReadRoutes()
+                .Where(route => route.InterfaceIndex == upstream.Index && route.Mask == uint.MaxValue && route.NextHop == 0)
+                .Select(route => route.Destination));
+            return routes.Where(route => route.Value == TrafficDirection.Work && addresses.ContainsKey(route.Key))
+                .All(route => installed.Contains(BitConverter.ToUInt32(route.Key.GetAddressBytes(), 0)) ||
+                              WindowsIPv4.UsesAdapter(route.Key, upstream.Index, 2));
+        }
+
+        private bool TryRegisterResolvers(TrafficDirection direction, IPAddress[] servers)
         {
             if (servers.Length == 0)
-                return;
+                return true;
             foreach (var address in servers)
             {
                 TrafficDirection existing;
@@ -120,7 +138,10 @@ namespace Commutator
                     (resolvers.TryGetValue(address, out existing) && existing != direction))
                     throw new OpenVpnSessionException("DNS разных направлений должны иметь отдельные адреса IPv4.");
             }
-            EnsureRoutes(direction, servers);
+            if (!TryEnsureRoutes(direction, servers) ||
+                (direction == TrafficDirection.Work &&
+                 !TryEnsureRoutes(direction, addresses.Where(pair => pair.Value == direction).Select(pair => pair.Key))))
+                return false;
             if (upstreams.ContainsKey(TrafficDirection.Work))
                 protection.AllowDestinations(direction, servers, dns: true);
             else
@@ -128,6 +149,7 @@ namespace Commutator
                     resolvers.Remove(address);
             foreach (var address in servers)
                 resolvers[address] = direction;
+            return true;
         }
 
         private void AcceptAnswers(TrafficDirection direction, IPAddress[] servers, IPAddress[] answers)
@@ -155,7 +177,8 @@ namespace Commutator
                 int previousCount = routes.Count;
                 try
                 {
-                    EnsureRoutes(direction, distinct);
+                    if (!TryEnsureRoutes(direction, distinct))
+                        throw new OpenVpnSessionException(RouteNotSelected);
                     protection.AllowDestinations(direction, distinct);
                     foreach (var address in distinct)
                         addresses[address] = direction;
@@ -168,7 +191,7 @@ namespace Commutator
             }
         }
 
-        private void EnsureRoutes(TrafficDirection direction, IEnumerable<IPAddress> destinations)
+        private bool TryEnsureRoutes(TrafficDirection direction, IEnumerable<IPAddress> destinations)
         {
             uint index = upstreams[direction].Index;
             uint nextHop = NextHop(direction);
@@ -180,18 +203,36 @@ namespace Commutator
 
                 // Only the two exceptions need host routes. Leave other host routes, including VPN transports, intact.
                 uint destination = BitConverter.ToUInt32(address.GetAddressBytes(), 0);
-                if (direction == TrafficDirection.Personal || WindowsIPv4.ReadRoutes().Any(route =>
-                    route.Destination == destination && route.Mask == uint.MaxValue && route.InterfaceIndex != index))
+                if (direction == TrafficDirection.Personal)
+                    return false;
+
+                var existing = WindowsIPv4.ReadRoutes().Where(route =>
+                    route.Destination == destination && route.Mask == uint.MaxValue).ToArray();
+                if (existing.Any(route => route.InterfaceIndex != index))
                     throw new OpenVpnSessionException("Для адреса уже выбран маршрут другого направления.");
 
-                if (WindowsIPv4.AddHostRoute(address, index, nextHop) != 0)
-                    throw new OpenVpnSessionException("Windows не добавила временный маршрут IPv4.");
                 var routeKey = new KeyValuePair<IPAddress, TrafficDirection>(address, direction);
-                if (!routes.Contains(routeKey))
-                    routes.Add(routeKey);
-                if (!WindowsIPv4.UsesAdapter(address, index))
-                    throw new OpenVpnSessionException("Windows не выбрала маршрут нужного направления.");
+                bool owned = routes.Contains(routeKey);
+                bool installed = existing.Any(route => route.NextHop == nextHop);
+                if (installed && !owned)
+                    throw new OpenVpnSessionException("Windows не добавила временный маршрут IPv4.");
+                if (!installed)
+                {
+                    uint result = WindowsIPv4.AddHostRoute(address, index, nextHop);
+                    const uint notFound = 1168;
+                    const uint alreadyExists = 5010;
+                    if (direction == TrafficDirection.Work && (result == notFound || result == alreadyExists))
+                        return false;
+                    if (result != 0)
+                        throw new OpenVpnSessionException("Windows не добавила временный маршрут IPv4.");
+                    if (!owned)
+                        routes.Add(routeKey);
+                }
+                // A reconnect can expose DNS before Windows can select routes on the new tunnel.
+                if (!WindowsIPv4.UsesAdapter(address, index, requiredPrefix))
+                    return false;
             }
+            return true;
         }
 
         public async Task StopAsync()

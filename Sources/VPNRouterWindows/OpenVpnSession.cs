@@ -175,9 +175,11 @@ namespace Commutator
                 }
                 if (active)
                 {
-                    routing.UpdateTunnelDns(TrafficDirection.Personal, personalDns);
-                    if (work != null)
-                        routing.UpdateTunnelDns(TrafficDirection.Work, workDns);
+                    if (!routing.TryUpdateTunnelDns(TrafficDirection.Personal, personalDns))
+                        personalDns = null;
+                    if (work != null && !routing.TryUpdateTunnelDns(TrafficDirection.Work, workDns))
+                        workDns = null;
+                    ready = personalDns != null && (work == null || workDns != null);
                 }
 
                 string status = ready ? "Маршрутизация IPv4 включена"
