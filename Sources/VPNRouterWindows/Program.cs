@@ -40,9 +40,13 @@ namespace Commutator
         private readonly Button chooseProfile = new Button { AutoSize = true, Text = "Выбрать профиль OpenVPN…" };
         private readonly Button toggleRouting = new Button { AutoSize = true, Text = "Включить маршрутизацию", Enabled = false };
         private readonly Label selectedProfile = new Label { AutoSize = true, Text = "Профиль не выбран" };
+        private readonly Button chooseWorkProfile = new Button { AutoSize = true, Text = "Выбрать рабочий профиль OpenVPN…" };
+        private readonly Button clearWorkProfile = new Button { AutoSize = true, Text = "Убрать рабочий профиль", Enabled = false };
+        private readonly Label selectedWorkProfile = new Label { AutoSize = true, Text = "Профиль не выбран" };
         private readonly Label status = new Label { AutoSize = true, Text = "Маршрутизация выключена" };
+        private readonly TextBox workDomain = new TextBox { Dock = DockStyle.Top, AccessibleName = "Домен для направления «Работа»", Enabled = false };
         private readonly TextBox directDomain = new TextBox { Dock = DockStyle.Top, AccessibleName = "Домен для направления «Напрямую»" };
-        private string profile;
+        private string profile, workProfile;
         private CancellationTokenSource session;
         private Func<Task> retryCleanup;
         private bool closeAfterStop;
@@ -57,7 +61,13 @@ namespace Commutator
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
             var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Dock = DockStyle.Fill };
-            layout.Controls.Add(new Label { AutoSize = true, Text = "Остальной IPv4-трафик через OpenVPN" });
+            layout.Controls.Add(new Label { AutoSize = true, Text = "Работа" });
+            layout.Controls.Add(chooseWorkProfile);
+            layout.Controls.Add(selectedWorkProfile);
+            layout.Controls.Add(clearWorkProfile);
+            layout.Controls.Add(new Label { AutoSize = true, Text = "Домен для «Работы»" });
+            layout.Controls.Add(workDomain);
+            layout.Controls.Add(new Label { AutoSize = true, Text = "Личный IPv4-трафик (остальные сайты)" });
             layout.Controls.Add(chooseProfile);
             layout.Controls.Add(selectedProfile);
             layout.Controls.Add(new Label { AutoSize = true, Text = "Домен для «Напрямую» (необязательно)" });
@@ -67,6 +77,13 @@ namespace Commutator
             Controls.Add(layout);
             AcceptButton = toggleRouting;
             chooseProfile.Click += ChooseProfile;
+            chooseWorkProfile.Click += ChooseProfile;
+            clearWorkProfile.Click += (sender, args) =>
+            {
+                workProfile = null;
+                selectedWorkProfile.Text = "Профиль не выбран";
+                RestoreControls();
+            };
             toggleRouting.Click += ToggleRouting;
         }
 
@@ -82,9 +99,17 @@ namespace Commutator
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK)
                     return;
-                profile = dialog.FileName;
-                selectedProfile.Text = Path.GetFileName(profile);
-                toggleRouting.Enabled = true;
+                if (sender == chooseWorkProfile)
+                {
+                    workProfile = dialog.FileName;
+                    selectedWorkProfile.Text = Path.GetFileName(workProfile);
+                }
+                else
+                {
+                    profile = dialog.FileName;
+                    selectedProfile.Text = Path.GetFileName(profile);
+                }
+                RestoreControls();
             }
         }
 
@@ -102,28 +127,39 @@ namespace Commutator
                 return;
             }
 
-            string domain;
+            string domain, work = "";
+            TextBox domainField = workProfile == null ? directDomain : workDomain;
             try
             {
-                domain = DirectDomain.Normalize(directDomain.Text);
+                if (workProfile != null)
+                {
+                    work = DomainRules.Normalize(workDomain.Text);
+                    if (work.Length == 0)
+                        throw new OpenVpnSessionException("Укажите домен для «Работы».");
+                    if (string.Equals(profile, workProfile, StringComparison.OrdinalIgnoreCase))
+                        throw new OpenVpnSessionException("Выберите отдельные профили для «Работы» и «Личного».");
+                }
+                domainField = directDomain;
+                domain = DomainRules.Normalize(directDomain.Text);
             }
             catch (OpenVpnSessionException error)
             {
                 status.Text = error.Message;
-                directDomain.Focus();
+                domainField.Focus();
                 return;
             }
 
             session = new CancellationTokenSource();
-            chooseProfile.Enabled = false;
-            directDomain.Enabled = false;
+            EnableSettings(false);
             toggleRouting.Text = "Выключить маршрутизацию";
             status.Text = "Подключение к OpenVPN…";
             bool stoppedCleanly = false;
             try
             {
                 Action<string> showStatus = message => status.Text = message;
-                if (domain.Length == 0)
+                if (workProfile != null)
+                    await OpenVpnSession.RunWithWorkAsync(profile, workProfile, work, domain, session.Token, showStatus);
+                else if (domain.Length == 0)
                     await OpenVpnSession.RunAsync(profile, session.Token, showStatus);
                 else
                     await OpenVpnSession.RunWithDirectDomainAsync(profile, domain, session.Token, showStatus);
@@ -202,10 +238,18 @@ namespace Commutator
         private void RestoreControls()
         {
             bool cleanupPending = retryCleanup != null;
-            chooseProfile.Enabled = !cleanupPending;
-            directDomain.Enabled = !cleanupPending;
-            toggleRouting.Enabled = true;
+            EnableSettings(!cleanupPending);
+            toggleRouting.Enabled = cleanupPending || profile != null;
             toggleRouting.Text = cleanupPending ? "Повторить выключение" : "Включить маршрутизацию";
+        }
+
+        private void EnableSettings(bool enabled)
+        {
+            chooseProfile.Enabled = enabled;
+            chooseWorkProfile.Enabled = enabled;
+            clearWorkProfile.Enabled = enabled && workProfile != null;
+            workDomain.Enabled = enabled && workProfile != null;
+            directDomain.Enabled = enabled;
         }
 
         private void StopRouting()

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -8,40 +10,50 @@ using System.Threading.Tasks;
 
 namespace Commutator
 {
+    internal sealed class DnsUpstream
+    {
+        private volatile IPAddress[] servers = Array.Empty<IPAddress>();
+        public readonly uint Index;
+
+        public DnsUpstream(uint index) { Index = index; }
+
+        public IPAddress[] Servers
+        {
+            get { return servers; }
+            set { servers = value ?? Array.Empty<IPAddress>(); }
+        }
+    }
+
     internal sealed class SplitDnsProxy
     {
         private const int DnsPort = 53;
         private const int TimeoutMilliseconds = 2000;
         private const int RequestsPerDirection = 16;
-        private const int ConcurrentRequests = 2 * RequestsPerDirection;
         private static readonly IPEndPoint LocalEndpoint = new IPEndPoint(IPAddress.Loopback, DnsPort);
         private readonly UdpClient udp = new UdpClient(AddressFamily.InterNetwork);
         private readonly TcpListener tcp = new TcpListener(LocalEndpoint);
         private readonly Task udpLoop, tcpLoop;
-        private readonly string domain;
-        private readonly IPAddress[] networkDns;
-        private volatile IPAddress[] vpnDns;
-        private readonly uint networkIndex, vpnIndex;
-        private readonly Action<IPAddress[]> installRoutes;
+        private readonly DomainRules rules;
+        private readonly Dictionary<TrafficDirection, DnsUpstream> upstreams;
+        private readonly Action<TrafficDirection, IPAddress[], IPAddress[]> acceptAnswers;
         private readonly CancellationTokenSource shutdown = new CancellationTokenSource();
-        private readonly SemaphoreSlim directRequests = new SemaphoreSlim(RequestsPerDirection);
-        private readonly SemaphoreSlim protectedRequests = new SemaphoreSlim(RequestsPerDirection);
+        private readonly Dictionary<TrafficDirection, SemaphoreSlim> requests;
+        private readonly int concurrentRequests;
 
-        public SplitDnsProxy(string domain, IPAddress[] networkDns, uint networkIndex,
-            IPAddress[] vpnDns, uint vpnIndex, Action<IPAddress[]> installRoutes)
+        public SplitDnsProxy(DomainRules rules, Dictionary<TrafficDirection, DnsUpstream> upstreams,
+            Action<TrafficDirection, IPAddress[], IPAddress[]> acceptAnswers)
         {
-            this.domain = domain;
-            this.networkDns = networkDns;
-            this.networkIndex = networkIndex;
-            this.vpnDns = vpnDns;
-            this.vpnIndex = vpnIndex;
-            this.installRoutes = installRoutes;
+            this.rules = rules;
+            this.upstreams = upstreams;
+            this.acceptAnswers = acceptAnswers;
+            requests = upstreams.Keys.ToDictionary(direction => direction, direction => new SemaphoreSlim(RequestsPerDirection));
+            concurrentRequests = requests.Count * RequestsPerDirection;
             try
             {
                 udp.ExclusiveAddressUse = true;
                 udp.Client.Bind(LocalEndpoint);
                 tcp.ExclusiveAddressUse = true;
-                tcp.Start(ConcurrentRequests);
+                tcp.Start(concurrentRequests);
             }
             catch (SocketException)
             {
@@ -55,21 +67,19 @@ namespace Commutator
 
         public bool IsRunning { get { return !udpLoop.IsCompleted && !tcpLoop.IsCompleted; } }
 
-        public void SetVpnDns(IPAddress[] servers)
-        {
-            vpnDns = servers ?? Array.Empty<IPAddress>();
-        }
-
         public async Task StopAsync()
         {
             using (shutdown)
-            using (directRequests)
-            using (protectedRequests)
             {
                 shutdown.Cancel();
                 udp.Close();
                 tcp.Stop();
-                await Task.WhenAll(udpLoop, tcpLoop);
+                try { await Task.WhenAll(udpLoop, tcpLoop); }
+                finally
+                {
+                    foreach (var limit in requests.Values)
+                        limit.Dispose();
+                }
             }
         }
 
@@ -93,7 +103,7 @@ namespace Commutator
                         throw;
                     }
                     active.RemoveAll(task => task.IsCompleted);
-                    if (active.Count < ConcurrentRequests)
+                    if (active.Count < concurrentRequests)
                         active.Add(Task.Run(() => ReplyUdp(request)));
                 }
             }
@@ -111,7 +121,7 @@ namespace Commutator
                 {
                     var client = await tcp.AcceptTcpClientAsync().ConfigureAwait(false);
                     active.RemoveAll(task => task.IsCompleted);
-                    if (active.Count < ConcurrentRequests)
+                    if (active.Count < concurrentRequests)
                         active.Add(Task.Run(() => ReplyTcp(client)));
                     else
                         client.Close();
@@ -168,36 +178,41 @@ namespace Commutator
             var question = DnsQuestion.Read(query);
             if ((query[2] & 0x80) != 0)
                 throw new InvalidDataException();
-            bool direct = DirectDomain.Matches(question.Name, domain);
-            // VPN DNS timeouts must leave capacity for queries using the ordinary network.
-            var requests = direct ? directRequests : protectedRequests;
-            if (!requests.Wait(0))
+            var direction = rules.Classify(question.Name);
+            // A resolver that times out must leave capacity for the other directions.
+            var limit = requests[direction];
+            if (!limit.Wait(0))
                 return question.Failure(query);
             try
             {
-                foreach (var server in direct ? networkDns : vpnDns)
+                var upstream = upstreams[direction];
+                var servers = upstream.Servers;
+                foreach (var server in servers)
                 {
                     if (shutdown.IsCancellationRequested)
                         break;
                     try
                     {
-                        uint index = direct ? networkIndex : vpnIndex;
-                        byte[] answer = QueryServer(server, index, query, overTcp);
+                        byte[] answer = QueryServer(server, upstream.Index, query, overTcp);
                         question.ValidateResponse(query, answer);
-                        if (direct && !shutdown.IsCancellationRequested)
-                            installRoutes(question.IPv4Answers(answer));
+                        if (shutdown.IsCancellationRequested || !ReferenceEquals(servers, upstream.Servers))
+                            break;
+                        if (direction != TrafficDirection.Personal || upstreams.ContainsKey(TrafficDirection.Work))
+                            acceptAnswers(direction, servers, question.IPv4Answers(answer));
                         return answer;
                     }
                     catch (IOException) { }
                     catch (InvalidDataException) { }
                     catch (SocketException) { }
                     catch (OpenVpnSessionException) { }
+                    catch (ObjectDisposedException) { }
+                    catch (Win32Exception) { }
                 }
                 return question.Failure(query);
             }
             finally
             {
-                requests.Release();
+                limit.Release();
             }
         }
 

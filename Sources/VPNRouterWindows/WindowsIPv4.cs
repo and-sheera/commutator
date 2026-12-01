@@ -53,8 +53,56 @@ namespace Commutator
             return GetBestRoute(destination, 0, out route) == 0 && route.InterfaceIndex == index && (route.Mask & mask) == mask;
         }
 
-        public static uint AddRoute(IPv4Route route) { return CreateIpForwardEntry(ref route); }
-        public static uint RemoveRoute(IPv4Route route) { return DeleteIpForwardEntry(ref route); }
+        public static uint AddHostRoute(IPAddress address, uint index, uint nextHop)
+        {
+            var route = HostRoute(address, index, nextHop);
+            return CreateIpForwardEntry2(ref route);
+        }
+
+        public static uint RemoveHostRoute(IPAddress address, uint index, uint nextHop)
+        {
+            var route = HostRoute(address, index, nextHop);
+            return DeleteIpForwardEntry2(ref route);
+        }
+
+        private static ForwardRow HostRoute(IPAddress address, uint index, uint nextHop)
+        {
+            ForwardRow route;
+            InitializeIpForwardEntry(out route);
+            route.InterfaceIndex = index;
+            route.Destination = new AddressPrefix
+            {
+                Address = new SocketAddress { Family = 2, IPv4 = BitConverter.ToUInt32(address.GetAddressBytes(), 0) },
+                Length = 32
+            };
+            // Wintun is a layer-3 interface. An unspecified next hop declares the route on-link.
+            route.NextHop = new SocketAddress { Family = 2, IPv4 = nextHop };
+            route.SitePrefixLength = 32;
+            route.Metric = 0;
+            route.Protocol = 3; // MIB_IPPROTO_NETMGMT
+            route.Loopback = route.AutoconfigureAddress = route.Publish = route.Immortal = 0;
+            return route;
+        }
+
+        // SOCKADDR_INET is a union sized for SOCKADDR_IN6.
+        [StructLayout(LayoutKind.Sequential, Size = 28)]
+        private struct SocketAddress { public ushort Family, Port; public uint IPv4; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AddressPrefix { public SocketAddress Address; public byte Length; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ForwardRow
+        {
+            public ulong InterfaceLuid;
+            public uint InterfaceIndex;
+            public AddressPrefix Destination;
+            public SocketAddress NextHop;
+            public byte SitePrefixLength;
+            public uint ValidLifetime, PreferredLifetime, Metric, Protocol;
+            public byte Loopback, AutoconfigureAddress, Publish, Immortal;
+            public uint Age, Origin;
+        }
 
         [DllImport("iphlpapi.dll")]
         private static extern uint GetBestRoute(uint destination, uint source, out IPv4Route route);
@@ -63,10 +111,13 @@ namespace Commutator
         private static extern uint GetIpForwardTable(IntPtr table, ref int size, [MarshalAs(UnmanagedType.Bool)] bool order);
 
         [DllImport("iphlpapi.dll")]
-        private static extern uint CreateIpForwardEntry(ref IPv4Route route);
+        private static extern void InitializeIpForwardEntry(out ForwardRow route);
 
         [DllImport("iphlpapi.dll")]
-        private static extern uint DeleteIpForwardEntry(ref IPv4Route route);
+        private static extern uint CreateIpForwardEntry2(ref ForwardRow route);
+
+        [DllImport("iphlpapi.dll")]
+        private static extern uint DeleteIpForwardEntry2(ref ForwardRow route);
     }
 
     [StructLayout(LayoutKind.Sequential)]

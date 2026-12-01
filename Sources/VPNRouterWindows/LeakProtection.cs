@@ -30,21 +30,29 @@ namespace Commutator
         private static readonly Guid Protocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
         private static readonly Guid[] AleLayers = { Connect, Receive };
         private readonly Guid sublayer = Guid.NewGuid();
+        private readonly uint networkIndex, personalIndex, workIndex;
         private readonly ulong networkLuid;
+        private ulong workLuid;
+        private readonly HashSet<IPAddress> filteredAddresses = new HashSet<IPAddress>();
         private readonly HashSet<IPAddress> directAddresses = new HashSet<IPAddress>();
         private IntPtr engine;
 
-        public LeakProtection(uint networkIndex)
+        public LeakProtection(uint networkIndex, uint personalIndex, uint workIndex)
         {
+            this.networkIndex = networkIndex;
+            this.personalIndex = personalIndex;
+            this.workIndex = workIndex;
             Check(ConvertInterfaceIndexToLuid(networkIndex, out networkLuid));
             var session = new Session { Display = new DisplayData { Name = Name }, Flags = DynamicSession };
             Check(FwpmEngineOpen0(IntPtr.Zero, RpcAuthWinNT, IntPtr.Zero, ref session, out engine));
         }
 
-        public void Install(uint tunnelIndex, IPAddress[] networkDns, string openVpnPath, string proxyPath)
+        public void Install(IPAddress[] networkDns, string openVpnPath, string proxyPath)
         {
-            ulong tunnelLuid;
-            Check(ConvertInterfaceIndexToLuid(tunnelIndex, out tunnelLuid));
+            ulong personalLuid;
+            Check(ConvertInterfaceIndexToLuid(personalIndex, out personalLuid));
+            if (workIndex != 0)
+                Check(ConvertInterfaceIndexToLuid(workIndex, out workLuid));
             IntPtr openVpn = IntPtr.Zero, dnsProxy = IntPtr.Zero;
             try
             {
@@ -57,7 +65,7 @@ namespace Commutator
                     foreach (Guid ale in AleLayers)
                     {
                         Add(ale, EssentialWeight, Permit, Scalar(Flags, UInt32, LoopbackFlag, FlagsAllSet));
-                        Add(ale, EssentialWeight, Permit, Number(LocalInterface, tunnelLuid));
+                        Add(ale, EssentialWeight, Permit, Number(LocalInterface, personalLuid));
                         Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Pointer(AppId, ByteBlob, openVpn));
                         Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Scalar(Protocol, UInt8, (uint)ProtocolType.Udp),
                             Scalar(LocalPort, UInt16, 68), Scalar(RemotePort, UInt16, 67));
@@ -68,9 +76,12 @@ namespace Commutator
                         Add(ale, DefaultWeight, Block);
                     }
 
-                    // An already authorized flow with a tunnel source must never leave via another interface.
-                    Add(OutboundPacketV4, DefaultWeight, Block, Number(LocalInterface, tunnelLuid),
-                        Scalar(InterfaceIndex, UInt32, tunnelIndex, NotEqual));
+                    BlockTunnelSourceOnOtherInterfaces(personalLuid, personalIndex);
+                    if (workIndex != 0)
+                    {
+                        BlockTunnelSourceOnOtherInterfaces(workLuid, workIndex);
+                        Add(OutboundPacketV4, DefaultWeight, Block, Scalar(InterfaceIndex, UInt32, workIndex));
+                    }
                     // This IPv4-only tunnel has no IPv6 route. Block even packets from pre-existing flows.
                     Add(OutboundPacketV6, DefaultWeight, Block, Scalar(Flags, UInt32, LoopbackFlag, FlagsNoneSet));
                 });
@@ -84,19 +95,44 @@ namespace Commutator
             }
         }
 
-        public void AllowDirect(IPAddress[] addresses)
+        private void BlockTunnelSourceOnOtherInterfaces(ulong luid, uint index)
         {
-            var added = addresses.Distinct().Where(address => !directAddresses.Contains(address)).ToArray();
-            if (added.Length == 0)
+            // ALE can authorize a flow before its final outbound interface is known.
+            Add(OutboundPacketV4, EssentialWeight, Block, Number(LocalInterface, luid),
+                Scalar(InterfaceIndex, UInt32, index, NotEqual));
+        }
+
+        public void AllowDestinations(TrafficDirection direction, IPAddress[] addresses, bool dns = false)
+        {
+            var pinned = workIndex == 0 ? Array.Empty<IPAddress>()
+                : addresses.Where(address => !filteredAddresses.Contains(address)).ToArray();
+            var direct = direction == TrafficDirection.Direct && !dns
+                ? addresses.Where(address => !directAddresses.Contains(address)).ToArray() : Array.Empty<IPAddress>();
+            if (pinned.Length == 0 && direct.Length == 0)
                 return;
 
+            uint index = direction == TrafficDirection.Work ? workIndex :
+                direction == TrafficDirection.Direct ? networkIndex : personalIndex;
             Update(() =>
             {
-                foreach (var address in added)
+                foreach (var address in direct)
                     foreach (Guid layer in AleLayers)
                         Add(layer, DirectWeight, Permit, Number(LocalInterface, networkLuid), Address(address));
+                foreach (var address in pinned)
+                {
+                    if (direction == TrafficDirection.Work)
+                    {
+                        foreach (Guid layer in AleLayers)
+                            Add(layer, EssentialWeight, Permit, Number(LocalInterface, workLuid), Address(address));
+                        Add(OutboundPacketV4, DirectWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
+                    }
+                    // Retain the selected path even if Windows removes a route during reconnect.
+                    Add(OutboundPacketV4, EssentialWeight, Block, Address(address),
+                        Scalar(InterfaceIndex, UInt32, index, NotEqual));
+                }
             });
-            directAddresses.UnionWith(added);
+            filteredAddresses.UnionWith(pinned);
+            directAddresses.UnionWith(direct);
         }
 
         public void Close()

@@ -7,8 +7,25 @@ using System.Text;
 
 namespace Commutator
 {
-    internal static class DirectDomain
+    internal enum TrafficDirection { Work, Direct, Personal }
+
+    internal sealed class DomainRules
     {
+        private readonly string work, direct;
+
+        public DomainRules(string work, string direct)
+        {
+            this.work = work;
+            this.direct = direct;
+        }
+
+        public TrafficDirection Classify(string name)
+        {
+            if (work.Length != 0 && Matches(name, work))
+                return TrafficDirection.Work;
+            return direct.Length != 0 && Matches(name, direct) ? TrafficDirection.Direct : TrafficDirection.Personal;
+        }
+
         public static string Normalize(string input)
         {
             string name = input.Trim();
@@ -28,7 +45,7 @@ namespace Commutator
             throw new OpenVpnSessionException("Введите один домен, например example.org.");
         }
 
-        public static bool Matches(string name, string domain)
+        private static bool Matches(string name, string domain)
         {
             return string.Equals(name, domain, StringComparison.OrdinalIgnoreCase) ||
                 name.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
