@@ -4,6 +4,8 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 На Windows есть отдельная стендовая сборка `Sources/VPNRouterWindows` для одного OpenVPN TUN, остального IPv4-трафика и одного домена в «Напрямую». OpenVPN Interactive Service настраивает туннель. Для «Напрямую» приложение с правами администратора стенда временно добавляет политику системного DNS, маршруты и фильтры Windows Filtering Platform для IPv4. Фильтры действуют при обрыве и переподключении вплоть до выключения маршрутизации. Проверку на живой сети проводят на отдельном стенде.
 
+Для инженерных навыков Matt Pocock читайте [Agent skills](CLAUDE.md#agent-skills).
+
 # Commands
 macOS и VPNRouterCore — после изменений выполните `swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
 Windows — выполните [сборку и подходящую проверку стенда](DEVELOP.md#стенд-windows). Для локальных ВМ VMware используйте `local/windows-stand/README.md`, если стенд подготовлен в этой рабочей копии.
