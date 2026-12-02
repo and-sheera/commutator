@@ -24,7 +24,7 @@ namespace Commutator
             RegexOptions.Multiline | RegexOptions.CultureInvariant);
         private const string RuntimeConfigFile = "client.ovpn";
         private const string RuntimeLogFile = "openvpn.log";
-        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile, "xray.json" };
+        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile, XrayTunnel.RuntimeConfigFile };
         private readonly string catalog;
 
         public VpnProfiles(string catalog)
@@ -181,7 +181,7 @@ namespace Commutator
             return Path.Combine(CreateRuntimeDirectory(runtimeDirectories), RuntimeLogFile);
         }
 
-        private string CreateRuntimeDirectory(ICollection<string> runtimeDirectories)
+        public string CreateRuntimeDirectory(ICollection<string> runtimeDirectories)
         {
             string directory = Path.Combine(catalog, "run-" + Guid.NewGuid().ToString("N"));
             runtimeDirectories.Add(directory);

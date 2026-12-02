@@ -72,7 +72,7 @@ namespace Commutator
                     var config = profiles.ReadXray(profile);
                     var endpoint = routing.ResolveEndpoints(config.Host, stop).First();
                     var download = config.DownloadHost == null ? null : routing.ResolveEndpoints(config.DownloadHost, stop).First();
-                    var xrayTunnel = new XrayTunnel(catalog);
+                    var xrayTunnel = new XrayTunnel(profiles);
                     pendingCleanup.Add(xrayTunnel);
                     reserve(xrayTunnel, endpoint);
                     if (download != null)

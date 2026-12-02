@@ -198,6 +198,7 @@ namespace Commutator
         private static Dictionary<string, object> Stream(Dictionary<string, string> query, string host, string defaultSecurity)
         {
             string network = (Value(query, "type") ?? "tcp").ToLowerInvariant();
+            string security = (Value(query, "security") ?? defaultSecurity).ToLowerInvariant();
             var stream = new Dictionary<string, object>();
             switch (network)
             {
@@ -211,7 +212,11 @@ namespace Commutator
                     var grpc = new Dictionary<string, object> { { "serviceName", Value(query, "serviceName") ?? "" } };
                     if (Value(query, "mode") == "multi")
                         grpc["multiMode"] = true;
-                    Add(grpc, "authority", query, "authority");
+                    string authority = Value(query, "authority");
+                    if (authority == null && security == "none" && Uri.CheckHostName(host) == UriHostNameType.Dns)
+                        authority = host;
+                    if (authority != null)
+                        grpc["authority"] = authority;
                     stream["grpcSettings"] = grpc;
                     break;
                 case "ws":
@@ -222,7 +227,8 @@ namespace Commutator
                         network = "xhttp";
                     var transport = new Dictionary<string, object> { { "path", Value(query, "path") ?? "/" } };
                     // Pinning the dial IP must not replace the original Host header.
-                    transport["host"] = Value(query, "host") ?? (network == "xhttp" ? Value(query, "sni") ?? Value(query, "peer") : null) ?? host;
+                    string virtualHost = security == "tls" ? TlsName(query, host) : security == "reality" ? Value(query, "sni") ?? host : host;
+                    transport["host"] = Value(query, "host") ?? virtualHost;
                     if (network == "xhttp")
                     {
                         Add(transport, "mode", query, "mode");
@@ -245,7 +251,6 @@ namespace Commutator
                 default: throw Invalid("Транспорт Xray не поддерживается.");
             }
             stream["network"] = network;
-            string security = (Value(query, "security") ?? defaultSecurity).ToLowerInvariant();
             switch (security)
             {
                 case "none": break;
@@ -312,11 +317,12 @@ namespace Commutator
             if (security == "tls")
             {
                 var source = Fields(fields, "tlsSettings") ?? new Dictionary<string, object>();
-                var tls = CopyText(source, "fingerprint", "verifyPeerCertByName", "pinnedPeerCertSha256", "echConfigList");
+                var tls = CopyText(source, "fingerprint", "verifyPeerCertByName", "pinnedPeerCertSha256");
                 tls["serverName"] = serverName = Text(source, "serverName") ?? host;
                 object alpn;
                 if (source.TryGetValue("alpn", out alpn) && alpn is object[] && ((object[])alpn).All(value => value is string))
                     tls["alpn"] = alpn;
+                AddEch(tls, Text(source, "echConfigList"));
                 RequireCertificateVerification(tls, Text(source, "allowInsecure"));
                 connection["tlsSettings"] = tls;
             }
@@ -344,10 +350,10 @@ namespace Commutator
 
         private static object Tls(Dictionary<string, string> query, string host)
         {
-            var tls = new Dictionary<string, object> { { "serverName", Value(query, "sni") ?? Value(query, "peer") ?? host } };
+            var tls = new Dictionary<string, object> { { "serverName", TlsName(query, host) } };
             Add(tls, "fingerprint", query, "fp");
             Add(tls, "verifyPeerCertByName", query, "vcn");
-            Add(tls, "echConfigList", query, "ech");
+            AddEch(tls, Value(query, "ech"));
             string pin = Value(query, "pcs") ?? Value(query, "pinSHA256");
             if (pin != null)
                 tls["pinnedPeerCertSha256"] = pin;
@@ -356,6 +362,29 @@ namespace Commutator
                 tls["alpn"] = alpn.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
             RequireCertificateVerification(tls, Value(query, "allowInsecure") ?? Value(query, "insecure"));
             return tls;
+        }
+
+        private static string TlsName(Dictionary<string, string> query, string host)
+        {
+            return Value(query, "sni") ?? Value(query, "peer") ?? host;
+        }
+
+        private static void AddEch(Dictionary<string, object> tls, string ech)
+        {
+            if (ech == null)
+                return;
+            // A URI would let the engine resolve ECH outside the service's DNS and reserved routes.
+            try
+            {
+                byte[] data = Convert.FromBase64String(ech);
+                if (data.Length != 0)
+                {
+                    tls["echConfigList"] = Convert.ToBase64String(data);
+                    return;
+                }
+            }
+            catch (FormatException) { }
+            throw Invalid("Для ECH нужна конфигурация Base64 в самой ссылке.");
         }
 
         private static void RequireCertificateVerification(Dictionary<string, object> tls, string insecure)

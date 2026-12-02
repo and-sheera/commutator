@@ -559,6 +559,20 @@ namespace Commutator
                         throw new Exception("XHTTP download must use the reserved endpoint and preserve its TLS name.");
                 if (runtime.Contains("certificateFile"))
                     throw new Exception("Direct links must not be allowed to load TLS files into the service.");
+                var endpoint = IPAddress.Parse("192.0.2.6");
+                var address = IPAddress.Parse("198.18.0.1");
+                foreach (string transport in new[] { "ws", "httpupgrade" })
+                {
+                    var profile = XrayProfile.Parse(links[0] + "&type=" + transport + "&sni=tls.example");
+                    if (!profile.RuntimeConfig(endpoint, "cmxray-test", "Ethernet", address, 38065, "user", "token")
+                        .Contains("\"host\":\"tls.example\""))
+                        throw new Exception("HTTP transports must keep the original virtual host when the dial address is pinned.");
+                }
+                var grpc = XrayProfile.Parse(links[0].Replace("security=tls", "type=grpc"));
+                if (!grpc.RuntimeConfig(endpoint, "cmxray-test", "Ethernet", address, 38065, "user", "token")
+                    .Contains("\"authority\":\"vpn.example\""))
+                    throw new Exception("Cleartext gRPC must keep the original authority when the dial address is pinned.");
+                Reject(() => service.Dispatch(new[] { "profile.inspect", links[0] + "&ech=https%3A%2F%2Fresolver.example%2Fdns-query" }));
                 Reject(() => service.Dispatch(new[] { "profile.inspect", "https://vpn.example/subscription" }));
                 var draft = new RoutingDirections("fallback", new[]
                 {

@@ -15,17 +15,18 @@ namespace Commutator
     internal sealed class XrayTunnel : RoutingTunnel
     {
         private static readonly IPAddress[] Dns = { IPAddress.Parse("1.1.1.1"), IPAddress.Parse("8.8.8.8") };
+        public const string RuntimeConfigFile = "xray.json";
         private const string ProbeHost = "cp.cloudflare.com";
         private readonly string name = "cmxray-" + Guid.NewGuid().ToString("N").Substring(0, 12);
         private readonly string user = Guid.NewGuid().ToString("N"), password = Guid.NewGuid().ToString("N");
         private readonly Stopwatch probeInterval = new Stopwatch();
-        private readonly string catalog;
+        private readonly VpnProfiles profiles;
         private string adapterId;
         private int probePort, misses;
         private Task<bool> probe;
         private XrayProcess process;
 
-        public XrayTunnel(string catalog) { this.catalog = catalog; }
+        public XrayTunnel(VpnProfiles profiles) { this.profiles = profiles; }
 
         public static string InstalledExecutable(string catalog)
         {
@@ -59,10 +60,7 @@ namespace Commutator
                 probePort = ((IPEndPoint)listener.LocalEndpoint).Port;
             }
             finally { listener.Stop(); }
-            string directory = Path.Combine(catalog, "run-" + Guid.NewGuid().ToString("N"));
-            RuntimeDirectories.Add(directory);
-            Directory.CreateDirectory(directory);
-            string config = Path.Combine(directory, "xray.json");
+            string config = Path.Combine(profiles.CreateRuntimeDirectory(RuntimeDirectories), RuntimeConfigFile);
             File.WriteAllText(config, profile.RuntimeConfig(endpoint, name, physical.Name, address, probePort, user, password, download),
                 OpenVpnProfile.Utf8);
             try { process = XrayProcess.Start(executable, config); }
