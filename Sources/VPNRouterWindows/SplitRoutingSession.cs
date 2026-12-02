@@ -17,7 +17,6 @@ namespace Commutator
         private const string RouteFile = "routes.v1";
         private const string DnsRule = "Commutator-Windows-DirectDomain-68df57e8";
         private const string RouteNotSelected = "Windows не выбрала маршрут нужного направления.";
-        public const byte BindingLifetime = 60;
         private const uint NotFound = 1168, AlreadyExists = 5010;
         private static readonly IPAddress[] HalfNetworks = { IPAddress.Any, IPAddress.Parse("128.0.0.0") };
         private readonly object gate = new object();
@@ -48,7 +47,7 @@ namespace Commutator
         private sealed class Binding
         {
             public AddressPath Path;
-            public readonly Dictionary<string, DateTime> Names = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+            public readonly DnsAddressBinding Dns = new DnsAddressBinding();
         }
 
         private sealed class AddressPath : IEquatable<AddressPath>
@@ -327,9 +326,9 @@ namespace Commutator
                 if (endpoint)
                     return;
 
-                var expires = DateTime.UtcNow.AddSeconds(BindingLifetime);
+                var now = DateTime.UtcNow;
                 foreach (var address in distinct)
-                    GetBinding(address).Names[name] = expires;
+                    GetBinding(address).Dns.Observe(name, now);
                 if (distinct.Length != 0 && ApplyPaths(false, distinct))
                     UpdateResolvers();
                 foreach (var address in distinct)
@@ -345,10 +344,8 @@ namespace Commutator
         {
             if (endpoints.ContainsKey(address))
                 return new AddressPath(direct.Index, networkDns.Contains(address), false);
-            var names = binding.Names.Where(entry => entry.Value != DateTime.MinValue).Select(entry => entry.Key).ToArray();
-            var expired = binding.Names.Where(entry => entry.Value == DateTime.MinValue).Select(entry => entry.Key);
             bool named;
-            var direction = policy.ForKnownAddress(IPv4Network.Number(address), names, expired, connected.Contains, out named);
+            var direction = binding.Dns.DirectionFor(IPv4Network.Number(address), policy, connected.Contains, out named);
             uint index = PathIndex(direction);
             DnsUpstream resolver;
             if (resolvers.TryGetValue(address, out resolver) &&
@@ -393,7 +390,7 @@ namespace Commutator
                 protection.AllowDestinations(group.Key.Index, group.Select(pair => pair.Key), group.Key.Resolver, group.Key.Traffic);
             foreach (var pair in changes)
             {
-                if (pair.Value == null && bindings[pair.Key].Names.Count == 0)
+                if (pair.Value == null && bindings[pair.Key].Dns.IsEmpty)
                     bindings.Remove(pair.Key);
                 else
                     bindings[pair.Key].Path = pair.Value;
@@ -466,7 +463,7 @@ namespace Commutator
                 if (!policyReady || now < nextMaintenance)
                     return;
                 nextMaintenance = now.AddSeconds(10);
-                if (!bindings.Values.Any(binding => binding.Names.Values.Any(expiry => expiry != DateTime.MinValue)))
+                if (!bindings.Values.Any(binding => binding.Dns.HasLiveNames))
                     return;
                 HashSet<IPAddress> open;
                 try
@@ -480,25 +477,12 @@ namespace Commutator
                     return;
                 }
                 bool changed = false;
-                foreach (var pair in bindings.Where(pair => pair.Value.Names.Count != 0))
+                foreach (var pair in bindings.Where(pair => pair.Value.Dns.HasLiveNames))
                 {
                     // A client may still hold a known address while its protected direction is down.
                     if (pair.Value.Path != null && pair.Value.Path.Index == 0)
                         continue;
-                    var names = pair.Value.Names;
-                    bool inUse = open.Contains(pair.Key);
-                    foreach (string name in names.Where(entry => entry.Value != DateTime.MinValue &&
-                        (inUse || entry.Value <= now)).Select(entry => entry.Key).ToArray())
-                    {
-                        if (inUse)
-                            names[name] = now.AddSeconds(BindingLifetime);
-                        else
-                        {
-                            // Keep the address for an outage even after its ordinary routing claim expires.
-                            names[name] = DateTime.MinValue;
-                            changed = true;
-                        }
-                    }
+                    changed |= pair.Value.Dns.Maintain(now, open.Contains(pair.Key));
                 }
                 // Expiry can uncover a static /32 that a learned address previously overrode.
                 if (changed)

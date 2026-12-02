@@ -30,6 +30,7 @@ namespace Commutator
                 ChoosesDirectionsByPriority(catalog);
                 ReadsOpenVpnRulesAcrossReconnects(catalog);
                 CapsTrackedDnsAnswers();
+                RoutesKnownAddressAcrossExpiryAndOutage();
                 Console.WriteLine("OK: rule lists, DNS suffixes, shared addresses, overlapping networks and OpenVPN rule updates.");
                 ReportsBoundedDnsDiagnostics(catalog);
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
@@ -149,6 +150,30 @@ namespace Commutator
                 Equal("new.test\n192.0.2.0/24", reader.Rules.ToString());
             }
             finally { File.Delete(path); }
+        }
+
+        private static void RoutesKnownAddressAcrossExpiryAndOutage()
+        {
+            var settings = RoutingDirections.Parse(new[] { "directions.v2", "rest",
+                "office", "Работа", "1", "work.ovpn", "1", "office.test",
+                "other", "Другой VPN", "1", "other.ovpn", "1", "other.test",
+                "rest", "Остальной трафик", "1", "direct", "1", "" }, profile => profile);
+            var policy = new RoutingPolicy(settings, profile => DirectionRules.Empty);
+            var binding = new DnsAddressBinding();
+            uint address = 0xc000020a;
+            var now = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc);
+            bool officeConnected = true, named;
+            Func<string, bool> connected = profile => profile != "work.ovpn" || officeConnected;
+
+            binding.Observe("office.test", now);
+            binding.Maintain(now.AddSeconds(59), false);
+            Equal("work.ovpn", RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
+            binding.Maintain(now.AddSeconds(60), false);
+            Equal("direct", RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
+            officeConnected = false;
+            Equal(null, RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
+            binding.Observe("other.test", now.AddSeconds(61));
+            Equal("other.ovpn", RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
         }
 
         private static void CapsTrackedDnsAnswers()

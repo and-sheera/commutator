@@ -19,6 +19,6 @@ jobs:
       - name: Build and test the Windows service
         shell: powershell
         run: .\scripts\build-windows.ps1 -Test
-      - name: Check the VMware window probe without starting a guest
+      - name: Check the VMware window probe and capture parser without starting a guest
         shell: powershell
         run: .\scripts\windows-stand\directions\check.ps1

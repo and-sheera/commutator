@@ -9,7 +9,8 @@ $install = 'C:\Program Files\Commutator'
 $catalog = Join-Path $install 'Profiles'
 $checks = Join-Path $install 'Checks'
 $settings = Join-Path $catalog 'directions.v1'
-$backup = Join-Path $catalog 'directions.v1.qa-backup'
+$backup = Join-Path $catalog "directions.v1.qa-backup-$RunId"
+$legacyBackup = Join-Path $catalog 'directions.v1.qa-backup'
 $marker = Join-Path $catalog 'directions.v1.qa-active'
 $ipv6 = 'fd84:0:0:88::3'
 if ($Mode -eq 'Restart') {
@@ -17,23 +18,31 @@ if ($Mode -eq 'Restart') {
     return
 }
 if ($Mode -eq 'Restore') {
-    if ((Test-Path -LiteralPath $marker) -and [IO.File]::ReadAllText($marker) -eq $RunId) {
-        Stop-Service CommutatorRouting
-        try {
-            if (Test-Path -LiteralPath $backup) {
-                Move-Item -LiteralPath $backup -Destination $settings -Force
-            } else {
-                [IO.File]::Delete($settings)
-            }
-            foreach ($i in 0..2) { [IO.File]::Delete((Join-Path $catalog "directions-$i.ovpn")) }
-            Get-NetIPAddress -IPAddress $ipv6 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false
-            [IO.File]::Delete($marker)
-        } finally { Start-Service CommutatorRouting }
+    if (!(Test-Path -LiteralPath $marker)) {
+        [IO.File]::Delete($backup)
+        return
     }
+    if ([IO.File]::ReadAllText($marker) -ne $RunId) { throw 'Another directions run owns the Windows fixtures.' }
+    if (!(Test-Path -LiteralPath $backup) -and (Test-Path -LiteralPath $legacyBackup)) {
+        Move-Item -LiteralPath $legacyBackup -Destination $backup
+    }
+    Stop-Service CommutatorRouting
+    try {
+        if (Test-Path -LiteralPath $backup) {
+            # Keep the original until restore and service startup have both succeeded.
+            Copy-Item -LiteralPath $backup -Destination $settings -Force
+        } else {
+            [IO.File]::Delete($settings)
+        }
+        foreach ($i in 0..2) { [IO.File]::Delete((Join-Path $catalog "directions-$i.ovpn")) }
+        Get-NetIPAddress -IPAddress $ipv6 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false
+    } finally { Start-Service CommutatorRouting }
+    [IO.File]::Delete($marker)
+    [IO.File]::Delete($backup)
     return
 }
 if (Get-Process -Name openvpn -ErrorAction SilentlyContinue) { throw 'Another OpenVPN session is running.' }
-if ((Test-Path -LiteralPath $backup) -or (Test-Path -LiteralPath $marker) -or
+if ((Get-ChildItem -LiteralPath $catalog -Filter 'directions.v1.qa-backup*') -or (Test-Path -LiteralPath $marker) -or
     (Get-NetIPAddress -IPAddress $ipv6 -ErrorAction SilentlyContinue)) { throw 'Restore previous directions QA first.' }
 foreach ($i in 0..2) {
     if (Test-Path -LiteralPath (Join-Path $catalog "directions-$i.ovpn")) { throw 'Fixture profile names are in use.' }

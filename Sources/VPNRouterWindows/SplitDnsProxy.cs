@@ -220,7 +220,7 @@ namespace Commutator
                         var addresses = question.IPv4Answers(answer);
                         acceptAnswers(question.Name, upstream, servers, addresses);
                         if (addresses.Length != 0)
-                            question.CapAnswerTtl(answer, SplitRoutingSession.BindingLifetime);
+                            question.CapAnswerTtl(answer, DnsAddressBinding.Lifetime);
                         return answer;
                     }
                     catch (IOException error) { diagnostics.Record(DnsFailure.ResolverIo, upstream.Index, error.HResult); }

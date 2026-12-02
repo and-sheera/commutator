@@ -9,11 +9,17 @@ temp="/run/commutator-directions-$run"
 vpn="commutator-work-$run"
 site="commutator-sites-$run"
 third="commutator-third-$run"
+exec 9>/run/commutator-directions.lock
+flock -x 9
 capture() {
     systemd-run --quiet --unit="commutator-capture-$1-$run" -p KillSignal=SIGINT -p "StandardError=append:$dir/$1.capture.log" /usr/bin/tcpdump -Z root -i "$2" -n -s 0 -U -w "$dir/$1.pcap" 'port 53 or port 443 or port 8443 or port 1194 or port 1195 or port 1196'
 }
 case "$1" in
 setup)
+    if compgen -G '/run/commutator-directions-*' >/dev/null; then
+        echo 'Restore the previous directions run first.' >&2
+        exit 1
+    fi
     mkdir -p "$dir"
     exec >"$dir/setup-linux.log" 2>&1
     set -x
@@ -63,6 +69,9 @@ resume)
     systemctl kill --signal=CONT "$vpn"
     ;;
 finish)
+    # A previous finish or a guest reboot can leave captures without active fixtures.
+    # Only the run that prepared the shared addresses may remove them.
+    [[ -d "$temp" ]] || exit 0
     failure=0
     for name in outer personal work third; do
         systemctl stop "commutator-capture-$name-$run" || true

@@ -1,14 +1,15 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{10}$')][string]$RunId,
-    [ValidateSet('Windows-retry', 'Windows-directions-11')][string]$WindowsGuestFolder = 'Windows-directions-11'
+    [ValidateSet('Windows-retry', 'Windows-directions-11')][string]$WindowsGuestFolder = 'Windows-directions-11',
+    [switch]$Recover,
+    [string]$StandRoot = (Join-Path $PSScriptRoot '..\..\..\local\windows-stand'),
+    [string]$Vmrun = 'C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe'
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'capture-check.ps1')
 $root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
-$base = Join-Path $root 'local\windows-stand'
-$vmrun = 'C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe'
-$buttonTest = & (Join-Path $PSScriptRoot 'check.ps1')
-& (Join-Path $root 'scripts\test-windows-stand-readiness.ps1') -WindowsGuestFolder $WindowsGuestFolder -CheckWindow
+$base = (Resolve-Path -LiteralPath $StandRoot).Path
 $linux = Join-Path $base 'Linux\Commutator.vmx'
 $windowsFolder = Join-Path $base $WindowsGuestFolder
 $windows = Join-Path $windowsFolder 'Commutator.vmx'
@@ -21,32 +22,25 @@ foreach ($machine in $linux, $windows) {
 }
 $serverSecret = (Get-Content -Raw -LiteralPath (Join-Path $base 'Linux\stand-password.txt')).TrimEnd([char]13, [char]10)
 $clientSecret = (Get-Content -Raw -LiteralPath (Join-Path $windowsFolder 'stand-password.txt')).TrimEnd([char]13, [char]10)
-$operatorPasswordFile = Join-Path $windowsFolder 'operator-password.txt'
-$operatorSecret = if (Test-Path -LiteralPath $operatorPasswordFile) {
-    (Get-Content -Raw -LiteralPath $operatorPasswordFile).TrimEnd([char]13, [char]10)
-} else { $clientSecret }
 $server = @('-T','ws','-gu','root','-gp',$serverSecret)
 $client = @('-T','ws','-gu','stand','-gp',$clientSecret)
-$operator = @('-T','ws','-gu','commutatorqa','-gp',$operatorSecret)
 $stage = 'C:\Users\stand\Documents'
 $qa = 'C:\Program Files\Commutator\Checks'
 $ps = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 $evidence = Join-Path $base "evidence\$RunId"
-if (Test-Path -LiteralPath $evidence) { throw 'Use an unused run identifier.' }
-$null = New-Item -ItemType Directory -Path $evidence
 
 function Invoke-Guest([string[]]$operation) {
     & $vmrun @operation
-    if ($LASTEXITCODE) { throw "Guest operation $($operation[6]) failed with exit code $LASTEXITCODE." }
+    if ($LASTEXITCODE) { throw "Guest operation $($operation[6]) failed for $($operation[7]) with exit code $LASTEXITCODE." }
 }
 
 function Copy-ToWindows([string]$source, [string]$name) {
     Invoke-Guest ($client + @('CopyFileFromHostToGuest', $windows, $source, "$stage\$name"))
 }
 
-function Invoke-WindowsSetup([string]$mode) {
+function Invoke-WindowsSetup([string]$mode, [string]$script = 'directions-setup.ps1') {
     Invoke-Guest ($client + @('runProgramInGuest', $windows, $ps, '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', "$stage\directions-setup.ps1", '-Mode', $mode, '-RunId', $RunId))
+        '-File', "$stage\$script", '-Mode', $mode, '-RunId', $RunId))
 }
 
 function Wait-WindowReport([string]$line, [int]$seconds) {
@@ -64,6 +58,71 @@ function Wait-WindowReport([string]$line, [int]$seconds) {
     } while ($timer.Elapsed.TotalSeconds -lt $seconds)
     throw "Timed out waiting for $line."
 }
+
+function Copy-GuestEvidence($auth, [string]$machine, [string]$source, [string]$name, [switch]$AllowMissing) {
+    if ($AllowMissing) {
+        & $vmrun @auth fileExistsInGuest $machine $source *> $null
+        if ($LASTEXITCODE) { return }
+    }
+    Invoke-Guest ($auth + @('CopyFileFromGuestToHost', $machine, $source, (Join-Path $evidence $name)))
+}
+
+function Save-WindowReports {
+    foreach ($mode in 'window','restore') {
+        $name = "directions-$RunId-$mode.txt"
+        try {
+            Copy-GuestEvidence $client $windows "$qa\evidence\$name" $name -AllowMissing
+            $localReport = Join-Path $evidence $name
+            if (Test-Path -LiteralPath $localReport) { Get-Content -Encoding UTF8 -LiteralPath $localReport }
+        } catch { Write-Warning "Could not retrieve $name." }
+    }
+}
+
+function Finish-Linux([string]$script, [switch]$AllowMissing) {
+    try {
+        Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', $script, 'finish', $RunId))
+    } finally {
+        foreach ($name in 'outer','personal','work','third') {
+            foreach ($extension in 'txt','pcap') {
+                $file = "$name.$extension"
+                try {
+                    Copy-GuestEvidence $server $linux "/opt/commutator-stand/evidence/$RunId/$file" $file -AllowMissing:$AllowMissing
+                } catch {
+                    if (!$AllowMissing) { throw }
+                    Write-Warning "Could not retrieve $file."
+                }
+            }
+        }
+    }
+}
+
+if ($Recover) {
+    if (!(Test-Path -LiteralPath $evidence -PathType Container)) { throw 'No local evidence directory for this run.' }
+    $failures = @()
+    try {
+        Save-WindowReports
+        Copy-ToWindows (Join-Path $PSScriptRoot 'guest-setup.ps1') 'directions-recover.ps1'
+        Invoke-WindowsSetup 'Restore' 'directions-recover.ps1'
+    } catch { $failures += "Windows recovery failed. $($_.Exception.Message)" }
+    try {
+        $recoveryScript = '/root/commutator-directions-recover.sh'
+        Invoke-Guest ($server + @('CopyFileFromHostToGuest', $linux, (Join-Path $PSScriptRoot 'server.sh'), $recoveryScript))
+        Finish-Linux $recoveryScript -AllowMissing
+    } catch { $failures += "Linux recovery failed. $($_.Exception.Message)" }
+    if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
+    Write-Output "Recovery complete. Available evidence: $evidence"
+    return
+}
+
+$buttonTest = & (Join-Path $PSScriptRoot 'check.ps1')
+& (Join-Path $root 'scripts\test-windows-stand-readiness.ps1') -StandRoot $base -Vmrun $vmrun -WindowsGuestFolder $WindowsGuestFolder -CheckWindow
+$operatorPasswordFile = Join-Path $windowsFolder 'operator-password.txt'
+$operatorSecret = if (Test-Path -LiteralPath $operatorPasswordFile) {
+    (Get-Content -Raw -LiteralPath $operatorPasswordFile).TrimEnd([char]13, [char]10)
+} else { $clientSecret }
+$operator = @('-T','ws','-gu','commutatorqa','-gp',$operatorSecret)
+if (Test-Path -LiteralPath $evidence) { throw 'Use an unused run identifier.' }
+$null = New-Item -ItemType Directory -Path $evidence
 
 Copy-ToWindows $buttonTest 'DirectionsButtons.exe'
 Copy-ToWindows (Join-Path $PSScriptRoot 'guest-setup.ps1') 'directions-setup.ps1'
@@ -87,27 +146,12 @@ try {
     Invoke-Guest ($operator + @('runProgramInGuest', $windows, '-interactive', "$qa\DirectionsButtons.exe", $RunId, 'restore'))
 } finally {
     try {
-        # Retrieve the window report even if cleanup of either guest later fails.
-        foreach ($mode in 'window','restore') {
-            $name = "directions-$RunId-$mode.txt"
-            $guestReport = "$qa\evidence\$name"
-            & $vmrun @client fileExistsInGuest $windows $guestReport *> $null
-            if ($LASTEXITCODE) { continue }
-            & $vmrun @client CopyFileFromGuestToHost $windows $guestReport (Join-Path $evidence $name)
-            if ($LASTEXITCODE -eq 0) { Get-Content -Encoding UTF8 (Join-Path $evidence $name) }
-            else { Write-Warning "Could not retrieve $name." }
-        }
+        Save-WindowReports
     } finally {
         try { Invoke-WindowsSetup 'Restore' }
         finally {
             if ($serverRun) {
-                Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'finish', $RunId))
-                foreach ($name in 'outer','personal','work','third') {
-                    foreach ($extension in 'txt','pcap') {
-                        Invoke-Guest ($server + @('CopyFileFromGuestToHost', $linux,
-                            "/opt/commutator-stand/evidence/$RunId/$name.$extension", (Join-Path $evidence "$name.$extension")))
-                    }
-                }
+                Finish-Linux '/root/commutator-directions.sh'
             }
         }
     }
@@ -143,13 +187,7 @@ foreach ($interface in $expected.Keys) {
 $windowReport = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $evidence "directions-$RunId-window.txt")
 $probes = $windowReport -match '^SYN '
 if ($probes.Count -lt 20) { throw 'Incomplete HTTPS probe report.' }
-foreach ($probe in $probes) {
-    $port, $expectedInterface, $name = ($probe -split ' ')[1..3]
-    foreach ($candidate in $captures.Keys) {
-        $seen = $captures[$candidate] -match ("\." + $port + " > [^ ]+\.443: Flags \[S\]")
-        if ($seen -ne ($candidate -eq $expectedInterface)) { throw "Unexpected first HTTPS SYN for $name on $candidate." }
-    }
-}
+Assert-HttpsPaths $probes $captures
 
 foreach ($interface in $captures.Keys) {
     foreach ($label in "blocked-$RunId", "blocked-ipv6-$RunId", "active-ipv6-$RunId") {
