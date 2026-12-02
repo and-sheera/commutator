@@ -1,4 +1,4 @@
-﻿param([switch]$Test)
+﻿param([switch]$Test, [switch]$Package)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -71,4 +71,19 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать проверки службы Коммутатора.' }
     & $testOutput
     if ($LASTEXITCODE -ne 0) { throw 'Проверки службы Коммутатора завершились ошибкой.' }
+}
+
+if ($Package) {
+    $archive = Join-Path $outputDirectory 'Commutator-Windows-x64.zip'
+    $packageFiles = @(
+        $output
+        (Join-Path $PSScriptRoot 'setup-windows.ps1')
+        (Join-Path $projectRoot 'LICENSE')
+        (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md')
+    )
+    Compress-Archive -LiteralPath $packageFiles -DestinationPath $archive -Force
+    $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    Set-Content -LiteralPath "$archive.sha256" -Encoding ASCII -Value "$hash  Commutator-Windows-x64.zip"
+    Write-Output $archive
+    Write-Output "$archive.sha256"
 }

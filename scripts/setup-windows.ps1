@@ -1,0 +1,260 @@
+﻿[CmdletBinding(DefaultParameterSetName = 'Install')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Install')][string]$Operator,
+    [Parameter(ParameterSetName = 'Install')][ValidateRange(1, 128)][int]$OpenVpnConnections = 2,
+    [Parameter(ParameterSetName = 'Install')][string]$XrayArchive,
+    [Parameter(ParameterSetName = 'Install')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$XraySha256,
+    [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall
+)
+
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or
+    [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Process') -ne 'AMD64') {
+    throw 'Откройте 64-разрядный Windows PowerShell на компьютере x64.'
+}
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Откройте Windows PowerShell от имени администратора.'
+    }
+}
+finally { $identity.Dispose() }
+
+$serviceName = 'CommutatorRouting'
+$openVpnServiceName = 'OpenVPNServiceInteractive'
+$groupName = 'Commutator Operators'
+$programFiles = [Environment]::GetFolderPath('ProgramFiles')
+$install = Join-Path $programFiles 'Commutator'
+$exe = Join-Path $install 'Commutator.exe'
+$serviceCommand = '"{0}" --service' -f $exe
+$catalog = Join-Path $install 'Profiles'
+$installedSetup = Join-Path $install 'setup-windows.ps1'
+$adapterFile = Join-Path $install 'tap-guids.txt'
+$groupFile = Join-Path $install 'operator-group.txt'
+$shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Коммутатор.lnk'
+$tapctl = Join-Path $programFiles 'OpenVPN\bin\tapctl.exe'
+$sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
+$adapters = [Collections.Generic.List[guid]]::new()
+$createdGroup = $null
+
+function Get-InstalledTapAdapters {
+    $rows = & $tapctl list --hwid 'root\tap0901'
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось получить список адаптеров TAP-Windows6.' }
+    foreach ($row in $rows) {
+        $id = [guid]::Empty
+        if ([guid]::TryParse(($row -split '\s+', 2)[0], [ref]$id)) { $id }
+        else { throw 'Не удалось прочитать идентификатор адаптера TAP-Windows6.' }
+    }
+}
+
+function New-CommutatorTapAdapter {
+    param([string]$Name)
+
+    # Windows PowerShell wraps a native program's redirected stderr in error records.
+    $ErrorActionPreference = 'Continue'
+    $output = & $tapctl create --hwid 'root\tap0901' --name $Name 2>&1
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($exitCode -eq 0) {
+        $id = [guid]::Parse((($output | Where-Object { $_ -is [string] }) -join '').Trim())
+    } else {
+        # OpenVPN can leave the new adapter behind if renaming fails.
+        $renameFailure = [regex]::Match(($output -join "`n"), 'Renaming TUN/TAP adapter (\{[0-9a-fA-F-]+\})')
+        if ($renameFailure.Success) { $id = [guid]::Parse($renameFailure.Groups[1].Value) }
+    }
+    if ($id) {
+        $adapters.Add($id)
+        [IO.File]::AppendAllText($adapterFile, $id.ToString() + [Environment]::NewLine)
+    }
+    if ($exitCode -ne 0) { throw "Не удалось создать адаптер «$Name». $($output -join ' ')" }
+    if (($output -join ' ') -match 'A system reboot is required') {
+        Write-Warning 'Windows требует перезагрузку для завершения настройки TAP-Windows6.'
+    }
+}
+
+function Remove-Installation {
+    param([switch]$Rollback)
+
+    $root = Get-Item -LiteralPath $install -Force
+    if (-not $root.PSIsContainer -or $root.FullName -ne $install -or
+        ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Каталог установки Коммутатора имеет неожиданный путь или тип.'
+    }
+
+    $registration = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+    if ($registration) {
+        if ($registration.PathName -ne $serviceCommand) {
+            throw 'Путь зарегистрированной службы отличается от пути установки Коммутатора.'
+        }
+        $service = Get-Service -Name $serviceName
+        try {
+            # Startup retries cleanup of persistent routes and NRPT after an unclean stop.
+            if (-not $Rollback -and $service.Status -eq 'Stopped') { Start-Service -Name $serviceName }
+            Stop-Service -InputObject $service
+            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+        }
+        finally { $service.Dispose() }
+        & $sc delete $serviceName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось удалить регистрацию службы Коммутатора.' }
+    }
+
+    if (Test-Path -LiteralPath $adapterFile) {
+        foreach ($line in [IO.File]::ReadAllLines($adapterFile)) { $adapters.Add([guid]::Parse($line)) }
+    }
+    if ($adapters.Count) {
+        $installedAdapters = @(Get-InstalledTapAdapters)
+        foreach ($id in ($adapters | Select-Object -Unique)) {
+            if ($id -notin $installedAdapters) { continue }
+            & $tapctl delete $id.ToString('B') | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось удалить адаптер TAP-Windows6 $id." }
+        }
+    }
+
+    $operatorGroupSid = $createdGroup
+    if (Test-Path -LiteralPath $groupFile) {
+        $operatorGroupSid = [Security.Principal.SecurityIdentifier]::new([IO.File]::ReadAllText($groupFile))
+    }
+    if ($operatorGroupSid) {
+        $group = Get-LocalGroup -SID $operatorGroupSid -ErrorAction SilentlyContinue
+        if ($group) { Remove-LocalGroup -SID $operatorGroupSid }
+    }
+
+    if (Test-Path -LiteralPath $shortcut) {
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+        if ($link.TargetPath -eq $exe) { [IO.File]::Delete($shortcut) }
+    }
+    # Keep the maintenance entry point available if a running window still locks the executable.
+    [IO.File]::Delete($exe)
+    if (Test-Path -LiteralPath $catalog) { [IO.Directory]::Delete($catalog, $true) }
+    [IO.File]::Delete($adapterFile)
+    [IO.File]::Delete($groupFile)
+    $remaining = @(Get-ChildItem -LiteralPath $root.FullName -Force)
+    if ($remaining | Where-Object FullName -ne $installedSetup) {
+        throw 'В каталоге установки остались дополнительные файлы. Проверьте их и повторите удаление.'
+    }
+    [IO.File]::Delete($installedSetup)
+    [IO.Directory]::Delete($root.FullName)
+}
+
+function Install-Commutator {
+    $windows = Get-CimInstance Win32_OperatingSystem
+    if ($windows.ProductType -ne 1 -or [int]$windows.BuildNumber -lt 22000 -or
+        (Get-CimInstance Win32_Processor | Where-Object Architecture -ne 9)) {
+        throw 'Для этого пакета нужна Windows 11 x64.'
+    }
+    $sourceExe = Join-Path $PSScriptRoot 'Commutator.exe'
+    if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
+        throw 'Распакуйте пакет целиком: рядом с setup-windows.ps1 должен быть Commutator.exe.'
+    }
+    if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $shortcut) -or
+        (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -or
+        (Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue)) {
+        throw 'Найдены компоненты прежней установки Коммутатора. Удалите её штатным способом.'
+    }
+    $openVpn = Get-CimInstance Win32_Service -Filter "Name='$openVpnServiceName'"
+    if (-not $openVpn -or $openVpn.State -ne 'Running' -or
+        -not (Test-Path -LiteralPath $tapctl -PathType Leaf)) {
+        throw 'Установите или восстановите OpenVPN Community x64 с OpenVPN Interactive Service и драйвером TAP-Windows6.'
+    }
+    $operatorSid = ([Security.Principal.NTAccount]::new($Operator)).Translate([Security.Principal.SecurityIdentifier])
+    $existingAdapters = @(Get-NetAdapter -IncludeHidden | Select-Object -ExpandProperty Name)
+    if ($existingAdapters -match '\ACommutator(?: Work| [0-9]+)?\z') {
+        throw 'Найдены прежние адаптеры Wintun Коммутатора. Удалите адаптеры прежней установки.'
+    }
+    $tapNames = @('Commutator TAP')
+    for ($number = 2; $number -le $OpenVpnConnections; $number++) { $tapNames += "Commutator TAP $number" }
+    foreach ($name in $tapNames) {
+        if ($name -in $existingAdapters) { throw "Адаптер «$name» уже существует." }
+    }
+
+    $archive = $null
+    try {
+        if ($XrayArchive -or $XraySha256) {
+            if (-not ($XrayArchive -and $XraySha256)) { throw 'Укажите архив Xray и его SHA-256.' }
+            $path = (Resolve-Path -LiteralPath $XrayArchive).ProviderPath
+            # Hash and extract from the same open stream.
+            Add-Type -AssemblyName System.IO.Compression
+            $stream = [IO.File]::OpenRead($path)
+            try {
+                if ((Get-FileHash -InputStream $stream).Hash -ne $XraySha256) {
+                    throw 'SHA-256 архива Xray не совпадает.'
+                }
+                $stream.Position = 0
+                $archive = [IO.Compression.ZipArchive]::new($stream)
+            }
+            catch { $stream.Dispose(); throw }
+            foreach ($name in 'xray.exe', 'wintun.dll') {
+                if (-not $archive.GetEntry($name)) { throw "В архиве Xray отсутствует $name." }
+            }
+        }
+
+        # Program Files grants users read/execute only. Protect Profiles before writing any secrets or tools.
+        $appAcl = [Security.AccessControl.DirectorySecurity]::new()
+        $appAcl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)')
+        $catalogAcl = [Security.AccessControl.DirectorySecurity]::new()
+        $catalogAcl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+        $null = [IO.Directory]::CreateDirectory($install, $appAcl)
+        try {
+            Copy-Item -LiteralPath $PSCommandPath -Destination $installedSetup
+            $null = [IO.Directory]::CreateDirectory($catalog, $catalogAcl)
+            Copy-Item -LiteralPath $sourceExe -Destination $exe
+            if ($archive) {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $xray = Join-Path $catalog 'Xray'
+                $null = [IO.Directory]::CreateDirectory($xray)
+                foreach ($name in 'xray.exe', 'wintun.dll') {
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry($name), (Join-Path $xray $name))
+                }
+            }
+
+            $script:createdGroup = (New-LocalGroup -Name $groupName -Description 'Управление маршрутизацией Коммутатора').SID
+            [IO.File]::WriteAllText($groupFile, $createdGroup.Value)
+            Add-LocalGroupMember -SID $createdGroup -Member $operatorSid.Value
+            foreach ($name in $tapNames) { New-CommutatorTapAdapter -Name $name }
+
+            $registration = @{
+                Name = $serviceName
+                BinaryPathName = $serviceCommand
+                DisplayName = 'Коммутатор'
+                Description = 'Управляет VPN, DNS и маршрутизацией.'
+                StartupType = 'Automatic'
+                DependsOn = $openVpnServiceName
+            }
+            $service = New-Service @registration
+            $service.Dispose()
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+            $link.TargetPath = $exe
+            $link.WorkingDirectory = $install
+            $link.Save()
+            Start-Service -Name $serviceName
+        }
+        catch {
+            $failure = $_
+            try { Remove-Installation -Rollback }
+            catch { throw "Установка прервана: $failure. Откат не завершился: $_. Повторите удаление через -Uninstall." }
+            throw $failure
+        }
+        Write-Output 'Коммутатор установлен. Выйдите из учётной записи оператора и войдите снова. Откройте Коммутатор из меню «Пуск».'
+    }
+    finally { if ($archive) { $archive.Dispose() } }
+}
+
+$mutex = [Threading.Mutex]::new($false, 'Global\Commutator.Setup')
+try {
+    try { $locked = $mutex.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'Установка или удаление Коммутатора уже выполняется.' }
+    try {
+        if ($Uninstall) {
+            if (-not (Test-Path -LiteralPath $installedSetup -PathType Leaf)) {
+                throw 'Установка, созданная этим пакетом, не найдена.'
+            }
+            Remove-Installation
+            Write-Output 'Коммутатор удалён.'
+        }
+        else { Install-Commutator }
+    }
+    finally { $mutex.ReleaseMutex() }
+}
+finally { $mutex.Dispose() }
