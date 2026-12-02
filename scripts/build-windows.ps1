@@ -24,6 +24,7 @@ $arguments = @(
     '/reference:System.ServiceProcess.dll'
     '/reference:System.Security.dll'
     "/out:$output"
+    (Join-Path $sources 'AtomicFile.cs')
     (Join-Path $sources 'Program.cs')
     (Join-Path $sources 'MainWindow.cs')
     (Join-Path $sources 'ProfilesWindow.cs')

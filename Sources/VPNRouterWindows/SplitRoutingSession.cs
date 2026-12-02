@@ -327,7 +327,8 @@ namespace Commutator
             var key = new ManagedRoute { Address = address, Index = index, NextHop = nextHop, Prefix = prefix };
             if (matching.Any(route => route.InterfaceIndex != index))
                 return false;
-            if (!matching.Any(route => route.NextHop == nextHop))
+            // Look up the exact row with the same API used to create it.
+            if (!WindowsIPv4.RouteExists(address, index, nextHop, prefix))
             {
                 // Journal intent before calling Windows so cleanup can identify the row after a service crash.
                 if (routes.Add(key))
@@ -340,8 +341,11 @@ namespace Commutator
                     }
                 }
                 uint result = WindowsIPv4.AddRoute(address, index, nextHop, prefix);
-                if (result == NotFound || result == AlreadyExists)
+                if (result == NotFound)
                     return false;
+                if (result == AlreadyExists)
+                    return WindowsIPv4.RouteExists(address, index, nextHop, prefix) &&
+                        (prefix == 1 || WindowsIPv4.UsesAdapter(address, index, 2));
                 if (result != 0)
                     throw new OpenVpnSessionException(RouteNotSelected);
             }
@@ -378,10 +382,7 @@ namespace Commutator
             {
                 File.WriteAllLines(temporary, routes.Select(route => string.Format(CultureInfo.InvariantCulture,
                     "{0} {1} {2} {3}", route.Address, route.Index, route.NextHop, route.Prefix)), OpenVpnProfile.Utf8);
-                if (File.Exists(routeFile))
-                    File.Replace(temporary, routeFile, null);
-                else
-                    File.Move(temporary, routeFile);
+                AtomicFile.Commit(temporary, routeFile, File.Exists(routeFile));
             }
             finally { File.Delete(temporary); }
         }

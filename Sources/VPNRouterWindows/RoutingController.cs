@@ -58,10 +58,7 @@ namespace Commutator
             try
             {
                 File.WriteAllText(temporary, string.Join("\0", settings.Fields("directions")), OpenVpnProfile.Utf8);
-                if (File.Exists(SettingsPath))
-                    File.Replace(temporary, SettingsPath, null);
-                else
-                    File.Move(temporary, SettingsPath);
+                AtomicFile.Commit(temporary, SettingsPath, File.Exists(SettingsPath));
             }
             finally { File.Delete(temporary); }
             if (directionUpdates != null)

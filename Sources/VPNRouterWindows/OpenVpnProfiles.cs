@@ -204,10 +204,7 @@ namespace Commutator
                     stream.Write(encrypted, 0, encrypted.Length);
                     stream.Flush(true);
                 }
-                if (replacing)
-                    File.Replace(temporary, target, null);
-                else
-                    File.Move(temporary, target);
+                AtomicFile.Commit(temporary, target, replacing);
             }
             finally
             {

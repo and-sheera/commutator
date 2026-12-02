@@ -60,6 +60,12 @@ namespace Commutator
             return CreateIpForwardEntry2(ref route);
         }
 
+        public static bool RouteExists(IPAddress address, uint index, uint nextHop, byte prefix)
+        {
+            var route = Route(address, index, nextHop, prefix);
+            return GetIpForwardEntry2(ref route) == 0;
+        }
+
         public static uint RemoveOwnedRoute(IPAddress address, uint index, uint nextHop, byte prefix)
         {
             var route = Route(address, index, nextHop, prefix);
