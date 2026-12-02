@@ -28,6 +28,8 @@ namespace Commutator
         public const string FileName = "directions.v1";
         public const string Direct = "direct";
         public const int MaxDirections = 128;
+        private const string TransferHeader = "# Коммутатор: маршруты. Импорт — в разделе «Маршруты».";
+        private static readonly char[] TransferNewlines = { '\n', '\r', '\v', '\f', '\u0085', '\u2028', '\u2029' };
         public readonly string Fallback;
         public readonly RoutingDirection[] Items;
 
@@ -72,8 +74,7 @@ namespace Commutator
                 string text = version2 ? fields[i + 5] : DomainRules.Normalize(fields[i + 4]);
                 var rules = DirectionRules.Parse(text);
                 ruleCount += rules.Domains.Length + rules.Networks.Length;
-                if (ruleCount > DirectionRules.Limit)
-                    throw new OpenVpnSessionException("Разрешено не более 500 правил.");
+                CheckRuleLimit(ruleCount);
                 items.Add(new RoutingDirection(id, name, enabled == "1", profile, rules.ToString(), block == "1"));
             }
             if (items.Count == 0 ? fields[1].Length != 0 : !ids.Contains(fields[1]))
@@ -88,6 +89,148 @@ namespace Commutator
                 version2
                     ? new[] { item.Id, item.Name, item.Enabled ? "1" : "0", item.Profile, item.BlockWhenDown ? "1" : "0", item.RuleText }
                     : new[] { item.Id, item.Name, item.Enabled ? "1" : "0", item.Profile, DirectionRules.Parse(item.RuleText).Domains.FirstOrDefault() ?? "" })).ToArray();
+        }
+
+        public string ExportRoutes()
+        {
+            var lines = new List<string> { TransferHeader };
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in Items)
+            {
+                string name = item.Name.Trim();
+                CheckTransferName(name);
+                if (name != LegacyTransferName(name))
+                    throw new OpenVpnSessionException("Переименуйте направление «" + name + "». Это название использовалось в старом формате маршрутов.");
+                if (!names.Add(name))
+                    throw DuplicateTransferName(name);
+                lines.Add("[" + name + "]");
+                foreach (string line in TransferLines(item.RuleText))
+                {
+                    if (line[0] == '#' || IsTransferSection(line))
+                        throw new OpenVpnSessionException("«" + name + "»: исправьте строку «" + line + "» перед копированием.");
+                    lines.Add(line);
+                }
+            }
+            return string.Join("\n", lines) + "\n";
+        }
+
+        public RoutingDirections ImportRoutes(string text)
+        {
+            var imported = new List<RoutingDirection>(Items);
+            string name = null;
+            var rules = new List<string>();
+            foreach (string line in TransferLines(text))
+            {
+                if (line[0] == '#')
+                    continue;
+                if (IsTransferSection(line))
+                {
+                    if (name != null)
+                        ImportSection(imported, name, rules);
+                    name = line.Substring(1, line.Length - 2).Trim();
+                    CheckTransferName(name);
+                    rules.Clear();
+                }
+                else if (name == null)
+                    throw InvalidTransfer();
+                else
+                    rules.Add(line);
+            }
+            if (name == null)
+                throw InvalidTransfer();
+            ImportSection(imported, name, rules);
+            int ruleCount = 0;
+            // Count retained rules first so a new overflow points to a direction from the paste.
+            foreach (var item in imported.OrderBy(item => !Items.Contains(item)))
+            {
+                DirectionRules parsed;
+                // Pasting can coexist with unrelated edits that still need fixing before Apply.
+                try { parsed = DirectionRules.Parse(item.RuleText); }
+                catch (OpenVpnSessionException) { continue; }
+                ruleCount += parsed.Domains.Length + parsed.Networks.Length;
+                CheckRuleLimit(ruleCount, item.Name);
+            }
+
+            return new RoutingDirections(Items.Length == 0 ? imported[0].Id : Fallback, imported.ToArray());
+        }
+
+        private static void ImportSection(List<RoutingDirection> imported, string name, List<string> rules)
+        {
+            int index = FindTransferDirection(imported, name);
+            string legacyName = LegacyTransferName(name);
+            if (index < 0 && name != legacyName)
+            {
+                name = legacyName;
+                index = FindTransferDirection(imported, name);
+            }
+            string text = string.Join("\n", rules);
+            // Validate with the same parser as Apply, and keep the original spelling in the draft.
+            DirectionRules.Parse(text, name);
+
+            if (index >= 0)
+            {
+                var existing = imported[index];
+                imported[index] = new RoutingDirection(existing.Id, existing.Name, existing.Enabled, existing.Profile, text, existing.BlockWhenDown);
+                return;
+            }
+            if (imported.Count == MaxDirections)
+                throw new OpenVpnSessionException("Разрешено не более " + MaxDirections + " направлений.");
+            imported.Add(new RoutingDirection(Guid.NewGuid().ToString("N"), name, false, "", text));
+        }
+
+        private static int FindTransferDirection(List<RoutingDirection> imported, string name)
+        {
+            Predicate<RoutingDirection> matches = item => string.Equals(item.Name.Trim(), name, StringComparison.OrdinalIgnoreCase);
+            int index = imported.FindIndex(matches);
+            if (index >= 0 && imported.FindIndex(index + 1, matches) >= 0)
+                throw DuplicateTransferName(name);
+            return index;
+        }
+
+        private static bool IsTransferSection(string line)
+        {
+            return line.Length > 2 && line[0] == '[' && line[line.Length - 1] == ']';
+        }
+
+        private static void CheckRuleLimit(int count, string directionName = null)
+        {
+            if (count > DirectionRules.Limit)
+            {
+                string context = directionName == null ? "" : "«" + directionName + "»: ";
+                throw new OpenVpnSessionException(context + "Разрешено не более " + DirectionRules.Limit + " правил.");
+            }
+        }
+
+        private static IEnumerable<string> TransferLines(string text)
+        {
+            return text.Split(TransferNewlines).Select(line => line.Trim()).Where(line => line.Length != 0);
+        }
+
+        private static string LegacyTransferName(string name)
+        {
+            // Mac still accepts the two section names used before directions had titles.
+            switch (name.ToLowerInvariant())
+            {
+                case "openvpn": return "Работа";
+                case "direct": return "Напрямую";
+                default: return name;
+            }
+        }
+
+        private static void CheckTransferName(string name)
+        {
+            if (name.Length == 0 || name.Length > 128 || name.Any(char.IsControl) || name.IndexOfAny(TransferNewlines) >= 0)
+                throw new OpenVpnSessionException("Для переноса маршрутов укажите название направления длиной от 1 до 128 символов в одной строке.");
+        }
+
+        private static OpenVpnSessionException InvalidTransfer()
+        {
+            return new OpenVpnSessionException("В буфере обмена нет маршрутов Коммутатора. Сначала скопируйте их кнопкой «Скопировать маршруты».");
+        }
+
+        private static OpenVpnSessionException DuplicateTransferName(string name)
+        {
+            return new OpenVpnSessionException("Название направления «" + name + "» повторяется.");
         }
 
         public RoutingDirections Resolve(Func<string, string> resolveProfile)

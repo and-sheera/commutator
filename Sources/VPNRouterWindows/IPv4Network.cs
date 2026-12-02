@@ -109,23 +109,32 @@ namespace Commutator
             Networks = networks.Distinct().ToArray();
         }
 
-        public static DirectionRules Parse(string text)
+        public static DirectionRules Parse(string text, string directionName = null)
         {
             var domains = new List<string>();
             var networks = new List<IPv4Network>();
             foreach (string line in text.Split('\n').Select(value => value.Trim()).Where(value => value.Length != 0))
             {
-                IPv4Network network;
-                if (IPv4Network.TryParse(line, out network))
+                try
                 {
-                    if (network.Prefix <= 1)
-                        throw new OpenVpnSessionException("Для всего Интернета выберите направление для остального трафика.");
-                    networks.Add(network);
+                    IPv4Network network;
+                    if (IPv4Network.TryParse(line, out network))
+                    {
+                        if (network.Prefix <= 1)
+                            throw new OpenVpnSessionException("Для всего Интернета выберите направление для остального трафика.");
+                        networks.Add(network);
+                    }
+                    else
+                        domains.Add(DomainRules.Normalize(line));
+                    if (domains.Count + networks.Count > Limit)
+                        throw new OpenVpnSessionException("Разрешено не более 500 правил.");
                 }
-                else
-                    domains.Add(DomainRules.Normalize(line));
-                if (domains.Count + networks.Count > Limit)
-                    throw new OpenVpnSessionException("Разрешено не более 500 правил.");
+                catch (OpenVpnSessionException error)
+                {
+                    if (directionName == null)
+                        throw;
+                    throw new OpenVpnSessionException("«" + directionName + "», строка «" + line + "». " + error.Message);
+                }
             }
             return new DirectionRules(domains, networks);
         }

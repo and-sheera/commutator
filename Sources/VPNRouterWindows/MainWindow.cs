@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -23,6 +24,8 @@ namespace Commutator
         private readonly Button remove = new Button { AutoSize = true, Text = "Удалить" };
         private readonly Button up = new Button { AutoSize = true, Text = "Выше" };
         private readonly Button down = new Button { AutoSize = true, Text = "Ниже" };
+        private readonly Button copyRoutes = new Button { AutoSize = true, Text = "Скопировать маршруты" };
+        private readonly Button pasteRoutes = new Button { AutoSize = true, Text = "Вставить маршруты" };
         private readonly Button apply = new Button { AutoSize = true, Text = "Применить" };
         private readonly Button toggleRouting = new Button { AutoSize = true, Text = "Включить маршрутизацию" };
         private readonly Button manageProfiles = new Button { AutoSize = true, Text = "Профили OpenVPN…" };
@@ -67,7 +70,7 @@ namespace Commutator
             editor.Controls.Add(directionStatus);
             body.Controls.Add(editor, 1, 0);
 
-            var order = ButtonRow(add, remove, up, down);
+            var order = ButtonRow(add, remove, up, down, copyRoutes, pasteRoutes);
             body.Controls.Add(order, 0, 1);
             body.SetColumnSpan(order, 2);
             var actions = ButtonRow(manageProfiles, apply, toggleRouting);
@@ -115,6 +118,9 @@ namespace Commutator
             };
             up.Click += (sender, args) => MoveDirection(-1);
             down.Click += (sender, args) => MoveDirection(1);
+            copyRoutes.Click += (sender, args) => UseClipboard(() =>
+                Clipboard.SetText(new RoutingDirections(fallbackId, directions.ToArray()).ExportRoutes()));
+            pasteRoutes.Click += (sender, args) => UseClipboard(PasteRoutes);
             apply.Click += async (sender, args) => await RunActionAsync(ApplyAsync);
             toggleRouting.Click += async (sender, args) => await RunActionAsync(() => ExchangeAsync(
                 phase == RoutingController.Off ? "directions.start" : "stop"));
@@ -181,6 +187,30 @@ namespace Commutator
             BindList(selection);
         }
 
+        private void PasteRoutes()
+        {
+            var imported = new RoutingDirections(fallbackId, directions.ToArray()).ImportRoutes(Clipboard.GetText());
+            int selection = Math.Max(0, list.SelectedIndex);
+            directions.Clear();
+            directions.AddRange(imported.Items);
+            fallbackId = imported.Fallback;
+            Modified(selection);
+        }
+
+        private void UseClipboard(Action action)
+        {
+            try { action(); }
+            catch (OpenVpnSessionException error)
+            {
+                MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch (ExternalException)
+            {
+                MessageBox.Show(this, "Не удалось открыть буфер обмена. Повторите попытку.", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
         private void BindList(int selection)
         {
             binding = true;
@@ -218,7 +248,7 @@ namespace Commutator
                 }
                 profile.SelectedIndex = selected;
                 name.Text = item == null ? "" : item.Name;
-                rules.Text = item == null ? "" : item.RuleText.Replace("\n", Environment.NewLine);
+                rules.Text = item == null ? "" : item.RuleText.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
                 blockWhenDown.Checked = item == null || item.BlockWhenDown;
                 enabled.Checked = item != null && item.Enabled;
                 fallback.Checked = item != null && item.Id == fallbackId;
@@ -379,6 +409,8 @@ namespace Commutator
             fallback.Enabled = canEdit && selected && !fallback.Checked;
             up.Enabled = canEdit && index > 0;
             down.Enabled = canEdit && selected && index < directions.Count - 1;
+            copyRoutes.Enabled = canEdit && directions.Count != 0;
+            pasteRoutes.Enabled = canEdit;
             apply.Enabled = canEdit && dirty;
             manageProfiles.Enabled = canEdit && phase == RoutingController.Off;
             toggleRouting.Enabled = serviceAvailable && !actionPending && phase != RoutingController.Stopping &&

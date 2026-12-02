@@ -32,6 +32,10 @@ namespace Commutator
                 CapsTrackedDnsAnswers();
                 RoutesKnownAddressAcrossExpiryAndOutage();
                 Console.WriteLine("OK: rule lists, DNS suffixes, shared addresses, overlapping networks and OpenVPN rule updates.");
+                TransfersRouteDraftsWithMac();
+                MatchesLiteralDirectionNamesIgnoringOnlyCase();
+                RejectsInvalidRouteTransfersWithoutChangingTheDraft();
+                Console.WriteLine("OK: Mac route transfers update drafts atomically and omit connection settings.");
                 ReportsBoundedDnsDiagnostics(catalog);
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
@@ -52,6 +56,93 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void TransfersRouteDraftsWithMac()
+        {
+            const string macExport = "# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n" +
+                "[Работа]\ncorp.example.com\n10.0.0.0/8\n[Напрямую]\n.ru\nexample.com\n";
+            var empty = new RoutingDirections("", Array.Empty<RoutingDirection>());
+            var fromMac = empty.ImportRoutes(macExport.Replace("\n", "\r\n"));
+            Equal(macExport, fromMac.ExportRoutes());
+            Equal(fromMac.Items[0].Id, fromMac.Fallback);
+            foreach (var item in fromMac.Items)
+                if (item.Enabled || item.Profile.Length != 0)
+                    throw new Exception("A new direction must be off and have no VPN.");
+
+            var draft = new RoutingDirections("local", new[]
+            {
+                new RoutingDirection("local", "Моё", true, "direct", "local.test"),
+                new RoutingDirection("work", "РАБОТА", true, "work.ovpn", "unsaved.test", false),
+                new RoutingDirection("direct", "Напрямую", false, "direct", "old.test")
+            });
+            Equal("# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n" +
+                "[Моё]\nlocal.test\n[РАБОТА]\nunsaved.test\n[Напрямую]\nold.test\n", draft.ExportRoutes());
+            const string legacy = "[openvpn]\r\nnew.corp.example\r\n[direct]\r\n[Новое]\r\n.рф\r\n192.0.2.7\r\n";
+            var imported = draft.ImportRoutes(legacy);
+            Equal("local", imported.Fallback);
+            Equal("local,work,direct", string.Join(",", imported.Items.Take(3).Select(item => item.Id)));
+            Equal("local.test", imported.Items[0].RuleText);
+            Equal("РАБОТА", imported.Items[1].Name);
+            Equal("new.corp.example", imported.Items[1].RuleText);
+            Equal("work.ovpn", imported.Items[1].Profile);
+            if (!imported.Items[1].Enabled || imported.Items[1].BlockWhenDown)
+                throw new Exception("Import must keep direction settings.");
+            Equal("", imported.Items[2].RuleText);
+            Equal("Новое", imported.Items[3].Name);
+            Equal(".рф\n192.0.2.7", imported.Items[3].RuleText);
+            var repeated = imported.ImportRoutes(legacy);
+            Equal(string.Join(",", imported.Fields("directions.v2")), string.Join(",", repeated.Fields("directions.v2")));
+        }
+
+        private static void RejectsInvalidRouteTransfersWithoutChangingTheDraft()
+        {
+            var draft = RoutingDirections.Default().ImportRoutes("[Работа]\nunsaved.test\n");
+            string before = draft.ExportRoutes();
+            foreach (string text in new[] { "", "# Коммутатор: маршруты.\n", "random text\n[Работа]\nexample.org", "[ ]\n" })
+                Reject(() => draft.ImportRoutes(text));
+
+            var large = draft.ImportRoutes("[Напрямую]\n" + string.Join("\n", Enumerable.Range(1, 300).Select(i => "host" + i + ".test")));
+            Reject(() => large.ImportRoutes("[Работа]\n" + string.Join("\n", Enumerable.Range(1, 201).Select(i => "host" + i + ".test"))));
+            Equal("unsaved.test", large.Items[0].RuleText);
+
+            const string invalidRule = "2001:db8::/32";
+            try
+            {
+                draft.ImportRoutes("[Работа]\nreplacement.test\n[Новое]\n" + invalidRule);
+                throw new Exception("IPv6 must be rejected on Windows.");
+            }
+            catch (OpenVpnSessionException error)
+            {
+                if (!error.Message.Contains("Новое") || !error.Message.Contains(invalidRule))
+                    throw new Exception("The error must identify the direction and the unsupported rule.");
+            }
+            Equal(before, draft.ExportRoutes());
+        }
+
+        private static void MatchesLiteralDirectionNamesIgnoringOnlyCase()
+        {
+            var draft = new RoutingDirections("", Array.Empty<RoutingDirection>()).ImportRoutes("[cœur]\nheart.test\n[coeur]\nold.test\n");
+            var imported = draft.ImportRoutes("[COEUR]\nnew.test\n");
+            Equal("heart.test", imported.Items[0].RuleText);
+            Equal("new.test", imported.Items[1].RuleText);
+
+            var legacyNames = new RoutingDirections("direct", new[]
+            {
+                new RoutingDirection("direct", "Напрямую", true, "direct", "local.test"),
+                new RoutingDirection("custom", "Direct", false, "", "old.test")
+            });
+            var literal = legacyNames.ImportRoutes("[direct]\nnew.test\n");
+            Equal("local.test", literal.Items[0].RuleText);
+            Equal("new.test", literal.Items[1].RuleText);
+            Reject(() => legacyNames.ExportRoutes());
+
+            var repeatedNames = new RoutingDirections("", new[]
+            {
+                new RoutingDirection("first", "coeur", false, "", "old.test"),
+                new RoutingDirection("second", "COEUR", false, "", "other.test")
+            });
+            Reject(() => repeatedNames.ImportRoutes("[coeur]\nnew.test\n"));
         }
 
         private static void PersistsRoutingRulesAndOutagePolicy(string catalog)
