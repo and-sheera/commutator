@@ -35,6 +35,7 @@ $arguments = @(
     (Join-Path $sources 'SplitRoutingSession.cs')
     (Join-Path $sources 'LeakProtection.cs')
     (Join-Path $sources 'SplitDnsProxy.cs')
+    (Join-Path $sources 'DnsDiagnostics.cs')
     (Join-Path $sources 'WindowsIPv4.cs')
     (Join-Path $sources 'RoutingController.cs')
     (Join-Path $sources 'RoutingDirections.cs')

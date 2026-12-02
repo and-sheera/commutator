@@ -115,6 +115,7 @@ namespace Commutator
     internal sealed class RoutingUpdates
     {
         public volatile RoutingDirections Current;
+        public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
 
         public RoutingUpdates(RoutingDirections current)
         {

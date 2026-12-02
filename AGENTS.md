@@ -8,7 +8,7 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 # Commands
 macOS и VPNRouterCore — после изменений выполните `swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
-Windows — выполните [сборку и подходящую проверку стенда](DEVELOP.md#стенд-windows). Проверки службы запускает `scripts/build-windows.ps1 -Test` из Windows PowerShell. Если в рабочей копии подготовлены локальные ВМ VMware, топология и прошлые прогоны описаны в `local/windows-stand/README.md`.
+Windows — для задач с живой проверкой DNS, IPv4 или WFP начните с [проверки готовности VMware](scripts/windows-stand/directions/README.md). Для проверок службы запустите `scripts/build-windows.ps1 -Test` в Windows PowerShell. Остальные сценарии описаны в [инструкции стенда](DEVELOP.md#стенд-windows).
 make release публикует релиз — агенту не запускать.
 make app требует полный Xcode: actool собирает Config/Symbols.xcassets (свои SF Symbols: kommutator.bar.* — строка меню, kommutator.off — «Обзор»).
 После замены Config/IconArtwork.png или правки scripts/make-icon.swift — make icon, результат коммитится.

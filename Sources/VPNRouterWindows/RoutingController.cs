@@ -19,6 +19,7 @@ namespace Commutator
         private readonly OpenVpnProfiles savedProfiles;
         private readonly RunDirections runDirections;
         private RoutingUpdates directionUpdates;
+        private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
         private string[] directionStates = Array.Empty<string>();
         private string phase = Off, message = OffMessage;
 
@@ -72,6 +73,7 @@ namespace Commutator
             phase = Active;
             message = "Включение маршрутизации…";
             directionUpdates = new RoutingUpdates(settings);
+            dnsDiagnostics = directionUpdates.Diagnostics;
             stop = new CancellationTokenSource();
             var updates = directionUpdates;
             var token = stop.Token;
@@ -105,6 +107,8 @@ namespace Commutator
                             if (!shuttingDown)
                                 Stop();
                             return DirectionSnapshot();
+                        case "directions.dns-diagnostics":
+                            return new[] { "dns-diagnostics" }.Concat(dnsDiagnostics.Snapshot()).ToArray();
                         case "directions.status":
                             return DirectionSnapshot();
                         case "status":

@@ -32,6 +32,7 @@ namespace Commutator
         private uint fallbackIndex;
         private bool policyAttempted;
         private SplitDnsProxy proxy;
+        private readonly DnsDiagnostics diagnostics;
         private LeakProtection protection;
 
         private sealed class Binding
@@ -63,8 +64,9 @@ namespace Commutator
             }
         }
 
-        public SplitRoutingSession(string catalog, IPv4Route[] gateways)
+        public SplitRoutingSession(string catalog, IPv4Route[] gateways, DnsDiagnostics diagnostics)
         {
+            this.diagnostics = diagnostics;
             if (gateways.Length != 1)
                 throw new OpenVpnSessionException("Для маршрутизации нужен один шлюз обычной сети IPv4.");
             gateway = gateways[0];
@@ -136,7 +138,7 @@ namespace Commutator
 
         public async Task StartDnsAsync()
         {
-            proxy = new SplitDnsProxy(SelectUpstream, AcceptAnswers);
+            proxy = new SplitDnsProxy(SelectUpstream, AcceptAnswers, diagnostics);
             policyAttempted = true;
             await RunDnsCommandAsync(
                 "if (@(Get-DnsClientNrptPolicy -Effective).Count -ne 0) { exit 2 }; " +
@@ -266,7 +268,10 @@ namespace Commutator
             lock (gate)
             {
                 if (upstream != SelectUpstream(name) || !ReferenceEquals(upstream.Servers, servers))
+                {
+                    diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
                     throw new OpenVpnSessionException("DNS направления недоступен.");
+                }
                 if (!TryRegister(upstream, answers, name))
                     throw new OpenVpnSessionException(RouteNotSelected);
             }
@@ -282,7 +287,10 @@ namespace Commutator
                 if (first == 0 || first >= 224 || IPAddress.IsLoopback(address) ||
                     (endpoints.ContainsKey(address) && (upstream != direct || name != null)) ||
                     (bindings.TryGetValue(address, out existing) && existing.Upstream != null && existing.Upstream != upstream))
+                {
+                    diagnostics.Record(DnsFailure.AddressConflict, upstream.Index);
                     return false;
+                }
             }
             bool resolver = name == null;
             var changed = distinct.Where(address => !bindings.ContainsKey(address) || bindings[address].Upstream == null ||
@@ -326,7 +334,10 @@ namespace Commutator
             var matching = WindowsIPv4.ReadRoutes().Where(route => route.Destination == destination && route.Mask == mask).ToArray();
             var key = new ManagedRoute { Address = address, Index = index, NextHop = nextHop, Prefix = prefix };
             if (matching.Any(route => route.InterfaceIndex != index))
+            {
+                diagnostics.Record(DnsFailure.RouteConflict, index);
                 return false;
+            }
             // Look up the exact row with the same API used to create it.
             if (!WindowsIPv4.RouteExists(address, index, nextHop, prefix))
             {
@@ -341,15 +352,20 @@ namespace Commutator
                     }
                 }
                 uint result = WindowsIPv4.AddRoute(address, index, nextHop, prefix);
-                if (result == NotFound)
-                    return false;
-                if (result == AlreadyExists)
-                    return WindowsIPv4.RouteExists(address, index, nextHop, prefix) &&
-                        (prefix == 1 || WindowsIPv4.UsesAdapter(address, index, 2));
+                if (result == AlreadyExists && WindowsIPv4.RouteExists(address, index, nextHop, prefix))
+                    result = 0;
                 if (result != 0)
+                {
+                    diagnostics.Record(DnsFailure.AddRoute, index, result);
+                    if (result == NotFound || result == AlreadyExists)
+                        return false;
                     throw new OpenVpnSessionException(RouteNotSelected);
+                }
             }
-            return prefix == 1 || WindowsIPv4.UsesAdapter(address, index, 2);
+            bool selected = prefix == 1 || WindowsIPv4.UsesAdapter(address, index, 2);
+            if (!selected)
+                diagnostics.Record(DnsFailure.RouteNotSelected, index);
+            return selected;
         }
 
         private void RemoveRoutes(Func<ManagedRoute, bool> predicate)

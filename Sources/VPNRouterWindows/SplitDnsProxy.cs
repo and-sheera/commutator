@@ -36,13 +36,15 @@ namespace Commutator
         private readonly Task udpLoop, tcpLoop;
         private readonly Func<string, DnsUpstream> selectUpstream;
         private readonly Action<string, DnsUpstream, IPAddress[], IPAddress[]> acceptAnswers;
+        private readonly DnsDiagnostics diagnostics;
         private readonly CancellationTokenSource shutdown = new CancellationTokenSource();
 
         public SplitDnsProxy(Func<string, DnsUpstream> selectUpstream,
-            Action<string, DnsUpstream, IPAddress[], IPAddress[]> acceptAnswers)
+            Action<string, DnsUpstream, IPAddress[], IPAddress[]> acceptAnswers, DnsDiagnostics diagnostics)
         {
             this.selectUpstream = selectUpstream;
             this.acceptAnswers = acceptAnswers;
+            this.diagnostics = diagnostics;
             try
             {
                 udp.ExclusiveAddressUse = true;
@@ -171,10 +173,16 @@ namespace Commutator
             var upstream = selectUpstream(question.Name);
             // A resolver that times out must leave capacity for the other directions.
             if (upstream == null || !upstream.Requests.Wait(0))
+            {
+                diagnostics.Record(upstream == null ? DnsFailure.NoUpstream : DnsFailure.Busy,
+                    upstream == null ? 0 : upstream.Index);
                 return question.Failure(query);
+            }
             try
             {
                 var servers = upstream.Servers;
+                if (servers.Length == 0)
+                    diagnostics.Record(DnsFailure.NoResolvers, upstream.Index);
                 foreach (var server in servers)
                 {
                     if (shutdown.IsCancellationRequested)
@@ -183,17 +191,22 @@ namespace Commutator
                     {
                         byte[] answer = QueryServer(server, upstream.Index, query, overTcp, shutdown.Token);
                         question.ValidateResponse(query, answer);
-                        if (shutdown.IsCancellationRequested || !ReferenceEquals(servers, upstream.Servers))
+                        if (shutdown.IsCancellationRequested)
                             break;
+                        if (!ReferenceEquals(servers, upstream.Servers))
+                        {
+                            diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
+                            break;
+                        }
                         acceptAnswers(question.Name, upstream, servers, question.IPv4Answers(answer));
                         return answer;
                     }
-                    catch (IOException) { }
-                    catch (InvalidDataException) { }
-                    catch (SocketException) { }
-                    catch (OpenVpnSessionException) { }
+                    catch (IOException error) { diagnostics.Record(DnsFailure.ResolverIo, upstream.Index, error.HResult); }
+                    catch (InvalidDataException) { diagnostics.Record(DnsFailure.InvalidReply, upstream.Index); }
+                    catch (SocketException error) { diagnostics.Record(DnsFailure.Socket, upstream.Index, error.NativeErrorCode); }
+                    catch (OpenVpnSessionException) { diagnostics.Record(DnsFailure.AnswerRejected, upstream.Index); }
                     catch (ObjectDisposedException) { }
-                    catch (Win32Exception) { }
+                    catch (Win32Exception error) { diagnostics.Record(DnsFailure.Windows, upstream.Index, error.NativeErrorCode); }
                 }
                 return question.Failure(query);
             }

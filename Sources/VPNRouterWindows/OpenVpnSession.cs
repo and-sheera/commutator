@@ -43,7 +43,7 @@ namespace Commutator
                     throw new OpenVpnSessionException("Для настройки DNS и маршрутов нужны права службы Коммутатора.");
             var baseline = WindowsIPv4.ReadRoutes();
             var gateways = CheckBaseline(baseline);
-            var routing = new SplitRoutingSession(catalog, gateways);
+            var routing = new SplitRoutingSession(catalog, gateways, updates.Diagnostics);
             var pool = new TunnelPool<Tunnel>();
             var pendingCleanup = new List<Tunnel>();
             var cleanedAdapters = new Dictionary<uint, Tunnel>();

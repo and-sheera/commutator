@@ -26,6 +26,8 @@ namespace Commutator
                 Console.WriteLine("OK: service accepts only installed profiles and supported commands.");
                 AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(catalog);
                 Console.WriteLine("OK: directions keep existing tunnels, share profiles, preserve priority and persist the fallback.");
+                ReportsBoundedDnsDiagnostics(catalog);
+                Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
                 Console.WriteLine("OK: both tunnel states are visible and failed cleanup can be retried.");
                 ReportsStartupErrorAfterRollback(catalog);
@@ -44,6 +46,31 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void ReportsBoundedDnsDiagnostics(string catalog)
+        {
+            int starts = 0;
+            var service = new RoutingController(catalog, (updates, stop, status) =>
+            {
+                if (Interlocked.Increment(ref starts) == 1)
+                    for (int i = 0; i < 40; i++)
+                    {
+                        updates.Diagnostics.Record(DnsFailure.AddRoute, 7, 5000 + i);
+                        updates.Diagnostics.Record(DnsFailure.AddRoute, 7, 5000 + i);
+                    }
+                return Task.FromResult(0);
+            });
+            service.Dispatch(new[] { "directions.start" });
+            WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
+            var report = service.Dispatch(new[] { "directions.dns-diagnostics" });
+            Equal("dns-diagnostics", report[0]);
+            Equal("33", report.Length.ToString());
+            Equal("AddRoute interface=7 code=5008", report[1]);
+            Equal("AddRoute interface=7 code=5039", report[32]);
+            service.Dispatch(new[] { "directions.start" });
+            WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
+            Equal("1", service.Dispatch(new[] { "directions.dns-diagnostics" }).Length.ToString());
         }
 
         private static void AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(string catalog)
