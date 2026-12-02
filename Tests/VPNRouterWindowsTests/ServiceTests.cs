@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.IO.Pipes;
@@ -44,6 +45,8 @@ namespace Commutator
                 Console.WriteLine("OK: connection errors are reported after rollback.");
                 SavesProfilesAcrossServiceRestarts(catalog);
                 Console.WriteLine("OK: OpenVPN profiles can be imported, edited, selected and deleted.");
+                SavesWireGuardProfilesAcrossServiceRestarts(catalog);
+                Console.WriteLine("OK: WireGuard and Amnezia share the saved profile and direction workflow.");
                 AuthenticatesPipeAndRecoversAfterStalledClient(catalog).GetAwaiter().GetResult();
                 Console.WriteLine("OK: pipe enforces operator access, verifies the server, and recovers after timeout.");
                 return 0;
@@ -218,8 +221,8 @@ namespace Commutator
             try
             {
                 File.WriteAllText(path, "UDPv4 link remote: [AF_INET]203.0.113.40:1194\r\n" +
-                    "PUSH: Received control message: 'PUSH_REPLY,route 198.51.100.9,push-continuation 2'\r\n" +
-                    "PUSH: Received control message: 'PUSH_REPLY,dhcp-option DOMAIN corp.test,auth-token hidden,push-continuation 1'\r\n" +
+                    "PUSH: Received control message: 'PUSH_REPLY,route 198.51.100.9,route-gateway 10.1.0.1,push-continuation 2'\r\n" +
+                    "PUSH: Received control message: 'PUSH_REPLY,ifconfig 10.1.0.2 255.255.255.0,dhcp-option DOMAIN corp.test,auth-token hidden,push-continuation 1'\r\n" +
                     "Initialization Sequence Completed");
                 reader.Read();
                 Equal("203.0.113.40", reader.RemoteAddress.ToString());
@@ -230,15 +233,19 @@ namespace Commutator
                 if (!reader.Connected)
                     throw new Exception("Tunnel readiness must be independent of DNS addresses.");
                 Equal("corp.test\n192.0.2.0/24\n198.51.100.9", reader.Rules.ToString());
+                Equal("10.1.0.1", reader.TunnelGateway.ToString());
                 File.AppendAllText(path, "SIGUSR1[soft,ping-restart] received, process restarting\n");
                 reader.Read();
                 if (reader.Connected)
                     throw new Exception("A restarting tunnel must become unavailable.");
+                if (reader.TunnelGateway != null)
+                    throw new Exception("A restarting tunnel must forget the prior gateway.");
                 Equal("corp.test\n192.0.2.0/24\n198.51.100.9", reader.Rules.ToString());
-                File.AppendAllText(path, "PUSH: Received control message: 'PUSH_REPLY,dhcp-option DOMAIN-SEARCH new.test'\n" +
+                File.AppendAllText(path, "PUSH: Received control message: 'PUSH_REPLY,ifconfig 10.2.0.2 10.2.0.1,dhcp-option DOMAIN-SEARCH new.test'\n" +
                     "Initialization Sequence Completed\n");
                 reader.Read();
                 Equal("new.test\n192.0.2.0/24", reader.Rules.ToString());
+                Equal("10.2.0.1", reader.TunnelGateway.ToString());
             }
             finally { File.Delete(path); }
         }
@@ -394,7 +401,7 @@ namespace Commutator
             RunDirections run = (updates, stop, status) =>
             {
                 var files = new List<string>();
-                string personal = new OpenVpnProfiles(catalog).Prepare(updates.Current.TunnelProfiles.Single(), files, host =>
+                string personal = new VpnProfiles(catalog).Prepare(updates.Current.TunnelProfiles.Single(), files, host =>
                 {
                     Equal("second.example", host);
                     return new[] { IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.2") };
@@ -415,7 +422,7 @@ namespace Commutator
                     stop.WaitHandle.WaitOne();
                     return Task.FromResult(0);
                 }
-                finally { OpenVpnProfiles.ClearRuntimeDirectories(files); }
+                finally { VpnProfiles.ClearRuntimeDirectories(files); }
             };
             var service = new RoutingController(catalog, run);
             Reject(() => service.Dispatch(new[] { "profile.inspect", config + "plugin unsafe.dll\n" }));
@@ -454,6 +461,87 @@ namespace Commutator
             }
             Reject(() => new RoutingController(catalog, run).Dispatch(new[] { "profile.details", id }));
             Equal("0", Directory.GetFiles(catalog, "*.profile").Length.ToString());
+        }
+
+        private static void SavesWireGuardProfilesAcrossServiceRestarts(string catalog)
+        {
+            string key = Convert.ToBase64String(Enumerable.Repeat((byte)42, 32).ToArray());
+            string publicKey = Convert.ToBase64String(Enumerable.Repeat((byte)31, 32).ToArray());
+            string config = "[Interface]\nPrivateKey = " + key + "\nAddress = 10.1.1.2/24, fd00::2/128\n" +
+                "DNS = $PRIMARY_DNS, $SECONDARY_DNS\nI2 =\nTable = auto\n" +
+                "[Peer]\nPublicKey = " + publicKey + "\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = wg.example:51820\n";
+            string wireGuard = config.Replace("DNS = $PRIMARY_DNS, $SECONDARY_DNS\n", "");
+            var service = new RoutingController(catalog, (updates, stop, status) => Task.FromResult(0));
+            Equal("WireGuard", service.Dispatch(new[] { "profile.inspect", wireGuard })[4]);
+            Reject(() => service.Dispatch(new[] { "profile.inspect", wireGuard.Replace("I2 =", "PostUp = forbidden") }));
+            Reject(() => service.Dispatch(new[] { "profile.inspect", wireGuard.Replace("I2 =", "Table = off #\0PostUp = forbidden") }));
+            string escapedConfig = config.Replace("I2 =", "Jc = 4\nJmin = 40\nJmax = 70").Replace("\n", "\\\\n");
+            string json = "{\"containers\":[{\"container\":\"amnezia-awg2\",\"awg\":{\"last_config\":" +
+                "\"{\\\"mtu\\\":\\\"1380\\\",\\\"config\\\":\\\"" + escapedConfig + "\\\"}\"}}]}";
+            string link = AmneziaLink(json);
+            Equal("AmneziaWG", service.Dispatch(new[] { "profile.inspect", link })[4]);
+            string awg = service.Dispatch(new[] { "profile.import", "Личный VPN", link, "0", "", "", "" })[1];
+            string wg = service.Dispatch(new[] { "profile.import", "VPN для сайтов", wireGuard, "0", "", "", "" })[1];
+            try
+            {
+                var draft = new RoutingDirections("fallback", new[]
+                {
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
+                    new RoutingDirection("sites", "Сайты", true, wg, "sites.test"),
+                    new RoutingDirection("fallback", "Личный", true, awg, "")
+                });
+                service.Dispatch(draft.Fields("directions.apply.v2"));
+                service = new RoutingController(catalog, (updates, stop, status) => Task.FromResult(0));
+                var reloaded = RoutingDirections.Parse(service.Dispatch(new[] { "directions.get.v2" }), id => id);
+                Equal(wg, reloaded.Classify("sites.test"));
+                Equal("work.ovpn", reloaded.Classify("work.test"));
+                Equal(awg, reloaded.Classify("other.test"));
+                string[] details = service.Dispatch(new[] { "profile.details", awg });
+                Equal("Личный VPN", details[3]);
+                if (string.Join("|", details).Contains(key) || service.Dispatch(new[] { "profiles.list" }).Contains(link))
+                    throw new Exception("Profile responses must keep VPN secrets in the service.");
+                var saved = new VpnProfiles(catalog).ReadWireGuard(awg);
+                Equal("1.1.1.1,1.0.0.1", string.Join(",", saved.Dns.Select(address => address.ToString())));
+                string runtime = saved.RuntimeConfig(IPAddress.Parse("192.0.2.6"));
+                foreach (string line in new[] { "Table = off", "Address = 10.1.1.2/32", "mtu = 1380", "jc = 4",
+                    "Endpoint = 192.0.2.6:51820", "PersistentKeepalive = 25" })
+                    if (!runtime.Split('\n').Contains(line))
+                        throw new Exception("The runtime config did not preserve the expected VPN settings.");
+                if (runtime.IndexOf("DNS", StringComparison.OrdinalIgnoreCase) >= 0 || runtime.Contains("::") || runtime.Contains("Table = auto"))
+                    throw new Exception("The tunnel engine must leave DNS and routes to the Commutator service.");
+                if (service.Dispatch(new[] { "profiles" }).Contains(awg))
+                    throw new Exception("The legacy OpenVPN-only interface must list only OpenVPN profiles.");
+                Reject(() => service.Dispatch(new[] { "profile.delete", awg }));
+            }
+            finally
+            {
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+                service.Dispatch(new[] { "profile.delete", awg });
+                service.Dispatch(new[] { "profile.delete", wg });
+            }
+        }
+
+        private static string AmneziaLink(string json)
+        {
+            byte[] data = Encoding.UTF8.GetBytes(json);
+            using (var buffer = new MemoryStream())
+            {
+                byte[] size = BitConverter.GetBytes(IPAddress.HostToNetworkOrder(data.Length));
+                buffer.Write(size, 0, size.Length);
+                buffer.WriteByte(0x78);
+                buffer.WriteByte(0x9c);
+                using (var compressed = new DeflateStream(buffer, CompressionMode.Compress, true))
+                    compressed.Write(data, 0, data.Length);
+                uint a = 1, b = 0;
+                foreach (byte value in data)
+                {
+                    a = (a + value) % 65521;
+                    b = (b + a) % 65521;
+                }
+                byte[] checksum = BitConverter.GetBytes(IPAddress.HostToNetworkOrder((int)((b << 16) | a)));
+                buffer.Write(checksum, 0, checksum.Length);
+                return "vpn://" + Convert.ToBase64String(buffer.ToArray()).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            }
         }
 
         private static void ReportsBothTunnelsAndRetriesCleanup(string catalog)

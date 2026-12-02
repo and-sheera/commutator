@@ -21,7 +21,7 @@ namespace Commutator
         public RoutingService()
         {
             catalog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Profiles");
-            var profiles = new OpenVpnProfiles(catalog);
+            var profiles = new VpnProfiles(catalog);
             controller = new RoutingController(catalog, (updates, stop, status) =>
                 OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status));
             ServiceName = NameInScm;
@@ -39,6 +39,7 @@ namespace Commutator
                 {
                     SplitRoutingSession.ClearPreviousRoutes(catalog);
                     controller.ClearStaleProfileFiles();
+                    WaitForPendingOperation(WireGuardTunnel.ClearStaleTunnelsAsync(catalog));
                 }
                 finally
                 {

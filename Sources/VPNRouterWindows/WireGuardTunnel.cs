@@ -1,0 +1,346 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+namespace Commutator
+{
+    internal sealed class WireGuardTunnel : RoutingTunnel
+    {
+        private const string ServicePrefix = "AmneziaWGTunnel$";
+        private static readonly Regex RuntimeName = new Regex(@"\Acmwg-[0-9a-f]{10}\z", RegexOptions.CultureInvariant);
+        private readonly string name = "cmwg-" + Guid.NewGuid().ToString("N").Substring(0, 10);
+        private readonly string directory;
+        private readonly Stopwatch pollInterval = new Stopwatch();
+        private string adapterId, cli;
+        private Task<long> handshake;
+        private long lastHandshake;
+        private bool exited;
+        private const int StartupTimeout = 30000, StopTimeout = 15000;
+        private const uint Stopped = 1, StopPending = 3, Running = 4;
+        private const uint ConnectManager = 1, CreateServiceAccess = 2, OwnProcess = 0x10, DemandStart = 3, NormalError = 1;
+        private const uint ChangeConfig = 2, QueryStatus = 4, Start = 16, Stop = 32, Delete = 0x10000;
+        private const uint ServiceSidInfo = 5, UnrestrictedServiceSid = 1;
+        private const int CannotAcceptControl = 1061, NotActive = 1062, MissingService = 1060, MarkedForDeletion = 1072;
+        private const string StartError = "Не удалось запустить туннель. Проверьте профиль и версию AmneziaWG.";
+        private const string StopError = "Не удалось удалить туннель AmneziaWG. Повторите выключение.";
+
+        private static string EnginePath
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "AmneziaWG", "amneziawg.exe"); }
+        }
+
+        public static string InstalledExecutable
+        {
+            get
+            {
+                string path = EnginePath, folder = Path.GetDirectoryName(path);
+                string tool = Path.Combine(folder, "awg.exe");
+                return File.Exists(path) && File.Exists(tool) &&
+                    new[] { folder, path, tool }.All(item => (File.GetAttributes(item) & FileAttributes.ReparsePoint) == 0) ? path : null;
+            }
+        }
+
+        public WireGuardTunnel(string catalog)
+        {
+            directory = Path.Combine(catalog, name);
+        }
+
+        public async Task StartAsync(string executable, WireGuardProfile config, IPAddress endpoint, CancellationToken stop)
+        {
+            if (NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.GetIPProperties().UnicastAddresses
+                .Any(entry => config.Addresses.Contains(entry.Address))))
+                throw new OpenVpnSessionException("IPv4-адрес VPN уже назначен адаптеру Windows. Укажите другой профиль.");
+            stop.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(ConfigPath(directory), config.RuntimeConfig(endpoint), OpenVpnProfile.Utf8);
+            cli = Path.Combine(Path.GetDirectoryName(executable), "awg.exe");
+            using (var manager = OpenSCManager(null, null, ConnectManager | CreateServiceAccess))
+            {
+                if (manager.IsInvalid)
+                    throw new Win32Exception();
+                // Demand start keeps an interrupted tunnel from coming up outside the Commutator session.
+                using (var service = CreateService(manager, ServicePrefix + name, "Commutator " + name,
+                    ChangeConfig | QueryStatus | Start, OwnProcess, DemandStart, NormalError, CommandLine(executable, directory),
+                    null, IntPtr.Zero, "Nsi\0TcpIp\0", null, null))
+                {
+                    if (service.IsInvalid)
+                        throw new Win32Exception();
+                    WasRequested = true;
+                    // The engine scopes its WFP transport permits to its own service SID.
+                    uint sidType = UnrestrictedServiceSid;
+                    if (!ChangeServiceConfig2(service, ServiceSidInfo, ref sidType) || !StartService(service, 0, IntPtr.Zero))
+                        throw new Win32Exception();
+                    var timer = Stopwatch.StartNew();
+                    while (timer.ElapsedMilliseconds < StartupTimeout)
+                    {
+                        stop.ThrowIfCancellationRequested();
+                        uint state = State(service);
+                        if (state == Stopped || state == StopPending)
+                            break;
+                        var adapter = FindAdapter(name);
+                        if (state == Running && adapter != null && adapter.OperationalStatus == OperationalStatus.Up)
+                        {
+                            var properties = adapter.GetIPProperties();
+                            var ipv4 = properties.GetIPv4Properties();
+                            if (ipv4 != null && config.Addresses.All(address => properties.UnicastAddresses.Any(entry => entry.Address.Equals(address))))
+                            {
+                                adapterId = adapter.Id;
+                                Upstream = new DnsUpstream((uint)ipv4.Index) { AdapterDns = config.Dns };
+                                if (WindowsIPv4.ReadRoutes().Any(route => route.InterfaceIndex == Index && route.Mask == 0))
+                                    throw new OpenVpnSessionException("Движок AmneziaWG установил собственный шлюз IPv4.");
+                                return;
+                            }
+                        }
+                        await Task.Delay(200, stop);
+                    }
+                    throw new OpenVpnSessionException(StartError);
+                }
+            }
+        }
+
+        public override bool HasExited { get { return exited; } }
+
+        public override Task<string> ExitMessageAsync()
+        {
+            return Task.FromResult("Туннель AmneziaWG завершился. Проверьте профиль и перезапустите направление.");
+        }
+
+        public override bool Refresh(Action<IPAddress> reserve)
+        {
+            if (handshake != null && handshake.IsCompleted)
+            {
+                lastHandshake = handshake.GetAwaiter().GetResult();
+                handshake = null;
+            }
+            if (handshake == null && (!pollInterval.IsRunning || pollInterval.ElapsedMilliseconds >= 2000))
+            {
+                exited = !IsRunning();
+                if (!exited)
+                    handshake = ReadLatestHandshakeAsync();
+                pollInterval.Restart();
+            }
+            var adapter = FindAdapter(name);
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            bool connected = !exited && adapter != null && adapter.Id == adapterId &&
+                adapter.OperationalStatus == OperationalStatus.Up && lastHandshake > 0 &&
+                now - lastHandshake >= -5 && now - lastHandshake < 180;
+            bool changed = connected != Upstream.Connected;
+            Upstream.Connected = connected;
+            return changed;
+        }
+
+        private bool IsRunning()
+        {
+            using (var manager = OpenSCManager(null, null, ConnectManager))
+            {
+                if (manager.IsInvalid)
+                    throw new Win32Exception();
+                using (var service = OpenService(manager, ServicePrefix + name, QueryStatus))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (!service.IsInvalid)
+                        return State(service) == Running;
+                    if (error == MissingService || error == MarkedForDeletion)
+                        return false;
+                    throw new Win32Exception(error);
+                }
+            }
+        }
+
+        private async Task<long> ReadLatestHandshakeAsync()
+        {
+            try
+            {
+                var options = new ProcessStartInfo(cli, "show " + name + " latest-handshakes")
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true,
+                    WorkingDirectory = Path.GetDirectoryName(cli)
+                };
+                using (var process = Process.Start(options))
+                {
+                    var output = process.StandardOutput.ReadToEndAsync();
+                    var read = Task.WhenAll(output, process.StandardError.ReadToEndAsync());
+                    if (await Task.WhenAny(read, Task.Delay(1500)) != read || !process.WaitForExit(200))
+                    {
+                        if (!process.HasExited)
+                            process.Kill();
+                        return 0;
+                    }
+                    await read;
+                    if (process.ExitCode != 0)
+                        return 0;
+                    string[] parts = output.Result.Trim().Split('\t');
+                    long timestamp;
+                    return parts.Length == 2 && long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out timestamp)
+                        ? timestamp : 0;
+                }
+            }
+            catch (IOException) { return 0; }
+            catch (Win32Exception) { return 0; }
+            catch (InvalidOperationException) { return 0; }
+        }
+
+        public override bool IsRestored()
+        {
+            return FindAdapter(name) == null;
+        }
+
+        public override async Task WaitForExitAsync()
+        {
+            if (handshake != null)
+                await handshake;
+            if (WasRequested)
+                await RemoveRuntimeAsync(directory);
+            else if (Directory.Exists(directory))
+            {
+                File.Delete(ConfigPath(directory));
+                Directory.Delete(directory);
+            }
+        }
+
+        public override void Dispose() { }
+
+        public static async Task ClearStaleTunnelsAsync(string catalog)
+        {
+            foreach (string path in Directory.EnumerateDirectories(catalog, "cmwg-*"))
+                if (RuntimeName.IsMatch(Path.GetFileName(path)))
+                    await RemoveRuntimeAsync(path);
+        }
+
+        private static async Task RemoveRuntimeAsync(string path)
+        {
+            if (!Directory.Exists(path))
+                return;
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new OpenVpnSessionException(StopError);
+            string name = Path.GetFileName(path), serviceName = ServicePrefix + name;
+            using (var manager = OpenSCManager(null, null, ConnectManager))
+            {
+                if (manager.IsInvalid)
+                    throw new Win32Exception();
+                using (var service = OpenService(manager, serviceName, QueryStatus | Stop | Delete))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (service.IsInvalid)
+                    {
+                        if (error != MissingService)
+                            throw new Win32Exception(error);
+                    }
+                    else
+                    {
+                        using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + serviceName))
+                            if (key == null || !string.Equals(key.GetValue("ImagePath") as string,
+                                CommandLine(EnginePath, path), StringComparison.OrdinalIgnoreCase))
+                                throw new OpenVpnSessionException(StopError);
+                        var timer = Stopwatch.StartNew();
+                        uint state;
+                        while ((state = State(service)) != Stopped && timer.ElapsedMilliseconds < StopTimeout)
+                        {
+                            if (state != StopPending)
+                            {
+                                ServiceStatus status;
+                                if (!ControlService(service, 1, out status))
+                                {
+                                    error = Marshal.GetLastWin32Error();
+                                    if (error != CannotAcceptControl && error != NotActive)
+                                        throw new Win32Exception(error);
+                                }
+                            }
+                            await Task.Delay(200);
+                        }
+                        if (state != Stopped)
+                            throw new OpenVpnSessionException(StopError);
+                        if (!DeleteService(service) && Marshal.GetLastWin32Error() != MarkedForDeletion)
+                            throw new Win32Exception();
+                    }
+                }
+            }
+            var adapterWait = Stopwatch.StartNew();
+            while (FindAdapter(name) != null)
+            {
+                if (adapterWait.ElapsedMilliseconds >= StopTimeout)
+                    throw new OpenVpnSessionException(StopError);
+                await Task.Delay(200);
+            }
+            File.Delete(ConfigPath(path));
+            Directory.Delete(path);
+        }
+
+        private static NetworkInterface FindAdapter(string name)
+        {
+            return NetworkInterface.GetAllNetworkInterfaces().SingleOrDefault(adapter =>
+                adapter.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string ConfigPath(string path)
+        {
+            return Path.Combine(path, Path.GetFileName(path) + ".conf");
+        }
+
+        private static string CommandLine(string executable, string path)
+        {
+            return "\"" + executable + "\" /tunnelservice \"" + ConfigPath(path) + "\"";
+        }
+
+        private static uint State(ServiceHandle service)
+        {
+            ServiceStatus status;
+            if (!QueryServiceStatus(service, out status))
+                throw new Win32Exception();
+            return status.CurrentState;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ServiceStatus
+        {
+            public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint;
+        }
+
+        private sealed class ServiceHandle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            private ServiceHandle() : base(true) { }
+            protected override bool ReleaseHandle() { return CloseServiceHandle(handle); }
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern ServiceHandle OpenSCManager(string computer, string database, uint access);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern ServiceHandle OpenService(ServiceHandle manager, string name, uint access);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern ServiceHandle CreateService(ServiceHandle manager, string name, string displayName, uint access,
+            uint type, uint startType, uint errorControl, string command, string loadOrderGroup, IntPtr tag, string dependencies,
+            string account, string password);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool StartService(ServiceHandle service, int count, IntPtr args);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ChangeServiceConfig2(ServiceHandle service, uint infoLevel, ref uint info);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool QueryServiceStatus(ServiceHandle service, out ServiceStatus status);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool ControlService(ServiceHandle service, uint control, out ServiceStatus status);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool DeleteService(ServiceHandle service);
+
+        [DllImport("advapi32.dll")]
+        private static extern bool CloseServiceHandle(IntPtr service);
+    }
+}

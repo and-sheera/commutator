@@ -23,6 +23,7 @@ $arguments = @(
     '/reference:System.Management.dll'
     '/reference:System.ServiceProcess.dll'
     '/reference:System.Security.dll'
+    '/reference:System.Web.Extensions.dll'
     "/out:$output"
     (Join-Path $sources 'AtomicFile.cs')
     (Join-Path $sources 'Program.cs')
@@ -31,7 +32,10 @@ $arguments = @(
     (Join-Path $sources 'OpenVpnSession.cs')
     (Join-Path $sources 'OpenVpnProfile.cs')
     (Join-Path $sources 'OpenVpnRuleReader.cs')
-    (Join-Path $sources 'OpenVpnProfiles.cs')
+    (Join-Path $sources 'VpnProfiles.cs')
+    (Join-Path $sources 'WireGuardProfile.cs')
+    (Join-Path $sources 'WireGuardTunnel.cs')
+    (Join-Path $sources 'RoutingTunnel.cs')
     (Join-Path $sources 'DomainRules.cs')
     (Join-Path $sources 'IPv4Network.cs')
     (Join-Path $sources 'SplitRoutingSession.cs')

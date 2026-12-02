@@ -72,7 +72,7 @@ $registration = @{
     Name = $service
     BinaryPathName = '"{0}" --service' -f $executable
     DisplayName = 'Коммутатор'
-    Description = 'Управляет OpenVPN, DNS и маршрутизацией на стенде.'
+    Description = 'Управляет VPN, DNS и маршрутизацией на стенде.'
     StartupType = 'Automatic'
     DependsOn = $openVpnService
 }

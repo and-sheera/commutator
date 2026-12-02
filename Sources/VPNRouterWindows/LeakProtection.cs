@@ -33,7 +33,7 @@ namespace Commutator
         private readonly Guid sublayer = Guid.NewGuid();
         private readonly uint networkIndex;
         private readonly ulong networkLuid;
-        private readonly HashSet<uint> guardedAdapters = new HashSet<uint>();
+        private readonly Dictionary<uint, AdapterGuard> guardedAdapters = new Dictionary<uint, AdapterGuard>();
         private readonly List<ulong> policy = new List<ulong>();
         private readonly Dictionary<IPAddress, ulong[]> paths = new Dictionary<IPAddress, ulong[]>();
         private IntPtr engine;
@@ -46,13 +46,15 @@ namespace Commutator
             Check(FwpmEngineOpen0(IntPtr.Zero, RpcAuthWinNT, IntPtr.Zero, ref session, out engine));
         }
 
-        public void Install(IPAddress[] networkDns, string openVpnPath, string proxyPath)
+        public void Install(IPAddress[] networkDns, string openVpnPath, string amneziaPath, string proxyPath)
         {
-            IntPtr openVpn = IntPtr.Zero, dnsProxy = IntPtr.Zero;
+            IntPtr openVpn = IntPtr.Zero, amnezia = IntPtr.Zero, dnsProxy = IntPtr.Zero;
             try
             {
                 if (openVpnPath != null)
                     Check(FwpmGetAppIdFromFileName0(openVpnPath, out openVpn));
+                if (amneziaPath != null)
+                    Check(FwpmGetAppIdFromFileName0(amneziaPath, out amnezia));
                 Check(FwpmGetAppIdFromFileName0(proxyPath, out dnsProxy));
                 Update(() =>
                 {
@@ -61,8 +63,6 @@ namespace Commutator
                     foreach (Guid ale in AleLayers)
                     {
                         Add(ale, EssentialWeight, Permit, Scalar(Flags, UInt32, LoopbackFlag, FlagsAllSet));
-                        if (openVpn != IntPtr.Zero)
-                            Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Pointer(AppId, ByteBlob, openVpn));
                         Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Scalar(Protocol, UInt8, (uint)ProtocolType.Udp),
                             Scalar(LocalPort, UInt16, 68), Scalar(RemotePort, UInt16, 67));
                         foreach (var server in networkDns)
@@ -72,26 +72,70 @@ namespace Commutator
                         Add(ale, DefaultWeight, Block);
                     }
                     Add(OutboundPacketV6, DefaultWeight, Block, Scalar(Flags, UInt32, LoopbackFlag, FlagsNoneSet));
+                    if (openVpn != IntPtr.Zero)
+                        AddTransportFilters(openVpn, udpOnly: false);
+                    if (amnezia != IntPtr.Zero)
+                        AddTransportFilters(amnezia, udpOnly: true);
                 });
             }
             finally
             {
                 if (openVpn != IntPtr.Zero)
                     FwpmFreeMemory0(ref openVpn);
+                if (amnezia != IntPtr.Zero)
+                    FwpmFreeMemory0(ref amnezia);
                 if (dnsProxy != IntPtr.Zero)
                     FwpmFreeMemory0(ref dnsProxy);
             }
+        }
+
+        public void AllowTransport(string executable, bool udpOnly)
+        {
+            IntPtr application = IntPtr.Zero;
+            try
+            {
+                Check(FwpmGetAppIdFromFileName0(executable, out application));
+                Update(() => AddTransportFilters(application, udpOnly));
+            }
+            finally
+            {
+                if (application != IntPtr.Zero)
+                    FwpmFreeMemory0(ref application);
+            }
+        }
+
+        private void AddTransportFilters(IntPtr application, bool udpOnly)
+        {
+            var conditions = new List<Condition> { Number(LocalInterface, networkLuid), Pointer(AppId, ByteBlob, application) };
+            if (udpOnly)
+                conditions.Add(Scalar(Protocol, UInt8, (uint)ProtocolType.Udp));
+            var fields = conditions.ToArray();
+            foreach (Guid layer in AleLayers)
+                Add(layer, EssentialWeight, Permit, fields);
         }
 
         public void SetPolicy(uint fallback, IEnumerable<uint> tunnels, IReadOnlyDictionary<IPv4Network, uint> networks,
             IEnumerable<IPAddress> invalidate)
         {
             var next = new List<ulong>();
-            var newAdapters = tunnels.Where(index => !guardedAdapters.Contains(index)).ToArray();
+            var adapters = new Dictionary<uint, ulong>();
+            foreach (uint index in tunnels)
+            {
+                ulong luid;
+                if (ConvertInterfaceIndexToLuid(index, out luid) == 0)
+                    adapters.Add(index, luid);
+            }
+            var expired = guardedAdapters.Where(pair =>
+            {
+                ulong luid;
+                return ConvertInterfaceIndexToLuid(pair.Key, out luid) != 0 || luid != pair.Value.Luid;
+            }).Select(pair => pair.Key).ToArray();
+            var guards = guardedAdapters.Where(pair => !expired.Contains(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value);
             var blocked = new Dictionary<IPAddress, ulong[]>();
             Update(() =>
             {
                 Delete(policy);
+                Delete(expired.Select(index => guardedAdapters[index].Filter));
                 if (fallback != 0)
                     foreach (Guid ale in AleLayers)
                         next.Add(Add(ale, FallbackWeight, Permit, Number(LocalInterface, Luid(fallback))));
@@ -109,11 +153,12 @@ namespace Commutator
                         ? Add(OutboundPacketV4, NetworkWeight, Block, Address(pair.Key))
                         : Add(OutboundPacketV4, NetworkWeight, Block, Address(pair.Key), Scalar(InterfaceIndex, UInt32, pair.Value, NotEqual)));
                 }
-                // Keep the source guard until shutdown, including while a removed tunnel is closing.
-                foreach (uint index in newAdapters)
-                    Add(OutboundPacketV4, EssentialWeight, Block, Number(LocalInterface, Luid(index)),
-                        Scalar(InterfaceIndex, UInt32, index, NotEqual));
-                foreach (uint index in guardedAdapters.Concat(newAdapters).Where(candidate => candidate != fallback))
+                // Keep the source guard until the adapter disappears, including while a removed tunnel is closing.
+                foreach (var adapter in adapters.Where(pair => !guards.ContainsKey(pair.Key)))
+                    guards.Add(adapter.Key, new AdapterGuard { Luid = adapter.Value, Filter =
+                        Add(OutboundPacketV4, EssentialWeight, Block, Number(LocalInterface, adapter.Value),
+                            Scalar(InterfaceIndex, UInt32, adapter.Key, NotEqual)) });
+                foreach (uint index in guards.Keys.Where(candidate => candidate != fallback))
                     next.Add(Add(OutboundPacketV4, DefaultWeight, Block, Scalar(InterfaceIndex, UInt32, index)));
                 foreach (var address in invalidate)
                 {
@@ -123,11 +168,18 @@ namespace Commutator
                     blocked.Add(address, AddPath(address, 0, false, false).ToArray());
                 }
             });
-            guardedAdapters.UnionWith(newAdapters);
+            guardedAdapters.Clear();
+            foreach (var pair in guards)
+                guardedAdapters.Add(pair.Key, pair.Value);
             policy.Clear();
             policy.AddRange(next);
             foreach (var pair in blocked)
                 paths[pair.Key] = pair.Value;
+        }
+
+        private struct AdapterGuard
+        {
+            public ulong Luid, Filter;
         }
 
         public void ForgetDestinations(IEnumerable<IPAddress> addresses)

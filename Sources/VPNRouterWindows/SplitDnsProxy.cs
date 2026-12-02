@@ -32,6 +32,7 @@ namespace Commutator
         public readonly uint Index;
         public readonly SemaphoreSlim Requests = new SemaphoreSlim(16);
         public bool Connected;
+        public uint NextHop;
         public IPAddress[] AdapterDns = Array.Empty<IPAddress>();
         public DirectionRules ServerRules = DirectionRules.Empty;
 
@@ -248,7 +249,7 @@ namespace Commutator
             foreach (string label in name.TrimEnd('.').Split('.'))
             {
                 if (label.Length == 0 || label.Length > 63)
-                    throw new OpenVpnSessionException("Некорректное имя сервера OpenVPN.");
+                    throw new OpenVpnSessionException("Некорректное имя сервера VPN.");
                 query.Add((byte)label.Length);
                 query.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
             }
@@ -277,7 +278,7 @@ namespace Commutator
                 catch (ObjectDisposedException) { }
                 catch (Win32Exception) { }
             }
-            throw new OpenVpnSessionException("Не удалось разрешить имя сервера OpenVPN через обычную сеть.");
+            throw new OpenVpnSessionException("Не удалось разрешить имя сервера VPN через обычную сеть.");
         }
 
         private static byte[] QueryServer(IPAddress server, uint index, byte[] query, bool overTcp, CancellationToken stop)

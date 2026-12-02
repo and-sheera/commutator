@@ -17,8 +17,10 @@ namespace Commutator
         private readonly StringBuilder line = new StringBuilder();
         private long offset;
         private bool continuing, discardLine;
+        private IPAddress routeGateway, peerAddress;
         public bool Connected { get; private set; }
         public IPAddress RemoteAddress { get; private set; }
+        public IPAddress TunnelGateway { get { return routeGateway ?? peerAddress; } }
         public DirectionRules Rules { get; private set; }
 
         public OpenVpnRuleReader(string path, IPv4Network[] profile)
@@ -67,6 +69,7 @@ namespace Commutator
                 {
                     networks.Clear();
                     domains.Clear();
+                    routeGateway = peerAddress = null;
                 }
                 continuing = false;
                 foreach (string option in value.Substring(push.Length, value.Length - push.Length - 1).Split(','))
@@ -86,6 +89,10 @@ namespace Commutator
                     }
                     else if (fields.Length == 2 && fields[0] == "push-continuation")
                         continuing = fields[1] == "2";
+                    else if (fields.Length == 2 && fields[0] == "route-gateway")
+                        routeGateway = TunnelAddress(fields[1]);
+                    else if (fields.Length == 3 && fields[0] == "ifconfig")
+                        peerAddress = TunnelAddress(fields[2]);
                 }
             }
             else if (value == "Initialization Sequence Completed")
@@ -101,6 +108,7 @@ namespace Commutator
                 Connected = continuing = false;
                 networks.Clear();
                 domains.Clear();
+                routeGateway = peerAddress = null;
             }
             else if (value.StartsWith("UDPv4 link remote: [AF_INET]", StringComparison.Ordinal) ||
                 value.StartsWith("Attempting to establish TCP connection with [AF_INET]", StringComparison.Ordinal) ||
@@ -112,6 +120,15 @@ namespace Commutator
                 if (end > start && IPv4Network.TryAddress(value.Substring(start, end - start), out address))
                     RemoteAddress = new IPv4Network(address, 32).Address;
             }
+        }
+
+        private static IPAddress TunnelAddress(string text)
+        {
+            uint address;
+            // In subnet topology the second ifconfig parameter is a netmask, not a peer.
+            if (!IPv4Network.TryAddress(text, out address) || address >> 24 == 0 || address >> 24 == 127 || address >> 24 >= 224)
+                return null;
+            return new IPv4Network(address, 32).Address;
         }
 
         private static string[] Fields(string text)

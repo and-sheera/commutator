@@ -28,7 +28,7 @@ namespace Commutator
         private readonly Button pasteRoutes = new Button { AutoSize = true, Text = "Вставить маршруты" };
         private readonly Button apply = new Button { AutoSize = true, Text = "Применить" };
         private readonly Button toggleRouting = new Button { AutoSize = true, Text = "Включить маршрутизацию" };
-        private readonly Button manageProfiles = new Button { AutoSize = true, Text = "Профили OpenVPN…" };
+        private readonly Button manageProfiles = new Button { AutoSize = true, Text = "Профили VPN…" };
         private readonly Label status = new Label { AutoSize = true, Text = "Проверка службы Коммутатора…" };
         private readonly Label directionStatus = new Label { AutoSize = true };
         private readonly Timer poll = new Timer { Interval = 750 };

@@ -10,12 +10,12 @@ using System.Text.RegularExpressions;
 
 namespace Commutator
 {
-    internal sealed class OpenVpnProfiles
+    internal sealed class VpnProfiles
     {
         // Leave room for the line ending and terminator in OpenVPN's 128-byte credential buffer.
         public const int MaxCredentialBytes = 126;
         private const int MaxProfiles = 128;
-        private static readonly Regex ManagedId = new Regex(@"\Amanaged-[0-9a-f]{32}\.ovpn\z");
+        private static readonly Regex ManagedId = new Regex(@"\Amanaged-[0-9a-f]{32}\.(ovpn|conf)\z");
         private static readonly Regex RuntimeName = new Regex(@"\Arun-[0-9a-f]{32}\z");
         private static readonly Regex TrustedRemote = new Regex(
             @"^(?<prefix>[ \t]*(?:--)?remote[ \t]+)(?<host>[a-zA-Z0-9._-]+)(?<suffix>[ \t][^\r\n]*)?(?=\r?$)",
@@ -27,17 +27,32 @@ namespace Commutator
         private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile };
         private readonly string catalog;
 
-        public OpenVpnProfiles(string catalog)
+        public VpnProfiles(string catalog)
         {
             this.catalog = catalog;
         }
 
         public IEnumerable<string> Ids()
         {
-            return Directory.EnumerateFiles(catalog, "managed-*.profile")
+            return Directory.EnumerateFiles(catalog, "managed-*")
                 .Where(path => (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
-                .Select(path => Path.GetFileNameWithoutExtension(path) + ".ovpn").Where(id => ManagedId.IsMatch(id))
+                .Select(path => IdForFile(Path.GetFileName(path))).Where(id => id != null && ManagedId.IsMatch(id))
                 .OrderBy(id => id, StringComparer.Ordinal);
+        }
+
+        private static string IdForFile(string name)
+        {
+            switch (Path.GetExtension(name))
+            {
+                case ".profile": return Path.ChangeExtension(name, ".ovpn");
+                case ".wgprofile": return Path.ChangeExtension(name, ".conf");
+                default: return null;
+            }
+        }
+
+        public static bool IsWireGuard(string id)
+        {
+            return id.EndsWith(".conf", StringComparison.Ordinal) && ManagedId.IsMatch(id);
         }
 
         public string Name(string id)
@@ -48,20 +63,22 @@ namespace Commutator
 
         public static string[] Inspect(string source)
         {
-            return Describe(OpenVpnProfile.Parse(source), "", 0);
+            return WireGuardProfile.Recognizes(source) ? Describe(WireGuardProfile.Parse(source), "") :
+                Describe(OpenVpnProfile.Parse(source), "", 0);
         }
 
         public string[] Details(string id)
         {
             var profile = Read(id);
-            return Describe(OpenVpnProfile.Parse(profile.Source), profile.Name, profile.Server);
+            return IsWireGuard(id) ? Describe(WireGuardProfile.Parse(profile.Source), profile.Name) :
+                Describe(OpenVpnProfile.Parse(profile.Source), profile.Name, profile.Server);
         }
 
         public string Import(string name, string source, string server, string username, string password, string keyPassword)
         {
             if (Ids().Count() >= MaxProfiles)
-                throw new OpenVpnSessionException("Можно сохранить до 128 профилей OpenVPN.");
-            string id = "managed-" + Guid.NewGuid().ToString("N") + ".ovpn";
+                throw new OpenVpnSessionException("Можно сохранить до 128 профилей VPN.");
+            string id = "managed-" + Guid.NewGuid().ToString("N") + (WireGuardProfile.Recognizes(source) ? ".conf" : ".ovpn");
             Save(id, new SavedProfile { Source = source }, name, server, username, password, keyPassword, replacing: false);
             return id;
         }
@@ -74,6 +91,11 @@ namespace Commutator
         public void Delete(string id)
         {
             File.Delete(ExistingPath(id));
+        }
+
+        public WireGuardProfile ReadWireGuard(string id)
+        {
+            return WireGuardProfile.Parse(Read(id).Source);
         }
 
         public string Prepare(string id, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve)
@@ -153,9 +175,12 @@ namespace Commutator
             ClearRuntimeDirectories(Directory.GetDirectories(catalog, "run-*").Where(directory =>
                 RuntimeName.IsMatch(Path.GetFileName(directory))));
             // Interrupted atomic saves leave only a DPAPI-protected temporary file.
-            foreach (string path in Directory.EnumerateFiles(catalog, "managed-*.profile.tmp"))
-                if (ManagedId.IsMatch(Path.GetFileName(path).Replace(".profile.tmp", ".ovpn")))
+            foreach (string path in Directory.EnumerateFiles(catalog, "managed-*.tmp"))
+            {
+                string id = IdForFile(Path.GetFileNameWithoutExtension(path));
+                if (id != null && ManagedId.IsMatch(id))
                     File.Delete(path);
+            }
         }
 
         public static void ClearRuntimeDirectories(IEnumerable<string> directories)
@@ -195,19 +220,32 @@ namespace Commutator
                 .Concat(profile.Servers).Concat(new[] { server.ToString(CultureInfo.InvariantCulture) }).ToArray();
         }
 
+        private static string[] Describe(WireGuardProfile profile, string name)
+        {
+            return new[] { "wireguard-profile", "0", "0", name, profile.Protocol, profile.Endpoint };
+        }
+
         private void Save(string id, SavedProfile saved, string name, string server, string username, string password,
             string keyPassword, bool replacing)
         {
-            var profile = OpenVpnProfile.Parse(saved.Source);
             saved.Name = name.Trim();
             if (saved.Name.Length == 0 || saved.Name.Length > 80 || saved.Name.Any(char.IsControl))
                 throw new OpenVpnSessionException("Укажите название профиля длиной до 80 символов.");
-            if (!int.TryParse(server, NumberStyles.None, CultureInfo.InvariantCulture, out saved.Server) ||
-                saved.Server >= profile.Servers.Length)
-                throw new OpenVpnSessionException("Выберите сервер OpenVPN из списка.");
-            saved.Username = profile.NeedsLogin ? Credential(username, saved.Username, "логин") : "";
-            saved.Password = profile.NeedsLogin ? Credential(password, saved.Password, "пароль учётной записи") : "";
-            saved.KeyPassword = profile.NeedsKeyPassword ? Credential(keyPassword, saved.KeyPassword, "пароль ключа") : "";
+            if (IsWireGuard(id))
+            {
+                saved.Source = WireGuardProfile.Parse(saved.Source).Source;
+                saved.Username = saved.Password = saved.KeyPassword = "";
+            }
+            else
+            {
+                var profile = OpenVpnProfile.Parse(saved.Source);
+                if (!int.TryParse(server, NumberStyles.None, CultureInfo.InvariantCulture, out saved.Server) ||
+                    saved.Server >= profile.Servers.Length)
+                    throw new OpenVpnSessionException("Выберите сервер OpenVPN из списка.");
+                saved.Username = profile.NeedsLogin ? Credential(username, saved.Username, "логин") : "";
+                saved.Password = profile.NeedsLogin ? Credential(password, saved.Password, "пароль учётной записи") : "";
+                saved.KeyPassword = profile.NeedsKeyPassword ? Credential(keyPassword, saved.KeyPassword, "пароль ключа") : "";
+            }
 
             string target = PathFor(id), temporary = target + ".tmp";
             byte[] data;
@@ -272,14 +310,14 @@ namespace Commutator
 
         private static OpenVpnSessionException Unreadable()
         {
-            return new OpenVpnSessionException("Не удалось прочитать сохранённый профиль OpenVPN.");
+            return new OpenVpnSessionException("Не удалось прочитать сохранённый профиль VPN.");
         }
 
         private string ExistingPath(string id)
         {
             string path = PathFor(id);
             if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                throw new OpenVpnSessionException("Сохранённый профиль OpenVPN отсутствует.");
+                throw new OpenVpnSessionException("Сохранённый профиль VPN отсутствует.");
             return path;
         }
 
@@ -287,7 +325,7 @@ namespace Commutator
         {
             if (!ManagedId.IsMatch(id))
                 throw new OpenVpnSessionException("Изменить можно только профиль, импортированный через окно Коммутатора.");
-            return Path.Combine(catalog, Path.ChangeExtension(id, ".profile"));
+            return Path.Combine(catalog, Path.ChangeExtension(id, IsWireGuard(id) ? ".wgprofile" : ".profile"));
         }
 
         private sealed class SavedProfile

@@ -135,7 +135,7 @@ namespace Commutator
             {
                 int count;
                 if (IPAddress.IsLoopback(endpoint))
-                    throw new OpenVpnSessionException("Не удалось закрепить сервер OpenVPN за обычной сетью.");
+                    throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
                 endpoints.TryGetValue(endpoint, out count);
                 if (count == 0)
                 {
@@ -147,7 +147,7 @@ namespace Commutator
                         RemoveRoutes(route => route.Address.Equals(endpoint) && route.Prefix == 32 && route.Index != direct.Index);
                     }
                     if (!EnsureRoute(endpoint, direct.Index, 32))
-                        throw new OpenVpnSessionException("Не удалось закрепить сервер OpenVPN за обычной сетью.");
+                        throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
                     if (protection != null)
                         protection.AllowDestinations(direct.Index, new[] { endpoint }, allowTraffic: false);
                     binding.Path = new AddressPath(direct.Index, false, false);
@@ -172,15 +172,21 @@ namespace Commutator
             }
         }
 
-        public void InstallProtection(string openVpnPath)
+        public void InstallProtection(string openVpnPath, string amneziaPath)
         {
             using (var current = Process.GetCurrentProcess())
             {
                 protection = new LeakProtection(gateway.InterfaceIndex);
-                protection.Install(networkDns, openVpnPath, current.MainModule.FileName);
+                protection.Install(networkDns, openVpnPath, amneziaPath, current.MainModule.FileName);
                 foreach (var endpoint in endpoints.Keys)
                     protection.AllowDestinations(direct.Index, new[] { endpoint }, allowTraffic: false);
             }
+        }
+
+        public void AllowOpenVpnTransport(string executable)
+        {
+            lock (gate)
+                protection.AllowTransport(executable, udpOnly: false);
         }
 
         public async Task StartDnsAsync()
@@ -291,6 +297,8 @@ namespace Commutator
 
         private static bool IsUnicast(IPAddress address)
         {
+            if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                return false;
             byte first = address.GetAddressBytes()[0];
             return first != 0 && first < 224 && !IPAddress.IsLoopback(address);
         }
@@ -619,7 +627,10 @@ namespace Commutator
 
         private uint NextHop(uint index)
         {
-            return index == gateway.InterfaceIndex ? gateway.NextHop : 0;
+            if (index == gateway.InterfaceIndex)
+                return gateway.NextHop;
+            var tunnel = upstreams.Values.FirstOrDefault(path => path.Index == index);
+            return tunnel == null ? 0 : tunnel.NextHop;
         }
 
         public async Task StopAsync()

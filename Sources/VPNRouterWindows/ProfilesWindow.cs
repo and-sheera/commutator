@@ -41,27 +41,30 @@ namespace Commutator
 
     internal sealed class ProfilesWindow : Form
     {
-        private readonly ListBox profiles = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Профили OpenVPN" };
+        private readonly ListBox profiles = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Профили VPN" };
         private readonly Button add = new Button { AutoSize = true, Text = "Импортировать…" };
+        private readonly Button addLink = new Button { AutoSize = true, Text = "Добавить ссылку Amnezia…" };
         private readonly Button edit = new Button { AutoSize = true, Text = "Изменить…" };
         private readonly Button delete = new Button { AutoSize = true, Text = "Удалить…" };
         private bool busy;
 
         public ProfilesWindow()
         {
-            Text = "Профили OpenVPN";
+            Text = "Профили VPN";
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Font;
             MinimizeBox = MaximizeBox = false;
             var close = new Button { AutoSize = true, Text = "Закрыть", DialogResult = DialogResult.Cancel };
             var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom };
-            buttons.Controls.AddRange(new Control[] { add, edit, delete, close });
+            buttons.Controls.AddRange(new Control[] { add, addLink, edit, delete, close });
+            ClientSize = new System.Drawing.Size(buttons.GetPreferredSize(System.Drawing.Size.Empty).Width, ClientSize.Height);
             Controls.Add(profiles);
             Controls.Add(buttons);
             CancelButton = close;
             profiles.SelectedIndexChanged += (sender, args) => UpdateControls();
             Shown += async (sender, args) => await RunAsync(() => LoadAsync(null));
             add.Click += async (sender, args) => await RunAsync(ImportAsync);
+            addLink.Click += async (sender, args) => await RunAsync(ImportLinkAsync);
             edit.Click += async (sender, args) => await RunAsync(EditAsync);
             delete.Click += async (sender, args) => await RunAsync(DeleteAsync);
             FormClosing += (sender, args) => args.Cancel |= busy;
@@ -94,22 +97,50 @@ namespace Commutator
 
         private async Task ImportAsync()
         {
-            using (var file = new OpenFileDialog { Filter = "Профиль OpenVPN (*.ovpn)|*.ovpn", CheckFileExists = true })
+            using (var file = new OpenFileDialog { Filter = "Профили VPN (*.ovpn, *.conf)|*.ovpn;*.conf", CheckFileExists = true })
                 if (file.ShowDialog(this) == DialogResult.OK)
                     await ImportFileAsync(file.FileName);
         }
 
         private async Task ImportFileAsync(string path)
         {
-            if (!Path.GetExtension(path).Equals(".ovpn", StringComparison.OrdinalIgnoreCase))
-                throw new OpenVpnSessionException("Выберите файл .ovpn.");
+            string extension = Path.GetExtension(path).ToLowerInvariant();
+            if (extension != ".ovpn" && extension != ".conf")
+                throw new OpenVpnSessionException("Выберите файл .ovpn или .conf.");
             string source;
             try { source = OpenVpnProfile.ReadSource(path); }
-            catch (DecoderFallbackException) { throw new OpenVpnSessionException("Сохраните файл .ovpn в кодировке UTF-8."); }
-            catch (IOException) { throw new OpenVpnSessionException("Не удалось прочитать файл .ovpn."); }
-            catch (UnauthorizedAccessException) { throw new OpenVpnSessionException("Нет доступа к файлу .ovpn."); }
+            catch (DecoderFallbackException) { throw new OpenVpnSessionException("Сохраните файл профиля в кодировке UTF-8."); }
+            catch (IOException) { throw new OpenVpnSessionException("Не удалось прочитать файл профиля."); }
+            catch (UnauthorizedAccessException) { throw new OpenVpnSessionException("Нет доступа к файлу профиля."); }
+            if (extension == ".conf" && !WireGuardProfile.Recognizes(source))
+                throw new OpenVpnSessionException("Выберите профиль AmneziaWG или WireGuard.");
             var details = await RoutingService.SendAsync("profile.inspect", source);
             await OpenEditorAsync(details, Path.GetFileNameWithoutExtension(path), source, null);
+        }
+
+        private async Task ImportLinkAsync()
+        {
+            using (var dialog = new Form { Text = "Ссылка Amnezia", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false })
+            {
+                var link = new TextBox { Dock = DockStyle.Top, AccessibleName = "Ссылка Amnezia", UseSystemPasswordChar = true,
+                    MaxLength = OpenVpnProfile.MaxBytes };
+                var next = new Button { Text = "Продолжить", AutoSize = true, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "Отмена", AutoSize = true, DialogResult = DialogResult.Cancel };
+                var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true };
+                buttons.Controls.AddRange(new Control[] { next, cancel });
+                dialog.Controls.Add(link);
+                dialog.Controls.Add(buttons);
+                dialog.AcceptButton = next;
+                dialog.CancelButton = cancel;
+                if (dialog.ShowDialog(this) != DialogResult.OK)
+                    return;
+                string source = link.Text.Trim();
+                if (!source.StartsWith("vpn://", StringComparison.OrdinalIgnoreCase))
+                    throw new OpenVpnSessionException("Вставьте ссылку Amnezia, которая начинается с vpn://.");
+                var details = await RoutingService.SendAsync("profile.inspect", source);
+                await OpenEditorAsync(details, details[4], source, null);
+            }
         }
 
         private async Task EditAsync()
@@ -142,7 +173,7 @@ namespace Commutator
         private void UpdateControls()
         {
             var selected = profiles.SelectedItem as ProfileChoice;
-            add.Enabled = profiles.Enabled = !busy;
+            add.Enabled = addLink.Enabled = profiles.Enabled = !busy;
             edit.Enabled = delete.Enabled = !busy && selected != null && selected.Editable;
         }
 
@@ -150,7 +181,7 @@ namespace Commutator
         {
             string message = error is OpenVpnSessionException ? error.Message :
                 "Не удалось выполнить операцию с профилем. Проверьте доступ к службе Коммутатора.";
-            MessageBox.Show(owner, message, "Профили OpenVPN", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(owner, message, "Профили VPN", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -158,9 +189,9 @@ namespace Commutator
     {
         private readonly TextBox name = new TextBox { Dock = DockStyle.Top, MaxLength = 80 };
         private readonly ComboBox servers = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList };
-        private readonly TextBox login = new TextBox { Dock = DockStyle.Top, MaxLength = OpenVpnProfiles.MaxCredentialBytes };
-        private readonly TextBox password = new TextBox { Dock = DockStyle.Top, MaxLength = OpenVpnProfiles.MaxCredentialBytes, UseSystemPasswordChar = true };
-        private readonly TextBox keyPassword = new TextBox { Dock = DockStyle.Top, MaxLength = OpenVpnProfiles.MaxCredentialBytes, UseSystemPasswordChar = true };
+        private readonly TextBox login = new TextBox { Dock = DockStyle.Top, MaxLength = VpnProfiles.MaxCredentialBytes };
+        private readonly TextBox password = new TextBox { Dock = DockStyle.Top, MaxLength = VpnProfiles.MaxCredentialBytes, UseSystemPasswordChar = true };
+        private readonly TextBox keyPassword = new TextBox { Dock = DockStyle.Top, MaxLength = VpnProfiles.MaxCredentialBytes, UseSystemPasswordChar = true };
         private readonly string source, id;
         private readonly TableLayoutPanel fields = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Dock = DockStyle.Fill };
         private bool saving;
@@ -168,12 +199,14 @@ namespace Commutator
 
         public ProfileEditor(string[] details, string profileName, string source, string id)
         {
-            if (details.Length < 6 || details[0] != "profile")
+            bool wireGuard = details.Length == 6 && details[0] == "wireguard-profile";
+            if (!wireGuard && (details.Length < 6 || details[0] != "profile"))
                 throw new InvalidDataException();
             this.source = source;
             this.id = id;
             bool needsLogin = details[1] == "1", needsKeyPassword = details[2] == "1";
-            Text = id == null ? "Импорт OpenVPN" : "Профиль OpenVPN";
+            string protocol = wireGuard ? details[4] : "OpenVPN";
+            Text = (id == null ? "Импорт " : "Профиль ") + protocol;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Font;
             AutoSize = true;
@@ -182,10 +215,15 @@ namespace Commutator
             MinimizeBox = MaximizeBox = false;
             name.Text = profileName;
             AddField("Название", name);
-            for (int i = 4; i < details.Length - 1; i++)
-                servers.Items.Add(details[i]);
-            servers.SelectedIndex = int.Parse(details[details.Length - 1], CultureInfo.InvariantCulture);
-            AddField("Сервер", servers);
+            if (wireGuard)
+                AddField("Сервер", new TextBox { Text = details[5], ReadOnly = true, Dock = DockStyle.Top });
+            else
+            {
+                for (int i = 4; i < details.Length - 1; i++)
+                    servers.Items.Add(details[i]);
+                servers.SelectedIndex = int.Parse(details[details.Length - 1], CultureInfo.InvariantCulture);
+                AddField("Сервер", servers);
+            }
             if (needsLogin)
             {
                 AddField("Логин", login);

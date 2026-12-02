@@ -17,7 +17,7 @@ namespace Commutator
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private readonly object gate = new object();
         private readonly string catalog;
-        private readonly OpenVpnProfiles savedProfiles;
+        private readonly VpnProfiles savedProfiles;
         private readonly RunDirections runDirections;
         private RoutingUpdates directionUpdates;
         private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
@@ -33,7 +33,7 @@ namespace Commutator
         public RoutingController(string catalog, RunDirections run)
         {
             this.catalog = catalog;
-            savedProfiles = new OpenVpnProfiles(catalog);
+            savedProfiles = new VpnProfiles(catalog);
             runDirections = run;
         }
 
@@ -119,7 +119,8 @@ namespace Commutator
                         case "status":
                             return Snapshot();
                         case "profiles":
-                            return new[] { "profiles" }.Concat(Profiles().Select(Path.GetFileName)).Concat(savedProfiles.Ids()).ToArray();
+                            return new[] { "profiles" }.Concat(Profiles().Select(Path.GetFileName))
+                                .Concat(savedProfiles.Ids().Where(id => !VpnProfiles.IsWireGuard(id))).ToArray();
                         case "profiles.list":
                             return new[] { "profiles" }.Concat(Profiles().SelectMany(path =>
                                 new[] { Path.GetFileName(path), Path.GetFileName(path), "0" })).Concat(savedProfiles.Ids().SelectMany(id =>
@@ -152,7 +153,7 @@ namespace Commutator
                     return Snapshot();
                 }
                 if (request.Length == 2 && request[0] == "profile.inspect")
-                    return OpenVpnProfiles.Inspect(request[1]);
+                    return VpnProfiles.Inspect(request[1]);
                 if (request.Length == 2 && request[0] == "profile.details")
                     return savedProfiles.Details(request[1]);
                 if (request.Length == 7 && (request[0] == "profile.import" || request[0] == "profile.update"))
