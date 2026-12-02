@@ -145,7 +145,14 @@ function Remove-Installation {
     }
     # Keep the maintenance entry point available if a running window still locks the executable.
     [IO.File]::Delete($exe)
-    if (Test-Path -LiteralPath $catalog) { [IO.Directory]::Delete($catalog, $true) }
+    if (Test-Path -LiteralPath $catalog) {
+        $profiles = Get-Item -LiteralPath $catalog -Force
+        if (-not $profiles.PSIsContainer -or $profiles.FullName -ne $catalog -or
+            ($profiles.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Каталог профилей Коммутатора имеет неожиданный путь или тип.'
+        }
+        [IO.Directory]::Delete($profiles.FullName, $true)
+    }
     foreach ($record in ($tapRecords + $groupRecords)) { [IO.File]::Delete($record.FullName) }
     $remaining = @(Get-ChildItem -LiteralPath $root.FullName -Force)
     if ($remaining | Where-Object FullName -ne $installedSetup) {
