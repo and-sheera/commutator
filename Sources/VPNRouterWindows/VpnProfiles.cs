@@ -68,6 +68,11 @@ namespace Commutator
             return id.EndsWith(".xsub", StringComparison.Ordinal) && ManagedId.IsMatch(id);
         }
 
+        public static bool IsSubscriptionServer(string id)
+        {
+            return SubscriptionServerId.IsMatch(id);
+        }
+
         public static string ServerId(string subscriptionId, string serverKey)
         {
             return Path.GetFileNameWithoutExtension(subscriptionId) + "-" + serverKey + ".xray";
@@ -81,7 +86,7 @@ namespace Commutator
 
         public string Name(string id)
         {
-            try { return Read(id).Name; }
+            try { return Read(id, nameOnly: true).Name; }
             catch (OpenVpnSessionException) { return "Профиль не читается (" + id.Substring("managed-".Length, 8) + ")"; }
         }
 
@@ -133,11 +138,11 @@ namespace Commutator
             return WireGuardProfile.Parse(Read(id).Source);
         }
 
-        public XrayProfile ReadXray(string id)
+        public XrayProfile ReadXray(string id, IDictionary<string, XraySubscription> subscriptions = null)
         {
             var match = SubscriptionServerId.Match(id);
             if (match.Success)
-                return ReadSubscriptionServer(match).ReadProfile();
+                return ReadSubscriptionServer(match, subscriptions).ReadProfile();
             return XrayProfile.Parse(Read(id).Source);
         }
 
@@ -417,7 +422,7 @@ namespace Commutator
             return value;
         }
 
-        private SavedProfile Read(string id)
+        private SavedProfile Read(string id, bool nameOnly = false)
         {
             try
             {
@@ -430,11 +435,16 @@ namespace Commutator
                 {
                     using (var buffer = new MemoryStream(data))
                     using (var reader = new BinaryReader(buffer, OpenVpnProfile.Utf8))
+                    {
+                        string name = reader.ReadString();
+                        if (nameOnly)
+                            return new SavedProfile { Name = name };
                         return new SavedProfile
                         {
-                            Name = reader.ReadString(), Server = reader.ReadInt32(), Username = reader.ReadString(),
+                            Name = name, Server = reader.ReadInt32(), Username = reader.ReadString(),
                             Password = reader.ReadString(), KeyPassword = reader.ReadString(), Source = reader.ReadString()
                         };
+                    }
                 }
                 finally { Array.Clear(data, 0, data.Length); }
             }

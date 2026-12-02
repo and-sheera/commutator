@@ -83,8 +83,10 @@ namespace Commutator
                 return XraySubscriptionSnapshot.Parse(body, headers);
             };
             string[] running = null;
+            RoutingUpdates activeUpdates = null;
             RunDirections run = (updates, stop, status) =>
             {
+                activeUpdates = updates;
                 running = updates.Current.TunnelProfiles.ToArray();
                 return Task.Delay(Timeout.Infinite, stop);
             };
@@ -110,6 +112,7 @@ namespace Commutator
                 if (!SpinWait.SpinUntil(() => Volatile.Read(ref running) != null, 3000))
                     throw new Exception("Routing did not start.");
                 Equal(firstId + "," + secondId, string.Join(",", running));
+                var original = activeUpdates.Current;
 
                 body = Convert.ToBase64String(Encoding.UTF8.GetBytes(second + "-renamed\n" + first)).TrimEnd('=');
                 controller.Dispatch(new[] { "subscription.refresh", id });
@@ -118,8 +121,14 @@ namespace Commutator
                 Equal(firstId, details[16]);
                 if (!details[14].StartsWith("Second-renamed", StringComparison.Ordinal))
                     throw new Exception("Renaming an unchanged outbound must preserve the direction selection.");
+                if (activeUpdates.Current != original)
+                    throw new Exception("Renaming and reordering must not change active tunnels.");
 
-                body = "{\"remarks\":\"Second\",\"outbounds\":[{\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"second.example\",\"port\":443,\"password\":\"synthetic\"}]},\"streamSettings\":{\"security\":\"tls\"}}]}";
+                body = "{\"remarks\":\"Second-renamed\",\"inbounds\":[{\"tag\":\"from-provider\"}],\"outbounds\":[" +
+                    "{\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"second.example\",\"port\":443,\"password\":\"rotated\"}]}," +
+                    "\"streamSettings\":{\"security\":\"tls\",\"tlsSettings\":{\"masterKeyLog\":\"from-provider\"}," +
+                    "\"sockopt\":{\"dialerProxy\":\"frag\",\"interface\":\"from-provider\"}}}," +
+                    "{\"tag\":\"frag\",\"protocol\":\"freedom\",\"settings\":{\"fragment\":{\"packets\":\"tlshello\",\"length\":\"100-200\"}}}]}";
                 int before = fetches;
                 controller.RefreshDueSubscriptions(DateTimeOffset.UtcNow.AddHours(3));
                 Equal("0", controller.Dispatch(new[] { "subscription.details", id })[2]);
@@ -131,8 +140,16 @@ namespace Commutator
                 Equal(firstId, details[16]);
                 Equal("1", details[18]);
                 var profiles = new VpnProfiles(catalog);
-                Equal("second.example", profiles.ReadXray(secondId).Host);
+                var profile = profiles.ReadXray(secondId);
+                Equal("second.example", profile.Host);
                 Equal("first.example", profiles.ReadXray(firstId).Host);
+                string runtime = profile.RuntimeConfig(IPAddress.Parse("192.0.2.1"), "synthetic-tun", "synthetic-lan",
+                    IPAddress.Parse("198.18.0.1"), 1234, "test-user", "test-password");
+                if (!runtime.Contains("\"dialerProxy\":\"fragment\"") || !runtime.Contains("\"password\":\"rotated\"") ||
+                    !runtime.Contains("\"protocol\":\"freedom\"") || runtime.Contains("from-provider"))
+                    throw new Exception("JSON subscriptions must run the sanitized proxy and its fragmentation hop.");
+                if (activeUpdates.Current == original)
+                    throw new Exception("Rotating the active server configuration must request reconciliation.");
 
                 body = "invalid";
                 controller.Dispatch(new[] { "subscription.update", id, "Test", "TestClient/2" });

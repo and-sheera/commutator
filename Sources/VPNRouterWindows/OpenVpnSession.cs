@@ -57,6 +57,7 @@ namespace Commutator
             bool xrayPermitted = false;
             uint servicePid = 0;
             string openVpn = null;
+            var subscriptionProfiles = new Dictionary<string, XrayProfile>(StringComparer.OrdinalIgnoreCase);
 
             Func<RoutingTunnel, IPAddress, bool> reserve = (tunnel, endpoint) =>
             {
@@ -69,7 +70,9 @@ namespace Commutator
             {
                 if (VpnProfiles.IsXray(profile))
                 {
-                    var config = profiles.ReadXray(profile);
+                    XrayProfile config;
+                    if (!subscriptionProfiles.TryGetValue(profile, out config))
+                        config = profiles.ReadXray(profile);
                     var endpoint = routing.ResolveEndpoints(config.Host, stop).First();
                     var download = config.DownloadHost == null ? null : routing.ResolveEndpoints(config.DownloadHost, stop).First();
                     var xrayTunnel = new XrayTunnel(profiles);
@@ -148,6 +151,14 @@ namespace Commutator
                         try
                         {
                             var desired = new HashSet<string>(settings.TunnelProfiles, StringComparer.OrdinalIgnoreCase);
+                            var subscriptions = new Dictionary<string, XraySubscription>();
+                            subscriptionProfiles = desired.Where(VpnProfiles.IsSubscriptionServer)
+                                .ToDictionary(profile => profile, profile => profiles.ReadXray(profile, subscriptions),
+                                    StringComparer.OrdinalIgnoreCase);
+                            var changedProfiles = new HashSet<string>(pool.Items.Where(pair =>
+                                subscriptionProfiles.ContainsKey(pair.Key) &&
+                                ((XrayTunnel)pair.Value).ProfileFingerprint != subscriptionProfiles[pair.Key].Fingerprint)
+                                .Select(pair => pair.Key), StringComparer.OrdinalIgnoreCase);
                             var adapters = Tunnel.AdapterNames();
                             int openVpnCount = desired.Count(profile => !VpnProfiles.IsWireGuard(profile) && !VpnProfiles.IsXray(profile));
                             bool needsWireGuard = desired.Any(VpnProfiles.IsWireGuard);
@@ -185,9 +196,9 @@ namespace Commutator
                                 routing.AllowTransport(xray);
                                 xrayPermitted = true;
                             }
-                            if (configured && pool.Items.Keys.Any(profile => !desired.Contains(profile)))
-                                routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key)));
-                            await pool.ApplyAsync(desired, startTunnel, stopTunnel);
+                            if (configured && (changedProfiles.Count != 0 || pool.Items.Keys.Any(profile => !desired.Contains(profile))))
+                                routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key) && !changedProfiles.Contains(pair.Key)));
+                            await pool.ApplyAsync(desired, startTunnel, stopTunnel, changedProfiles);
                             if (!configured)
                             {
                                 // An administrator profile can delegate server selection to a nested config.

@@ -286,10 +286,12 @@ namespace Commutator
         private readonly Dictionary<string, T> items = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
         public IReadOnlyDictionary<string, T> Items { get { return items; } }
 
-        public async Task ApplyAsync(IEnumerable<string> profiles, Func<string, Task<T>> start, Func<T, Task> stop)
+        public async Task ApplyAsync(IEnumerable<string> profiles, Func<string, Task<T>> start, Func<T, Task> stop,
+            ISet<string> changedProfiles = null)
         {
             var desired = new HashSet<string>(profiles, items.Comparer);
-            foreach (string profile in items.Keys.Where(profile => !desired.Contains(profile)).ToArray())
+            foreach (string profile in items.Keys.Where(profile => !desired.Contains(profile) ||
+                changedProfiles != null && changedProfiles.Contains(profile)).ToArray())
             {
                 await stop(items[profile]);
                 items.Remove(profile);

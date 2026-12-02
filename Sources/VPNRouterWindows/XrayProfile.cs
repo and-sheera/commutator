@@ -21,17 +21,19 @@ namespace Commutator
             "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305"
         };
         private readonly Dictionary<string, object> outbound;
+        private readonly Dictionary<string, object> fragment;
         public readonly string Name, Protocol, Host, Endpoint, DownloadHost;
         public string Fingerprint
         {
             get
             {
                 using (var hash = System.Security.Cryptography.SHA256.Create())
-                    return Convert.ToBase64String(hash.ComputeHash(OpenVpnProfile.Utf8.GetBytes(Serializer().Serialize(outbound))));
+                    return Convert.ToBase64String(hash.ComputeHash(OpenVpnProfile.Utf8.GetBytes(Serializer().Serialize(new[] { outbound, fragment }))));
             }
         }
 
-        private XrayProfile(string scheme, string name, string host, int port, object settings, Dictionary<string, object> stream)
+        private XrayProfile(string scheme, string name, string host, int port, object settings, Dictionary<string, object> stream,
+            Dictionary<string, object> fragment = null)
         {
             Host = host;
             Endpoint = (host.Contains(":") ? "[" + host + "]" : host) + ":" + port.ToString(CultureInfo.InvariantCulture);
@@ -41,6 +43,7 @@ namespace Commutator
             string kind = scheme == "ss" ? "shadowsocks" : Protocol == "Hysteria2" ? "hysteria" : scheme;
             outbound = new Dictionary<string, object> { { "tag", "proxy" }, { "protocol", kind }, { "settings", settings },
                 { "streamSettings", stream } };
+            this.fragment = fragment;
             var download = DownloadSettings(stream);
             DownloadHost = download == null ? null : (string)download["address"];
         }
@@ -95,7 +98,18 @@ namespace Commutator
             // The service resolves and pins the dial address before enabling system DNS. TLS still uses the link's name.
             settings["address"] = endpoint.ToString();
             var socketOptions = new { @interface = physicalAdapter };
-            stream["sockopt"] = socketOptions;
+            var outbounds = new List<Dictionary<string, object>> { proxy };
+            if (fragment == null)
+                stream["sockopt"] = socketOptions;
+            else
+            {
+                stream["sockopt"] = new { @interface = physicalAdapter, dialerProxy = "fragment" };
+                outbounds.Add(new Dictionary<string, object>
+                {
+                    { "tag", "fragment" }, { "protocol", "freedom" }, { "settings", new { fragment = fragment } },
+                    { "streamSettings", new { sockopt = socketOptions } }
+                });
+            }
             var download = DownloadSettings(stream);
             if (download != null)
             {
@@ -111,7 +125,7 @@ namespace Commutator
                     new { protocol = "socks", listen = "127.0.0.1", port = probePort,
                         settings = new { auth = "password", accounts = new[] { new { user = probeUser, pass = probePassword } }, udp = false } }
                 },
-                outbounds = new[] { proxy }
+                outbounds = outbounds
             });
         }
 

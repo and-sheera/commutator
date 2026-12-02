@@ -23,6 +23,7 @@ namespace Commutator
         private readonly Func<string, string, XraySubscriptionSnapshot> fetchSubscription;
         private readonly HashSet<string> refreshingSubscriptions = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> subscriptionSaveErrors = new Dictionary<string, string>();
+        private readonly Dictionary<string, long> subscriptionSchedule = new Dictionary<string, long>();
         private readonly SemaphoreSlim subscriptionDownloads = new SemaphoreSlim(2);
         private int subscriptionCatalogVersion;
         private RoutingUpdates directionUpdates;
@@ -196,6 +197,7 @@ namespace Commutator
                 throw new OpenVpnSessionException("Сначала уберите этот профиль из направлений и примените изменения.");
             savedProfiles.Delete(id);
             subscriptionSaveErrors.Remove(id);
+            subscriptionSchedule.Remove(id);
             if (VpnProfiles.IsSubscription(id))
                 subscriptionCatalogVersion++;
             return new[] { "deleted", id };
@@ -222,7 +224,14 @@ namespace Commutator
             }
             if (request.Length == 2 && request[0] == "subscription.refresh")
             {
-                StartSubscriptionRefresh(id);
+                if (!refreshingSubscriptions.Contains(id))
+                {
+                    string name;
+                    var subscription = savedProfiles.ReadSubscription(id, out name);
+                    subscription.NextAttempt = 0;
+                    savedProfiles.SaveSubscription(id, name, subscription);
+                    StartSubscriptionRefresh(id, name, subscription);
+                }
                 return new[] { "saved", id };
             }
             if (request.Length == 4 && request[0] == "subscription.update")
@@ -234,6 +243,8 @@ namespace Commutator
                 string userAgent = XraySubscription.ValidateUserAgent(request[3]);
                 bool changed = subscription.UserAgent != userAgent;
                 subscription.UserAgent = userAgent;
+                if (changed)
+                    subscription.NextAttempt = 0;
                 savedProfiles.SaveSubscription(id, request[2], subscription);
                 if (originalName != request[2].Trim())
                     subscriptionCatalogVersion++;
@@ -266,20 +277,37 @@ namespace Commutator
 
         public void RefreshDueSubscriptions(DateTimeOffset now)
         {
-            lock (gate)
+            long current = now.ToUnixTimeSeconds();
+            foreach (string id in savedProfiles.Ids().Where(VpnProfiles.IsSubscription))
             {
-                if (shuttingDown)
-                    return;
-                foreach (string id in savedProfiles.Ids().Where(VpnProfiles.IsSubscription))
+                long next;
+                lock (gate)
                 {
-                    if (refreshingSubscriptions.Contains(id))
+                    if (shuttingDown)
+                        return;
+                    if (refreshingSubscriptions.Contains(id) ||
+                        (subscriptionSchedule.TryGetValue(id, out next) && next > current))
                         continue;
-                    string name;
-                    XraySubscription subscription;
-                    try { subscription = savedProfiles.ReadSubscription(id, out name); }
-                    catch (OpenVpnSessionException) { continue; }
-                    if (subscription.NextAttempt <= now.ToUnixTimeSeconds())
-                        StartSubscriptionRefresh(id, name, subscription);
+                }
+                string name;
+                XraySubscription subscription;
+                try { subscription = savedProfiles.ReadSubscription(id, out name); }
+                catch (OpenVpnSessionException) { continue; }
+                lock (gate)
+                {
+                    if (shuttingDown)
+                        return;
+                    if (refreshingSubscriptions.Contains(id) ||
+                        (subscriptionSchedule.TryGetValue(id, out next) && next > current))
+                        continue;
+                    if (subscription.NextAttempt <= current)
+                    {
+                        // Reload under the gate in case an operator edited or deleted this subscription during the scan.
+                        try { StartSubscriptionRefresh(id); }
+                        catch (OpenVpnSessionException) { }
+                    }
+                    else
+                        subscriptionSchedule[id] = subscription.NextAttempt;
                 }
             }
         }
@@ -296,6 +324,7 @@ namespace Commutator
         private void StartSubscriptionRefresh(string id, string name, XraySubscription subscription)
         {
             refreshingSubscriptions.Add(id);
+            subscriptionSchedule.Remove(id);
             Task.Run(async () =>
             {
                 await subscriptionDownloads.WaitAsync();
@@ -312,26 +341,44 @@ namespace Commutator
                     {
                         if (shuttingDown)
                             return;
+                        bool restartChangedTunnels = false;
                         if (downloaded != null)
                         {
                             var assigned = new HashSet<string>(LoadDirections().Items.Select(item => item.Profile),
                                 StringComparer.OrdinalIgnoreCase);
                             downloaded.PreserveSelections(subscription.Snapshot, key => assigned.Contains(VpnProfiles.ServerId(id, key)));
+                            if (directionUpdates != null)
+                            {
+                                var previous = subscription.Snapshot.Servers.ToDictionary(server => server.Key, server => server.Fingerprint);
+                                var active = new HashSet<string>(directionUpdates.Current.TunnelProfiles, StringComparer.OrdinalIgnoreCase);
+                                restartChangedTunnels = downloaded.Servers.Any(server =>
+                                {
+                                    string fingerprint;
+                                    return active.Contains(VpnProfiles.ServerId(id, server.Key)) &&
+                                        previous.TryGetValue(server.Key, out fingerprint) && fingerprint != server.Fingerprint;
+                                });
+                            }
                             subscription.Snapshot = downloaded;
                             subscription.Error = "";
                         }
                         var delay = downloaded == null ? TimeSpan.FromMinutes(10) : TimeSpan.FromHours(downloaded.Hours);
                         subscription.NextAttempt = DateTimeOffset.UtcNow.Add(delay).ToUnixTimeSeconds();
                         savedProfiles.SaveSubscription(id, name, subscription);
+                        subscriptionSchedule[id] = subscription.NextAttempt;
                         if (downloaded != null)
                             subscriptionCatalogVersion++;
+                        if (restartChangedTunnels)
+                            directionUpdates.Current = new RoutingDirections(directionUpdates.Current.Fallback, directionUpdates.Current.Items);
                         subscriptionSaveErrors.Remove(id);
                     }
                 }
                 catch (Exception)
                 {
                     lock (gate)
+                    {
                         subscriptionSaveErrors[id] = "Не удалось сохранить обновление подписки Xray.";
+                        subscriptionSchedule[id] = DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeSeconds();
+                    }
                 }
                 finally
                 {

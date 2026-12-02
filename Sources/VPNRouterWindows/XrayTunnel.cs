@@ -25,6 +25,7 @@ namespace Commutator
         private int probePort, misses;
         private Task<bool> probe;
         private XrayProcess process;
+        public string ProfileFingerprint { get; private set; }
 
         public XrayTunnel(VpnProfiles profiles) { this.profiles = profiles; }
 
@@ -41,6 +42,7 @@ namespace Commutator
             uint networkIndex, CancellationToken stop)
         {
             stop.ThrowIfCancellationRequested();
+            ProfileFingerprint = profile.Fingerprint;
             var adapters = NetworkInterface.GetAllNetworkInterfaces();
             var physical = adapters.FirstOrDefault(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4) &&
                 adapter.GetIPProperties().GetIPv4Properties().Index == networkIndex);

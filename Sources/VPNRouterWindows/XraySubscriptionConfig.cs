@@ -15,7 +15,8 @@ namespace Commutator
         public static XrayProfile ParseSubscriptionConfig(string source)
         {
             var config = Object(source);
-            var proxies = Objects(config, "outbounds").Where(outbound => SubscriptionProtocols.ContainsKey(Text(outbound, "protocol") ?? "")).ToArray();
+            var outbounds = Objects(config, "outbounds");
+            var proxies = outbounds.Where(outbound => SubscriptionProtocols.ContainsKey(Text(outbound, "protocol") ?? "")).ToArray();
             var proxy = proxies.FirstOrDefault(outbound => Text(outbound, "tag") == "proxy") ?? proxies.FirstOrDefault();
             if (proxy == null)
                 throw Invalid("В конфиге подписки нет поддерживаемого сервера Xray.");
@@ -29,14 +30,15 @@ namespace Commutator
             string label = Text(config, "remarks") ?? "";
             var input = Fields(proxy, "streamSettings") ?? new Dictionary<string, object>();
             var options = Fields(input, "sockopt") ?? new Dictionary<string, object>();
-            if (proxy.ContainsKey("proxySettings") || options.ContainsKey("dialerProxy") || input.ContainsKey("finalmask"))
+            if (proxy.ContainsKey("proxySettings") || input.ContainsKey("finalmask"))
                 throw Invalid("Цепочки и маски транспорта в JSON-подписках Xray не поддерживаются.");
+            var fragment = SubscriptionFragment(outbounds, Text(options, "dialerProxy"));
 
             if (scheme == "hysteria2")
             {
                 var hysteria = Fields(input, "hysteriaSettings") ?? new Dictionary<string, object>();
                 string auth = Text(hysteria, "auth");
-                if (Text(hysteria, "version") != "2" || Text(input, "network") != "hysteria" ||
+                if (fragment != null || Text(hysteria, "version") != "2" || Text(input, "network") != "hysteria" ||
                     Text(input, "security") != "tls" || auth == null)
                     throw Invalid("В подписке нужен сервер Hysteria2 с TLS.");
                 var stream = new Dictionary<string, object>
@@ -80,7 +82,27 @@ namespace Commutator
                 }
             }
 
-            return new XrayProfile(scheme, label, host, port, client, Stream(SubscriptionStream(input), host, "none"));
+            return new XrayProfile(scheme, label, host, port, client, Stream(SubscriptionStream(input), host, "none"), fragment);
+        }
+
+        private static Dictionary<string, object> SubscriptionFragment(Dictionary<string, object>[] outbounds, string tag)
+        {
+            if (tag == null)
+                return null;
+            var hops = outbounds.Where(outbound => Text(outbound, "tag") == tag).ToArray();
+            if (hops.Length != 1 || Text(hops[0], "protocol") != "freedom")
+                throw Invalid("Цепочки прокси из JSON-подписок Xray не поддерживаются.");
+            var hop = hops[0];
+            var settings = Fields(hop, "settings") ?? new Dictionary<string, object>();
+            var input = Fields(settings, "fragment");
+            var stream = Fields(hop, "streamSettings");
+            var options = Fields(stream, "sockopt");
+            // Only packet fragmentation can be kept without adding another endpoint or a provider-controlled dialer.
+            if (input == null || settings.ContainsKey("redirect") || settings.ContainsKey("noises") ||
+                hop.ContainsKey("proxySettings") || (options != null && options.ContainsKey("dialerProxy")) ||
+                (stream != null && stream.Keys.Any(key => key != "sockopt")))
+                throw Invalid("Выход freedom из JSON-подписки Xray должен только фрагментировать пакеты.");
+            return CopyText(input, "packets", "length", "interval", "maxSplit");
         }
 
         private static Dictionary<string, string> SubscriptionStream(Dictionary<string, object> input)
