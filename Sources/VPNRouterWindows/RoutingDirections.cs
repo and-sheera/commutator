@@ -28,7 +28,7 @@ namespace Commutator
         public const string FileName = "directions.v1";
         public const string Direct = "direct";
         public const int MaxDirections = 128;
-        private const string TransferHeader = "# Коммутатор: маршруты. Импорт — в разделе «Маршруты».";
+        private const string TransferHeader = "# Коммутатор для Windows: маршруты.";
         private static readonly char[] TransferNewlines = { '\n', '\r', '\v', '\f', '\u0085', '\u2028', '\u2029' };
         public readonly string Fallback;
         public readonly RoutingDirection[] Items;
@@ -99,8 +99,6 @@ namespace Commutator
             {
                 string name = item.Name.Trim();
                 CheckTransferName(name);
-                if (name != LegacyTransferName(name))
-                    throw new OpenVpnSessionException("Переименуйте направление «" + name + "». Это название использовалось в старом формате маршрутов.");
                 if (!names.Add(name))
                     throw DuplicateTransferName(name);
                 lines.Add("[" + name + "]");
@@ -157,12 +155,6 @@ namespace Commutator
         private static void ImportSection(List<RoutingDirection> imported, string name, List<string> rules)
         {
             int index = FindTransferDirection(imported, name);
-            string legacyName = LegacyTransferName(name);
-            if (index < 0 && name != legacyName)
-            {
-                name = legacyName;
-                index = FindTransferDirection(imported, name);
-            }
             string text = string.Join("\n", rules);
             // Validate with the same parser as Apply, and keep the original spelling in the draft.
             DirectionRules.Parse(text, name);
@@ -204,17 +196,6 @@ namespace Commutator
         private static IEnumerable<string> TransferLines(string text)
         {
             return text.Split(TransferNewlines).Select(line => line.Trim()).Where(line => line.Length != 0);
-        }
-
-        private static string LegacyTransferName(string name)
-        {
-            // Mac still accepts the two section names used before directions had titles.
-            switch (name.ToLowerInvariant())
-            {
-                case "openvpn": return "Работа";
-                case "direct": return "Напрямую";
-                default: return name;
-            }
         }
 
         private static void CheckTransferName(string name)

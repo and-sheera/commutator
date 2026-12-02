@@ -55,12 +55,11 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
         .init(id: direct, name: "Напрямую", path: .direct, rules: domains(".ru", "example.com")),
     ], defaultDirection: nil)
     let draft = RoutingDraft(settings: settings)
-    // Both platforms read and write this clipboard text (see TransfersRouteDraftsWithMac).
-    let windowsExport = "# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n"
+    let expectedExport = "# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n"
         + "[Работа]\ncorp.example.com\n10.0.0.0/8\n[Напрямую]\n.ru\nexample.com\n"
-    #expect(draft.exported == windowsExport)
+    #expect(draft.exported == expectedExport)
     // Onto the same routes, by name: everything comes back as it was.
-    #expect(draft.importing(windowsExport) == draft)
+    #expect(draft.importing(expectedExport) == draft)
     #expect(draft.importing("просто текст из буфера") == nil)
 
     // On a Mac without these routes they arrive off and with no VPN: run as

@@ -33,10 +33,10 @@ namespace Commutator
                 CapsTrackedDnsAnswers();
                 RoutesKnownAddressAcrossExpiryAndOutage();
                 Console.WriteLine("OK: rule lists, DNS suffixes, shared addresses, overlapping networks and OpenVPN rule updates.");
-                TransfersRouteDraftsWithMac();
+                TransfersRouteDraftsBetweenWindows();
                 MatchesLiteralDirectionNamesIgnoringOnlyCase();
                 RejectsInvalidRouteTransfersWithoutChangingTheDraft();
-                Console.WriteLine("OK: Mac route transfers update drafts atomically and omit connection settings.");
+                Console.WriteLine("OK: Windows route transfers update drafts atomically and omit connection settings.");
                 ReportsBoundedDnsDiagnostics(catalog);
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
@@ -182,15 +182,22 @@ namespace Commutator
             return details;
         }
 
-        private static void TransfersRouteDraftsWithMac()
+        private static void TransfersRouteDraftsBetweenWindows()
         {
-            const string macExport = "# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n" +
-                "[Работа]\ncorp.example.com\n10.0.0.0/8\n[Напрямую]\n.ru\nexample.com\n";
+            var source = new RoutingDirections("work", new[]
+            {
+                new RoutingDirection("work", "Работа", true, "source.ovpn", "corp.example.com\n10.0.0.0/8"),
+                new RoutingDirection("direct", "Напрямую", true, "direct", ""),
+                new RoutingDirection("custom", "openvpn", true, "direct", ".рф\n192.0.2.7")
+            });
+            string exported = source.ExportRoutes();
+            Equal("# Коммутатор для Windows: маршруты.\n" +
+                "[Работа]\ncorp.example.com\n10.0.0.0/8\n[Напрямую]\n[openvpn]\n.рф\n192.0.2.7\n", exported);
             var empty = new RoutingDirections("", Array.Empty<RoutingDirection>());
-            var fromMac = empty.ImportRoutes(macExport.Replace("\n", "\r\n"));
-            Equal(macExport, fromMac.ExportRoutes());
-            Equal(fromMac.Items[0].Id, fromMac.Fallback);
-            foreach (var item in fromMac.Items)
+            var newDraft = empty.ImportRoutes(exported.Replace("\n", "\r\n"));
+            Equal(exported, newDraft.ExportRoutes());
+            Equal(newDraft.Items[0].Id, newDraft.Fallback);
+            foreach (var item in newDraft.Items)
                 if (item.Enabled || item.Profile.Length != 0)
                     throw new Exception("A new direction must be off and have no VPN.");
 
@@ -200,22 +207,19 @@ namespace Commutator
                 new RoutingDirection("work", "РАБОТА", true, "work.ovpn", "unsaved.test", false),
                 new RoutingDirection("direct", "Напрямую", false, "direct", "old.test")
             });
-            Equal("# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n" +
-                "[Моё]\nlocal.test\n[РАБОТА]\nunsaved.test\n[Напрямую]\nold.test\n", draft.ExportRoutes());
-            const string legacy = "[openvpn]\r\nnew.corp.example\r\n[direct]\r\n[Новое]\r\n.рф\r\n192.0.2.7\r\n";
-            var imported = draft.ImportRoutes(legacy);
+            var imported = draft.ImportRoutes(exported);
             Equal("local", imported.Fallback);
             Equal("local,work,direct", string.Join(",", imported.Items.Take(3).Select(item => item.Id)));
             Equal("local.test", imported.Items[0].RuleText);
             Equal("РАБОТА", imported.Items[1].Name);
-            Equal("new.corp.example", imported.Items[1].RuleText);
+            Equal("corp.example.com\n10.0.0.0/8", imported.Items[1].RuleText);
             Equal("work.ovpn", imported.Items[1].Profile);
             if (!imported.Items[1].Enabled || imported.Items[1].BlockWhenDown)
                 throw new Exception("Import must keep direction settings.");
             Equal("", imported.Items[2].RuleText);
-            Equal("Новое", imported.Items[3].Name);
+            Equal("openvpn", imported.Items[3].Name);
             Equal(".рф\n192.0.2.7", imported.Items[3].RuleText);
-            var repeated = imported.ImportRoutes(legacy);
+            var repeated = imported.ImportRoutes(exported);
             Equal(string.Join(",", imported.Fields("directions.v2")), string.Join(",", repeated.Fields("directions.v2")));
         }
 
@@ -251,15 +255,15 @@ namespace Commutator
             Equal("heart.test", imported.Items[0].RuleText);
             Equal("new.test", imported.Items[1].RuleText);
 
-            var legacyNames = new RoutingDirections("direct", new[]
+            var literalNames = new RoutingDirections("direct", new[]
             {
                 new RoutingDirection("direct", "Напрямую", true, "direct", "local.test"),
                 new RoutingDirection("custom", "Direct", false, "", "old.test")
             });
-            var literal = legacyNames.ImportRoutes("[direct]\nnew.test\n");
+            var literal = literalNames.ImportRoutes("[direct]\nnew.test\n");
             Equal("local.test", literal.Items[0].RuleText);
             Equal("new.test", literal.Items[1].RuleText);
-            Reject(() => legacyNames.ExportRoutes());
+            Equal("Напрямую,Direct", string.Join(",", literalNames.ImportRoutes(literalNames.ExportRoutes()).Items.Select(item => item.Name)));
 
             var repeatedNames = new RoutingDirections("", new[]
             {
