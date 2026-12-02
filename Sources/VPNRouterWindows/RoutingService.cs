@@ -17,6 +17,7 @@ namespace Commutator
         private readonly string catalog;
         private CancellationTokenSource stopPipe;
         private Task listener;
+        private Timer subscriptionTimer;
 
         public RoutingService()
         {
@@ -48,6 +49,7 @@ namespace Commutator
                 }
                 stopPipe = new CancellationTokenSource();
                 listener = RoutingPipe.ListenAsync(pipe, operators, controller, stopPipe.Token);
+                subscriptionTimer = new Timer(_ => RefreshSubscriptions(), null, TimeSpan.Zero, TimeSpan.FromMinutes(1));
             }
             catch
             {
@@ -60,6 +62,7 @@ namespace Commutator
         {
             WaitForPendingOperation(controller.BeginShutdown());
             controller.ConfirmShutdown();
+            subscriptionTimer.Dispose();
             stopPipe.Cancel();
             try { listener.GetAwaiter().GetResult(); }
             finally { stopPipe.Dispose(); }
@@ -68,7 +71,15 @@ namespace Commutator
         protected override void OnShutdown()
         {
             controller.BeginShutdown().Wait(8000);
+            subscriptionTimer.Dispose();
             stopPipe.Cancel();
+        }
+
+        private void RefreshSubscriptions()
+        {
+            try { controller.RefreshDueSubscriptions(DateTimeOffset.UtcNow); }
+            catch (IOException) { /* Retry when the catalog is available again. */ }
+            catch (UnauthorizedAccessException) { /* The catalog may temporarily be unavailable during maintenance. */ }
         }
 
         private void WaitForPendingOperation(Task operation)

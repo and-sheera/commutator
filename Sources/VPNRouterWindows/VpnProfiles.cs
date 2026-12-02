@@ -15,7 +15,8 @@ namespace Commutator
         // Leave room for the line ending and terminator in OpenVPN's 128-byte credential buffer.
         public const int MaxCredentialBytes = 126;
         private const int MaxProfiles = 128;
-        private static readonly Regex ManagedId = new Regex(@"\Amanaged-[0-9a-f]{32}\.(ovpn|conf|xray)\z");
+        private static readonly Regex ManagedId = new Regex(@"\Amanaged-[0-9a-f]{32}\.(ovpn|conf|xray|xsub)\z");
+        private static readonly Regex SubscriptionServerId = new Regex(@"\A(managed-[0-9a-f]{32})-([0-9a-f]{32})\.xray\z");
         private static readonly Regex RuntimeName = new Regex(@"\Arun-[0-9a-f]{32}\z");
         private static readonly Regex TrustedRemote = new Regex(
             @"^(?<prefix>[ \t]*(?:--)?remote[ \t]+)(?<host>[a-zA-Z0-9._-]+)(?<suffix>[ \t][^\r\n]*)?(?=\r?$)",
@@ -47,6 +48,7 @@ namespace Commutator
                 case ".profile": return Path.ChangeExtension(name, ".ovpn");
                 case ".wgprofile": return Path.ChangeExtension(name, ".conf");
                 case ".xrayprofile": return Path.ChangeExtension(name, ".xray");
+                case ".xsubprofile": return Path.ChangeExtension(name, ".xsub");
                 default: return null;
             }
         }
@@ -58,7 +60,23 @@ namespace Commutator
 
         public static bool IsXray(string id)
         {
-            return id.EndsWith(".xray", StringComparison.Ordinal) && ManagedId.IsMatch(id);
+            return (id.EndsWith(".xray", StringComparison.Ordinal) && ManagedId.IsMatch(id)) || SubscriptionServerId.IsMatch(id);
+        }
+
+        public static bool IsSubscription(string id)
+        {
+            return id.EndsWith(".xsub", StringComparison.Ordinal) && ManagedId.IsMatch(id);
+        }
+
+        public static string ServerId(string subscriptionId, string serverKey)
+        {
+            return Path.GetFileNameWithoutExtension(subscriptionId) + "-" + serverKey + ".xray";
+        }
+
+        public static bool BelongsToSubscription(string serverId, string subscriptionId)
+        {
+            var match = SubscriptionServerId.Match(serverId.ToLowerInvariant());
+            return match.Success && match.Groups[1].Value + ".xsub" == subscriptionId;
         }
 
         public string Name(string id)
@@ -80,6 +98,8 @@ namespace Commutator
 
         public string[] Details(string id)
         {
+            if (IsSubscription(id))
+                throw new OpenVpnSessionException("Откройте настройки подписки Xray.");
             var profile = Read(id);
             if (IsXray(id))
                 return Describe(XrayProfile.Parse(profile.Source), profile.Name);
@@ -89,8 +109,7 @@ namespace Commutator
 
         public string Import(string name, string source, string server, string username, string password, string keyPassword)
         {
-            if (Ids().Count() >= MaxProfiles)
-                throw new OpenVpnSessionException("Можно сохранить до 128 профилей VPN.");
+            CheckCapacity();
             string extension = XrayProfile.Recognizes(source) ? ".xray" : WireGuardProfile.Recognizes(source) ? ".conf" : ".ovpn";
             string id = "managed-" + Guid.NewGuid().ToString("N") + extension;
             Save(id, new SavedProfile { Source = source }, name, server, username, password, keyPassword, replacing: false);
@@ -99,6 +118,8 @@ namespace Commutator
 
         public void Update(string id, string name, string server, string username, string password, string keyPassword)
         {
+            if (IsSubscription(id))
+                throw new OpenVpnSessionException("Откройте настройки подписки Xray.");
             Save(id, Read(id), name, server, username, password, keyPassword, replacing: true);
         }
 
@@ -114,7 +135,76 @@ namespace Commutator
 
         public XrayProfile ReadXray(string id)
         {
+            var match = SubscriptionServerId.Match(id);
+            if (match.Success)
+                return ReadSubscriptionServer(match).ReadProfile();
             return XrayProfile.Parse(Read(id).Source);
+        }
+
+        public string ResolveServerId(string id, IDictionary<string, XraySubscription> subscriptions)
+        {
+            string canonical = id.ToLowerInvariant();
+            var match = SubscriptionServerId.Match(canonical);
+            if (!match.Success)
+                return null;
+            ReadSubscriptionServer(match, subscriptions);
+            return canonical;
+        }
+
+        private XraySubscriptionServer ReadSubscriptionServer(Match match, IDictionary<string, XraySubscription> subscriptions = null)
+        {
+            string id = match.Groups[1].Value + ".xsub";
+            XraySubscription subscription;
+            if (subscriptions == null || !subscriptions.TryGetValue(id, out subscription))
+            {
+                string name;
+                subscription = ReadSubscription(id, out name);
+                if (subscriptions != null)
+                    subscriptions.Add(id, subscription);
+            }
+            var server = subscription.Snapshot.Servers.FirstOrDefault(item => item.Key == match.Groups[2].Value);
+            if (server == null)
+                throw new OpenVpnSessionException("Сервер подписки Xray отсутствует.");
+            return server;
+        }
+
+        public string AddSubscription(string name, string address, string userAgent)
+        {
+            CheckCapacity();
+            var subscription = new XraySubscription
+            {
+                Address = XraySubscription.HttpsAddress(address.Trim()).AbsoluteUri,
+                UserAgent = XraySubscription.ValidateUserAgent(userAgent)
+            };
+            string id = "managed-" + Guid.NewGuid().ToString("N") + ".xsub";
+            SaveSubscription(id, name, subscription, replacing: false);
+            return id;
+        }
+
+        public XraySubscription ReadSubscription(string id, out string name)
+        {
+            if (!IsSubscription(id))
+                throw new OpenVpnSessionException("Выберите сохранённую подписку Xray.");
+            var saved = Read(id);
+            name = saved.Name;
+            try { return XraySubscriptionSnapshot.Serializer().Deserialize<XraySubscription>(saved.Source); }
+            catch (ArgumentException) { throw Unreadable(); }
+            catch (InvalidOperationException) { throw Unreadable(); }
+        }
+
+        public void SaveSubscription(string id, string name, XraySubscription subscription, bool replacing = true)
+        {
+            Write(id, new SavedProfile
+            {
+                Name = ProfileName(name), Source = XraySubscriptionSnapshot.Serializer().Serialize(subscription),
+                Username = "", Password = "", KeyPassword = ""
+            }, replacing);
+        }
+
+        private void CheckCapacity()
+        {
+            if (Ids().Count() >= MaxProfiles)
+                throw new OpenVpnSessionException("Можно сохранить до 128 профилей VPN.");
         }
 
         public string Prepare(string id, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve)
@@ -252,9 +342,7 @@ namespace Commutator
         private void Save(string id, SavedProfile saved, string name, string server, string username, string password,
             string keyPassword, bool replacing)
         {
-            saved.Name = name.Trim();
-            if (saved.Name.Length == 0 || saved.Name.Length > 80 || saved.Name.Any(char.IsControl))
-                throw new OpenVpnSessionException("Укажите название профиля длиной до 80 символов.");
+            saved.Name = ProfileName(name);
             if (IsXray(id))
             {
                 XrayProfile.Parse(saved.Source);
@@ -277,6 +365,19 @@ namespace Commutator
                 saved.KeyPassword = profile.NeedsKeyPassword ? Credential(keyPassword, saved.KeyPassword, "пароль ключа") : "";
             }
 
+            Write(id, saved, replacing);
+        }
+
+        private static string ProfileName(string name)
+        {
+            name = name.Trim();
+            if (name.Length == 0 || name.Length > 80 || name.Any(char.IsControl))
+                throw new OpenVpnSessionException("Укажите название профиля длиной до 80 символов.");
+            return name;
+        }
+
+        private void Write(string id, SavedProfile saved, bool replacing)
+        {
             string target = PathFor(id), temporary = target + ".tmp";
             byte[] data;
             using (var buffer = new MemoryStream())
@@ -320,7 +421,10 @@ namespace Commutator
         {
             try
             {
-                byte[] encrypted = File.ReadAllBytes(ExistingPath(id));
+                byte[] encrypted;
+                using (var stream = new FileStream(ExistingPath(id), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                using (var reader = new BinaryReader(stream))
+                    encrypted = reader.ReadBytes(checked((int)stream.Length));
                 byte[] data = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
                 try
                 {
@@ -355,7 +459,8 @@ namespace Commutator
         {
             if (!ManagedId.IsMatch(id))
                 throw new OpenVpnSessionException("Изменить можно только профиль, импортированный через окно Коммутатора.");
-            string extension = IsXray(id) ? ".xrayprofile" : IsWireGuard(id) ? ".wgprofile" : ".profile";
+            string extension = IsSubscription(id) ? ".xsubprofile" :
+                IsXray(id) ? ".xrayprofile" : IsWireGuard(id) ? ".wgprofile" : ".profile";
             return Path.Combine(catalog, Path.ChangeExtension(id, extension));
         }
 

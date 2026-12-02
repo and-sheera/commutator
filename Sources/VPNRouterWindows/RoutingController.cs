@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -19,6 +20,11 @@ namespace Commutator
         private readonly string catalog;
         private readonly VpnProfiles savedProfiles;
         private readonly RunDirections runDirections;
+        private readonly Func<string, string, XraySubscriptionSnapshot> fetchSubscription;
+        private readonly HashSet<string> refreshingSubscriptions = new HashSet<string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> subscriptionSaveErrors = new Dictionary<string, string>();
+        private readonly SemaphoreSlim subscriptionDownloads = new SemaphoreSlim(2);
+        private int subscriptionCatalogVersion;
         private RoutingUpdates directionUpdates;
         private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
         private IReadOnlyDictionary<string, DirectionRules> serverRules = new Dictionary<string, DirectionRules>();
@@ -30,11 +36,13 @@ namespace Commutator
         private Func<Task> retryCleanup;
         private bool shuttingDown;
 
-        public RoutingController(string catalog, RunDirections run)
+        public RoutingController(string catalog, RunDirections run,
+            Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null)
         {
             this.catalog = catalog;
             savedProfiles = new VpnProfiles(catalog);
             runDirections = run;
+            this.fetchSubscription = fetchSubscription ?? XraySubscription.Download;
         }
 
         private string SettingsPath { get { return Path.Combine(catalog, RoutingDirections.FileName); } }
@@ -51,12 +59,13 @@ namespace Commutator
             if (shuttingDown || (phase != Off && (phase != Active || directionUpdates == null)))
                 throw new OpenVpnSessionException("Дождитесь выключения текущей маршрутизации.");
             var profiles = Profiles();
+            var subscriptions = new Dictionary<string, XraySubscription>();
             var settings = RoutingDirections.Parse(request, profile =>
             {
-                string resolvedProfile = ResolveProfile(profiles, profile);
+                string resolvedProfile = ResolveProfile(profiles, profile, subscriptions);
                 return Path.GetFileName(resolvedProfile);
             });
-            var resolved = settings.Resolve(profile => ResolveProfile(profiles, profile));
+            var resolved = settings.Resolve(profile => ResolveProfile(profiles, profile, subscriptions));
             string temporary = SettingsPath + ".tmp";
             try
             {
@@ -106,7 +115,8 @@ namespace Commutator
                             return LoadDirections().Fields("directions.v2");
                         case "directions.start":
                             var profiles = Profiles();
-                            StartDirections(LoadDirections().Resolve(profile => ResolveProfile(profiles, profile)));
+                            var subscriptions = new Dictionary<string, XraySubscription>();
+                            StartDirections(LoadDirections().Resolve(profile => ResolveProfile(profiles, profile, subscriptions)));
                             return DirectionSnapshot();
                         case "directions.stop":
                             if (!shuttingDown)
@@ -116,6 +126,8 @@ namespace Commutator
                             return new[] { "dns-diagnostics" }.Concat(dnsDiagnostics.Snapshot()).ToArray();
                         case "directions.status":
                             return DirectionSnapshot();
+                        case "directions.window-status":
+                            return DirectionSnapshot().Concat(new[] { subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) }).ToArray();
                         case "status":
                             return Snapshot();
                         case "profiles":
@@ -124,7 +136,7 @@ namespace Commutator
                         case "profiles.list":
                             return new[] { "profiles" }.Concat(Profiles().SelectMany(path =>
                                 new[] { Path.GetFileName(path), Path.GetFileName(path), "0" })).Concat(savedProfiles.Ids().SelectMany(id =>
-                                new[] { id, savedProfiles.Name(id), "1" })).ToArray();
+                                new[] { id, savedProfiles.Name(id), VpnProfiles.IsSubscription(id) ? "2" : "1" })).ToArray();
                         case "stop":
                             if (!shuttingDown)
                                 Stop();
@@ -167,13 +179,167 @@ namespace Commutator
                 if (request.Length == 2 && request[0] == "profile.delete")
                 {
                     RequireOff();
-                    if (LoadDirections().Items.Any(item => string.Equals(item.Profile, request[1], StringComparison.OrdinalIgnoreCase)))
-                        throw new OpenVpnSessionException("Сначала уберите этот профиль из направлений и примените изменения.");
-                    savedProfiles.Delete(request[1]);
-                    return new[] { "deleted", request[1] };
+                    return DeleteProfile(request[1]);
                 }
+                if (request.Length > 0 && request[0].StartsWith("subscription.", StringComparison.Ordinal))
+                    return DispatchSubscription(request);
                 throw new OpenVpnSessionException("Служба Коммутатора не распознала команду.");
             }
+        }
+
+        private string[] DeleteProfile(string id)
+        {
+            if (refreshingSubscriptions.Contains(id))
+                throw new OpenVpnSessionException("Дождитесь обновления подписки Xray.");
+            if (LoadDirections().Items.Any(item => string.Equals(item.Profile, id, StringComparison.OrdinalIgnoreCase) ||
+                VpnProfiles.IsSubscription(id) && VpnProfiles.BelongsToSubscription(item.Profile, id)))
+                throw new OpenVpnSessionException("Сначала уберите этот профиль из направлений и примените изменения.");
+            savedProfiles.Delete(id);
+            subscriptionSaveErrors.Remove(id);
+            if (VpnProfiles.IsSubscription(id))
+                subscriptionCatalogVersion++;
+            return new[] { "deleted", id };
+        }
+
+        private string[] DispatchSubscription(string[] request)
+        {
+            string id = request.Length > 1 ? request[1] : "";
+            if (request.Length == 2 && request[0] == "subscription.details")
+                return SubscriptionDetails(id);
+            if (request.Length == 2 && request[0] == "subscription.choices")
+            {
+                string name;
+                try { return new[] { "servers" }.Concat(ServerChoices(id, savedProfiles.ReadSubscription(id, out name))).ToArray(); }
+                catch (OpenVpnSessionException) { return new[] { "servers" }; }
+            }
+            if (shuttingDown)
+                throw new OpenVpnSessionException("Служба Коммутатора выключается.");
+            if (request.Length == 4 && request[0] == "subscription.import")
+            {
+                id = savedProfiles.AddSubscription(request[1], request[2], request[3]);
+                StartSubscriptionRefresh(id);
+                return new[] { "saved", id };
+            }
+            if (request.Length == 2 && request[0] == "subscription.refresh")
+            {
+                StartSubscriptionRefresh(id);
+                return new[] { "saved", id };
+            }
+            if (request.Length == 4 && request[0] == "subscription.update")
+            {
+                if (refreshingSubscriptions.Contains(id))
+                    throw new OpenVpnSessionException("Дождитесь обновления подписки Xray.");
+                string originalName;
+                var subscription = savedProfiles.ReadSubscription(id, out originalName);
+                string userAgent = XraySubscription.ValidateUserAgent(request[3]);
+                bool changed = subscription.UserAgent != userAgent;
+                subscription.UserAgent = userAgent;
+                savedProfiles.SaveSubscription(id, request[2], subscription);
+                if (originalName != request[2].Trim())
+                    subscriptionCatalogVersion++;
+                if (changed)
+                    StartSubscriptionRefresh(id);
+                return new[] { "saved", id };
+            }
+            if (request.Length == 2 && request[0] == "subscription.delete" && VpnProfiles.IsSubscription(id))
+                return DeleteProfile(id);
+            throw new OpenVpnSessionException("Служба Коммутатора не распознала команду подписки.");
+        }
+
+        private string[] SubscriptionDetails(string id)
+        {
+            string name, saveError;
+            var subscription = savedProfiles.ReadSubscription(id, out name);
+            var data = subscription.Snapshot;
+            return new[] { "subscription", name, refreshingSubscriptions.Contains(id) ? "1" : "0",
+                subscriptionSaveErrors.TryGetValue(id, out saveError) ? saveError : subscription.Error ?? "",
+                data.Title, data.Announcement, data.Used, data.Total, data.Expires, data.Hours.ToString(CultureInfo.InvariantCulture),
+                data.SupportPage, data.ProviderPage, subscription.UserAgent }
+                .Concat(ServerChoices(id, subscription)).ToArray();
+        }
+
+        private static IEnumerable<string> ServerChoices(string id, XraySubscription subscription)
+        {
+            return subscription.Snapshot.Servers.SelectMany(server => new[] { VpnProfiles.ServerId(id, server.Key),
+                server.Name + " · " + server.Protocol + " · " + server.Endpoint, server.Unavailable ? "1" : "0" });
+        }
+
+        public void RefreshDueSubscriptions(DateTimeOffset now)
+        {
+            lock (gate)
+            {
+                if (shuttingDown)
+                    return;
+                foreach (string id in savedProfiles.Ids().Where(VpnProfiles.IsSubscription))
+                {
+                    if (refreshingSubscriptions.Contains(id))
+                        continue;
+                    string name;
+                    XraySubscription subscription;
+                    try { subscription = savedProfiles.ReadSubscription(id, out name); }
+                    catch (OpenVpnSessionException) { continue; }
+                    if (subscription.NextAttempt <= now.ToUnixTimeSeconds())
+                        StartSubscriptionRefresh(id, name, subscription);
+                }
+            }
+        }
+
+        private void StartSubscriptionRefresh(string id)
+        {
+            if (refreshingSubscriptions.Contains(id))
+                return;
+            string name;
+            var subscription = savedProfiles.ReadSubscription(id, out name);
+            StartSubscriptionRefresh(id, name, subscription);
+        }
+
+        private void StartSubscriptionRefresh(string id, string name, XraySubscription subscription)
+        {
+            refreshingSubscriptions.Add(id);
+            Task.Run(async () =>
+            {
+                await subscriptionDownloads.WaitAsync();
+                try
+                {
+                    lock (gate)
+                        if (shuttingDown)
+                            return;
+                    XraySubscriptionSnapshot downloaded = null;
+                    try { downloaded = fetchSubscription(subscription.Address, subscription.UserAgent); }
+                    catch (OpenVpnSessionException error) { subscription.Error = error.Message; }
+                    catch (Exception) { subscription.Error = "Не удалось загрузить список серверов подписки Xray."; }
+                    lock (gate)
+                    {
+                        if (shuttingDown)
+                            return;
+                        if (downloaded != null)
+                        {
+                            var assigned = new HashSet<string>(LoadDirections().Items.Select(item => item.Profile),
+                                StringComparer.OrdinalIgnoreCase);
+                            downloaded.PreserveSelections(subscription.Snapshot, key => assigned.Contains(VpnProfiles.ServerId(id, key)));
+                            subscription.Snapshot = downloaded;
+                            subscription.Error = "";
+                        }
+                        var delay = downloaded == null ? TimeSpan.FromMinutes(10) : TimeSpan.FromHours(downloaded.Hours);
+                        subscription.NextAttempt = DateTimeOffset.UtcNow.Add(delay).ToUnixTimeSeconds();
+                        savedProfiles.SaveSubscription(id, name, subscription);
+                        if (downloaded != null)
+                            subscriptionCatalogVersion++;
+                        subscriptionSaveErrors.Remove(id);
+                    }
+                }
+                catch (Exception)
+                {
+                    lock (gate)
+                        subscriptionSaveErrors[id] = "Не удалось сохранить обновление подписки Xray.";
+                }
+                finally
+                {
+                    lock (gate)
+                        refreshingSubscriptions.Remove(id);
+                    subscriptionDownloads.Release();
+                }
+            });
         }
 
         private void Start(string personalName, string workName, string workRule, string directRule)
@@ -310,9 +476,10 @@ namespace Commutator
                 .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase).ToArray();
         }
 
-        private string ResolveProfile(string[] profiles, string name)
+        private string ResolveProfile(string[] profiles, string name, IDictionary<string, XraySubscription> subscriptions = null)
         {
-            string id = savedProfiles.Ids().FirstOrDefault(candidate => name.Equals(candidate, StringComparison.OrdinalIgnoreCase));
+            string id = savedProfiles.ResolveServerId(name, subscriptions) ?? savedProfiles.Ids().FirstOrDefault(candidate =>
+                !VpnProfiles.IsSubscription(candidate) && name.Equals(candidate, StringComparison.OrdinalIgnoreCase));
             if (id != null)
                 return id;
             string profile = profiles.FirstOrDefault(path => name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase));

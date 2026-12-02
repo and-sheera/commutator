@@ -36,6 +36,7 @@ namespace Commutator
         private readonly Dictionary<string, string> states = new Dictionary<string, string>();
         private ProfileChoice[] profiles = Array.Empty<ProfileChoice>();
         private string fallbackId = "", phase = RoutingController.Off, commandError;
+        private string subscriptionCatalogVersion;
         private Task pollRequest = Task.FromResult(0);
         private bool serviceAvailable, loaded, actionPending, closeAfterStop, dirty, binding;
 
@@ -274,7 +275,7 @@ namespace Commutator
             var settings = new RoutingDirections(fallbackId, directions.ToArray());
             ReadSettings(await RoutingService.SendAsync(settings.Fields("directions.apply.v2")));
             commandError = null;
-            await ExchangeAsync("directions.status");
+            await ExchangeAsync("directions.window-status");
         }
 
         private async Task ShowServerRulesAsync()
@@ -293,9 +294,9 @@ namespace Commutator
 
         private async Task ManageProfilesAsync()
         {
-            using (var window = new ProfilesWindow())
+            using (var window = new ProfilesWindow(phase == RoutingController.Off))
                 window.ShowDialog(this);
-            profiles = await ProfileChoice.ListAsync();
+            profiles = await ProfileChoice.ListAsync(forDirections: true);
             if (!IsDisposed)
                 BindEditor();
         }
@@ -326,25 +327,28 @@ namespace Commutator
             if (!actionPending && pollRequest.IsCompleted)
             {
                 bool stop = closeAfterStop && (phase == RoutingController.Active || phase == RoutingController.CleanupRequired);
-                pollRequest = ExchangeAsync(stop ? "stop" : "directions.status");
+                pollRequest = ExchangeAsync(stop ? "stop" : "directions.window-status");
             }
             return pollRequest;
         }
 
         private async Task ExchangeAsync(string command)
         {
-            if (command != "directions.status")
+            bool windowStatus = command == "directions.window-status";
+            if (!windowStatus)
                 commandError = null;
             try
             {
                 var response = await RoutingService.SendAsync(command == "stop" ? "directions.stop" : command);
                 if (IsDisposed)
                     return;
-                if (response.Length < 2 || response.Length % 2 != 0)
+                int statusEnd = response.Length - (windowStatus ? 1 : 0);
+                if (statusEnd < 2 || statusEnd % 2 != 0)
                     throw new InvalidDataException();
+                string version = windowStatus ? response[statusEnd] : subscriptionCatalogVersion;
                 if (!serviceAvailable)
                 {
-                    profiles = await ProfileChoice.ListAsync();
+                    profiles = await ProfileChoice.ListAsync(forDirections: true);
                     string[] saved = !loaded || !dirty ? await RoutingService.SendAsync("directions.get.v2") : null;
                     if (IsDisposed)
                         return;
@@ -353,13 +357,23 @@ namespace Commutator
                     else
                         BindEditor();
                     loaded = true;
+                    subscriptionCatalogVersion = version;
+                }
+                else if (version != subscriptionCatalogVersion && !profile.DroppedDown)
+                {
+                    var choices = await ProfileChoice.ListAsync(forDirections: true);
+                    if (IsDisposed)
+                        return;
+                    profiles = choices;
+                    subscriptionCatalogVersion = version;
+                    BindEditor();
                 }
                 if (IsDisposed)
                     return;
                 serviceAvailable = true;
                 phase = response[0];
                 states.Clear();
-                for (int i = 2; i < response.Length; i += 2)
+                for (int i = 2; i < statusEnd; i += 2)
                     states[response[i]] = response[i + 1];
                 status.Text = commandError ?? response[1];
                 if (phase == RoutingController.CleanupRequired)
@@ -412,7 +426,7 @@ namespace Commutator
             copyRoutes.Enabled = canEdit && directions.Count != 0;
             pasteRoutes.Enabled = canEdit;
             apply.Enabled = canEdit && dirty;
-            manageProfiles.Enabled = canEdit && phase == RoutingController.Off;
+            manageProfiles.Enabled = canEdit;
             toggleRouting.Enabled = serviceAvailable && !actionPending && phase != RoutingController.Stopping &&
                 (phase != RoutingController.Off || !dirty);
             toggleRouting.Text = phase == RoutingController.Off ? "Включить маршрутизацию" :

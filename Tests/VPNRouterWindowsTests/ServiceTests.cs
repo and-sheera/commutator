@@ -49,6 +49,8 @@ namespace Commutator
                 Console.WriteLine("OK: WireGuard and Amnezia share the saved profile and direction workflow.");
                 SavesXrayProfilesAcrossServiceRestarts(catalog);
                 Console.WriteLine("OK: direct Xray links persist and can be assigned alongside OpenVPN.");
+                SavesXraySubscriptionServersAcrossRefreshAndRestart(catalog);
+                Console.WriteLine("OK: Xray subscriptions preserve per-direction servers, refresh on schedule and report failures.");
                 AuthenticatesPipeAndRecoversAfterStalledClient(catalog).GetAwaiter().GetResult();
                 Console.WriteLine("OK: pipe enforces operator access, verifies the server, and recovers after timeout.");
                 return 0;
@@ -61,6 +63,106 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void SavesXraySubscriptionServersAcrossRefreshAndRestart(string catalog)
+        {
+            const string first = "vless://11111111-1111-4111-8111-111111111111@first.example:443#First";
+            const string second = "trojan://synthetic@second.example:443#Second";
+            string body = first + "\n" + second;
+            string agent = null;
+            int fetches = 0;
+            var headers = new WebHeaderCollection { { "profile-title", "Test provider" },
+                { "subscription-userinfo", "upload=1; download=2; total=100; expire=1900000000" },
+                { "profile-update-interval", "4" } };
+            Func<string, string, XraySubscriptionSnapshot> fetch = (url, userAgent) =>
+            {
+                agent = userAgent;
+                Interlocked.Increment(ref fetches);
+                Equal("https://provider.example/token", url);
+                return XraySubscriptionSnapshot.Parse(body, headers);
+            };
+            string[] running = null;
+            RunDirections run = (updates, stop, status) =>
+            {
+                running = updates.Current.TunnelProfiles.ToArray();
+                return Task.Delay(Timeout.Infinite, stop);
+            };
+            var controller = new RoutingController(catalog, run, fetch);
+            string id = controller.Dispatch(new[] { "subscription.import", "Test", "https://provider.example/token", "TestClient/1" })[1];
+            try
+            {
+                var details = WaitForSubscription(controller, id);
+                Equal("TestClient/1", agent);
+                Equal("Test provider", details[4]);
+                Equal("3", details[6]);
+                Equal("4", details[9]);
+                if (details.Any(field => field.Contains("provider.example/token") || field.Contains("trojan://")))
+                    throw new Exception("Subscription details must not include subscription credentials or server links.");
+                string firstId = details[13], secondId = details[16];
+                controller.Dispatch(new RoutingDirections("personal", new[]
+                {
+                    new RoutingDirection("work", "Работа", true, firstId, "first.example"),
+                    new RoutingDirection("personal", "Личный", true, secondId, "")
+                }).Fields("directions.apply.v2"));
+                controller = new RoutingController(catalog, run, fetch);
+                controller.Dispatch(new[] { "directions.start" });
+                if (!SpinWait.SpinUntil(() => Volatile.Read(ref running) != null, 3000))
+                    throw new Exception("Routing did not start.");
+                Equal(firstId + "," + secondId, string.Join(",", running));
+
+                body = Convert.ToBase64String(Encoding.UTF8.GetBytes(second + "-renamed\n" + first)).TrimEnd('=');
+                controller.Dispatch(new[] { "subscription.refresh", id });
+                details = WaitForSubscription(controller, id);
+                Equal(secondId, details[13]);
+                Equal(firstId, details[16]);
+                if (!details[14].StartsWith("Second-renamed", StringComparison.Ordinal))
+                    throw new Exception("Renaming an unchanged outbound must preserve the direction selection.");
+
+                body = "{\"remarks\":\"Second\",\"outbounds\":[{\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"second.example\",\"port\":443,\"password\":\"synthetic\"}]},\"streamSettings\":{\"security\":\"tls\"}}]}";
+                int before = fetches;
+                controller.RefreshDueSubscriptions(DateTimeOffset.UtcNow.AddHours(3));
+                Equal("0", controller.Dispatch(new[] { "subscription.details", id })[2]);
+                if (fetches != before)
+                    throw new Exception("The provider's update interval has not elapsed.");
+                controller.RefreshDueSubscriptions(DateTimeOffset.UtcNow.AddHours(5));
+                details = WaitForSubscription(controller, id);
+                Equal(secondId, details[13]);
+                Equal(firstId, details[16]);
+                Equal("1", details[18]);
+                var profiles = new VpnProfiles(catalog);
+                Equal("second.example", profiles.ReadXray(secondId).Host);
+                Equal("first.example", profiles.ReadXray(firstId).Host);
+
+                body = "invalid";
+                controller.Dispatch(new[] { "subscription.update", id, "Test", "TestClient/2" });
+                details = WaitForSubscription(controller, id);
+                Equal("TestClient/2", agent);
+                if (details[3].Length == 0 || details[3].Contains("provider.example"))
+                    throw new Exception("Expected a visible error without the subscription address.");
+                Equal(secondId, details[13]);
+                Equal(firstId, details[16]);
+                Reject(() => controller.Dispatch(new[] { "subscription.delete", id }));
+                controller.Dispatch(new[] { "directions.stop" });
+                controller.BeginShutdown().GetAwaiter().GetResult();
+            }
+            finally
+            {
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+                new VpnProfiles(catalog).Delete(id);
+            }
+        }
+
+        private static string[] WaitForSubscription(RoutingController controller, string id)
+        {
+            string[] details = null;
+            if (!SpinWait.SpinUntil(() =>
+            {
+                details = controller.Dispatch(new[] { "subscription.details", id });
+                return details[2] == "0";
+            }, 3000))
+                throw new Exception("Subscription refresh did not finish.");
+            return details;
         }
 
         private static void TransfersRouteDraftsWithMac()

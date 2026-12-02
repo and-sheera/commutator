@@ -7,7 +7,7 @@ using System.Web.Script.Serialization;
 
 namespace Commutator
 {
-    internal sealed class XrayProfile
+    internal sealed partial class XrayProfile
     {
         private static readonly Dictionary<string, string> Protocols = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -22,6 +22,14 @@ namespace Commutator
         };
         private readonly Dictionary<string, object> outbound;
         public readonly string Name, Protocol, Host, Endpoint, DownloadHost;
+        public string Fingerprint
+        {
+            get
+            {
+                using (var hash = System.Security.Cryptography.SHA256.Create())
+                    return Convert.ToBase64String(hash.ComputeHash(OpenVpnProfile.Utf8.GetBytes(Serializer().Serialize(outbound))));
+            }
+        }
 
         private XrayProfile(string scheme, string name, string host, int port, object settings, Dictionary<string, object> stream)
         {
@@ -490,7 +498,7 @@ namespace Commutator
 
         private static JavaScriptSerializer Serializer() { return new JavaScriptSerializer { RecursionLimit = 20 }; }
 
-        private static string DecodeBase64(string text)
+        internal static string DecodeBase64(string text)
         {
             string value = text.TrimEnd('=').Replace('-', '+').Replace('_', '/');
             try { return OpenVpnProfile.Utf8.GetString(Convert.FromBase64String(value.PadRight((value.Length + 3) / 4 * 4, '='))); }
