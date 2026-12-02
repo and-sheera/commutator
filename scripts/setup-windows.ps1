@@ -46,29 +46,36 @@ function Get-InstalledTapAdapters {
     }
 }
 
-function New-CommutatorTapAdapter {
-    param([string]$Name)
+function Invoke-Tapctl {
+    param([string[]]$TapArguments)
 
     # Windows PowerShell wraps a native program's redirected stderr in error records.
     $ErrorActionPreference = 'Continue'
-    $output = & $tapctl create --hwid 'root\tap0901' --name $Name 2>&1
+    $output = & $tapctl @TapArguments 2>&1
     $exitCode = $LASTEXITCODE
-    $ErrorActionPreference = 'Stop'
-    if ($exitCode -eq 0) {
-        $id = [guid]::Parse((($output | Where-Object { $_ -is [string] }) -join '').Trim())
+    $message = $output -join "`n"
+    if ($message -match 'A system reboot is required') {
+        Write-Warning 'Windows требует перезагрузку для завершения изменений TAP-Windows6.'
+    }
+    [pscustomobject]@{ ExitCode = $exitCode; Output = $output; Message = $message }
+}
+
+function New-CommutatorTapAdapter {
+    param([string]$Name)
+
+    $result = Invoke-Tapctl @('create', '--hwid', 'root\tap0901', '--name', $Name)
+    if ($result.ExitCode -eq 0) {
+        $id = [guid]::Parse((($result.Output | Where-Object { $_ -is [string] }) -join '').Trim())
     } else {
         # OpenVPN can leave the new adapter behind if renaming fails.
-        $renameFailure = [regex]::Match(($output -join "`n"), 'Renaming TUN/TAP adapter (\{[0-9a-fA-F-]+\})')
+        $renameFailure = [regex]::Match($result.Message, 'Renaming TUN/TAP adapter (\{[0-9a-fA-F-]+\})')
         if ($renameFailure.Success) { $id = [guid]::Parse($renameFailure.Groups[1].Value) }
     }
     if ($id) {
         $adapters.Add($id)
         [IO.File]::Create((Join-Path $install "tap-$id")).Dispose()
     }
-    if ($exitCode -ne 0) { throw "Не удалось создать адаптер «$Name». $($output -join ' ')" }
-    if (($output -join ' ') -match 'A system reboot is required') {
-        Write-Warning 'Windows требует перезагрузку для завершения настройки TAP-Windows6.'
-    }
+    if ($result.ExitCode -ne 0) { throw "Не удалось создать адаптер «$Name». $($result.Message)" }
 }
 
 function Remove-Installation {
@@ -97,6 +104,13 @@ function Remove-Installation {
             $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
         }
         finally { $service.Dispose() }
+        if (-not $Rollback) {
+            # An unexpected service exit also reports Stopped. Preserve its recovery data.
+            $stopped = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+            if ($stopped.State -ne 'Stopped' -or $stopped.ExitCode -ne 0) {
+                throw 'Служба не подтвердила штатную остановку. Повторите удаление для восстановления сети.'
+            }
+        }
         & $sc delete $serviceName | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось удалить регистрацию службы Коммутатора.' }
     }
@@ -110,8 +124,8 @@ function Remove-Installation {
         $installedAdapters = @(Get-InstalledTapAdapters)
         foreach ($id in ($adapters | Select-Object -Unique)) {
             if ($id -notin $installedAdapters) { continue }
-            & $tapctl delete $id.ToString('B') | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Не удалось удалить адаптер TAP-Windows6 $id." }
+            $result = Invoke-Tapctl @('delete', $id.ToString('B'))
+            if ($result.ExitCode -ne 0) { throw "Не удалось удалить адаптер TAP-Windows6 $id. $($result.Message)" }
         }
     }
 
