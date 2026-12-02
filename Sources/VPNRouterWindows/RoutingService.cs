@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.ServiceProcess;
@@ -21,6 +22,8 @@ namespace Commutator
 
         public RoutingService()
         {
+            // The command-line build targets the legacy .NET Framework TLS defaults.
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             catalog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Profiles");
             var profiles = new VpnProfiles(catalog);
             controller = new RoutingController(catalog, (updates, stop, status) =>
