@@ -467,10 +467,10 @@ namespace Commutator
         {
             string key = Convert.ToBase64String(Enumerable.Repeat((byte)42, 32).ToArray());
             string publicKey = Convert.ToBase64String(Enumerable.Repeat((byte)31, 32).ToArray());
-            string config = "[Interface]\nPrivateKey = " + key + "\nAddress = 10.1.1.2/24, fd00::2/128\n" +
-                "DNS = $PRIMARY_DNS, $SECONDARY_DNS\nI2 =\nTable = auto\n" +
+            string config = "[Interface]\nPrivateKey = " + key + "\nAddress = 10.1.1.2/24, fd00::2/128,\n" +
+                "DNS = $PRIMARY_DNS, $SECONDARY_DNS,\nI2 =\nTable = auto\n" +
                 "[Peer]\nPublicKey = " + publicKey + "\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = wg.example:51820\n";
-            string wireGuard = config.Replace("DNS = $PRIMARY_DNS, $SECONDARY_DNS\n", "");
+            string wireGuard = config.Replace("DNS = $PRIMARY_DNS, $SECONDARY_DNS,\n", "");
             var service = new RoutingController(catalog, (updates, stop, status) => Task.FromResult(0));
             Equal("WireGuard", service.Dispatch(new[] { "profile.inspect", wireGuard })[4]);
             Reject(() => service.Dispatch(new[] { "profile.inspect", wireGuard.Replace("I2 =", "PostUp = forbidden") }));

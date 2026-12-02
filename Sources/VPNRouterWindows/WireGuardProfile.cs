@@ -104,8 +104,7 @@ namespace Commutator
                                     var address = ParseNetwork(item, out prefix);
                                     if (address.AddressFamily == AddressFamily.InterNetwork)
                                     {
-                                        uint number = IPv4Network.Number(address);
-                                        if (number >> 24 == 0 || number >> 24 >= 224 || IPAddress.IsLoopback(address))
+                                        if (!IPv4Network.IsUnicast(IPv4Network.Number(address)))
                                             throw Invalid("Укажите IPv4-адрес VPN в Address.");
                                         addresses.Add(address);
                                     }
@@ -195,7 +194,7 @@ namespace Commutator
 
         private static IEnumerable<string> List(string value)
         {
-            return value.Split(',').Select(item => item.Trim());
+            return value.Split(',').Select(item => item.Trim()).Where(item => item.Length != 0);
         }
 
         private static IPAddress ParseAddress(string value)

@@ -297,10 +297,8 @@ namespace Commutator
 
         private static bool IsUnicast(IPAddress address)
         {
-            if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-                return false;
-            byte first = address.GetAddressBytes()[0];
-            return first != 0 && first < 224 && !IPAddress.IsLoopback(address);
+            return address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                IPv4Network.IsUnicast(IPv4Network.Number(address));
         }
 
         private Binding GetBinding(IPAddress address)

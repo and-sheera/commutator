@@ -126,7 +126,7 @@ namespace Commutator
         {
             uint address;
             // In subnet topology the second ifconfig parameter is a netmask, not a peer.
-            if (!IPv4Network.TryAddress(text, out address) || address >> 24 == 0 || address >> 24 == 127 || address >> 24 >= 224)
+            if (!IPv4Network.TryAddress(text, out address) || !IPv4Network.IsUnicast(address))
                 return null;
             return new IPv4Network(address, 32).Address;
         }

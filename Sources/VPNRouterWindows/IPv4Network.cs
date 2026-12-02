@@ -24,6 +24,12 @@ namespace Commutator
             return unchecked((uint)IPAddress.NetworkToHostOrder(BitConverter.ToInt32(address.GetAddressBytes(), 0)));
         }
 
+        public static bool IsUnicast(uint address)
+        {
+            uint first = address >> 24;
+            return first != 0 && first != 127 && first < 224;
+        }
+
         public static bool TryAddress(string text, out uint value)
         {
             value = 0;
