@@ -30,8 +30,6 @@ $exe = Join-Path $install 'Commutator.exe'
 $serviceCommand = '"{0}" --service' -f $exe
 $catalog = Join-Path $install 'Profiles'
 $installedSetup = Join-Path $install 'setup-windows.ps1'
-$adapterFile = Join-Path $install 'tap-guids.txt'
-$groupFile = Join-Path $install 'operator-group.txt'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Коммутатор.lnk'
 $tapctl = Join-Path $programFiles 'OpenVPN\bin\tapctl.exe'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
@@ -65,7 +63,7 @@ function New-CommutatorTapAdapter {
     }
     if ($id) {
         $adapters.Add($id)
-        [IO.File]::AppendAllText($adapterFile, $id.ToString() + [Environment]::NewLine)
+        [IO.File]::Create((Join-Path $install "tap-$id")).Dispose()
     }
     if ($exitCode -ne 0) { throw "Не удалось создать адаптер «$Name». $($output -join ' ')" }
     if (($output -join ' ') -match 'A system reboot is required') {
@@ -91,7 +89,11 @@ function Remove-Installation {
         try {
             # Startup retries cleanup of persistent routes and NRPT after an unclean stop.
             if (-not $Rollback -and $service.Status -eq 'Stopped') { Start-Service -Name $serviceName }
-            Stop-Service -InputObject $service
+            $service.Refresh()
+            if ($service.Status -notin 'Stopped', 'StopPending') {
+                & $sc stop $serviceName | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Не удалось запросить остановку службы Коммутатора.' }
+            }
             $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
         }
         finally { $service.Dispose() }
@@ -99,8 +101,10 @@ function Remove-Installation {
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось удалить регистрацию службы Коммутатора.' }
     }
 
-    if (Test-Path -LiteralPath $adapterFile) {
-        foreach ($line in [IO.File]::ReadAllLines($adapterFile)) { $adapters.Add([guid]::Parse($line)) }
+    # Keep identifiers in the file names so an interrupted write cannot leave a partial record.
+    $tapRecords = @(Get-ChildItem -LiteralPath $install -File -Filter 'tap-*')
+    foreach ($record in $tapRecords) {
+        $adapters.Add([guid]::ParseExact($record.Name.Substring(4), 'D'))
     }
     if ($adapters.Count) {
         $installedAdapters = @(Get-InstalledTapAdapters)
@@ -111,13 +115,14 @@ function Remove-Installation {
         }
     }
 
-    $operatorGroupSid = $createdGroup
-    if (Test-Path -LiteralPath $groupFile) {
-        $operatorGroupSid = [Security.Principal.SecurityIdentifier]::new([IO.File]::ReadAllText($groupFile))
-    }
-    if ($operatorGroupSid) {
-        $group = Get-LocalGroup -SID $operatorGroupSid -ErrorAction SilentlyContinue
-        if ($group) { Remove-LocalGroup -SID $operatorGroupSid }
+    $groupRecords = @(Get-ChildItem -LiteralPath $install -File -Filter 'operator-S-1-*')
+    $groupSids = @($groupRecords | ForEach-Object { $_.Name.Substring(9) })
+    if ($createdGroup) { $groupSids += $createdGroup.Value }
+    foreach ($sid in ($groupSids | Select-Object -Unique)) {
+        $operatorGroupSid = [Security.Principal.SecurityIdentifier]::new($sid)
+        if (Get-LocalGroup -SID $operatorGroupSid -ErrorAction SilentlyContinue) {
+            Remove-LocalGroup -SID $operatorGroupSid
+        }
     }
 
     if (Test-Path -LiteralPath $shortcut) {
@@ -127,8 +132,7 @@ function Remove-Installation {
     # Keep the maintenance entry point available if a running window still locks the executable.
     [IO.File]::Delete($exe)
     if (Test-Path -LiteralPath $catalog) { [IO.Directory]::Delete($catalog, $true) }
-    [IO.File]::Delete($adapterFile)
-    [IO.File]::Delete($groupFile)
+    foreach ($record in ($tapRecords + $groupRecords)) { [IO.File]::Delete($record.FullName) }
     $remaining = @(Get-ChildItem -LiteralPath $root.FullName -Force)
     if ($remaining | Where-Object FullName -ne $installedSetup) {
         throw 'В каталоге установки остались дополнительные файлы. Проверьте их и повторите удаление.'
@@ -209,7 +213,7 @@ function Install-Commutator {
             }
 
             $script:createdGroup = (New-LocalGroup -Name $groupName -Description 'Управление маршрутизацией Коммутатора').SID
-            [IO.File]::WriteAllText($groupFile, $createdGroup.Value)
+            [IO.File]::Create((Join-Path $install "operator-$($createdGroup.Value)")).Dispose()
             Add-LocalGroupMember -SID $createdGroup -Member $operatorSid.Value
             foreach ($name in $tapNames) { New-CommutatorTapAdapter -Name $name }
 
