@@ -12,9 +12,10 @@ namespace Commutator
         private const string Name = "Commutator";
         private const uint Permit = 0x1002, Block = 0x1001;
         private const uint Equal = 0, FlagsAllSet = 6, FlagsNoneSet = 8, NotEqual = 10;
-        private const uint UInt8 = 1, UInt16 = 2, UInt32 = 3, UInt64 = 4, ByteBlob = 12;
+        private const uint UInt8 = 1, UInt16 = 2, UInt32 = 3, UInt64 = 4, ByteBlob = 12, V4Mask = 0x100;
         private const uint DynamicSession = 1, LoopbackFlag = 1, ClearActionRight = 8, RpcAuthWinNT = 10;
-        private const byte DefaultWeight = 0, DirectWeight = 4, DnsBlockWeight = 8, EssentialWeight = 12;
+        private const byte DefaultWeight = 0, FallbackWeight = 2, NetworkWeight = 3, HostWeight = 4,
+            DnsBlockWeight = 8, EssentialWeight = 12;
         private const ushort DnsPort = 53;
         private static readonly Guid Connect = new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82");
         private static readonly Guid Receive = new Guid("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
@@ -82,7 +83,8 @@ namespace Commutator
             }
         }
 
-        public void SetPolicy(uint fallback, IEnumerable<uint> tunnels, IEnumerable<IPAddress> invalidate)
+        public void SetPolicy(uint fallback, IEnumerable<uint> tunnels, IReadOnlyDictionary<IPv4Network, uint> networks,
+            IEnumerable<IPAddress> invalidate)
         {
             var next = new List<ulong>();
             var newAdapters = tunnels.Where(index => !guardedAdapters.Contains(index)).ToArray();
@@ -92,7 +94,21 @@ namespace Commutator
                 Delete(policy);
                 if (fallback != 0)
                     foreach (Guid ale in AleLayers)
-                        next.Add(Add(ale, DirectWeight, Permit, Number(LocalInterface, Luid(fallback))));
+                        next.Add(Add(ale, FallbackWeight, Permit, Number(LocalInterface, Luid(fallback))));
+                foreach (var pair in networks)
+                {
+                    if (pair.Value != 0)
+                    {
+                        ulong luid = Luid(pair.Value);
+                        foreach (Guid ale in AleLayers)
+                            next.Add(Add(ale, NetworkWeight, Permit, Address(pair.Key), Number(LocalInterface, luid)));
+                        next.Add(Add(OutboundPacketV4, NetworkWeight, Permit, Address(pair.Key),
+                            Scalar(InterfaceIndex, UInt32, pair.Value)));
+                    }
+                    next.Add(pair.Value == 0
+                        ? Add(OutboundPacketV4, NetworkWeight, Block, Address(pair.Key))
+                        : Add(OutboundPacketV4, NetworkWeight, Block, Address(pair.Key), Scalar(InterfaceIndex, UInt32, pair.Value, NotEqual)));
+                }
                 // Keep the source guard until shutdown, including while a removed tunnel is closing.
                 foreach (uint index in newAdapters)
                     Add(OutboundPacketV4, EssentialWeight, Block, Number(LocalInterface, Luid(index)),
@@ -101,7 +117,9 @@ namespace Commutator
                     next.Add(Add(OutboundPacketV4, DefaultWeight, Block, Scalar(InterfaceIndex, UInt32, index)));
                 foreach (var address in invalidate)
                 {
-                    Delete(paths[address]);
+                    ulong[] previous;
+                    if (paths.TryGetValue(address, out previous))
+                        Delete(previous);
                     blocked.Add(address, AddPath(address, 0, false, false).ToArray());
                 }
             });
@@ -110,6 +128,20 @@ namespace Commutator
             policy.AddRange(next);
             foreach (var pair in blocked)
                 paths[pair.Key] = pair.Value;
+        }
+
+        public void ForgetDestinations(IEnumerable<IPAddress> addresses)
+        {
+            var removed = addresses.Where(paths.ContainsKey).ToArray();
+            if (removed.Length == 0)
+                return;
+            Update(() =>
+            {
+                foreach (var address in removed)
+                    Delete(paths[address]);
+            });
+            foreach (var address in removed)
+                paths.Remove(address);
         }
 
         public void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false,
@@ -141,16 +173,16 @@ namespace Commutator
                 foreach (Guid ale in AleLayers)
                 {
                     if (allowTraffic)
-                        yield return Add(ale, DirectWeight, Permit, Number(LocalInterface, luid), Address(address));
+                        yield return Add(ale, HostWeight, Permit, Number(LocalInterface, luid), Address(address));
                     if (resolver && index != networkIndex)
                         yield return Add(ale, EssentialWeight, Permit, Number(LocalInterface, luid), Address(address),
                             Scalar(RemotePort, UInt16, DnsPort));
                 }
-                yield return Add(OutboundPacketV4, DirectWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
+                yield return Add(OutboundPacketV4, HostWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
             }
             // This also blocks previously authorized flows when the chosen path changes.
-            yield return index == 0 ? Add(OutboundPacketV4, EssentialWeight, Block, Address(address)) :
-                Add(OutboundPacketV4, EssentialWeight, Block, Address(address), Scalar(InterfaceIndex, UInt32, index, NotEqual));
+            yield return index == 0 ? Add(OutboundPacketV4, HostWeight, Block, Address(address)) :
+                Add(OutboundPacketV4, HostWeight, Block, Address(address), Scalar(InterfaceIndex, UInt32, index, NotEqual));
         }
 
         private void Delete(IEnumerable<ulong> filters)
@@ -204,7 +236,7 @@ namespace Commutator
                 // FWP_UINT64 holds a pointer. The remaining condition values are inline or already pointers.
                 for (int i = 0; i < conditions.Length; i++)
                 {
-                    if (conditions[i].Value.Type != UInt64)
+                    if (conditions[i].Value.Type != UInt64 && conditions[i].Value.Type != V4Mask)
                         continue;
                     IntPtr number = Marshal.AllocHGlobal(sizeof(ulong));
                     numbers.Add(number);
@@ -227,8 +259,13 @@ namespace Commutator
 
         private static Condition Address(IPAddress address)
         {
-            return Scalar(RemoteAddress, UInt32, unchecked((uint)IPAddress.NetworkToHostOrder(
-                BitConverter.ToInt32(address.GetAddressBytes(), 0))));
+            return Scalar(RemoteAddress, UInt32, IPv4Network.Number(address));
+        }
+
+        private static Condition Address(IPv4Network network)
+        {
+            // FWP_V4_ADDR_AND_MASK is two UINT32 fields in host byte order.
+            return Pointer(RemoteAddress, V4Mask, new IntPtr(unchecked((long)((ulong)network.Mask << 32 | network.Value))));
         }
 
         private static Condition Scalar(Guid key, uint type, uint value, uint match = Equal)

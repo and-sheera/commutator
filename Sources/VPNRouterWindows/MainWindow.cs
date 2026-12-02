@@ -13,7 +13,10 @@ namespace Commutator
         private readonly ListBox list = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Направления" };
         private readonly TextBox name = new TextBox { Dock = DockStyle.Fill, MaxLength = 128, AccessibleName = "Название" };
         private readonly ComboBox profile = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Подключение" };
-        private readonly TextBox domain = new TextBox { Dock = DockStyle.Fill, MaxLength = 253, AccessibleName = "Домен" };
+        private readonly TextBox rules = new TextBox { Dock = DockStyle.Fill, Multiline = true,
+            ScrollBars = ScrollBars.Vertical, MaxLength = 128000, AccessibleName = "Правила" };
+        private readonly CheckBox blockWhenDown = new CheckBox { AutoSize = true, Text = "Блокировать при обрыве VPN" };
+        private readonly Button serverRules = new Button { AutoSize = true, Text = "От сервера…" };
         private readonly CheckBox enabled = new CheckBox { AutoSize = true, Text = "Включено" };
         private readonly RadioButton fallback = new RadioButton { AutoSize = true, Text = "Для остального трафика", AutoCheck = false };
         private readonly Button add = new Button { AutoSize = true, Text = "Добавить" };
@@ -36,8 +39,8 @@ namespace Commutator
         public MainWindow()
         {
             Text = "Коммутатор";
-            ClientSize = new System.Drawing.Size(670, 320);
-            MinimumSize = new System.Drawing.Size(640, 350);
+            ClientSize = new System.Drawing.Size(670, 420);
+            MinimumSize = new System.Drawing.Size(640, 440);
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
 
@@ -55,10 +58,12 @@ namespace Commutator
             editor.Controls.Add(name);
             editor.Controls.Add(new Label { AutoSize = true, Text = "Подключение" });
             editor.Controls.Add(profile);
-            editor.Controls.Add(new Label { AutoSize = true, Text = "Домен и поддомены" });
-            editor.Controls.Add(domain);
+            editor.Controls.Add(new Label { AutoSize = true, Text = "Домены, IPv4 или сети, по одному на строку" });
+            editor.Controls.Add(rules);
             editor.Controls.Add(enabled);
             editor.Controls.Add(fallback);
+            editor.Controls.Add(blockWhenDown);
+            editor.Controls.Add(serverRules);
             editor.Controls.Add(directionStatus);
             body.Controls.Add(editor, 1, 0);
 
@@ -74,7 +79,9 @@ namespace Commutator
 
             list.SelectedIndexChanged += (sender, args) => { if (!binding) BindEditor(); };
             name.TextChanged += (sender, args) => EditDirection();
-            domain.TextChanged += (sender, args) => EditDirection();
+            rules.TextChanged += (sender, args) => EditDirection();
+            blockWhenDown.CheckedChanged += (sender, args) => EditDirection();
+            serverRules.Click += async (sender, args) => await RunActionAsync(ShowServerRulesAsync);
             profile.SelectedIndexChanged += (sender, args) => EditDirection();
             enabled.CheckedChanged += (sender, args) => EditDirection();
             fallback.Click += (sender, args) =>
@@ -150,7 +157,7 @@ namespace Commutator
                 profile.SelectedItem is ProfileChoice ? ((ProfileChoice)profile.SelectedItem).Id :
                 profile.SelectedIndex > 1 ? old.Profile : "";
             bool active = enabled.Checked && selected.Length != 0;
-            directions[index] = new RoutingDirection(old.Id, name.Text, active, selected, domain.Text);
+            directions[index] = new RoutingDirection(old.Id, name.Text, active, selected, rules.Text, blockWhenDown.Checked);
             dirty = true;
             binding = true;
             try
@@ -211,7 +218,8 @@ namespace Commutator
                 }
                 profile.SelectedIndex = selected;
                 name.Text = item == null ? "" : item.Name;
-                domain.Text = item == null ? "" : item.Domain;
+                rules.Text = item == null ? "" : item.RuleText.Replace("\n", Environment.NewLine);
+                blockWhenDown.Checked = item == null || item.BlockWhenDown;
                 enabled.Checked = item != null && item.Enabled;
                 fallback.Checked = item != null && item.Id == fallbackId;
             }
@@ -234,9 +242,23 @@ namespace Commutator
         private async Task ApplyAsync()
         {
             var settings = new RoutingDirections(fallbackId, directions.ToArray());
-            ReadSettings(await RoutingService.SendAsync(settings.Fields("directions.apply")));
+            ReadSettings(await RoutingService.SendAsync(settings.Fields("directions.apply.v2")));
             commandError = null;
             await ExchangeAsync("directions.status");
+        }
+
+        private async Task ShowServerRulesAsync()
+        {
+            if (list.SelectedIndex < 0)
+                return;
+            var response = await RoutingService.SendAsync("directions.server-rules", directions[list.SelectedIndex].Profile);
+            using (var window = new Form { Text = "От сервера и из профиля", StartPosition = FormStartPosition.CenterParent })
+            {
+                var text = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both };
+                text.Lines = response.Length > 1 ? response.Skip(1).ToArray() : new[] { "Нет полученных правил." };
+                window.Controls.Add(text);
+                window.ShowDialog(this);
+            }
         }
 
         private async Task ManageProfilesAsync()
@@ -293,7 +315,7 @@ namespace Commutator
                 if (!serviceAvailable)
                 {
                     profiles = await ProfileChoice.ListAsync();
-                    string[] saved = !loaded || !dirty ? await RoutingService.SendAsync("directions.get") : null;
+                    string[] saved = !loaded || !dirty ? await RoutingService.SendAsync("directions.get.v2") : null;
                     if (IsDisposed)
                         return;
                     if (saved != null)
@@ -351,7 +373,8 @@ namespace Commutator
             list.Enabled = serviceAvailable && !actionPending;
             add.Enabled = canEdit && directions.Count < RoutingDirections.MaxDirections;
             name.Enabled = profile.Enabled = remove.Enabled = canEdit && selected;
-            domain.Enabled = canEdit && selected && !fallback.Checked;
+            rules.Enabled = canEdit && selected && !fallback.Checked;
+            serverRules.Enabled = blockWhenDown.Enabled = canEdit && selected && profile.SelectedIndex > 1;
             enabled.Enabled = canEdit && selected && profile.SelectedIndex > 0;
             fallback.Enabled = canEdit && selected && !fallback.Checked;
             up.Enabled = canEdit && index > 0;

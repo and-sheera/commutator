@@ -10,7 +10,7 @@ vpn="commutator-work-$run"
 site="commutator-sites-$run"
 third="commutator-third-$run"
 capture() {
-    systemd-run --quiet --unit="commutator-capture-$1-$run" -p KillSignal=SIGINT -p "StandardError=append:$dir/$1.capture.log" /usr/bin/tcpdump -Z root -i "$2" -n -s 0 -U -w "$dir/$1.pcap" 'port 53 or port 443 or port 1194 or port 1195 or port 1196'
+    systemd-run --quiet --unit="commutator-capture-$1-$run" -p KillSignal=SIGINT -p "StandardError=append:$dir/$1.capture.log" /usr/bin/tcpdump -Z root -i "$2" -n -s 0 -U -w "$dir/$1.pcap" 'port 53 or port 443 or port 8443 or port 1194 or port 1195 or port 1196'
 }
 case "$1" in
 setup)
@@ -19,23 +19,26 @@ setup)
     set -x
     install -d -m 0700 "$temp"
     sed -e 's/^port .*/port 1195/' -e 's/^dev .*/dev tun1/' -e 's/10\.84\.0\./10.85.0./g' "$lab/server.conf" >"$temp/work.conf"
+    printf '%s\n' 'push "route 198.51.100.33 255.255.255.255"' 'push "dhcp-option DOMAIN server.commutator.test"' >>"$temp/work.conf"
     systemd-run --quiet --unit="$vpn" /usr/sbin/openvpn --config "$temp/work.conf"
     for ((i=0; i<30; i++)); do
         if ip -4 addr show dev tun1 2>/dev/null | grep -q 10.85.0.1; then break; fi
         sleep 0.25
     done
     ip -4 addr show dev tun1 | grep -q 10.85.0.1
-    sed -e 's/^port .*/port 1196/' -e 's/^dev .*/dev tun2/' -e 's/10\.84\.0\./10.86.0./g' "$lab/server.conf" >"$temp/third.conf"
+    sed -e 's/^port .*/port 1196/' -e 's/^dev .*/dev tun2/' -e 's/10\.84\.0\./10.86.0./g' \
+        -e '/^[[:space:]]*push.*dhcp-option DNS/d' "$lab/server.conf" >"$temp/third.conf"
     systemd-run --quiet --unit="$third" /usr/sbin/openvpn --config "$temp/third.conf"
     for ((i=0; i<30; i++)); do
         if ip -4 addr show dev tun2 2>/dev/null | grep -q 10.86.0.1; then break; fi
         sleep 0.25
     done
     ip -4 addr show dev tun2 | grep -q 10.86.0.1
-    ip address add 198.51.100.22/32 dev lo
-    ip address add 198.51.100.23/32 dev lo
+    for last in 22 23 25 33 34 35; do ip address add "198.51.100.$last/32" dev lo; done
+    ip -6 address add fd84:0:0:88::1/64 dev stand0 nodad
+    ip -6 address add fd84:0:0:88::20/64 dev stand0 nodad
     printf '%s\n' 'keyUsage=digitalSignature,keyEncipherment' 'extendedKeyUsage=serverAuth' \
-        'subjectAltName=DNS:*.site.commutator.test,DNS:site.commutator.test,DNS:*.direct.commutator.test,DNS:direct.commutator.test,DNS:*.work.direct.commutator.test,DNS:work.direct.commutator.test,DNS:*.third.commutator.test,DNS:third.commutator.test' >"$temp/tls.ext"
+        'subjectAltName=DNS:*.site.commutator.test,DNS:site.commutator.test,DNS:*.direct.commutator.test,DNS:direct.commutator.test,DNS:*.work.direct.commutator.test,DNS:work.direct.commutator.test,DNS:*.third.commutator.test,DNS:third.commutator.test,DNS:*.server.commutator.test' >"$temp/tls.ext"
     openssl x509 -req -sha256 -days 7 -in "$lab/website.csr" -CA "$lab/ca.crt" -CAkey "$lab/ca.key" \
         -set_serial "0x$run" -extfile "$temp/tls.ext" -out "$temp/tls.crt"
     ln -s "$lab/website.key" "$temp/website.key"
@@ -53,6 +56,12 @@ setup)
     done
     exit 1
     ;;
+pause)
+    systemctl kill --signal=STOP "$vpn"
+    ;;
+resume)
+    systemctl kill --signal=CONT "$vpn"
+    ;;
 finish)
     failure=0
     for name in outer personal work third; do
@@ -61,9 +70,11 @@ finish)
             TZ=UTC tcpdump -nn -tttt -r "$dir/$name.pcap" >"$dir/$name.txt" || failure=1
         fi
     done
+    systemctl kill --signal=CONT "$vpn" || true
     systemctl stop "$site" "$vpn" "$third" || true
-    ip address del 198.51.100.22/32 dev lo || true
-    ip address del 198.51.100.23/32 dev lo || true
+    for last in 22 23 25 33 34 35; do ip address del "198.51.100.$last/32" dev lo || true; done
+    ip -6 address del fd84:0:0:88::20/64 dev stand0 || true
+    ip -6 address del fd84:0:0:88::1/64 dev stand0 || true
     systemctl start commutator-stand-site.service
     if [[ -d "$temp" ]]; then
         rm -f "$temp/third.conf" "$temp/work.conf" "$temp/tls.ext" "$temp/tls.crt" "$temp/website.crt" "$temp/website.key" "$temp/services.py"

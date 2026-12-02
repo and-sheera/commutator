@@ -9,16 +9,17 @@ namespace Commutator
 {
     internal sealed class RoutingDirection
     {
-        public readonly string Id, Name, Profile, Domain;
-        public readonly bool Enabled;
+        public readonly string Id, Name, Profile, RuleText;
+        public readonly bool Enabled, BlockWhenDown;
 
-        public RoutingDirection(string id, string name, bool enabled, string profile, string domain)
+        public RoutingDirection(string id, string name, bool enabled, string profile, string ruleText, bool blockWhenDown = true)
         {
             Id = id;
             Name = name;
             Enabled = enabled;
             Profile = profile;
-            Domain = domain;
+            RuleText = ruleText;
+            BlockWhenDown = blockWhenDown;
         }
     }
 
@@ -27,7 +28,6 @@ namespace Commutator
         public const string FileName = "directions.v1";
         public const string Direct = "direct";
         public const int MaxDirections = 128;
-        private const int FieldsPerDirection = 5;
         public readonly string Fallback;
         public readonly RoutingDirection[] Items;
 
@@ -49,12 +49,15 @@ namespace Commutator
 
         public static RoutingDirections Parse(string[] fields, Func<string, string> resolveProfile)
         {
-            if (fields.Length < 2 || (fields.Length - 2) % FieldsPerDirection != 0 ||
-                (fields.Length - 2) / FieldsPerDirection > MaxDirections)
+            bool version2 = fields.Length != 0 && fields[0].EndsWith(".v2", StringComparison.Ordinal);
+            int width = version2 ? 6 : 5;
+            if (fields.Length < 2 || (fields.Length - 2) % width != 0 ||
+                (fields.Length - 2) / width > MaxDirections)
                 throw Invalid();
             var items = new List<RoutingDirection>();
             var ids = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 2; i < fields.Length; i += FieldsPerDirection)
+            int ruleCount = 0;
+            for (int i = 2; i < fields.Length; i += width)
             {
                 string id = fields[i], name = fields[i + 1].Trim(), enabled = fields[i + 2], profile = fields[i + 3];
                 if (id.Length == 0 || id.Length > 64 || !id.All(c => c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') ||
@@ -63,7 +66,15 @@ namespace Commutator
                     throw Invalid();
                 if (profile.Length != 0 && profile != Direct)
                     profile = resolveProfile(profile);
-                items.Add(new RoutingDirection(id, name, enabled == "1", profile, DomainRules.Normalize(fields[i + 4])));
+                string block = version2 ? fields[i + 4] : "1";
+                if (block != "0" && block != "1")
+                    throw Invalid();
+                string text = version2 ? fields[i + 5] : DomainRules.Normalize(fields[i + 4]);
+                var rules = DirectionRules.Parse(text);
+                ruleCount += rules.Domains.Length + rules.Networks.Length;
+                if (ruleCount > DirectionRules.Limit)
+                    throw new OpenVpnSessionException("Разрешено не более 500 правил.");
+                items.Add(new RoutingDirection(id, name, enabled == "1", profile, rules.ToString(), block == "1"));
             }
             if (items.Count == 0 ? fields[1].Length != 0 : !ids.Contains(fields[1]))
                 throw Invalid();
@@ -72,14 +83,17 @@ namespace Commutator
 
         public string[] Fields(string command)
         {
+            bool version2 = command.EndsWith(".v2", StringComparison.Ordinal);
             return new[] { command, Fallback }.Concat(Items.SelectMany(item =>
-                new[] { item.Id, item.Name, item.Enabled ? "1" : "0", item.Profile, item.Domain })).ToArray();
+                version2
+                    ? new[] { item.Id, item.Name, item.Enabled ? "1" : "0", item.Profile, item.BlockWhenDown ? "1" : "0", item.RuleText }
+                    : new[] { item.Id, item.Name, item.Enabled ? "1" : "0", item.Profile, DirectionRules.Parse(item.RuleText).Domains.FirstOrDefault() ?? "" })).ToArray();
         }
 
         public RoutingDirections Resolve(Func<string, string> resolveProfile)
         {
             return new RoutingDirections(Fallback, Items.Select(item => new RoutingDirection(item.Id, item.Name, item.Enabled,
-                item.Enabled && item.Profile != Direct ? resolveProfile(item.Profile) : item.Profile, item.Domain)).ToArray());
+                item.Enabled && item.Profile != Direct ? resolveProfile(item.Profile) : item.Profile, item.RuleText, item.BlockWhenDown)).ToArray());
         }
 
         public string FallbackProfile
@@ -98,12 +112,8 @@ namespace Commutator
 
         public string Classify(string name)
         {
-            foreach (var item in Items)
-                if (item.Enabled && item.Id != Fallback && item.Domain.Length != 0 &&
-                    (string.Equals(name, item.Domain, StringComparison.OrdinalIgnoreCase) ||
-                     name.EndsWith("." + item.Domain, StringComparison.OrdinalIgnoreCase)))
-                    return item.Profile;
-            return FallbackProfile;
+            var direction = new RoutingPolicy(this, profile => DirectionRules.Empty).ForName(name);
+            return direction == null ? Direct : direction.Profile;
         }
 
         private static OpenVpnSessionException Invalid()
@@ -115,7 +125,10 @@ namespace Commutator
     internal sealed class RoutingUpdates
     {
         public volatile RoutingDirections Current;
+        public volatile RoutingDirections Applied;
         public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
+        public volatile IReadOnlyDictionary<string, DirectionRules> ServerRules =
+            new Dictionary<string, DirectionRules>(StringComparer.OrdinalIgnoreCase);
 
         public RoutingUpdates(RoutingDirections current)
         {

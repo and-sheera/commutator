@@ -26,6 +26,11 @@ namespace Commutator
                 Console.WriteLine("OK: service accepts only installed profiles and supported commands.");
                 AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(catalog);
                 Console.WriteLine("OK: directions keep existing tunnels, share profiles, preserve priority and persist the fallback.");
+                PersistsRoutingRulesAndOutagePolicy(catalog);
+                ChoosesDirectionsByPriority(catalog);
+                ReadsOpenVpnRulesAcrossReconnects(catalog);
+                CapsTrackedDnsAnswers();
+                Console.WriteLine("OK: rule lists, DNS suffixes, shared addresses, overlapping networks and OpenVPN rule updates.");
                 ReportsBoundedDnsDiagnostics(catalog);
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
@@ -46,6 +51,119 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void PersistsRoutingRulesAndOutagePolicy(string catalog)
+        {
+            RunDirections run = (updates, stop, report) => Task.FromResult(0);
+            var service = new RoutingController(catalog, run);
+            service.Dispatch(new[] { "directions.apply.v2", "rest",
+                "office", "Работа", "1", "work.ovpn", "0", "*.office.test\r\n192.0.2.19/24\n203.0.113.8",
+                "rest", "Остальной трафик", "1", "direct", "1", "" });
+            var saved = new RoutingController(catalog, run).Dispatch(new[] { "directions.get.v2" });
+            Equal("0", saved[6]);
+            Equal("office.test\n192.0.2.0/24\n203.0.113.8", saved[7]);
+            Reject(() => service.Dispatch(new[] { "directions.apply.v2", "office",
+                "office", "Работа", "1", "work.ovpn", "1", "0.0.0.0/1" }));
+            File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+        }
+
+        private static void ChoosesDirectionsByPriority(string catalog)
+        {
+            RunDirections run = (updates, stop, status) => Task.FromResult(0);
+            var service = new RoutingController(catalog, run);
+            var result = service.Dispatch(new[] { "directions.apply.v2", "rest",
+                "first", "Первое", "1", "work.ovpn", "1", "office.test\n192.0.2.0/25",
+                "second", "Второе", "1", "personal.ovpn", "0", "sub.office.test\ncdn.test\n192.0.2.0/24",
+                "rest", "Остальное", "1", "direct", "1", "ignored.test" });
+            var settings = RoutingDirections.Parse(result, profile => profile);
+            var announced = DirectionRules.Parse("pushed.test\n203.0.113.8");
+            Func<RoutingDirections, RoutingPolicy> makePolicy = directions => new RoutingPolicy(directions,
+                profile => profile == "work.ovpn" ? announced : DirectionRules.Empty);
+            var policy = makePolicy(settings);
+            Equal("first", policy.ForName("sub.office.test").Id);
+            Equal("second", policy.ForName("notanoffice.test.cdn.test").Id);
+            Equal("rest", policy.ForName("notanoffice.test").Id);
+            Equal("rest", policy.ForName("ignored.test").Id);
+            Equal("first", policy.ForName("service.pushed.test").Id);
+            Equal("first", policy.ForAddress(0xcb007108, Array.Empty<string>()).Id);
+            Equal("first", policy.ForAddress(0xc0000280, new[] { "cdn.test", "office.test" }).Id);
+            Equal("second", policy.ForAddress(0xc0000280, new[] { "cdn.test" }).Id);
+            bool named;
+            Func<string, bool> connected = profile => profile != "work.ovpn";
+            Equal("first", policy.ForKnownAddress(0xcb007109, Array.Empty<string>(), new[] { "office.test" }, connected, out named).Id);
+            Equal("second", policy.ForKnownAddress(0xcb007109, new[] { "cdn.test" }, new[] { "office.test" }, connected, out named).Id);
+            Equal("second", policy.ForKnownAddress(0xc0000280, Array.Empty<string>(), new[] { "office.test" }, connected, out named).Id);
+            Equal("first", policy.ForAddress(0xc000027f, new[] { "cdn.test" }).Id);
+            Equal(null, RoutingPolicy.TrafficProfile(policy.ForAddress(0xc000027f, Array.Empty<string>()), profile => false));
+            Equal(null, RoutingPolicy.ResolverProfile(RoutingPolicy.TrafficProfile(policy.ForName("office.test"), profile => false), profile => false));
+            Equal("direct", RoutingPolicy.TrafficProfile(policy.ForName("cdn.test"), profile => false));
+            string connectedWithoutDns = RoutingPolicy.TrafficProfile(policy.ForName("office.test"), profile => true);
+            Equal("work.ovpn", connectedWithoutDns);
+            Equal("direct", RoutingPolicy.ResolverProfile(connectedWithoutDns, profile => false));
+            Equal("work.ovpn", RoutingPolicy.ResolverProfile(connectedWithoutDns, profile => true));
+            var networks = policy.Networks(new[] { new IPv4Network(0xc0000201, 32) }).ToArray();
+            Equal("first", networks.Single(pair => pair.Key.Contains(0xc000027f)).Value.Id);
+            Equal("second", networks.Single(pair => pair.Key.Contains(0xc0000280)).Value.Id);
+            if (networks.Any(pair => pair.Key.Contains(0xc0000201)))
+                throw new Exception("A reserved transport endpoint must have priority over network rules.");
+            var reordered = makePolicy(new RoutingDirections(settings.Fallback, settings.Items.Reverse().ToArray()));
+            Equal("second", reordered.ForName("sub.office.test").Id);
+            Equal("second", reordered.ForAddress(0xc000027f, new[] { "office.test", "cdn.test" }).Id);
+            File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+        }
+
+        private static void ReadsOpenVpnRulesAcrossReconnects(string catalog)
+        {
+            const string source = "client\nremote vpn.example\nroute 192.0.2.19 255.255.255.0\n";
+            var profile = OpenVpnProfile.Parse(source);
+            if (profile.RuntimeConfig(0).Contains("route 192.0.2.19"))
+                throw new Exception("OpenVPN must leave profile routes to the service.");
+            Reject(() => OpenVpnProfile.Parse(source + "route 198.51.100.10 255.255.255.255 net_gateway\n"));
+            Reject(() => OpenVpnProfile.Parse(source + "route 198.51.100.10 255.255.255.255 vpn_gateway invalid\n"));
+            string path = Path.Combine(catalog, "test-openvpn.log");
+            var reader = new OpenVpnRuleReader(path, profile.Networks);
+            try
+            {
+                File.WriteAllText(path, "UDPv4 link remote: [AF_INET]203.0.113.40:1194\r\n" +
+                    "PUSH: Received control message: 'PUSH_REPLY,route 198.51.100.9,push-continuation 2'\r\n" +
+                    "PUSH: Received control message: 'PUSH_REPLY,dhcp-option DOMAIN corp.test,auth-token hidden,push-continuation 1'\r\n" +
+                    "Initialization Sequence Completed");
+                reader.Read();
+                Equal("203.0.113.40", reader.RemoteAddress.ToString());
+                if (reader.Connected)
+                    throw new Exception("An incomplete log line must not make a tunnel available.");
+                File.AppendAllText(path, "\r\n");
+                reader.Read();
+                if (!reader.Connected)
+                    throw new Exception("Tunnel readiness must be independent of DNS addresses.");
+                Equal("corp.test\n192.0.2.0/24\n198.51.100.9", reader.Rules.ToString());
+                File.AppendAllText(path, "SIGUSR1[soft,ping-restart] received, process restarting\n");
+                reader.Read();
+                if (reader.Connected)
+                    throw new Exception("A restarting tunnel must become unavailable.");
+                Equal("corp.test\n192.0.2.0/24\n198.51.100.9", reader.Rules.ToString());
+                File.AppendAllText(path, "PUSH: Received control message: 'PUSH_REPLY,dhcp-option DOMAIN-SEARCH new.test'\n" +
+                    "Initialization Sequence Completed\n");
+                reader.Read();
+                Equal("new.test\n192.0.2.0/24", reader.Rules.ToString());
+            }
+            finally { File.Delete(path); }
+        }
+
+        private static void CapsTrackedDnsAnswers()
+        {
+            var answer = new byte[] {
+                0, 1, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0,
+                1, (byte)'a', 4, (byte)'t', (byte)'e', (byte)'s', (byte)'t', 0, 0, 1, 0, 1,
+                0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 10,
+                0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 15, 0, 4, 192, 0, 2, 11
+            };
+            var question = DnsQuestion.Read(answer);
+            question.CapAnswerTtl(answer, 60);
+            Equal("60", DnsQuestion.ReadUInt16(answer, 32).ToString());
+            Equal("15", DnsQuestion.ReadUInt16(answer, 48).ToString());
+            Equal("192.0.2.10,192.0.2.11", string.Join(",", question.IPv4Answers(answer).Select(address => address.ToString())));
         }
 
         private static void ReportsBoundedDnsDiagnostics(string catalog)

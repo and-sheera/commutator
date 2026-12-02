@@ -32,13 +32,15 @@ namespace Commutator
         public string[] Servers { get; private set; }
         public bool NeedsLogin { get; private set; }
         public bool NeedsKeyPassword { get; private set; }
+        public IPv4Network[] Networks { get; private set; }
 
-        private OpenVpnProfile(string options, string[] servers, bool needsLogin, bool needsKeyPassword)
+        private OpenVpnProfile(string options, string[] servers, bool needsLogin, bool needsKeyPassword, IPv4Network[] networks)
         {
             this.options = options;
             Servers = servers;
             NeedsLogin = needsLogin;
             NeedsKeyPassword = needsKeyPassword;
+            Networks = networks;
         }
 
         public static string ReadSource(string path)
@@ -65,6 +67,7 @@ namespace Commutator
             // Reuse the loaded key on soft restart. OpenVPN reads askpass from its file only at startup.
             var canonical = new StringBuilder("client\ndev tun\nproto udp4\npersist-key\npull-filter ignore persist-tun\n");
             var servers = new List<string>();
+            var networks = new List<IPv4Network>();
             string block = null;
             bool needsLogin = false, needsKeyPassword = false;
             int number = 0;
@@ -131,6 +134,13 @@ namespace Commutator
                             RequireFlag(fields, number);
                             needsKeyPassword = true;
                             break;
+                        case "route":
+                            IPv4Network network;
+                            if (!IPv4Network.TryOpenVpnRoute(fields, out network) || networks.Count == DirectionRules.Limit)
+                                throw Unsupported(number);
+                            // The service owns this route and applies the direction's priority and outage policy.
+                            networks.Add(network);
+                            break;
                         case "remote":
                             ushort port;
                             if (fields.Length < 2 || fields.Length > 4 || !Host.IsMatch(fields[1]) ||
@@ -168,7 +178,7 @@ namespace Commutator
                 throw Unsupported(number);
             if (servers.Count == 0)
                 throw new OpenVpnSessionException("В профиле OpenVPN нет сервера (remote).");
-            return new OpenVpnProfile(canonical.ToString(), servers.ToArray(), needsLogin, needsKeyPassword);
+            return new OpenVpnProfile(canonical.ToString(), servers.ToArray(), needsLogin, needsKeyPassword, networks.Distinct().ToArray());
         }
 
         private static string IPv4Protocol(string protocol)
@@ -191,7 +201,7 @@ namespace Commutator
                 config.Append("auth-user-pass ").Append(AuthFile).Append('\n');
             if (NeedsKeyPassword)
                 config.Append("askpass ").Append(KeyFile).Append('\n');
-            // Interactive Service already redirects OpenVPN's output to NUL.
+            // Standalone uses stay quiet. The service overrides this to observe connection state.
             return config.Append("verb 0\n").ToString();
         }
 

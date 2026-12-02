@@ -23,7 +23,8 @@ namespace Commutator
         private static readonly Regex TrustedRemoteDirective = new Regex(@"^[ \t]*(?:--)?remote[ \t]+",
             RegexOptions.Multiline | RegexOptions.CultureInvariant);
         private const string RuntimeConfigFile = "client.ovpn";
-        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile };
+        private const string RuntimeLogFile = "openvpn.log";
+        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile };
         private readonly string catalog;
 
         public OpenVpnProfiles(string catalog)
@@ -77,8 +78,16 @@ namespace Commutator
 
         public string Prepare(string id, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve)
         {
+            IPv4Network[] unused;
+            return Prepare(id, runtimeDirectories, resolve, out unused);
+        }
+
+        public string Prepare(string id, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve,
+            out IPv4Network[] networks)
+        {
             var saved = Read(id);
             var profile = OpenVpnProfile.Parse(saved.Source);
+            networks = profile.Networks;
             var endpoints = resolve(profile.Servers[saved.Server].Split(' ')[0]);
             string directory = CreateRuntimeDirectory(runtimeDirectories);
             string path = Path.Combine(directory, RuntimeConfigFile);
@@ -90,8 +99,10 @@ namespace Commutator
             return path;
         }
 
-        public string PrepareTrusted(string path, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve)
+        public string PrepareTrusted(string path, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve,
+            out IPv4Network[] networks)
         {
+            networks = Array.Empty<IPv4Network>();
             // Keep advanced administrator configurations intact. For ordinary remote lines, use the same
             // transport path as imported profiles, without changing the trusted file or its working directory.
             if (new FileInfo(path).Length > OpenVpnProfile.MaxBytes)
@@ -99,11 +110,22 @@ namespace Commutator
             string source;
             try { source = OpenVpnProfile.ReadSource(path); }
             catch (DecoderFallbackException) { return path; }
+            networks = OpenVpnRuleReader.ProfileNetworks(source);
+            var remotes = TrustedRemote.Matches(source);
             int remoteCount = TrustedRemoteDirective.Matches(source).Count;
-            if (remoteCount == 0 || TrustedRemote.Matches(source).Count != remoteCount ||
+            if (remoteCount == 0 || remotes.Count != remoteCount ||
                 source.IndexOf("<connection>", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 Regex.IsMatch(source, @"(?m)^[ \t]*(?:--)?config[ \t]+", RegexOptions.CultureInvariant))
+            {
+                // Preserve connection blocks while recognizing their DNS names through NRPT.
+                foreach (string host in remotes.Cast<Match>().Select(match => match.Groups["host"].Value)
+                    .Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    try { resolve(host); }
+                    catch (OpenVpnSessionException) { /* OpenVPN can pick another configured remote. */ }
+                }
                 return path;
+            }
 
             string prepared = TrustedRemote.Replace(source, match =>
                 string.Join("\n", resolve(match.Groups["host"].Value).Select(endpoint =>
@@ -111,6 +133,11 @@ namespace Commutator
             string runtime = Path.Combine(CreateRuntimeDirectory(runtimeDirectories), RuntimeConfigFile);
             File.WriteAllText(runtime, prepared, OpenVpnProfile.Utf8);
             return runtime;
+        }
+
+        public string CreateRuntimeLog(ICollection<string> runtimeDirectories)
+        {
+            return Path.Combine(CreateRuntimeDirectory(runtimeDirectories), RuntimeLogFile);
         }
 
         private string CreateRuntimeDirectory(ICollection<string> runtimeDirectories)

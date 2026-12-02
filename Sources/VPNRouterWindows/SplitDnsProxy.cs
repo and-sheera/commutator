@@ -10,18 +10,37 @@ using System.Threading.Tasks;
 
 namespace Commutator
 {
+    internal struct DnsServer : IEquatable<DnsServer>
+    {
+        public readonly IPAddress Address;
+        public readonly uint Index;
+
+        public DnsServer(IPAddress address, uint index)
+        {
+            Address = address;
+            Index = index;
+        }
+
+        public bool Equals(DnsServer other) { return Address.Equals(other.Address) && Index == other.Index; }
+        public override bool Equals(object other) { return other is DnsServer && Equals((DnsServer)other); }
+        public override int GetHashCode() { return Address.GetHashCode() ^ Index.GetHashCode(); }
+    }
+
     internal sealed class DnsUpstream
     {
-        private volatile IPAddress[] servers = Array.Empty<IPAddress>();
+        private volatile DnsServer[] servers = Array.Empty<DnsServer>();
         public readonly uint Index;
         public readonly SemaphoreSlim Requests = new SemaphoreSlim(16);
+        public bool Connected;
+        public IPAddress[] AdapterDns = Array.Empty<IPAddress>();
+        public DirectionRules ServerRules = DirectionRules.Empty;
 
         public DnsUpstream(uint index) { Index = index; }
 
-        public IPAddress[] Servers
+        public DnsServer[] Servers
         {
             get { return servers; }
-            set { servers = value ?? Array.Empty<IPAddress>(); }
+            set { servers = value; }
         }
     }
 
@@ -35,12 +54,12 @@ namespace Commutator
         private readonly TcpListener tcp = new TcpListener(LocalEndpoint);
         private readonly Task udpLoop, tcpLoop;
         private readonly Func<string, DnsUpstream> selectUpstream;
-        private readonly Action<string, DnsUpstream, IPAddress[], IPAddress[]> acceptAnswers;
+        private readonly Action<string, DnsUpstream, DnsServer[], IPAddress[]> acceptAnswers;
         private readonly DnsDiagnostics diagnostics;
         private readonly CancellationTokenSource shutdown = new CancellationTokenSource();
 
         public SplitDnsProxy(Func<string, DnsUpstream> selectUpstream,
-            Action<string, DnsUpstream, IPAddress[], IPAddress[]> acceptAnswers, DnsDiagnostics diagnostics)
+            Action<string, DnsUpstream, DnsServer[], IPAddress[]> acceptAnswers, DnsDiagnostics diagnostics)
         {
             this.selectUpstream = selectUpstream;
             this.acceptAnswers = acceptAnswers;
@@ -189,7 +208,7 @@ namespace Commutator
                         break;
                     try
                     {
-                        byte[] answer = QueryServer(server, upstream.Index, query, overTcp, shutdown.Token);
+                        byte[] answer = QueryServer(server.Address, server.Index, query, overTcp, shutdown.Token);
                         question.ValidateResponse(query, answer);
                         if (shutdown.IsCancellationRequested)
                             break;
@@ -198,7 +217,10 @@ namespace Commutator
                             diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
                             break;
                         }
-                        acceptAnswers(question.Name, upstream, servers, question.IPv4Answers(answer));
+                        var addresses = question.IPv4Answers(answer);
+                        acceptAnswers(question.Name, upstream, servers, addresses);
+                        if (addresses.Length != 0)
+                            question.CapAnswerTtl(answer, SplitRoutingSession.BindingLifetime);
                         return answer;
                     }
                     catch (IOException error) { diagnostics.Record(DnsFailure.ResolverIo, upstream.Index, error.HResult); }

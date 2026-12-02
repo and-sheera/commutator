@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 
@@ -14,18 +15,23 @@ namespace Commutator
             string name = input.Trim();
             if (name.Length == 0)
                 return name;
+            if (name.StartsWith("*.", StringComparison.Ordinal))
+                name = name.Substring(2);
+            name = name.Trim('.');
+            if (name.Length == 0 || name.Length > 253)
+                throw new OpenVpnSessionException("Введите домен, например example.org.");
             try
             {
                 name = new IdnMapping { UseStd3AsciiRules = true }.GetAscii(name);
                 if (name.EndsWith(".", StringComparison.Ordinal))
                     name = name.Substring(0, name.Length - 1);
                 IPAddress address;
-                if (name.Contains(".") && Uri.CheckHostName(name) == UriHostNameType.Dns &&
+                if (Uri.CheckHostName(name) == UriHostNameType.Dns && !name.All(ch => ch == '.' || ch >= '0' && ch <= '9') &&
                     !IPAddress.TryParse(name, out address))
                     return name.ToLowerInvariant();
             }
             catch (ArgumentException) { }
-            throw new OpenVpnSessionException("Введите один домен, например example.org.");
+            throw new OpenVpnSessionException("Введите домен, IPv4-адрес или сеть в формате CIDR, по одному правилу на строку.");
         }
 
     }
@@ -114,6 +120,27 @@ namespace Commutator
                     return addresses.FindAll(record => owners.Contains(record.Key)).ConvertAll(record => record.Value).ToArray();
             }
             throw new InvalidDataException();
+        }
+
+        public void CapAnswerTtl(byte[] answer, byte limit)
+        {
+            int offset = Read(answer).end;
+            int count = ReadUInt16(answer, 6);
+            for (int i = 0; i < count; i++)
+            {
+                ReadName(answer, ref offset);
+                int length = ReadUInt16(answer, offset + 8);
+                int ttl = offset + 4;
+                if (ReadUInt16(answer, offset) != 41 &&
+                    (answer[ttl] != 0 || answer[ttl + 1] != 0 || ReadUInt16(answer, ttl + 2) > limit))
+                {
+                    Array.Clear(answer, ttl, 3);
+                    answer[ttl + 3] = limit;
+                }
+                offset += 10 + length;
+                if (offset > answer.Length)
+                    throw new InvalidDataException();
+            }
         }
 
         public byte[] Failure(byte[] query)

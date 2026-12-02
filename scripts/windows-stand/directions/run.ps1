@@ -49,6 +49,22 @@ function Invoke-WindowsSetup([string]$mode) {
         '-File', "$stage\directions-setup.ps1", '-Mode', $mode, '-RunId', $RunId))
 }
 
+function Wait-WindowReport([string]$line, [int]$seconds) {
+    $name = "directions-$RunId-window.txt"
+    $localReport = Join-Path $evidence $name
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        & $vmrun @client CopyFileFromGuestToHost $windows "$qa\evidence\$name" $localReport *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $report = Get-Content -Encoding UTF8 -LiteralPath $localReport
+            if ($report -contains $line) { return }
+            if ($report -contains 'FAIL') { throw 'The window probe failed.' }
+        }
+        Start-Sleep -Seconds 1
+    } while ($timer.Elapsed.TotalSeconds -lt $seconds)
+    throw "Timed out waiting for $line."
+}
+
 Copy-ToWindows $buttonTest 'DirectionsButtons.exe'
 Copy-ToWindows (Join-Path $PSScriptRoot 'guest-setup.ps1') 'directions-setup.ps1'
 Copy-ToWindows (Join-Path $base 'fixtures\stand.ovpn') 'directions-fixture.ovpn'
@@ -61,7 +77,12 @@ try {
     Invoke-WindowsSetup 'Setup'
     $serverRun = $true
     Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'setup', $RunId))
-    Invoke-Guest ($operator + @('runProgramInGuest', $windows, '-interactive', "$qa\DirectionsButtons.exe", $RunId, 'window'))
+    Invoke-Guest ($operator + @('runProgramInGuest', $windows, '-noWait', '-interactive', "$qa\DirectionsButtons.exe", $RunId, 'window'))
+    Wait-WindowReport 'PAUSE WORK VPN' 165
+    Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'pause', $RunId))
+    Wait-WindowReport 'RESUME WORK VPN' 130
+    Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'resume', $RunId))
+    Wait-WindowReport 'PASS' 155
     Invoke-WindowsSetup 'Restart'
     Invoke-Guest ($operator + @('runProgramInGuest', $windows, '-interactive', "$qa\DirectionsButtons.exe", $RunId, 'restore'))
 } finally {
@@ -82,8 +103,10 @@ try {
             if ($serverRun) {
                 Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'finish', $RunId))
                 foreach ($name in 'outer','personal','work','third') {
-                    Invoke-Guest ($server + @('CopyFileFromGuestToHost', $linux,
-                        "/opt/commutator-stand/evidence/$RunId/$name.txt", (Join-Path $evidence "$name.txt")))
+                    foreach ($extension in 'txt','pcap') {
+                        Invoke-Guest ($server + @('CopyFileFromGuestToHost', $linux,
+                            "/opt/commutator-stand/evidence/$RunId/$name.$extension", (Join-Path $evidence "$name.$extension")))
+                    }
                 }
             }
         }
@@ -98,29 +121,42 @@ foreach ($mode in 'window','restore') {
 }
 
 $expected = @{
-    personal = @("initial-personal-$RunId", "vpn-fallback-$RunId", "retained-personal-$RunId")
-    work = @("initial-work-$RunId", "retained-work-$RunId")
-    third = @("initial-third-$RunId", "conflict-third-$RunId")
-    outer = @("direct-fallback-$RunId")
+    personal = @("initial-personal-$RunId", "vpn-fallback-$RunId", "retained-personal-$RunId", "conflict-personal-$RunId",
+        "expired-shared-$RunId")
+    work = @("initial-work-$RunId", "retained-work-$RunId", "pushed-$RunId", "reconnected-$RunId", "overlapping-suffix-$RunId")
+    outer = @("direct-fallback-$RunId", "initial-third-$RunId", "conflict-third-$RunId",
+        "during-outage-$RunId", "outage-alias-$RunId", "direct-on-outage-$RunId", "before-ipv6-$RunId", "after-ipv6-$RunId")
+}
+$captures = @{}
+foreach ($interface in 'outer','personal','work','third') {
+    $captures[$interface] = Get-Content -Raw -LiteralPath (Join-Path $evidence "$interface.txt")
 }
 foreach ($interface in $expected.Keys) {
-    $capture = Get-Content -Raw -LiteralPath (Join-Path $evidence "$interface.txt")
     foreach ($label in $expected[$interface]) {
-        if ($capture -notmatch [regex]::Escape($label)) { throw "Missing $label on $interface." }
+        foreach ($candidate in $captures.Keys) {
+            $seen = $captures[$candidate] -match ("(?i)\b" + [regex]::Escape($label) + "\.")
+            if ($seen -ne ($candidate -eq $interface)) { throw "Unexpected DNS path for $label on $candidate." }
+        }
     }
 }
 
-$addresses = @{
-    personal = @('198.51.100.20', '198.51.100.21')
-    work = @('198.51.100.22')
-    third = @('198.51.100.23')
-    outer = @('198.51.100.21')
-}
-foreach ($interface in $addresses.Keys) {
-    $capture = Get-Content -Raw -LiteralPath (Join-Path $evidence "$interface.txt")
-    foreach ($address in $addresses[$interface]) {
-        $pattern = '> ' + [regex]::Escape($address) + '\.443: Flags \[S\]'
-        if ($capture -notmatch $pattern) { throw "Missing HTTPS SYN to $address on $interface." }
+$windowReport = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $evidence "directions-$RunId-window.txt")
+$probes = $windowReport -match '^SYN '
+if ($probes.Count -lt 20) { throw 'Incomplete HTTPS probe report.' }
+foreach ($probe in $probes) {
+    $port, $expectedInterface, $name = ($probe -split ' ')[1..3]
+    foreach ($candidate in $captures.Keys) {
+        $seen = $captures[$candidate] -match ("\." + $port + " > [^ ]+\.443: Flags \[S\]")
+        if ($seen -ne ($candidate -eq $expectedInterface)) { throw "Unexpected first HTTPS SYN for $name on $candidate." }
     }
 }
-Write-Output 'OK: system DNS and HTTPS followed each selected interface.'
+
+foreach ($interface in $captures.Keys) {
+    foreach ($label in "blocked-$RunId", "blocked-ipv6-$RunId", "active-ipv6-$RunId") {
+        if ($captures[$interface] -match ("\b" + [regex]::Escape($label) + "\.")) { throw "Blocked DNS appeared on $interface." }
+    }
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $evidence 'work.txt') -Pattern '> 198\.51\.100\.25\.8443: Flags \[S\]')) {
+    throw 'Missing established TCP probe on the work interface.'
+}
+Write-Output 'OK: capture confirms DNS, HTTPS, priorities, and IPv4/IPv6 outage protection.'

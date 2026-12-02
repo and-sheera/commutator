@@ -2,7 +2,7 @@
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
-from socketserver import BaseRequestHandler, UDPServer
+from socketserver import BaseRequestHandler, StreamRequestHandler, ThreadingTCPServer, UDPServer
 import ssl
 import struct
 from threading import Thread
@@ -39,6 +39,10 @@ class DnsHandler(BaseRequestHandler):
             address = "198.51.100.21"
         elif name.startswith(b"conflict-third-") and name.endswith(b".third.commutator.test"):
             address = "198.51.100.20"
+        elif name.startswith(b"outage-alias-") and name.endswith(b".third.commutator.test"):
+            address = "198.51.100.22"
+        elif name.endswith(b".server.commutator.test"):
+            address = "198.51.100.33"
         elif name == b"third.commutator.test" or name.endswith(b".third.commutator.test"):
             address = "198.51.100.23"
         elif name == b"site.commutator.test" or name.endswith(b".site.commutator.test"):
@@ -62,14 +66,31 @@ class SiteHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+class IPv6Dns(UDPServer):
+    address_family = socket.AF_INET6
+
+
+class IPv6Site(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+class Echo(StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            self.wfile.write(line)
+
 
 if __name__ == "__main__":
     servers = [UDPServer((address, 53), DnsHandler) for address in ("172.23.88.1", "10.84.0.1", "10.85.0.1", "10.86.0.1")]
+    servers.append(IPv6Dns(("fd84:0:0:88::1", 53), DnsHandler))
     for server in servers:
         Thread(target=server.serve_forever, daemon=True).start()
+    echo = ThreadingTCPServer(("198.51.100.25", 8443), Echo)
+    Thread(target=echo.serve_forever, daemon=True).start()
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain("website.crt", "website.key")
-    sites = [ThreadingHTTPServer((address, 443), SiteHandler) for address in ("198.51.100.20", "198.51.100.21", "198.51.100.22", "198.51.100.23")]
+    sites = [ThreadingHTTPServer(("198.51.100." + str(last), 443), SiteHandler) for last in (20, 21, 22, 23, 25, 33, 34, 35)]
+    sites.append(IPv6Site(("fd84:0:0:88::20", 443), SiteHandler))
     for site in sites:
         site.socket = tls.wrap_socket(site.socket, server_side=True)
     for site in sites[:-1]:

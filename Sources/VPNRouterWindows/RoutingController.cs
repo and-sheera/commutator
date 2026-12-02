@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -20,6 +21,7 @@ namespace Commutator
         private readonly RunDirections runDirections;
         private RoutingUpdates directionUpdates;
         private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
+        private IReadOnlyDictionary<string, DirectionRules> serverRules = new Dictionary<string, DirectionRules>();
         private string[] directionStates = Array.Empty<string>();
         private string phase = Off, message = OffMessage;
 
@@ -58,7 +60,7 @@ namespace Commutator
             string temporary = SettingsPath + ".tmp";
             try
             {
-                File.WriteAllText(temporary, string.Join("\0", settings.Fields("directions")), OpenVpnProfile.Utf8);
+                File.WriteAllText(temporary, string.Join("\0", settings.Fields("directions.v2")), OpenVpnProfile.Utf8);
                 AtomicFile.Commit(temporary, SettingsPath, File.Exists(SettingsPath));
             }
             finally { File.Delete(temporary); }
@@ -85,6 +87,7 @@ namespace Commutator
                         return;
                     message = text;
                     directionStates = states;
+                    serverRules = updates.ServerRules;
                 }
             })));
         }
@@ -99,6 +102,8 @@ namespace Commutator
                     {
                         case "directions.get":
                             return LoadDirections().Fields("directions");
+                        case "directions.get.v2":
+                            return LoadDirections().Fields("directions.v2");
                         case "directions.start":
                             var profiles = Profiles();
                             StartDirections(LoadDirections().Resolve(profile => ResolveProfile(profiles, profile)));
@@ -126,7 +131,21 @@ namespace Commutator
                     }
                 }
                 if (request.Length != 0 && request[0] == "directions.apply")
+                {
+                    if (LoadDirections().Items.Any(item => !item.BlockWhenDown || item.RuleText.Contains("\n") ||
+                        DirectionRules.Parse(item.RuleText).Networks.Length != 0))
+                        throw new OpenVpnSessionException("Обновите окно Коммутатора для изменения этих правил.");
                     return SaveDirections(request).Fields("directions");
+                }
+                if (request.Length != 0 && request[0] == "directions.apply.v2")
+                    return SaveDirections(request).Fields("directions.v2");
+                if (request.Length == 2 && request[0] == "directions.server-rules")
+                {
+                    DirectionRules rules;
+                    return serverRules.TryGetValue(request[1], out rules) && rules != DirectionRules.Empty
+                        ? new[] { "server-rules" }.Concat(rules.ToString().Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)).ToArray()
+                        : new[] { "server-rules" };
+                }
                 if (request.Length == 5 && request[0] == "start")
                 {
                     Start(request[1], request[2], request[3], request[4]);
@@ -277,7 +296,9 @@ namespace Commutator
 
         private string[] DirectionSnapshot()
         {
-            return new[] { phase, message }.Concat(directionStates).ToArray();
+            bool pending = phase == Active && directionUpdates != null && directionUpdates.Applied != null &&
+                directionUpdates.Applied != directionUpdates.Current;
+            return new[] { phase, pending ? "Применение настроек…" : message }.Concat(directionStates).ToArray();
         }
 
         private string[] Profiles()
