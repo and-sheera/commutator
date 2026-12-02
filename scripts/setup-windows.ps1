@@ -4,6 +4,7 @@ param(
     [Parameter(ParameterSetName = 'Install')][ValidateRange(1, 128)][int]$OpenVpnConnections = 2,
     [Parameter(ParameterSetName = 'Install')][string]$XrayArchive,
     [Parameter(ParameterSetName = 'Install')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$XraySha256,
+    [guid]$PackageId = [guid]::Empty,
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall
 )
 
@@ -36,6 +37,7 @@ $tapctl = Join-Path $programFiles 'OpenVPN\bin\tapctl.exe'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
 $adapters = [Collections.Generic.List[guid]]::new()
 $createdGroup = $null
+$tapRestartRequired = $false
 
 function Get-InstalledTapAdapters {
     $rows = & $tapctl list --hwid 'root\tap0901'
@@ -56,6 +58,7 @@ function Invoke-Tapctl {
     $exitCode = $LASTEXITCODE
     $message = $output -join "`n"
     if ($message -match 'A system reboot is required') {
+        $script:tapRestartRequired = $true
         Write-Warning 'Windows требует перезагрузку для завершения изменений TAP-Windows6.'
     }
     [pscustomobject]@{ ExitCode = $exitCode; Output = $output; Message = $message }
@@ -157,10 +160,12 @@ function Remove-Installation {
         [IO.Directory]::Delete($profiles.FullName, $true)
     }
     foreach ($record in ($tapRecords + $groupRecords)) { [IO.File]::Delete($record.FullName) }
+    $packageMarker = Join-Path $install "package-$PackageId"
     $remaining = @(Get-ChildItem -LiteralPath $root.FullName -Force)
-    if ($remaining | Where-Object FullName -ne $installedSetup) {
+    if ($remaining | Where-Object { $_.FullName -notin $installedSetup, $packageMarker }) {
         throw 'В каталоге установки остались дополнительные файлы. Проверьте их и повторите удаление.'
     }
+    [IO.File]::Delete($packageMarker)
     [IO.File]::Delete($installedSetup)
     [IO.Directory]::Delete($root.FullName)
 }
@@ -225,6 +230,9 @@ function Install-Commutator {
         $null = [IO.Directory]::CreateDirectory($install, $appAcl)
         try {
             Copy-Item -LiteralPath $PSCommandPath -Destination $installedSetup
+            if ($PackageId -ne [guid]::Empty) {
+                [IO.File]::Create((Join-Path $install "package-$PackageId")).Dispose()
+            }
             $null = [IO.Directory]::CreateDirectory($catalog, $catalogAcl)
             Copy-Item -LiteralPath $sourceExe -Destination $exe
             if ($archive) {
@@ -280,6 +288,10 @@ try {
             if (-not (Test-Path -LiteralPath $installedSetup -PathType Leaf)) {
                 throw 'Установка, созданная этим пакетом, не найдена.'
             }
+            $markers = @(Get-ChildItem -LiteralPath $install -File -Filter 'package-*')
+            if ($markers -and $markers.Name -notcontains "package-$PackageId") {
+                throw 'Удалите Коммутатор через список установленных приложений Windows.'
+            }
             Remove-Installation
             Write-Output 'Коммутатор удалён.'
         }
@@ -288,3 +300,6 @@ try {
     finally { $mutex.ReleaseMutex() }
 }
 finally { $mutex.Dispose() }
+if ($PackageId -ne [guid]::Empty) {
+    [pscustomobject]@{ RestartRequired = $tapRestartRequired }
+}

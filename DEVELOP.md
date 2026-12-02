@@ -4,6 +4,24 @@
 
 ## Пакет для Windows
 
+Для Windows 11 x64 соберите `Commutator-Setup-x64.exe`. Пользователь запускает EXE в своей учётной записи и подтверждает повышение прав. Внутри пакета находятся приложение, OpenVPN Community с TAP-Windows6, AmneziaWG для AmneziaWG и WireGuard и архив Xray. Установка работает офлайн.
+
+Единый пакет проверен на Windows 11 Enterprise LTSC 2024 x64 (сборка 26100). Проверены установка без ранее установленных движков, запуск OpenVPN от имени обычного оператора, откат, удаление при активном VPN и сохранение ранее установленных MSI.
+
+Запустите сборку в 64-разрядном Windows PowerShell, указав пути к закреплённым официальным файлам.
+
+```powershell
+.\scripts\build-windows-installer.ps1 -OpenVpnMsi .\OpenVPN-2.6.23-I002-amd64.msi -AmneziaWgMsi .\amneziawg-amd64-3.1.0.msi -XrayArchive .\Xray-windows-64.zip
+```
+
+Файлы для сборки доступны у поставщиков. [OpenVPN 2.6.23](https://community.openvpn.net/Downloads) · [AmneziaWG 3.1.0](https://github.com/amnezia-vpn/amneziawg-windows-client/releases/expanded_assets/3.1.0) · [Xray v26.9.30](https://github.com/XTLS/Xray-core/releases/expanded_assets/v26.9.30)
+
+Сборка сверяет SHA-256 всех трёх файлов и подписи MSI. Результат и файл `.sha256` находятся в `Build\Windows`. Сам EXE этой стендовой сборки без подписи издателя. Сверяйте его сумму с суммой, полученной от источника сборки. При публикации предоставьте лицензии и соответствующие исходники включённых компонентов на условиях их лицензий. [Сведения о компонентах](THIRD_PARTY_NOTICES.md)
+
+Пакет использует уже установленные OpenVPN и AmneziaWG той же версии. Другие версии требуют разрешения конфликта до установки. Для удаления закройте окно, откройте **Параметры → Приложения → Установленные приложения → Коммутатор → Удалить**. Пакет штатно остановит маршрутизацию, удалит профили и настройки и уберёт только те MSI, которые он установил сам.
+
+## Ручной ZIP для стенда
+
 Целевая платформа стендового пакета — Windows 11 x64. Установка, откат и удаление проверены на чистой Windows 11 Enterprise LTSC 2024 x64 (сборка 26100). Установка и удаление выполняются в 64-разрядном **Windows PowerShell** от имени администратора. Для повседневной работы достаточно обычной учётной записи, указанной при установке.
 
 1. Установите официальный [OpenVPN Community 2.6 x64](https://openvpn.net/community-downloads/). В составе установки выберите OpenVPN Interactive Service и адаптер TAP-Windows6. Для AmneziaWG и WireGuard установите официальный [AmneziaWG 3.1.0 x64](https://github.com/amnezia-vpn/amneziawg-windows-client/releases/tag/3.1.0) в стандартный каталог.

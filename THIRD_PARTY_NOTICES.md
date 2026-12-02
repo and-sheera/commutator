@@ -7,4 +7,10 @@ Commutator запускает следующие независимые испо
 - amneziawg-tools `v3.1.20260812` (`awg`) — GNU GPL version 2. Source: https://github.com/amnezia-vpn/amneziawg-tools/tree/v3.1.20260812
 - Xray-core `v26.9.30` (`xray`) — Mozilla Public License 2.0. Source: https://github.com/XTLS/Xray-core/tree/v26.9.30
 
+Пакет Windows включает неизменённые официальные файлы:
+
+- OpenVPN Community `2.6.23-I002` и TAP-Windows6. [Поставка и исходники OpenVPN](https://community.openvpn.net/Downloads) · [TAP-Windows6](https://github.com/OpenVPN/tap-windows6)
+- AmneziaWG for Windows `3.1.0`, проект под лицензией MIT. [Релиз](https://github.com/amnezia-vpn/amneziawg-windows-client/releases/tag/3.1.0) · [Лицензия](https://github.com/amnezia-vpn/amneziawg-windows-client/tree/3.1.0#license)
+- Архив Xray-core `v26.9.30` для Windows x64 включает Wintun. [Релиз Xray](https://github.com/XTLS/Xray-core/releases/tag/v26.9.30) · [Условия поставки подписанных DLL Wintun](https://www.wintun.net/#download)
+
 Названия OpenVPN, WireGuard и AmneziaWG принадлежат соответствующим правообладателям и не означают их одобрения Commutator.
