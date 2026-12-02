@@ -47,6 +47,8 @@ namespace Commutator
                 Console.WriteLine("OK: OpenVPN profiles can be imported, edited, selected and deleted.");
                 SavesWireGuardProfilesAcrossServiceRestarts(catalog);
                 Console.WriteLine("OK: WireGuard and Amnezia share the saved profile and direction workflow.");
+                SavesXrayProfilesAcrossServiceRestarts(catalog);
+                Console.WriteLine("OK: direct Xray links persist and can be assigned alongside OpenVPN.");
                 AuthenticatesPipeAndRecoversAfterStalledClient(catalog).GetAwaiter().GetResult();
                 Console.WriteLine("OK: pipe enforces operator access, verifies the server, and recovers after timeout.");
                 return 0;
@@ -518,6 +520,72 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 service.Dispatch(new[] { "profile.delete", awg });
                 service.Dispatch(new[] { "profile.delete", wg });
+            }
+        }
+
+        private static void SavesXrayProfilesAcrossServiceRestarts(string catalog)
+        {
+            const string uuid = "00000000-0000-4000-8000-000000000001";
+            string vmess = Convert.ToBase64String(Encoding.UTF8.GetBytes(
+                "{\"add\":\"vpn.example\",\"port\":443,\"id\":\"" + uuid + "\",\"tls\":\"tls\"}"));
+            string[] links = { "vless://" + uuid + "@vpn.example:443?security=tls",
+                "hy2://test-secret@vpn.example:443,2000-3000", "trojan://test-secret@vpn.example:443",
+                "ss://aes-128-gcm:test-secret@vpn.example:443", "vmess://" + vmess };
+            string[] protocols = { "VLESS", "Hysteria2", "Trojan", "Shadowsocks", "VMess" };
+            RunDirections run = (updates, stop, status) => Task.FromResult(0);
+            var service = new RoutingController(catalog, run);
+            var ids = new List<string>();
+            try
+            {
+                for (int i = 0; i < links.Length; i++)
+                {
+                    Equal(protocols[i], service.Dispatch(new[] { "profile.inspect", links[i] })[4]);
+                    ids.Add(service.Dispatch(new[] { "profile.import", protocols[i], links[i], "0", "", "", "" })[1]);
+                }
+                Reject(() => service.Dispatch(new[] { "profile.inspect", links[2] + "?allowInsecure=1" }));
+                Equal("Trojan", service.Dispatch(new[] { "profile.inspect",
+                    links[2] + "?allowInsecure=1&pinSHA256=" + new string('a', 64) })[4]);
+                string split = links[0] + "&type=xhttp&extra=" + Uri.EscapeDataString(
+                    "{\"downloadSettings\":{\"address\":\"download.example\",\"port\":443,\"network\":\"xhttp\"," +
+                    "\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"download.example\",\"certificates\":[{\"certificateFile\":\"ignored\"}]}," +
+                    "\"xhttpSettings\":{\"path\":\"/down\"}}}");
+                Equal("VLESS", service.Dispatch(new[] { "profile.inspect", split })[4]);
+                var downloadProfile = XrayProfile.Parse(split);
+                Equal("download.example", downloadProfile.DownloadHost);
+                string runtime = downloadProfile.RuntimeConfig(IPAddress.Parse("192.0.2.6"), "cmxray-test", "Ethernet",
+                    IPAddress.Parse("198.18.0.1"), 38065, "test-user", "test-token", IPAddress.Parse("192.0.2.7"));
+                foreach (string field in new[] { "\"address\":\"192.0.2.7\"", "\"serverName\":\"download.example\"", "\"interface\":\"Ethernet\"" })
+                    if (!runtime.Contains(field))
+                        throw new Exception("XHTTP download must use the reserved endpoint and preserve its TLS name.");
+                if (runtime.Contains("certificateFile"))
+                    throw new Exception("Direct links must not be allowed to load TLS files into the service.");
+                Reject(() => service.Dispatch(new[] { "profile.inspect", "https://vpn.example/subscription" }));
+                var draft = new RoutingDirections("fallback", new[]
+                {
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
+                    new RoutingDirection("sites", "Сайты", true, ids[0], "sites.test"),
+                    new RoutingDirection("fallback", "Личный", true, ids[2], "")
+                });
+                service.Dispatch(draft.Fields("directions.apply.v2"));
+                service = new RoutingController(catalog, run);
+                var settings = RoutingDirections.Parse(service.Dispatch(new[] { "directions.get.v2" }), id => id);
+                Equal(ids[0], settings.Classify("sites.test"));
+                Equal("work.ovpn", settings.Classify("work.test"));
+                Equal(ids[2], settings.Classify("other.test"));
+                foreach (string id in ids)
+                {
+                    string[] details = service.Dispatch(new[] { "profile.details", id });
+                    Equal("vpn.example:443", details[5]);
+                    if (details.Any(field => field.Contains("test-secret") || field.Contains(uuid)) ||
+                        service.Dispatch(new[] { "profiles" }).Contains(id))
+                        throw new Exception("Xray credentials stay in the service and profiles stay out of the legacy OpenVPN list.");
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+                foreach (string id in ids)
+                    service.Dispatch(new[] { "profile.delete", id });
             }
         }
 

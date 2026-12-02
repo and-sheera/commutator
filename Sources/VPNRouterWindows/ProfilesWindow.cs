@@ -44,6 +44,7 @@ namespace Commutator
         private readonly ListBox profiles = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Профили VPN" };
         private readonly Button add = new Button { AutoSize = true, Text = "Импортировать…" };
         private readonly Button addLink = new Button { AutoSize = true, Text = "Добавить ссылку Amnezia…" };
+        private readonly Button addXray = new Button { AutoSize = true, Text = "Добавить ссылку Xray…" };
         private readonly Button edit = new Button { AutoSize = true, Text = "Изменить…" };
         private readonly Button delete = new Button { AutoSize = true, Text = "Удалить…" };
         private bool busy;
@@ -56,7 +57,7 @@ namespace Commutator
             MinimizeBox = MaximizeBox = false;
             var close = new Button { AutoSize = true, Text = "Закрыть", DialogResult = DialogResult.Cancel };
             var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom };
-            buttons.Controls.AddRange(new Control[] { add, addLink, edit, delete, close });
+            buttons.Controls.AddRange(new Control[] { add, addLink, addXray, edit, delete, close });
             ClientSize = new System.Drawing.Size(buttons.GetPreferredSize(System.Drawing.Size.Empty).Width, ClientSize.Height);
             Controls.Add(profiles);
             Controls.Add(buttons);
@@ -64,7 +65,8 @@ namespace Commutator
             profiles.SelectedIndexChanged += (sender, args) => UpdateControls();
             Shown += async (sender, args) => await RunAsync(() => LoadAsync(null));
             add.Click += async (sender, args) => await RunAsync(ImportAsync);
-            addLink.Click += async (sender, args) => await RunAsync(ImportLinkAsync);
+            addLink.Click += async (sender, args) => await RunAsync(() => ImportLinkAsync(false));
+            addXray.Click += async (sender, args) => await RunAsync(() => ImportLinkAsync(true));
             edit.Click += async (sender, args) => await RunAsync(EditAsync);
             delete.Click += async (sender, args) => await RunAsync(DeleteAsync);
             FormClosing += (sender, args) => args.Cancel |= busy;
@@ -118,12 +120,13 @@ namespace Commutator
             await OpenEditorAsync(details, Path.GetFileNameWithoutExtension(path), source, null);
         }
 
-        private async Task ImportLinkAsync()
+        private async Task ImportLinkAsync(bool xray)
         {
-            using (var dialog = new Form { Text = "Ссылка Amnezia", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            string title = xray ? "Ссылка Xray" : "Ссылка Amnezia";
+            using (var dialog = new Form { Text = title, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false })
             {
-                var link = new TextBox { Dock = DockStyle.Top, AccessibleName = "Ссылка Amnezia", UseSystemPasswordChar = true,
+                var link = new TextBox { Dock = DockStyle.Top, AccessibleName = title, UseSystemPasswordChar = true,
                     MaxLength = OpenVpnProfile.MaxBytes };
                 var next = new Button { Text = "Продолжить", AutoSize = true, DialogResult = DialogResult.OK };
                 var cancel = new Button { Text = "Отмена", AutoSize = true, DialogResult = DialogResult.Cancel };
@@ -136,10 +139,12 @@ namespace Commutator
                 if (dialog.ShowDialog(this) != DialogResult.OK)
                     return;
                 string source = link.Text.Trim();
-                if (!source.StartsWith("vpn://", StringComparison.OrdinalIgnoreCase))
+                if (xray && !XrayProfile.Recognizes(source))
+                    throw new OpenVpnSessionException("Вставьте прямую ссылку VLESS, Hysteria2, Trojan, Shadowsocks или VMess.");
+                if (!xray && !source.StartsWith("vpn://", StringComparison.OrdinalIgnoreCase))
                     throw new OpenVpnSessionException("Вставьте ссылку Amnezia, которая начинается с vpn://.");
                 var details = await RoutingService.SendAsync("profile.inspect", source);
-                await OpenEditorAsync(details, details[4], source, null);
+                await OpenEditorAsync(details, xray ? details[3] : details[4], source, null);
             }
         }
 
@@ -173,7 +178,7 @@ namespace Commutator
         private void UpdateControls()
         {
             var selected = profiles.SelectedItem as ProfileChoice;
-            add.Enabled = addLink.Enabled = profiles.Enabled = !busy;
+            add.Enabled = addLink.Enabled = addXray.Enabled = profiles.Enabled = !busy;
             edit.Enabled = delete.Enabled = !busy && selected != null && selected.Editable;
         }
 
@@ -199,13 +204,13 @@ namespace Commutator
 
         public ProfileEditor(string[] details, string profileName, string source, string id)
         {
-            bool wireGuard = details.Length == 6 && details[0] == "wireguard-profile";
-            if (!wireGuard && (details.Length < 6 || details[0] != "profile"))
+            bool singleServer = details.Length == 6 && (details[0] == "wireguard-profile" || details[0] == "xray-profile");
+            if (!singleServer && (details.Length < 6 || details[0] != "profile"))
                 throw new InvalidDataException();
             this.source = source;
             this.id = id;
             bool needsLogin = details[1] == "1", needsKeyPassword = details[2] == "1";
-            string protocol = wireGuard ? details[4] : "OpenVPN";
+            string protocol = singleServer ? details[4] : "OpenVPN";
             Text = (id == null ? "Импорт " : "Профиль ") + protocol;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Font;
@@ -215,7 +220,7 @@ namespace Commutator
             MinimizeBox = MaximizeBox = false;
             name.Text = profileName;
             AddField("Название", name);
-            if (wireGuard)
+            if (singleServer)
                 AddField("Сервер", new TextBox { Text = details[5], ReadOnly = true, Dock = DockStyle.Top });
             else
             {

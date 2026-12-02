@@ -183,7 +183,7 @@ namespace Commutator
             }
         }
 
-        public void AllowOpenVpnTransport(string executable)
+        public void AllowTransport(string executable)
         {
             lock (gate)
                 protection.AllowTransport(executable, udpOnly: false);

@@ -53,6 +53,8 @@ namespace Commutator
                 "Commutator TAP " + number.ToString(CultureInfo.InvariantCulture)).ToArray();
             bool useTap = false;
             string amnezia = WireGuardTunnel.InstalledExecutable;
+            string xray = null;
+            bool xrayPermitted = false;
             uint servicePid = 0;
             string openVpn = null;
 
@@ -65,6 +67,20 @@ namespace Commutator
             };
             Func<string, Task<RoutingTunnel>> startTunnel = async profile =>
             {
+                if (VpnProfiles.IsXray(profile))
+                {
+                    var config = profiles.ReadXray(profile);
+                    var endpoint = routing.ResolveEndpoints(config.Host, stop).First();
+                    var download = config.DownloadHost == null ? null : routing.ResolveEndpoints(config.DownloadHost, stop).First();
+                    var xrayTunnel = new XrayTunnel(catalog);
+                    pendingCleanup.Add(xrayTunnel);
+                    reserve(xrayTunnel, endpoint);
+                    if (download != null)
+                        reserve(xrayTunnel, download);
+                    await xrayTunnel.StartAsync(xray, config, endpoint, download, gateways[0].InterfaceIndex, stop);
+                    cleanedAdapters[xrayTunnel.Index] = xrayTunnel;
+                    return xrayTunnel;
+                }
                 if (VpnProfiles.IsWireGuard(profile))
                 {
                     var config = profiles.ReadWireGuard(profile);
@@ -133,20 +149,25 @@ namespace Commutator
                         {
                             var desired = new HashSet<string>(settings.TunnelProfiles, StringComparer.OrdinalIgnoreCase);
                             var adapters = Tunnel.AdapterNames();
-                            int openVpnCount = desired.Count(profile => !VpnProfiles.IsWireGuard(profile));
-                            bool needsWireGuard = openVpnCount != desired.Count;
-                            if (needsWireGuard)
+                            int openVpnCount = desired.Count(profile => !VpnProfiles.IsWireGuard(profile) && !VpnProfiles.IsXray(profile));
+                            bool needsWireGuard = desired.Any(VpnProfiles.IsWireGuard);
+                            bool needsXray = desired.Any(VpnProfiles.IsXray);
+                            if (needsWireGuard && amnezia == null)
+                                throw new OpenVpnSessionException("Установите AmneziaWG для Windows вместе с утилитой awg.exe.");
+                            if (needsXray && xray == null)
                             {
-                                if (amnezia == null)
-                                    throw new OpenVpnSessionException("Установите AmneziaWG для Windows вместе с утилитой awg.exe.");
-                                // The Wintun engine can remove OpenVPN's persistent Wintun adapters.
-                                if (wintunNames.Any(adapters.Contains))
-                                    throw new OpenVpnSessionException("Для AmneziaWG и WireGuard замените адаптеры Wintun Коммутатора на TAP-Windows6 по инструкции стенда.");
+                                xray = XrayTunnel.InstalledExecutable(catalog);
+                                if (xray == null)
+                                    throw new OpenVpnSessionException("Установите xray.exe и wintun.dll по инструкции стенда.");
                             }
+                            bool needsDynamicWintun = needsWireGuard || needsXray;
+                            // Wintun's orphan cleanup can remove OpenVPN's persistent Wintun adapters.
+                            if (needsDynamicWintun && wintunNames.Any(adapters.Contains))
+                                throw new OpenVpnSessionException("Для совместной работы VPN замените адаптеры Wintun Коммутатора на TAP-Windows6 по инструкции стенда.");
                             useTap = tapNames.Count(adapters.Contains) >= openVpnCount;
-                            if (!useTap && (needsWireGuard || openVpnCount > wintunNames.Count(adapters.Contains)))
-                                throw new OpenVpnSessionException(needsWireGuard
-                                    ? "Подготовьте адаптеры TAP-Windows6 для совместной работы OpenVPN с AmneziaWG и WireGuard."
+                            if (!useTap && (needsDynamicWintun || openVpnCount > wintunNames.Count(adapters.Contains)))
+                                throw new OpenVpnSessionException(needsDynamicWintun
+                                    ? "Подготовьте адаптеры TAP-Windows6 для совместной работы OpenVPN с другими VPN."
                                     : "Для каждого одновременного подключения OpenVPN нужен свободный адаптер.");
                             if (openVpnCount != 0 && servicePid == 0)
                             {
@@ -155,9 +176,14 @@ namespace Commutator
                                 using (var service = Process.GetProcessById((int)pid))
                                     executable = Path.Combine(Path.GetDirectoryName(service.MainModule.FileName), "openvpn.exe");
                                 if (configured)
-                                    routing.AllowOpenVpnTransport(executable);
+                                    routing.AllowTransport(executable);
                                 openVpn = executable;
                                 servicePid = pid;
+                            }
+                            if (configured && needsXray && !xrayPermitted)
+                            {
+                                routing.AllowTransport(xray);
+                                xrayPermitted = true;
                             }
                             if (configured && pool.Items.Keys.Any(profile => !desired.Contains(profile)))
                                 routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key)));
@@ -180,6 +206,11 @@ namespace Commutator
                                     await Task.Delay(250, stop);
                                 }
                                 routing.InstallProtection(openVpn, amnezia);
+                                if (needsXray)
+                                {
+                                    routing.AllowTransport(xray);
+                                    xrayPermitted = true;
+                                }
                             }
                             routing.Configure(settings, paths());
                             if (!configured)
@@ -219,7 +250,7 @@ namespace Commutator
                         if (tunnel.Upstream.Connected)
                             connected.Add(pair.Key);
                         states[pair.Key] = tunnel.Upstream.Connected ? "Подключён" : tunnel.HasExited
-                            ? await tunnel.ExitMessageAsync() : "Нет подключения";
+                            ? await tunnel.ExitMessageAsync() : tunnel.DisconnectedMessage;
                     }
                     if (changed)
                     {

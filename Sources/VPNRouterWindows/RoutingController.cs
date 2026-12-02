@@ -120,7 +120,7 @@ namespace Commutator
                             return Snapshot();
                         case "profiles":
                             return new[] { "profiles" }.Concat(Profiles().Select(Path.GetFileName))
-                                .Concat(savedProfiles.Ids().Where(id => !VpnProfiles.IsWireGuard(id))).ToArray();
+                                .Concat(savedProfiles.Ids().Where(id => id.EndsWith(".ovpn", StringComparison.Ordinal))).ToArray();
                         case "profiles.list":
                             return new[] { "profiles" }.Concat(Profiles().SelectMany(path =>
                                 new[] { Path.GetFileName(path), Path.GetFileName(path), "0" })).Concat(savedProfiles.Ids().SelectMany(id =>

@@ -15,7 +15,7 @@ namespace Commutator
         // Leave room for the line ending and terminator in OpenVPN's 128-byte credential buffer.
         public const int MaxCredentialBytes = 126;
         private const int MaxProfiles = 128;
-        private static readonly Regex ManagedId = new Regex(@"\Amanaged-[0-9a-f]{32}\.(ovpn|conf)\z");
+        private static readonly Regex ManagedId = new Regex(@"\Amanaged-[0-9a-f]{32}\.(ovpn|conf|xray)\z");
         private static readonly Regex RuntimeName = new Regex(@"\Arun-[0-9a-f]{32}\z");
         private static readonly Regex TrustedRemote = new Regex(
             @"^(?<prefix>[ \t]*(?:--)?remote[ \t]+)(?<host>[a-zA-Z0-9._-]+)(?<suffix>[ \t][^\r\n]*)?(?=\r?$)",
@@ -24,7 +24,7 @@ namespace Commutator
             RegexOptions.Multiline | RegexOptions.CultureInvariant);
         private const string RuntimeConfigFile = "client.ovpn";
         private const string RuntimeLogFile = "openvpn.log";
-        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile };
+        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile, "xray.json" };
         private readonly string catalog;
 
         public VpnProfiles(string catalog)
@@ -46,6 +46,7 @@ namespace Commutator
             {
                 case ".profile": return Path.ChangeExtension(name, ".ovpn");
                 case ".wgprofile": return Path.ChangeExtension(name, ".conf");
+                case ".xrayprofile": return Path.ChangeExtension(name, ".xray");
                 default: return null;
             }
         }
@@ -53,6 +54,11 @@ namespace Commutator
         public static bool IsWireGuard(string id)
         {
             return id.EndsWith(".conf", StringComparison.Ordinal) && ManagedId.IsMatch(id);
+        }
+
+        public static bool IsXray(string id)
+        {
+            return id.EndsWith(".xray", StringComparison.Ordinal) && ManagedId.IsMatch(id);
         }
 
         public string Name(string id)
@@ -63,6 +69,11 @@ namespace Commutator
 
         public static string[] Inspect(string source)
         {
+            if (XrayProfile.Recognizes(source))
+            {
+                var profile = XrayProfile.Parse(source);
+                return Describe(profile, profile.Name);
+            }
             return WireGuardProfile.Recognizes(source) ? Describe(WireGuardProfile.Parse(source), "") :
                 Describe(OpenVpnProfile.Parse(source), "", 0);
         }
@@ -70,6 +81,8 @@ namespace Commutator
         public string[] Details(string id)
         {
             var profile = Read(id);
+            if (IsXray(id))
+                return Describe(XrayProfile.Parse(profile.Source), profile.Name);
             return IsWireGuard(id) ? Describe(WireGuardProfile.Parse(profile.Source), profile.Name) :
                 Describe(OpenVpnProfile.Parse(profile.Source), profile.Name, profile.Server);
         }
@@ -78,7 +91,8 @@ namespace Commutator
         {
             if (Ids().Count() >= MaxProfiles)
                 throw new OpenVpnSessionException("Можно сохранить до 128 профилей VPN.");
-            string id = "managed-" + Guid.NewGuid().ToString("N") + (WireGuardProfile.Recognizes(source) ? ".conf" : ".ovpn");
+            string extension = XrayProfile.Recognizes(source) ? ".xray" : WireGuardProfile.Recognizes(source) ? ".conf" : ".ovpn";
+            string id = "managed-" + Guid.NewGuid().ToString("N") + extension;
             Save(id, new SavedProfile { Source = source }, name, server, username, password, keyPassword, replacing: false);
             return id;
         }
@@ -96,6 +110,11 @@ namespace Commutator
         public WireGuardProfile ReadWireGuard(string id)
         {
             return WireGuardProfile.Parse(Read(id).Source);
+        }
+
+        public XrayProfile ReadXray(string id)
+        {
+            return XrayProfile.Parse(Read(id).Source);
         }
 
         public string Prepare(string id, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve)
@@ -193,7 +212,7 @@ namespace Commutator
                 catch (UnauthorizedAccessException) { failed = true; }
             }
             if (failed)
-                throw new OpenVpnSessionException("Не удалось удалить временные файлы профиля OpenVPN. Повторите выключение.");
+                throw new OpenVpnSessionException("Не удалось удалить временные файлы профиля VPN. Повторите выключение.");
         }
 
         private static void ClearRuntimeDirectory(string directory)
@@ -225,13 +244,24 @@ namespace Commutator
             return new[] { "wireguard-profile", "0", "0", name, profile.Protocol, profile.Endpoint };
         }
 
+        private static string[] Describe(XrayProfile profile, string name)
+        {
+            return new[] { "xray-profile", "0", "0", name, profile.Protocol, profile.Endpoint };
+        }
+
         private void Save(string id, SavedProfile saved, string name, string server, string username, string password,
             string keyPassword, bool replacing)
         {
             saved.Name = name.Trim();
             if (saved.Name.Length == 0 || saved.Name.Length > 80 || saved.Name.Any(char.IsControl))
                 throw new OpenVpnSessionException("Укажите название профиля длиной до 80 символов.");
-            if (IsWireGuard(id))
+            if (IsXray(id))
+            {
+                XrayProfile.Parse(saved.Source);
+                saved.Source = saved.Source.Trim();
+                saved.Username = saved.Password = saved.KeyPassword = "";
+            }
+            else if (IsWireGuard(id))
             {
                 saved.Source = WireGuardProfile.Parse(saved.Source).Source;
                 saved.Username = saved.Password = saved.KeyPassword = "";
@@ -325,7 +355,8 @@ namespace Commutator
         {
             if (!ManagedId.IsMatch(id))
                 throw new OpenVpnSessionException("Изменить можно только профиль, импортированный через окно Коммутатора.");
-            return Path.Combine(catalog, Path.ChangeExtension(id, IsWireGuard(id) ? ".wgprofile" : ".profile"));
+            string extension = IsXray(id) ? ".xrayprofile" : IsWireGuard(id) ? ".wgprofile" : ".profile";
+            return Path.Combine(catalog, Path.ChangeExtension(id, extension));
         }
 
         private sealed class SavedProfile
