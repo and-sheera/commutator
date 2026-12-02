@@ -80,7 +80,13 @@ namespace Commutator
                     if (ipv4 != null && properties.UnicastAddresses.Any(entry => entry.Address.Equals(address)))
                     {
                         adapterId = adapter.Id;
-                        Upstream = new DnsUpstream((uint)ipv4.Index) { AdapterDns = Dns };
+                        uint index = (uint)ipv4.Index;
+                        Upstream = new DnsUpstream(index)
+                        {
+                            // Public resolver addresses can be identical across tunnels. The local SOCKS
+                            // listener lets this direction reach them without competing for an IPv4 host route.
+                            TunnelResolvers = Dns.Select(server => new DnsServer(server, index, ResolveDns)).ToArray()
+                        };
                         return;
                     }
                 }
@@ -134,7 +140,7 @@ namespace Commutator
                 using (var timer = new CancellationTokenSource())
                 {
                     if (await Task.WhenAny(request, Task.Delay(4000, timer.Token)) != request)
-                        client.Close();
+                        client.Client.Close();
                     timer.Cancel();
                     return await request;
                 }
@@ -145,32 +151,10 @@ namespace Commutator
         {
             try
             {
-                await client.ConnectAsync(IPAddress.Loopback, probePort);
-                using (var stream = client.GetStream())
+                var target = new byte[] { 3, (byte)ProbeHost.Length }.Concat(Encoding.ASCII.GetBytes(ProbeHost))
+                    .Concat(new byte[] { 0, 80 }).ToArray();
+                using (var stream = await ConnectSocksAsync(client, target))
                 {
-                    await SendAsync(stream, new byte[] { 5, 1, 2 });
-                    var method = await ReadAsync(stream, 2);
-                    if (method[0] != 5 || method[1] != 2)
-                        return false;
-                    await SendAsync(stream, new byte[] { 1, (byte)user.Length }.Concat(Encoding.ASCII.GetBytes(user))
-                        .Concat(new[] { (byte)password.Length }).Concat(Encoding.ASCII.GetBytes(password)).ToArray());
-                    var auth = await ReadAsync(stream, 2);
-                    if (auth[0] != 1 || auth[1] != 0)
-                        return false;
-                    await SendAsync(stream, new byte[] { 5, 1, 0, 3, (byte)ProbeHost.Length }.Concat(Encoding.ASCII.GetBytes(ProbeHost))
-                        .Concat(new byte[] { 0, 80 }).ToArray());
-                    var reply = await ReadAsync(stream, 4);
-                    if (reply[0] != 5 || reply[1] != 0)
-                        return false;
-                    int boundSize;
-                    switch (reply[3])
-                    {
-                        case 1: boundSize = 4; break;
-                        case 3: boundSize = (await ReadAsync(stream, 1))[0]; break;
-                        case 4: boundSize = 16; break;
-                        default: return false;
-                    }
-                    await ReadAsync(stream, boundSize + 2);
                     await SendAsync(stream, Encoding.ASCII.GetBytes("GET /generate_204 HTTP/1.1\r\nHost: " + ProbeHost + "\r\nConnection: close\r\n\r\n"));
                     string status = Encoding.ASCII.GetString(await ReadAsync(stream, 13));
                     return status == "HTTP/1.1 204 " || status == "HTTP/1.0 204 ";
@@ -179,6 +163,56 @@ namespace Commutator
             catch (SocketException) { return false; }
             catch (IOException) { return false; }
             catch (InvalidOperationException) { return false; }
+        }
+
+        private byte[] ResolveDns(IPAddress address, byte[] request, CancellationToken stop)
+        {
+            try
+            {
+                using (var client = new TcpClient(AddressFamily.InterNetwork))
+                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
+                // TcpClient.Close clears the socket while .NET Framework's ConnectAsync may still need it.
+                using (deadline.Token.Register(client.Client.Close))
+                {
+                    deadline.CancelAfter(SplitDnsProxy.TimeoutMilliseconds);
+                    var target = new byte[] { 1 }.Concat(address.GetAddressBytes()).Concat(new byte[] { 0, 53 }).ToArray();
+                    using (var stream = ConnectSocksAsync(client, target).GetAwaiter().GetResult())
+                    {
+                        SplitDnsProxy.WriteFrame(stream, request);
+                        return SplitDnsProxy.ReadFrame(stream);
+                    }
+                }
+            }
+            catch (InvalidOperationException error) { throw new IOException("The Xray DNS connection was closed.", error); }
+        }
+
+        private async Task<NetworkStream> ConnectSocksAsync(TcpClient client, byte[] target)
+        {
+            await client.ConnectAsync(IPAddress.Loopback, probePort);
+            var stream = client.GetStream();
+            await SendAsync(stream, new byte[] { 5, 1, 2 });
+            var method = await ReadAsync(stream, 2);
+            if (method[0] != 5 || method[1] != 2)
+                throw new IOException();
+            await SendAsync(stream, new byte[] { 1, (byte)user.Length }.Concat(Encoding.ASCII.GetBytes(user))
+                .Concat(new[] { (byte)password.Length }).Concat(Encoding.ASCII.GetBytes(password)).ToArray());
+            var auth = await ReadAsync(stream, 2);
+            if (auth[0] != 1 || auth[1] != 0)
+                throw new IOException();
+            await SendAsync(stream, new byte[] { 5, 1, 0 }.Concat(target).ToArray());
+            var reply = await ReadAsync(stream, 4);
+            if (reply[0] != 5 || reply[1] != 0)
+                throw new IOException();
+            int boundSize;
+            switch (reply[3])
+            {
+                case 1: boundSize = 4; break;
+                case 3: boundSize = (await ReadAsync(stream, 1))[0]; break;
+                case 4: boundSize = 16; break;
+                default: throw new IOException();
+            }
+            await ReadAsync(stream, boundSize + 2);
+            return stream;
         }
 
         private static Task SendAsync(NetworkStream stream, byte[] request)

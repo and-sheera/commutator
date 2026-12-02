@@ -14,14 +14,16 @@ namespace Commutator
     {
         public readonly IPAddress Address;
         public readonly uint Index;
+        public readonly Func<IPAddress, byte[], CancellationToken, byte[]> TunnelQuery;
 
-        public DnsServer(IPAddress address, uint index)
+        public DnsServer(IPAddress address, uint index, Func<IPAddress, byte[], CancellationToken, byte[]> tunnelQuery = null)
         {
             Address = address;
             Index = index;
+            TunnelQuery = tunnelQuery;
         }
 
-        public bool Equals(DnsServer other) { return Address.Equals(other.Address) && Index == other.Index; }
+        public bool Equals(DnsServer other) { return Address.Equals(other.Address) && Index == other.Index && TunnelQuery == other.TunnelQuery; }
         public override bool Equals(object other) { return other is DnsServer && Equals((DnsServer)other); }
         public override int GetHashCode() { return Address.GetHashCode() ^ Index.GetHashCode(); }
     }
@@ -34,6 +36,8 @@ namespace Commutator
         public bool Connected;
         public uint NextHop;
         public IPAddress[] AdapterDns = Array.Empty<IPAddress>();
+        public DnsServer[] TunnelResolvers = Array.Empty<DnsServer>();
+        public bool HasOwnDns { get { return AdapterDns.Length != 0 || TunnelResolvers.Length != 0; } }
         public DirectionRules ServerRules = DirectionRules.Empty;
 
         public DnsUpstream(uint index) { Index = index; }
@@ -48,7 +52,7 @@ namespace Commutator
     internal sealed class SplitDnsProxy
     {
         private const int DnsPort = 53;
-        private const int TimeoutMilliseconds = 2000;
+        internal const int TimeoutMilliseconds = 2000;
         private const int ConcurrentRequests = 256;
         private static readonly IPEndPoint LocalEndpoint = new IPEndPoint(IPAddress.Loopback, DnsPort);
         private readonly UdpClient udp = new UdpClient(AddressFamily.InterNetwork);
@@ -209,7 +213,9 @@ namespace Commutator
                         break;
                     try
                     {
-                        byte[] answer = QueryServer(server.Address, server.Index, query, overTcp, shutdown.Token);
+                        byte[] answer = server.TunnelQuery == null
+                            ? QueryServer(server.Address, server.Index, query, overTcp, shutdown.Token)
+                            : server.TunnelQuery(server.Address, query, shutdown.Token);
                         question.ValidateResponse(query, answer);
                         if (shutdown.IsCancellationRequested)
                             break;
@@ -330,7 +336,7 @@ namespace Commutator
             socket.SendTimeout = TimeoutMilliseconds;
         }
 
-        private static byte[] ReadFrame(NetworkStream stream)
+        internal static byte[] ReadFrame(NetworkStream stream)
         {
             var size = new byte[2];
             ReadExactly(stream, size);
@@ -351,7 +357,7 @@ namespace Commutator
             }
         }
 
-        private static void WriteFrame(NetworkStream stream, byte[] packet)
+        internal static void WriteFrame(NetworkStream stream, byte[] packet)
         {
             stream.WriteByte((byte)(packet.Length >> 8));
             stream.WriteByte((byte)packet.Length);

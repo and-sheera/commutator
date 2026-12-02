@@ -211,7 +211,7 @@ namespace Commutator
                 upstreams = tunnels.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
                 connected = new HashSet<string>(upstreams.Where(pair => pair.Value.Connected).Select(pair => pair.Key),
                     upstreams.Comparer);
-                ownDns = new HashSet<string>(upstreams.Where(pair => pair.Value.AdapterDns.Length != 0).Select(pair => pair.Key),
+                ownDns = new HashSet<string>(upstreams.Where(pair => pair.Value.HasOwnDns).Select(pair => pair.Key),
                     upstreams.Comparer);
                 policy = new RoutingPolicy(settings, profile =>
                 {
@@ -251,7 +251,7 @@ namespace Commutator
             foreach (var upstream in upstreams.Values.Concat(new[] { direct }))
             {
                 var addresses = upstream == direct ? networkDns : upstream.Connected ? upstream.AdapterDns : Array.Empty<IPAddress>();
-                var servers = new List<DnsServer>();
+                var servers = new List<DnsServer>(upstream.Connected ? upstream.TunnelResolvers : Array.Empty<DnsServer>());
                 foreach (var address in addresses)
                 {
                     DnsUpstream owner;

@@ -70,6 +70,22 @@ class IPv6Dns(UDPServer):
     address_family = socket.AF_INET6
 
 
+class TcpDns(StreamRequestHandler):
+    def handle(self):
+        size = self.rfile.read(2)
+        if len(size) != 2:
+            return
+        query = self.rfile.read(struct.unpack("!H", size)[0])
+        DnsHandler((query, self), self.client_address, self.server)
+
+    def sendto(self, reply, _):
+        self.wfile.write(struct.pack("!H", len(reply)) + reply)
+
+
+class TcpDnsServer(ThreadingTCPServer):
+    allow_reuse_address = True
+
+
 class IPv6Site(ThreadingHTTPServer):
     address_family = socket.AF_INET6
 
@@ -83,6 +99,7 @@ class Echo(StreamRequestHandler):
 if __name__ == "__main__":
     servers = [UDPServer((address, 53), DnsHandler) for address in ("172.23.88.1", "10.84.0.1", "10.85.0.1", "10.86.0.1")]
     servers.append(IPv6Dns(("fd84:0:0:88::1", 53), DnsHandler))
+    servers.append(TcpDnsServer(("172.23.88.1", 53), TcpDns))
     for server in servers:
         Thread(target=server.serve_forever, daemon=True).start()
     echo = ThreadingTCPServer(("198.51.100.25", 8443), Echo)
