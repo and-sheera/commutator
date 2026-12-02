@@ -31,6 +31,7 @@ $serviceCommand = '"{0}" --service' -f $exe
 $catalog = Join-Path $install 'Profiles'
 $installedSetup = Join-Path $install 'setup-windows.ps1'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Коммутатор.lnk'
+$stagedShortcut = Join-Path $install 'Commutator.lnk'
 $tapctl = Join-Path $programFiles 'OpenVPN\bin\tapctl.exe'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
 $adapters = [Collections.Generic.List[guid]]::new()
@@ -140,9 +141,11 @@ function Remove-Installation {
     }
 
     if (Test-Path -LiteralPath $shortcut) {
-        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+        [IO.File]::Copy($shortcut, $stagedShortcut, $true)
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($stagedShortcut)
         if ($link.TargetPath -eq $exe) { [IO.File]::Delete($shortcut) }
     }
+    [IO.File]::Delete($stagedShortcut)
     # Keep the maintenance entry point available if a running window still locks the executable.
     [IO.File]::Delete($exe)
     if (Test-Path -LiteralPath $catalog) {
@@ -248,10 +251,12 @@ function Install-Commutator {
             }
             $service = New-Service @registration
             $service.Dispose()
-            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+            # WScript.Shell cannot save a path with characters outside the system ANSI code page.
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($stagedShortcut)
             $link.TargetPath = $exe
             $link.WorkingDirectory = $install
             $link.Save()
+            [IO.File]::Move($stagedShortcut, $shortcut)
             Start-Service -Name $serviceName
         }
         catch {
