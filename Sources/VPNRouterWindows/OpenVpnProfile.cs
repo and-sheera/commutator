@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -133,6 +134,15 @@ namespace Commutator
                         case "askpass":
                             RequireFlag(fields, number);
                             needsKeyPassword = true;
+                            break;
+                        case "inactive":
+                            int seconds;
+                            long bytes;
+                            if (fields.Length < 2 || fields.Length > 3 ||
+                                !int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out seconds) ||
+                                (fields.Length == 3 && !long.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out bytes)))
+                                throw Unsupported(number);
+                            canonical.Append(string.Join(" ", fields)).Append('\n');
                             break;
                         case "route":
                             IPv4Network network;

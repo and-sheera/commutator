@@ -522,6 +522,7 @@ namespace Commutator
         private static void SavesProfilesAcrossServiceRestarts(string catalog)
         {
             const string config = "client\ndev tun\npersist-tun\nauth-nocache\nremote first.example 1194\nremote second.example 443 tcp\nauth-user-pass\n"
+                + "inactive 3600\n"
                 + "<key>\n-----BEGIN ENCRYPTED PRIVATE KEY-----\n-----END ENCRYPTED PRIVATE KEY-----\n</key>\n";
             RunDirections run = (updates, stop, status) =>
             {
@@ -540,6 +541,8 @@ namespace Commutator
                     if (!runtime.Contains("persist-key\n") || !runtime.Contains("pull-filter ignore persist-tun\n") ||
                         runtime.Contains("\npersist-tun\n"))
                         throw new InvalidOperationException("A soft restart must keep the key and reopen the adapter.");
+                    if (!runtime.Contains("\ninactive 3600\n"))
+                        throw new InvalidOperationException("OpenVPN must keep the profile's inactivity timeout.");
                     string directory = Path.GetDirectoryName(personal);
                     Equal("login\nupdated-password\n", File.ReadAllText(Path.Combine(directory, "auth.txt")));
                     Equal("key-password\n", File.ReadAllText(Path.Combine(directory, "key.txt")));
@@ -555,6 +558,8 @@ namespace Commutator
             Reject(() => service.Dispatch(new[] { "profile.inspect", "client\ndev tap\nremote first.example\n" }));
             Reject(() => service.Dispatch(new[] { "profile.inspect", config.Replace("</key>", "</key> extra") }));
             var draft = service.Dispatch(new[] { "profile.inspect", config });
+            service.Dispatch(new[] { "profile.inspect", config.Replace("inactive 3600", "inactive 3600 4096") });
+            Reject(() => service.Dispatch(new[] { "profile.inspect", config.Replace("inactive 3600", "inactive 3600 external.txt") }));
             Equal("1", draft[1]);
             Equal("1", draft[2]);
             Equal("second.example 443 tcp4-client", draft[5]);
