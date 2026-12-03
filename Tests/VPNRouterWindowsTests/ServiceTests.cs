@@ -30,6 +30,8 @@ namespace Commutator
                 PersistsRoutingRulesAndOutagePolicy(catalog);
                 ChoosesDirectionsByPriority(catalog);
                 ReadsOpenVpnRulesAcrossReconnects(catalog);
+                ImportsCompatibleOpenVpnClientOptions();
+                Console.WriteLine("OK: OpenVPN passes compatible client options and rejects service policy overrides.");
                 CapsTrackedDnsAnswers();
                 RoutesKnownAddressAcrossExpiryAndOutage();
                 Console.WriteLine("OK: rule lists, DNS suffixes, shared addresses, overlapping networks and OpenVPN rule updates.");
@@ -331,6 +333,38 @@ namespace Commutator
             Equal("second", reordered.ForName("sub.office.test").Id);
             Equal("second", reordered.ForAddress(0xc000027f, new[] { "office.test", "cdn.test" }).Id);
             File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+        }
+
+        private static void ImportsCompatibleOpenVpnClientOptions()
+        {
+            const string client = "client\ndev tun\nproto udp\nremote vpn.example 1194\nremote-cert-tls server\n";
+            const string options = "setenv opt block-outside-dns\nsetenv opt server-poll-timeout 15\n" +
+                "ping-exit 60\nsession-timeout 7200\nreneg-bytes 1048576\nreneg-pkts 1000\n" +
+                "hand-window 45\ntran-window 120\ntls-timeout 2\ntls-cert-profile preferred\n" +
+                "tun-mtu-extra 32\nrcvbuf 262144\nsndbuf 262144\nsocket-flags TCP_NODELAY\n" +
+                "replay-window 128 15\nmute-replay-warnings\nauth-retry nointeract\ntls-exit\ntopology subnet\n";
+            const string fingerprint = "<peer-fingerprint>\n" +
+                "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\n" +
+                "</peer-fingerprint>\n";
+            string runtime = OpenVpnProfile.Parse(client + options + fingerprint).RuntimeConfig(0);
+            foreach (string line in options.TrimEnd('\n').Split('\n').Skip(1))
+            {
+                string[] fields = line.Replace("setenv opt ", "").Split(' ');
+                string expected = fields[0] + string.Concat(fields.Skip(1).Select(value => " \"" + value + "\""));
+                if (!runtime.Contains("\n" + expected + "\n"))
+                    throw new InvalidOperationException("OpenVPN must receive " + fields[0] + ".");
+            }
+            if (!runtime.Contains(fingerprint) || runtime.Contains("block-outside-dns"))
+                throw new InvalidOperationException("OpenVPN must keep certificate pins and leave DNS policy to the service.");
+
+            foreach (string option in new[] { "plugin unsafe.dll", "up unsafe.cmd", "ca external.crt", "redirect-gateway def1",
+                "dhcp-option DNS 192.0.2.1", "pull-filter ignore route", "http-proxy proxy.example 8080", "auth-retry interact" })
+            {
+                Reject(() => OpenVpnProfile.Parse(client + option + "\n"));
+                Reject(() => OpenVpnProfile.Parse(client + "setenv opt " + option + "\n"));
+            }
+            Reject(() => OpenVpnProfile.Parse(client + "setenv arbitrary value\n"));
+            Reject(() => OpenVpnProfile.Parse(client + "setenv opt\n"));
         }
 
         private static void ReadsOpenVpnRulesAcrossReconnects(string catalog)

@@ -18,12 +18,15 @@ namespace Commutator
         // The imported profile runs as LocalSystem. Only these options can reach OpenVPN.
         private static readonly HashSet<string> Options = new HashSet<string>((
             "nobind disable-dco proto port rport float remote-random-hostname resolv-retry connect-retry connect-retry-max " +
-            "connect-timeout explicit-exit-notify tun-mtu mssfix ping ping-restart keepalive reneg-sec " +
-            "cipher data-ciphers data-ciphers-fallback auth auth-nocache tls-version-min tls-version-max " +
-            "tls-cipher tls-ciphersuites tls-groups remote-cert-tls remote-cert-ku remote-cert-eku verify-x509-name " +
+            "connect-timeout server-poll-timeout explicit-exit-notify tun-mtu tun-mtu-extra mssfix topology " +
+            "rcvbuf sndbuf socket-flags replay-window mute-replay-warnings " +
+            "ping ping-restart ping-exit keepalive session-timeout reneg-sec reneg-bytes reneg-pkts " +
+            "cipher data-ciphers data-ciphers-fallback auth auth-nocache auth-retry tls-version-min tls-version-max " +
+            "tls-cipher tls-ciphersuites tls-groups tls-cert-profile tls-timeout tls-exit hand-window tran-window " +
+            "remote-cert-tls remote-cert-ku remote-cert-eku verify-x509-name " +
             "peer-fingerprint key-direction allow-compression compress comp-lzo").Split(' '));
         private static readonly HashSet<string> Inline = new HashSet<string>(
-            "ca cert key tls-auth tls-crypt tls-crypt-v2 crl-verify extra-certs".Split(' '));
+            "ca cert key tls-auth tls-crypt tls-crypt-v2 crl-verify extra-certs peer-fingerprint".Split(' '));
         private static readonly HashSet<string> Protocols = new HashSet<string>(
             "udp udp4 tcp tcp4 tcp-client tcp4-client".Split(' '));
         private static readonly Regex Token = new Regex("\\G[ \\t]*(?:\"([^\"\\\\]+)\"|'([^'\\\\]+)'|([^ \\t\"'\\\\#;]+))(?=[ \\t]|$)");
@@ -104,6 +107,9 @@ namespace Commutator
                         continue;
                     }
                     string[] fields = Fields(trimmed, number);
+                    // The pinned engine knows our options. Validate optional ones through the same rules.
+                    if (fields[0] == "setenv" && fields.Length >= 3 && fields[1] == "opt")
+                        fields = fields.Skip(2).ToArray();
                     string option = fields[0];
                     switch (option)
                     {
@@ -176,6 +182,9 @@ namespace Commutator
                                     throw Unsupported(number);
                                 fields[1] = IPv4Protocol(fields[1]);
                             }
+                            // The service supplies saved credentials and cannot prompt from OpenVPN.
+                            if (option == "auth-retry" && (fields.Length != 2 || (fields[1] != "none" && fields[1] != "nointeract")))
+                                throw Unsupported(number);
                             string normalized = option + string.Concat(fields.Skip(1).Select(value => " \"" + value + "\""));
                             if (normalized.Length > 240)
                                 throw Unsupported(number);
