@@ -16,7 +16,6 @@ $appSetup = Join-Path $appDirectory 'setup-windows.ps1'
 $appExe = Join-Path $appDirectory 'Commutator.exe'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator'
 $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-$msiexec = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
     $administrator = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole(
@@ -49,21 +48,6 @@ function Write-Step([string]$Message) {
     [Console]::WriteLine($Message)
 }
 
-function Get-MsiValue([string]$Property, [string]$Code) {
-    $installer.GetType().InvokeMember($Property, [Reflection.BindingFlags]::GetProperty, $null, $installer, @($Code))
-}
-
-function Invoke-Msi([string[]]$Arguments, [string]$Name) {
-    $process = Start-Process -FilePath $msiexec -ArgumentList ($Arguments + @('/qn', '/norestart')) -WindowStyle Hidden -Wait -PassThru
-    try {
-        if ($process.ExitCode -notin 0, 3010) {
-            throw "Windows Installer завершил операцию для $Name с кодом $($process.ExitCode)."
-        }
-        if ($process.ExitCode -eq 3010) { $script:restart = $true }
-    }
-    finally { $process.Dispose() }
-}
-
 function Remove-Package {
     $directory = Get-Item -LiteralPath $maintenance -Force
     if (-not $directory.PSIsContainer -or $directory.FullName -ne $maintenance -or
@@ -80,16 +64,6 @@ function Remove-Package {
         Write-Step 'Остановка и удаление Коммутатора…'
         $result = & $appSetup -Uninstall -PackageId $packageId
         if ($result.RestartRequired) { $script:restart = $true }
-    }
-    foreach ($key in 'AmneziaWG', 'OpenVPN') {
-        $value = $record."Owned$key"
-        if (-not $value) { continue }
-        $code = [guid]::ParseExact($value, 'B').ToString('B')
-        if ((Get-MsiValue ProductState $code) -eq 5) {
-            Write-Step "Удаление $key…"
-            Invoke-Msi @('/x', $code) $key
-        }
-        Remove-ItemProperty -LiteralPath $uninstallKey -Name "Owned$key"
     }
     foreach ($file in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
         [IO.File]::Delete((Join-Path $directory.FullName $file))
@@ -115,19 +89,6 @@ function Install-Package {
     $version = $appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
     if ($version -notmatch '\A\d+(?:\.\d+){1,3}\z') { throw 'В пакете не указана версия Коммутатора.' }
     $dependencies = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'windows-package-dependencies.psd1')
-    $toInstall = @()
-    foreach ($key in 'OpenVPN', 'AmneziaWG') {
-        $component = $dependencies[$key]
-        $path = Join-Path $PSScriptRoot $component.File
-        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $component.Sha256) {
-            throw "Файл $key повреждён. Получите установщик заново."
-        }
-        if ((Get-MsiValue ProductState $component.Product) -eq 5) { continue }
-        if (@(Get-MsiValue RelatedProducts $component.Family).Count -ne 0) {
-            throw "Найдена другая версия $key. Удалите её или установите версию из инструкции Коммутатора."
-        }
-        $toInstall += $key
-    }
     if ((Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $dependencies.Xray.File) -Algorithm SHA256).Hash -ne $dependencies.Xray.Sha256) {
         throw 'Архив Xray повреждён. Получите установщик заново.'
     }
@@ -156,18 +117,11 @@ function Install-Package {
         foreach ($property in 'NoModify', 'NoRepair') {
             $null = New-ItemProperty -LiteralPath $uninstallKey -Name $property -Value 1 -PropertyType DWord
         }
-        foreach ($key in $toInstall) {
-            $component = $dependencies[$key]
-            Write-Step "Установка $key…"
-            $null = New-ItemProperty -LiteralPath $uninstallKey -Name "Owned$key" -Value $component.Product -PropertyType String
-            $arguments = @('/i', ('"{0}"' -f (Join-Path $PSScriptRoot $component.File)), 'ALLUSERS=1')
-            if ($component.Features) { $arguments += $component.Features }
-            Invoke-Msi $arguments $key
-        }
-        Write-Step 'Установка службы и ярлыка Коммутатора…'
+        Write-Step 'Установка движков, драйвера и службы…'
         $registration = @{
             Operator = $operatorAccount
             PackageId = $packageId
+            VpnToolsArchive = Join-Path $PSScriptRoot 'EngineFiles.zip'
             XrayArchive = Join-Path $PSScriptRoot $dependencies.Xray.File
             XraySha256 = $dependencies.Xray.Sha256
         }
@@ -200,7 +154,6 @@ try {
     catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'Установка или удаление Коммутатора уже выполняется.' }
     try {
-        $installer = New-Object -ComObject WindowsInstaller.Installer
         if ($Install) { Install-Package }
         else { Remove-Package }
     }

@@ -4,21 +4,21 @@
 
 ## Пакет для Windows
 
-Для Windows 11 x64 соберите `Commutator-Setup-x64.exe`. Пользователь запускает EXE в своей учётной записи и подтверждает повышение прав. Внутри пакета находятся приложение, OpenVPN Community с TAP-Windows6, AmneziaWG для AmneziaWG и WireGuard и архив Xray. Установка работает офлайн.
+Для чистой Windows 11 x64 соберите `Commutator-Setup-x64.exe`. Пользователь запускает EXE в своей учётной записи и подтверждает повышение прав. Пакет офлайн устанавливает приложение, службу Коммутатора, закреплённые версии OpenVPN, AmneziaWG и Xray и подписанный TAP-Windows6.
 
 Единый пакет проверен на Windows 11 Enterprise LTSC 2024 x64 (сборка 26100). Проверены установка без ранее установленных движков, запуск OpenVPN от имени обычного оператора, откат, удаление при активном VPN и сохранение ранее установленных MSI.
 
 Запустите сборку в 64-разрядном Windows PowerShell, указав пути к закреплённым официальным файлам.
 
 ```powershell
-.\scripts\build-windows-installer.ps1 -OpenVpnMsi .\OpenVPN-2.6.23-I002-amd64.msi -AmneziaWgMsi .\amneziawg-amd64-3.1.0.msi -XrayArchive .\Xray-windows-64.zip
+.\scripts\build-windows-installer.ps1 -OpenVpnMsi .\OpenVPN-2.6.23-I002-amd64.msi -AmneziaWgMsi .\amneziawg-amd64-3.1.0.msi -XrayArchive .\Xray-windows-64.zip -TapArchive .\dist.win10.zip
 ```
 
-Файлы для сборки доступны у поставщиков. [OpenVPN 2.6.23](https://community.openvpn.net/Downloads) · [AmneziaWG 3.1.0](https://github.com/amnezia-vpn/amneziawg-windows-client/releases/expanded_assets/3.1.0) · [Xray v26.9.30](https://github.com/XTLS/Xray-core/releases/expanded_assets/v26.9.30)
+Файлы для сборки доступны у поставщиков. [OpenVPN 2.6.23](https://community.openvpn.net/Downloads) · [AmneziaWG 3.1.0](https://github.com/amnezia-vpn/amneziawg-windows-client/releases/expanded_assets/3.1.0) · [Xray v26.9.30](https://github.com/XTLS/Xray-core/releases/expanded_assets/v26.9.30) · [TAP-Windows6 9.27.0, dist.win10.zip](https://github.com/OpenVPN/tap-windows6/releases/expanded_assets/9.27.0)
 
-Сборка сверяет SHA-256 всех трёх файлов и подписи MSI. Результат и файл `.sha256` находятся в `Build\Windows`. Сам EXE этой стендовой сборки без подписи издателя. Сверяйте его сумму с суммой, полученной от источника сборки. При публикации предоставьте лицензии и соответствующие исходники включённых компонентов на условиях их лицензий. [Сведения о компонентах](THIRD_PARTY_NOTICES.md)
+Сборка сверяет SHA-256 исходных файлов, подписи MSI и подпись каталога TAP-Windows6. Из MSI извлекаются файлы движков через административный образ Windows Installer. Для сборки требуется доступ к Windows Installer. Результат и файл `.sha256` находятся в `Build\Windows`. Сам EXE этой стендовой сборки без подписи издателя. Сверяйте его сумму с суммой от источника сборки. При публикации предоставьте лицензии и соответствующие исходники включённых компонентов на условиях их лицензий. [Сведения о компонентах](THIRD_PARTY_NOTICES.md)
 
-Пакет использует уже установленные OpenVPN и AmneziaWG той же версии. Другие версии требуют разрешения конфликта до установки. Для удаления закройте окно, откройте **Параметры → Приложения → Установленные приложения → Коммутатор → Удалить**. Пакет штатно остановит маршрутизацию, удалит профили и настройки и уберёт только те MSI, которые он установил сам.
+Служба запускает OpenVPN, AmneziaWG и Xray из закрытого каталога `%ProgramFiles%\Commutator\Profiles`. Пакет не устанавливает отдельные VPN-клиенты через MSI. При запуске OpenVPN служба восстанавливает свои TAP-адаптеры, если их удалил сторонний установщик. Общие драйверы принадлежат Windows. Для удаления закройте окно, откройте **Параметры → Приложения → Установленные приложения → Коммутатор → Удалить**. Пакет штатно остановит маршрутизацию и удалит профили, настройки и свои устройства.
 
 ## Ручной ZIP для стенда
 

@@ -41,6 +41,13 @@ namespace Commutator
             using (var identity = WindowsIdentity.GetCurrent())
                 if (!identity.IsSystem)
                     throw new OpenVpnSessionException("Для настройки DNS и маршрутов нужны права службы Коммутатора.");
+            bool privateEngines = File.Exists(Path.Combine(catalog, "private-engines"));
+            if (privateEngines)
+            {
+                Environment.SetEnvironmentVariable("OPENSSL_MODULES", Path.Combine(catalog, "OpenVPN"));
+                if (updates.Current.TunnelProfiles.Any(profile => !VpnProfiles.IsWireGuard(profile) && !VpnProfiles.IsXray(profile)))
+                    await RestorePrivateAdaptersAsync(catalog, stop);
+            }
             var baseline = WindowsIPv4.ReadRoutes();
             var gateways = CheckBaseline(baseline);
             var routing = new SplitRoutingSession(catalog, gateways, updates.Diagnostics);
@@ -52,7 +59,7 @@ namespace Commutator
             var tapNames = Enumerable.Range(1, RoutingDirections.MaxDirections).Select(number => number == 1 ? "Commutator TAP" :
                 "Commutator TAP " + number.ToString(CultureInfo.InvariantCulture)).ToArray();
             bool useTap = false;
-            string amnezia = WireGuardTunnel.InstalledExecutable;
+            string amnezia = WireGuardTunnel.InstalledExecutable(catalog);
             string xray = null;
             bool xrayPermitted = false;
             uint servicePid = 0;
@@ -116,7 +123,7 @@ namespace Commutator
                     : profiles.Prepare(profile, tunnel.RuntimeDirectories, resolve, out networks);
                 string workingDirectory = trusted ? Path.GetDirectoryName(profile) : Path.GetDirectoryName(path);
                 string log = profiles.CreateRuntimeLog(tunnel.RuntimeDirectories);
-                await tunnel.StartAsync(path, workingDirectory, log, networks, servicePid, stop);
+                await tunnel.StartAsync(path, workingDirectory, log, networks, servicePid, openVpn, stop);
                 return tunnel;
             };
             Func<RoutingTunnel, Task> stopTunnel = async tunnel =>
@@ -176,20 +183,29 @@ namespace Commutator
                             if (needsDynamicWintun && wintunNames.Any(adapters.Contains))
                                 throw new OpenVpnSessionException("Для совместной работы VPN замените адаптеры Wintun Коммутатора на TAP-Windows6 по инструкции стенда.");
                             useTap = tapNames.Count(adapters.Contains) >= openVpnCount;
-                            if (!useTap && (needsDynamicWintun || openVpnCount > wintunNames.Count(adapters.Contains)))
+                            if (!useTap && (privateEngines || needsDynamicWintun || openVpnCount > wintunNames.Count(adapters.Contains)))
                                 throw new OpenVpnSessionException(needsDynamicWintun
                                     ? "Подготовьте адаптеры TAP-Windows6 для совместной работы OpenVPN с другими VPN."
                                     : "Для каждого одновременного подключения OpenVPN нужен свободный адаптер.");
-                            if (openVpnCount != 0 && servicePid == 0)
+                            if (openVpnCount != 0 && openVpn == null)
                             {
-                                uint pid = FindInteractiveService();
-                                string executable;
-                                using (var service = Process.GetProcessById((int)pid))
-                                    executable = Path.Combine(Path.GetDirectoryName(service.MainModule.FileName), "openvpn.exe");
+                                string executable = Path.Combine(catalog, "OpenVPN", "openvpn.exe");
+                                if (privateEngines)
+                                {
+                                    if (!File.Exists(executable) ||
+                                        new[] { Path.GetDirectoryName(executable), executable }.Any(item =>
+                                            (File.GetAttributes(item) & FileAttributes.ReparsePoint) != 0))
+                                        throw new OpenVpnSessionException("Движок OpenVPN Коммутатора отсутствует или повреждён.");
+                                }
+                                else
+                                {
+                                    servicePid = FindInteractiveService();
+                                    using (var service = Process.GetProcessById((int)servicePid))
+                                        executable = Path.Combine(Path.GetDirectoryName(service.MainModule.FileName), "openvpn.exe");
+                                }
                                 if (configured)
                                     routing.AllowTransport(executable);
                                 openVpn = executable;
-                                servicePid = pid;
                             }
                             if (configured && needsXray && !xrayPermitted)
                             {
@@ -347,6 +363,26 @@ namespace Commutator
             return "Ошибка Windows при работе с VPN (0x" + error.HResult.ToString("X8") + ").";
         }
 
+        private static async Task RestorePrivateAdaptersAsync(string catalog, CancellationToken stop)
+        {
+            string directory = Path.GetDirectoryName(catalog);
+            string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            string script = Path.Combine(directory, "setup-windows.ps1");
+            using (var repair = VpnProcess.Start(shell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+                script + "\" -RestoreAdapters", directory))
+            {
+                var elapsed = Stopwatch.StartNew();
+                while (!repair.WaitForExit(0))
+                {
+                    if (elapsed.Elapsed >= TimeSpan.FromSeconds(60))
+                        throw new OpenVpnSessionException("Восстановление адаптеров OpenVPN не завершилось вовремя.");
+                    await Task.Delay(250, stop);
+                }
+                if (repair.ExitCode != 0)
+                    throw new OpenVpnSessionException("Не удалось восстановить адаптеры TAP-Windows6 Коммутатора.");
+            }
+        }
+
         private sealed class Tunnel : RoutingTunnel
         {
             private readonly string adapterName, adapterId;
@@ -355,6 +391,7 @@ namespace Commutator
             private readonly TaskCompletionSource<int> started = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
             private EventWaitHandle exit;
             private NamedPipeClientStream pipe;
+            private VpnProcess process;
             private CancellationTokenRegistration stopRegistration;
             private OpenVpnRuleReader ruleReader;
             public string AdapterName { get { return adapterName; } }
@@ -375,11 +412,27 @@ namespace Commutator
             }
 
             public async Task StartAsync(string profile, string workingDirectory, string log, IPv4Network[] networks,
-                uint servicePid, CancellationToken stop)
+                uint servicePid, string executable, CancellationToken stop)
             {
                 ruleReader = new OpenVpnRuleReader(log, networks);
                 Upstream.ServerRules = ruleReader.Rules;
                 exit = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
+                stopRegistration = stop.Register(() => exit.Set());
+                if (stop.IsCancellationRequested)
+                {
+                    Finished = Task.FromResult<string>(null);
+                    return;
+                }
+
+                string options = Options(profile, log, servicePid == 0);
+                if (servicePid == 0)
+                {
+                    process = VpnProcess.Start(executable, options, workingDirectory);
+                    started.TrySetResult(0);
+                    WasRequested = true;
+                    Finished = WaitForProcessAsync();
+                    return;
+                }
                 pipe = new NamedPipeClientStream(".", @"openvpn\service", PipeDirection.InOut,
                     PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
                 await Task.Run(() => pipe.Connect(3000));
@@ -389,17 +442,19 @@ namespace Commutator
                 if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out serverPid) || serverPid != servicePid)
                     throw new OpenVpnSessionException("Не удалось подтвердить, что канал принадлежит службе OpenVPN.");
                 pipe.ReadMode = PipeTransmissionMode.Message;
-                stopRegistration = stop.Register(() => exit.Set());
-                if (stop.IsCancellationRequested)
-                {
-                    Finished = Task.FromResult<string>(null);
-                    return;
-                }
-
-                byte[] request = BuildRequest(profile, workingDirectory, log);
+                byte[] request = Encoding.Unicode.GetBytes(workingDirectory + "\0" + options + "\0\0");
                 WasRequested = true;
                 await pipe.WriteAsync(request, 0, request.Length);
                 Finished = ReadServiceAsync(pipe, started);
+            }
+
+            private async Task<string> WaitForProcessAsync()
+            {
+                while (!process.WaitForExit(0))
+                    await Task.Delay(200);
+                uint code = process.ExitCode;
+                return code == 0 ? null : "OpenVPN завершился с ошибкой 0x" +
+                    code.ToString("X8", CultureInfo.InvariantCulture) + ". Проверьте профиль и учётные данные.";
             }
 
             public override async Task<string> ExitMessageAsync()
@@ -489,9 +544,9 @@ namespace Commutator
                 return (uint)adapter.GetIPProperties().GetIPv4Properties().Index;
             }
 
-            private byte[] BuildRequest(string profile, string workingDirectory, string log)
+            private string Options(string profile, string log, bool direct)
             {
-                string options = "--config \"" + profile + "\"" +
+                return "--config \"" + profile + "\"" +
                     " --log \"" + log + "\" --verb 3 --mute 0 --suppress-timestamps --route-noexec" +
                     " --dev tun --windows-driver " + (useTap ? "tap-windows6 --ip-win32 netsh" : "wintun") +
                     " --dev-node \"" + adapterName + "\"" +
@@ -499,8 +554,8 @@ namespace Commutator
                     " --ping-restart 30 --connect-retry 1 10 --connect-retry-max 0" +
                     " --pull-filter ignore redirect-gateway --pull-filter ignore redirect-private" +
                     " --pull-filter ignore \"route \" --pull-filter ignore route-ipv6 --pull-filter ignore ifconfig-ipv6" +
-                    " --pull-filter ignore route-method --script-security 0 --service " + eventName + " 0";
-                return Encoding.Unicode.GetBytes(workingDirectory + "\0" + options + "\0\0");
+                    " --pull-filter ignore route-method --script-security " + (direct ? "1" : "0") +
+                    " --service " + eventName + " 0";
             }
 
             public override void SignalStop()
@@ -536,6 +591,8 @@ namespace Commutator
                 stopRegistration.Dispose();
                 if (pipe != null)
                     pipe.Dispose();
+                if (process != null)
+                    process.Dispose();
                 if (exit != null)
                     exit.Dispose();
             }

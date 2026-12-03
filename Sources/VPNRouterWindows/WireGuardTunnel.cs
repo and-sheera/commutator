@@ -35,20 +35,19 @@ namespace Commutator
         private const string StartError = "Не удалось запустить туннель. Проверьте профиль и версию AmneziaWG.";
         private const string StopError = "Не удалось удалить туннель AmneziaWG. Повторите выключение.";
 
-        private static string EnginePath
+        private static string EnginePath(string catalog)
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "AmneziaWG", "amneziawg.exe"); }
+            string root = File.Exists(Path.Combine(catalog, "private-engines")) ? catalog :
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            return Path.Combine(root, "AmneziaWG", "amneziawg.exe");
         }
 
-        public static string InstalledExecutable
+        public static string InstalledExecutable(string catalog)
         {
-            get
-            {
-                string path = EnginePath, folder = Path.GetDirectoryName(path);
-                string tool = Path.Combine(folder, "awg.exe");
-                return File.Exists(path) && File.Exists(tool) &&
-                    new[] { folder, path, tool }.All(item => (File.GetAttributes(item) & FileAttributes.ReparsePoint) == 0) ? path : null;
-            }
+            string path = EnginePath(catalog), folder = Path.GetDirectoryName(path);
+            string tool = Path.Combine(folder, "awg.exe");
+            return File.Exists(path) && File.Exists(tool) &&
+                new[] { folder, path, tool }.All(item => (File.GetAttributes(item) & FileAttributes.ReparsePoint) == 0) ? path : null;
         }
 
         public WireGuardTunnel(string catalog)
@@ -242,7 +241,7 @@ namespace Commutator
                     {
                         using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + serviceName))
                             if (key == null || !string.Equals(key.GetValue("ImagePath") as string,
-                                CommandLine(EnginePath, path), StringComparison.OrdinalIgnoreCase))
+                                CommandLine(EnginePath(Path.GetDirectoryName(path)), path), StringComparison.OrdinalIgnoreCase))
                                 throw new OpenVpnSessionException(StopError);
                         var timer = Stopwatch.StartNew();
                         uint state;

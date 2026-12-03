@@ -24,7 +24,7 @@ namespace Commutator
         private string adapterId;
         private int probePort, misses;
         private Task<bool> probe;
-        private XrayProcess process;
+        private VpnProcess process;
         public string ProfileFingerprint { get; private set; }
 
         public XrayTunnel(VpnProfiles profiles) { this.profiles = profiles; }
@@ -65,7 +65,7 @@ namespace Commutator
             string config = Path.Combine(profiles.CreateRuntimeDirectory(RuntimeDirectories), RuntimeConfigFile);
             File.WriteAllText(config, profile.RuntimeConfig(endpoint, name, physical.Name, address, probePort, user, password, download),
                 OpenVpnProfile.Utf8);
-            try { process = XrayProcess.Start(executable, config); }
+            try { process = VpnProcess.Start(executable, "run -c \"" + config + "\"", Path.GetDirectoryName(executable)); }
             catch (Win32Exception) { throw new OpenVpnSessionException("Не удалось запустить Xray. Проверьте установку движка."); }
             WasRequested = true;
             var timer = Stopwatch.StartNew();

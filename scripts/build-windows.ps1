@@ -40,7 +40,7 @@ $arguments = @(
     (Join-Path $sources 'XraySubscription.cs')
     (Join-Path $sources 'XraySubscriptionConfig.cs')
     (Join-Path $sources 'XrayTunnel.cs')
-    (Join-Path $sources 'XrayProcess.cs')
+    (Join-Path $sources 'VpnProcess.cs')
     (Join-Path $sources 'RoutingTunnel.cs')
     (Join-Path $sources 'DomainRules.cs')
     (Join-Path $sources 'IPv4Network.cs')

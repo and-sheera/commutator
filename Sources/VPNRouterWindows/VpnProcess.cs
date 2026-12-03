@@ -1,13 +1,12 @@
 using System;
 using System.ComponentModel;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace Commutator
 {
-    internal sealed class XrayProcess : IDisposable
+    internal sealed class VpnProcess : IDisposable
     {
         private const uint CreateSuspended = 4, CreateNewProcessGroup = 0x200, UseShowWindow = 1,
             KillOnJobClose = 0x2000, WaitTimeout = 0x102, CtrlBreak = 1;
@@ -15,16 +14,16 @@ namespace Commutator
         private readonly SafeFileHandle job, process;
         private readonly uint group;
 
-        private XrayProcess(SafeFileHandle job, SafeFileHandle process, uint group)
+        private VpnProcess(SafeFileHandle job, SafeFileHandle process, uint group)
         {
             this.job = job;
             this.process = process;
             this.group = group;
         }
 
-        public static XrayProcess Start(string executable, string config)
+        public static VpnProcess Start(string executable, string arguments, string workingDirectory)
         {
-            // A service has no console. Its session-zero console gives each Xray group a private stop signal.
+            // A service has no console. Its session-zero console gives each process group a private stop signal.
             if (GetConsoleProcessList(new uint[1], 1) == 0 && !AllocConsole())
                 throw new Win32Exception();
             var job = CreateJobObject(IntPtr.Zero, null);
@@ -38,9 +37,9 @@ namespace Commutator
                 var startup = new Startup { Size = Marshal.SizeOf(typeof(Startup)), Flags = UseShowWindow };
                 // Assign the suspended process first, so even a service crash cannot leave a running engine outside the job.
                 ProcessInfo info;
-                string command = "\"" + executable + "\" run -c \"" + config + "\"";
+                string command = "\"" + executable + "\" " + arguments;
                 if (!CreateProcess(executable, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, false,
-                    CreateSuspended | CreateNewProcessGroup, IntPtr.Zero, Path.GetDirectoryName(executable), ref startup, out info))
+                    CreateSuspended | CreateNewProcessGroup, IntPtr.Zero, workingDirectory, ref startup, out info))
                     throw new Win32Exception();
                 using (var thread = new SafeFileHandle(info.Thread, true))
                 {
@@ -49,7 +48,7 @@ namespace Commutator
                     {
                         if (!AssignProcessToJobObject(job, process) || ResumeThread(thread) == uint.MaxValue)
                             throw new Win32Exception();
-                        return new XrayProcess(job, process, info.ProcessId);
+                        return new VpnProcess(job, process, info.ProcessId);
                     }
                     catch
                     {
@@ -74,6 +73,17 @@ namespace Commutator
             if (result != 0)
                 throw new Win32Exception();
             return true;
+        }
+
+        public uint ExitCode
+        {
+            get
+            {
+                uint code;
+                if (!GetExitCodeProcess(process, out code))
+                    throw new Win32Exception();
+                return code;
+            }
         }
 
         public void SignalStop()
@@ -141,6 +151,9 @@ namespace Commutator
         private static extern uint ResumeThread(SafeFileHandle thread);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern uint WaitForSingleObject(SafeFileHandle process, uint milliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(SafeFileHandle process, out uint exitCode);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GenerateConsoleCtrlEvent(uint signal, uint group);
         [DllImport("kernel32.dll", SetLastError = true)]
