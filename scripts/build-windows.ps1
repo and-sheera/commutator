@@ -45,6 +45,7 @@ $arguments = @(
     (Join-Path $sources 'DomainRules.cs')
     (Join-Path $sources 'IPv4Network.cs')
     (Join-Path $sources 'SplitRoutingSession.cs')
+    (Join-Path $sources 'WindowsDnsPolicy.cs')
     (Join-Path $sources 'LeakProtection.cs')
     (Join-Path $sources 'SplitDnsProxy.cs')
     (Join-Path $sources 'DnsDiagnostics.cs')
@@ -72,6 +73,7 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать проверки службы Коммутатора.' }
     & $testOutput
     if ($LASTEXITCODE -ne 0) { throw 'Проверки службы Коммутатора завершились ошибкой.' }
+    & (Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\DnsPolicyTests.ps1') -AssemblyPath $output
 }
 
 if ($Package) {

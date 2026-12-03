@@ -6,7 +6,6 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -15,13 +14,13 @@ namespace Commutator
     internal sealed class SplitRoutingSession
     {
         private const string RouteFile = "routes.v1";
-        private const string DnsRule = "Commutator-Windows-DirectDomain-68df57e8";
         private const string RouteNotSelected = "Windows не выбрала маршрут нужного направления.";
         private const uint NotFound = 1168, AlreadyExists = 5010;
         private static readonly IPAddress[] HalfNetworks = { IPAddress.Any, IPAddress.Parse("128.0.0.0") };
         private readonly object gate = new object();
         private readonly IPv4Route gateway;
         private readonly string routeFile;
+        private readonly WindowsDnsPolicy dnsPolicy;
         private readonly DnsUpstream direct;
         private readonly IPAddress[] networkDns;
         private readonly Dictionary<IPAddress, Binding> bindings = new Dictionary<IPAddress, Binding>();
@@ -100,6 +99,7 @@ namespace Commutator
                 throw new OpenVpnSessionException("Для маршрутизации нужен один шлюз обычной сети IPv4.");
             gateway = gateways[0];
             routeFile = Path.Combine(catalog, RouteFile);
+            dnsPolicy = new WindowsDnsPolicy(catalog);
             direct = new DnsUpstream(gateway.InterfaceIndex);
             var properties = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4))
@@ -112,14 +112,6 @@ namespace Commutator
 
         public bool IsRunning { get { return proxy != null && proxy.IsRunning; } }
         public bool HasNetworkDns { get { return direct.Servers.Length != 0; } }
-
-        public static Task ClearPreviousDnsRuleAsync()
-        {
-            return RunDnsCommandAsync("Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq '" + DnsRule +
-                "' -and $_.Namespace -contains '.' -and $_.NameServers -contains '127.0.0.1' } | " +
-                "ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force; Clear-DnsClientCache }",
-                "Не удалось удалить временное правило системного DNS Коммутатора.");
-        }
 
         public IPAddress[] ResolveEndpoints(string name, CancellationToken stop)
         {
@@ -193,18 +185,7 @@ namespace Commutator
         {
             proxy = new SplitDnsProxy(SelectUpstream, AcceptAnswers, diagnostics);
             policyAttempted = true;
-            int result = await RunDnsCommandAsync(
-                "if (@(Get-DnsClientNrptPolicy -Effective).Count -ne 0) { exit 2 }; " +
-                "Add-DnsClientNrptRule -Namespace '.' -NameServers '127.0.0.1' -DisplayName '" + DnsRule + "'; " +
-                "if (-not (Get-DnsClientNrptPolicy -Effective | Where-Object { " +
-                "$_.Namespace -eq '.' -and $_.NameServers -contains '127.0.0.1' })) { exit 3 }; " +
-                "Clear-DnsClientCache");
-            if (result == 2)
-                throw new OpenVpnSessionException("Сторонние правила DNS (NRPT) в Windows мешают включить маршрутизацию.");
-            if (result == 3)
-                throw new OpenVpnSessionException("Windows не применила правило системного DNS Коммутатора.");
-            if (result != 0)
-                throw new OpenVpnSessionException("Не удалось настроить системный DNS Коммутатора.");
+            await dnsPolicy.StartAsync();
             if (!proxy.IsRunning)
                 throw new OpenVpnSessionException("Системный DNS Коммутатора остановился при настройке.");
         }
@@ -298,7 +279,7 @@ namespace Commutator
 
         public static Task FlushDnsAsync()
         {
-            return RunDnsCommandAsync("Clear-DnsClientCache", "Не удалось очистить кэш DNS Windows.");
+            return WindowsDnsPolicy.FlushAsync();
         }
 
         private static bool IsUnicast(IPAddress address)
@@ -641,7 +622,7 @@ namespace Commutator
         {
             if (policyAttempted)
             {
-                await ClearPreviousDnsRuleAsync();
+                await dnsPolicy.RestoreAsync();
                 policyAttempted = false;
             }
             if (proxy != null)
@@ -662,29 +643,5 @@ namespace Commutator
             }
         }
 
-        private static async Task RunDnsCommandAsync(string command, string failure)
-        {
-            if (await RunDnsCommandAsync(command) != 0)
-                throw new OpenVpnSessionException(failure);
-        }
-
-        private static async Task<int> RunDnsCommandAsync(string command)
-        {
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes("$ErrorActionPreference = 'Stop'; " + command));
-            var options = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-                "-NoProfile -NonInteractive -EncodedCommand " + encoded)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using (var process = Process.Start(options))
-            {
-                await Task.WhenAll(process.StandardOutput.ReadToEndAsync(), process.StandardError.ReadToEndAsync());
-                await Task.Run(() => process.WaitForExit());
-                return process.ExitCode;
-            }
-        }
     }
 }

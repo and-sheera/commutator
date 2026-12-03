@@ -47,7 +47,7 @@ namespace Commutator
                 finally
                 {
                     // NRPT survives a reboot even if Windows cut off the previous shutdown cleanup.
-                    WaitForPendingOperation(SplitRoutingSession.ClearPreviousDnsRuleAsync());
+                    WaitForPendingOperation(new WindowsDnsPolicy(catalog).RestoreAsync());
                 }
                 stopPipe = new CancellationTokenSource();
                 listener = RoutingPipe.ListenAsync(pipe, LocalOperators.ReadMembers, controller, stopPipe.Token);

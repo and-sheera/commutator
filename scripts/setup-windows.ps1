@@ -156,6 +156,12 @@ function Remove-Installation {
                 throw 'Служба не подтвердила штатную остановку. Повторите удаление для восстановления сети.'
             }
         }
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $catalog 'dns-policy.v1')) {
+        throw 'Служба не завершила восстановление правил DNS Windows. Повторите удаление после восстановления сети.'
+    }
+    if ($registration) {
         & $sc delete $serviceName | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось удалить регистрацию службы Коммутатора.' }
     }
