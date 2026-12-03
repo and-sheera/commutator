@@ -558,7 +558,7 @@ namespace Commutator
                     " --dev tun --windows-driver " + (useTap ? "tap-windows6 --ip-win32 netsh" : "wintun") +
                     " --dev-node \"" + adapterName + "\"" +
                     " --pull-filter ignore block-outside-dns --persist-remote-ip" +
-                    " --ping-restart 30 --connect-retry 1 10 --connect-retry-max 0" +
+                    " --connect-retry 1 10 --connect-retry-max 0" +
                     " --pull-filter ignore redirect-gateway --pull-filter ignore redirect-private" +
                     " --pull-filter ignore \"route \" --pull-filter ignore route-ipv6 --pull-filter ignore ifconfig-ipv6" +
                     " --pull-filter ignore route-method --script-security " + (direct ? "1" : "0") +

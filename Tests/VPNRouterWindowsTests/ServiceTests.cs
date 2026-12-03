@@ -365,6 +365,16 @@ namespace Commutator
             }
             Reject(() => OpenVpnProfile.Parse(client + "setenv arbitrary value\n"));
             Reject(() => OpenVpnProfile.Parse(client + "setenv opt\n"));
+
+            string defaultRuntime = OpenVpnProfile.Parse(client + "ping 10\n").RuntimeConfig(0);
+            if (!defaultRuntime.Contains("\nping-restart 30\n"))
+                throw new InvalidOperationException("Profiles without a peer timeout need the default restart delay.");
+            foreach (string timeout in new[] { "keepalive 10 900", "ping-restart 900", "ping-exit 900" })
+            {
+                string customRuntime = OpenVpnProfile.Parse(client + timeout + "\ninactive 3600\n").RuntimeConfig(0);
+                if (customRuntime.Contains("\nping-restart 30\n"))
+                    throw new InvalidOperationException("The default restart delay must not override " + timeout + ".");
+            }
         }
 
         private static void ReadsOpenVpnRulesAcrossReconnects(string catalog)

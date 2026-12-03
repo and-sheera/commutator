@@ -74,6 +74,7 @@ namespace Commutator
             var networks = new List<IPv4Network>();
             string block = null;
             bool needsLogin = false, needsKeyPassword = false;
+            bool hasPeerTimeout = false;
             int number = 0;
             using (var reader = new StringReader(source.TrimStart('\uFEFF')))
             {
@@ -188,6 +189,8 @@ namespace Commutator
                             string normalized = option + string.Concat(fields.Skip(1).Select(value => " \"" + value + "\""));
                             if (normalized.Length > 240)
                                 throw Unsupported(number);
+                            if (option == "keepalive" || option == "ping-restart" || option == "ping-exit")
+                                hasPeerTimeout = true;
                             canonical.Append(normalized).Append('\n');
                             break;
                     }
@@ -197,6 +200,9 @@ namespace Commutator
                 throw Unsupported(number);
             if (servers.Count == 0)
                 throw new OpenVpnSessionException("В профиле OpenVPN нет сервера (remote).");
+            // OpenVPN expands keepalive into its own ping and restart timers.
+            if (!hasPeerTimeout)
+                canonical.Append("ping-restart 30\n");
             return new OpenVpnProfile(canonical.ToString(), servers.ToArray(), needsLogin, needsKeyPassword, networks.Distinct().ToArray());
         }
 
