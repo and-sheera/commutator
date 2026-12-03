@@ -454,13 +454,19 @@ namespace Commutator
                     await Task.Delay(200);
                 uint code = process.ExitCode;
                 return code == 0 ? null : "OpenVPN завершился с ошибкой 0x" +
-                    code.ToString("X8", CultureInfo.InvariantCulture) + ". Проверьте профиль и учётные данные.";
+                    code.ToString("X8", CultureInfo.InvariantCulture) + ".";
             }
 
             public override async Task<string> ExitMessageAsync()
             {
-                try { return await Finished ?? "OpenVPN завершил подключение. Проверьте профиль и учётные данные."; }
-                catch (Exception error) { return FailureMessage(error); }
+                string exitMessage;
+                try { exitMessage = await Finished; }
+                catch (Exception error) { exitMessage = FailureMessage(error); }
+                // Read the final lines after the process exits, before the runtime directory is removed.
+                try { ruleReader.Read(); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                return ruleReader.FailureMessage ?? exitMessage ?? "OpenVPN завершил подключение.";
             }
 
             public bool ReserveObservedEndpoint(Action<IPAddress> reserve)
@@ -546,8 +552,9 @@ namespace Commutator
 
             private string Options(string profile, string log, bool direct)
             {
-                return "--config \"" + profile + "\"" +
-                    " --log \"" + log + "\" --verb 3 --mute 0 --suppress-timestamps --route-noexec" +
+                // OpenVPN parses the profile immediately, so logging must already be configured.
+                return "--log \"" + log + "\" --suppress-timestamps --config \"" + profile + "\"" +
+                    " --verb 3 --mute 0 --route-noexec" +
                     " --dev tun --windows-driver " + (useTap ? "tap-windows6 --ip-win32 netsh" : "wintun") +
                     " --dev-node \"" + adapterName + "\"" +
                     " --pull-filter ignore block-outside-dns --persist-remote-ip" +
@@ -627,7 +634,7 @@ namespace Commutator
                                 started.TrySetResult(pid);
                         }
                         else if (code != 0)
-                            error = "OpenVPN завершился с ошибкой 0x" + code.ToString("X8") + ". Проверьте профиль и учётные данные.";
+                            error = "OpenVPN завершился с ошибкой 0x" + code.ToString("X8") + ".";
                     }
                 }
                 firstChunk = pipe.IsMessageComplete;

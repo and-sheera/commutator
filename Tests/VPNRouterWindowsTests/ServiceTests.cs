@@ -405,6 +405,15 @@ namespace Commutator
                 reader.Read();
                 Equal("new.test\n192.0.2.0/24", reader.Rules.ToString());
                 Equal("10.2.0.1", reader.TunnelGateway.ToString());
+                File.AppendAllText(path, "VERIFY ERROR: depth=0, CN=private.example\nTLS Error: TLS handshake failed\n");
+                reader.Read();
+                Equal("OpenVPN не прошёл проверку сертификата сервера. Проверьте дату и время Windows и актуальность профиля.", reader.FailureMessage);
+                File.AppendAllText(path, "Initialization Sequence Completed\n");
+                reader.Read();
+                Equal(null, reader.FailureMessage);
+                File.AppendAllText(path, "AUTH: Received control message: AUTH_FAILED,Data channel cipher negotiation failed (no shared cipher)\n");
+                reader.Read();
+                Equal("OpenVPN и сервер не согласовали алгоритм шифрования. Запросите актуальный профиль у администратора VPN.", reader.FailureMessage);
             }
             finally { File.Delete(path); }
         }
