@@ -336,7 +336,7 @@ function Install-Commutator {
             catch { throw "Установка прервана: $failure. Откат не завершился: $_. Повторите удаление через -Uninstall." }
             throw $failure
         }
-        Write-Output 'Коммутатор установлен. Выйдите из учётной записи оператора и войдите снова. Откройте Коммутатор из меню «Пуск».'
+        Write-Output 'Коммутатор установлен. Откройте «Коммутатор» из меню «Пуск».'
     }
     finally { if ($archive) { $archive.Dispose() } }
 }

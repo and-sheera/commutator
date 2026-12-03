@@ -13,7 +13,6 @@ namespace Commutator
     internal sealed class RoutingService : ServiceBase
     {
         private const string NameInScm = "CommutatorRouting";
-        private const string OperatorGroup = "Commutator Operators";
         private readonly RoutingController controller;
         private readonly string catalog;
         private CancellationTokenSource stopPipe;
@@ -34,9 +33,9 @@ namespace Commutator
 
         protected override void OnStart(string[] args)
         {
-            var operators = (SecurityIdentifier)new NTAccount(Environment.MachineName, OperatorGroup)
+            var operators = (SecurityIdentifier)new NTAccount(Environment.MachineName, LocalOperators.GroupName)
                 .Translate(typeof(SecurityIdentifier));
-            var pipe = RoutingPipe.Create(RoutingPipe.Name, operators);
+            var pipe = RoutingPipe.Create(RoutingPipe.Name, operators, LocalOperators.ReadMembers());
             try
             {
                 try
@@ -51,7 +50,7 @@ namespace Commutator
                     WaitForPendingOperation(SplitRoutingSession.ClearPreviousDnsRuleAsync());
                 }
                 stopPipe = new CancellationTokenSource();
-                listener = RoutingPipe.ListenAsync(pipe, operators, controller, stopPipe.Token);
+                listener = RoutingPipe.ListenAsync(pipe, LocalOperators.ReadMembers, controller, stopPipe.Token);
                 subscriptionTimer = new Timer(_ => RefreshSubscriptions(), null, TimeSpan.Zero, TimeSpan.FromMinutes(1));
             }
             catch

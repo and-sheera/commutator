@@ -53,6 +53,7 @@ $arguments = @(
     (Join-Path $sources 'RoutingController.cs')
     (Join-Path $sources 'RoutingDirections.cs')
     (Join-Path $sources 'RoutingPolicy.cs')
+    (Join-Path $sources 'LocalOperators.cs')
     (Join-Path $sources 'RoutingPipe.cs')
     (Join-Path $sources 'RoutingService.cs')
 )

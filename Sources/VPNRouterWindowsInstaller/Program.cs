@@ -114,10 +114,9 @@ namespace CommutatorInstaller
                     }
                     if (exitCode == 0 || exitCode == 3010)
                     {
-                        string next = exitCode == 3010 ? "Перезагрузите компьютер." :
-                            "Если учётная запись оператора уже открыта, выйдите из неё и войдите снова.";
-                        MessageBox.Show(window, "Коммутатор установлен. " + next +
-                            "\r\nЗатем откройте «Коммутатор» из меню «Пуск».", Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        string next = exitCode == 3010 ? "Перезагрузите компьютер. Затем откройте" : "Откройте";
+                        MessageBox.Show(window, "Коммутатор установлен. " + next + " «Коммутатор» из меню «Пуск».",
+                            Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                     window.Close();
                 };

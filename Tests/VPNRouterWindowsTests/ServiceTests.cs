@@ -52,7 +52,7 @@ namespace Commutator
                 SavesXraySubscriptionServersAcrossRefreshAndRestart(catalog);
                 Console.WriteLine("OK: Xray subscriptions preserve per-direction servers, refresh on schedule and report failures.");
                 AuthenticatesPipeAndRecoversAfterStalledClient(catalog).GetAwaiter().GetResult();
-                Console.WriteLine("OK: pipe enforces operator access, verifies the server, and recovers after timeout.");
+                Console.WriteLine("OK: pipe enforces and revokes operator access in the same session, verifies the server, and recovers after timeout.");
                 return 0;
             }
             finally
@@ -812,9 +812,10 @@ namespace Commutator
             });
             string pipeName = "Commutator.Tests." + Guid.NewGuid().ToString("N");
             var denied = new SecurityIdentifier("S-1-5-21-1-1-1-9999");
+            var nobody = new SecurityIdentifier[0];
             using (var stop = new CancellationTokenSource())
             {
-                var server = RoutingPipe.ListenAsync(RoutingPipe.Create(pipeName, denied), denied, service, stop.Token);
+                var server = RoutingPipe.ListenAsync(RoutingPipe.Create(pipeName, denied, nobody), () => nobody, service, stop.Token);
                 try
                 {
                     await RoutingPipe.SendAsync(pipeName, handle => true, "status");
@@ -829,12 +830,28 @@ namespace Commutator
                 }
             }
 
-            var group = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+            SecurityIdentifier user;
+            using (var identity = WindowsIdentity.GetCurrent())
+                user = identity.User;
+            // The token does not contain the pipe's operator group SID, as after a fresh install.
+            var members = new[] { user };
+            var currentMembers = members;
             using (var stop = new CancellationTokenSource())
             {
-                var server = RoutingPipe.ListenAsync(RoutingPipe.Create(pipeName, group), group, service, stop.Token);
+                var server = RoutingPipe.ListenAsync(RoutingPipe.Create(pipeName, denied, members),
+                    () => Volatile.Read(ref currentMembers), service, stop.Token);
                 try
                 {
+                    var initial = await RoutingPipe.SendAsync(pipeName, handle => true, "status");
+                    Equal("off", initial[0]);
+                    Volatile.Write(ref currentMembers, nobody);
+                    try
+                    {
+                        await RoutingPipe.SendAsync(pipeName, handle => true, "status");
+                        throw new InvalidOperationException("Pipe accepted a removed operator.");
+                    }
+                    catch (UnauthorizedAccessException) { }
+                    Volatile.Write(ref currentMembers, members);
                     try
                     {
                         await RoutingPipe.SendAsync(pipeName, handle => false, "start", "personal.ovpn", "", "", "");
