@@ -193,12 +193,18 @@ namespace Commutator
         {
             proxy = new SplitDnsProxy(SelectUpstream, AcceptAnswers, diagnostics);
             policyAttempted = true;
-            await RunDnsCommandAsync(
+            int result = await RunDnsCommandAsync(
                 "if (@(Get-DnsClientNrptPolicy -Effective).Count -ne 0) { exit 2 }; " +
                 "Add-DnsClientNrptRule -Namespace '.' -NameServers '127.0.0.1' -DisplayName '" + DnsRule + "'; " +
                 "if (-not (Get-DnsClientNrptPolicy -Effective | Where-Object { " +
                 "$_.Namespace -eq '.' -and $_.NameServers -contains '127.0.0.1' })) { exit 3 }; " +
-                "Clear-DnsClientCache", "Не удалось включить системный DNS Коммутатора. Проверьте политики DNS стенда.");
+                "Clear-DnsClientCache");
+            if (result == 2)
+                throw new OpenVpnSessionException("Сторонние правила DNS (NRPT) в Windows мешают включить маршрутизацию.");
+            if (result == 3)
+                throw new OpenVpnSessionException("Windows не применила правило системного DNS Коммутатора.");
+            if (result != 0)
+                throw new OpenVpnSessionException("Не удалось настроить системный DNS Коммутатора.");
             if (!proxy.IsRunning)
                 throw new OpenVpnSessionException("Системный DNS Коммутатора остановился при настройке.");
         }
@@ -658,6 +664,12 @@ namespace Commutator
 
         private static async Task RunDnsCommandAsync(string command, string failure)
         {
+            if (await RunDnsCommandAsync(command) != 0)
+                throw new OpenVpnSessionException(failure);
+        }
+
+        private static async Task<int> RunDnsCommandAsync(string command)
+        {
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes("$ErrorActionPreference = 'Stop'; " + command));
             var options = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
                 "-NoProfile -NonInteractive -EncodedCommand " + encoded)
@@ -671,8 +683,7 @@ namespace Commutator
             {
                 await Task.WhenAll(process.StandardOutput.ReadToEndAsync(), process.StandardError.ReadToEndAsync());
                 await Task.Run(() => process.WaitForExit());
-                if (process.ExitCode != 0)
-                    throw new OpenVpnSessionException(failure);
+                return process.ExitCode;
             }
         }
     }
