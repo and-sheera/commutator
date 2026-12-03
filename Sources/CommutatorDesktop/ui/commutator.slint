@@ -1,0 +1,492 @@
+import { AboutSlint, Button, ComboBox, LineEdit, Palette, ScrollView, StandardListView, Switch, TextEdit } from "std-widgets.slint";
+
+export struct Route {
+    id: string,
+    name: string,
+    vpn: string,
+    enabled: bool,
+    block: bool,
+    rules: string,
+    detail: string,
+}
+
+export struct Vpn {
+    id: string,
+    name: string,
+    detail: string,
+    editable: bool,
+    subscription: bool,
+    credentials: bool,
+    parent: string,
+    default-target: string,
+}
+
+component Heading inherits Text {
+    font-weight: FontWeight.semi-bold;
+    color: Palette.foreground;
+    vertical-alignment: center;
+}
+
+component Hint inherits Text {
+    color: Palette.foreground;
+    wrap: word-wrap;
+    vertical-alignment: center;
+}
+
+component SectionBox inherits Rectangle {
+    background: Palette.control-background;
+    border-color: Palette.border;
+    border-width: 1px;
+    border-radius: 6px;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        @children
+    }
+}
+
+export component AboutWindow inherits Window {
+    title: "О Коммутаторе";
+    preferred-width: 360px;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        Heading { text: "Коммутатор"; }
+        AboutSlint {}
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    in property <string> status;
+    in property <int> state;
+    callback open-window();
+    callback about();
+    callback exit-app();
+    icon: state == 1 ? @image-url("tray-on.svg") : state == 0 ? @image-url("tray-off.svg") : @image-url("tray-unavailable.svg");
+    tooltip: "Коммутатор · " + status;
+    clicked => { open-window(); }
+    Menu {
+        MenuItem { title: "Открыть Коммутатор"; activated => { root.open-window(); } }
+        MenuItem { title: root.status; enabled: false; }
+        MenuSeparator {}
+        MenuItem { title: "О программе"; activated => { root.about(); } }
+        MenuItem { title: "Выйти из приложения"; activated => { root.exit-app(); } }
+    }
+}
+
+export component DesktopWindow inherits Window {
+    title: "Коммутатор";
+    icon: @image-url("../../../Config/AppIcon.png");
+    preferred-width: 900px;
+    preferred-height: 600px;
+    min-width: 740px;
+    min-height: 520px;
+    background: Palette.background;
+
+    in property <bool> online;
+    in property <bool> running;
+    in property <bool> can-toggle;
+    in property <bool> busy;
+    in property <bool> polling;
+    in property <string> status: "Подключение к службе…";
+    in property <string> summary;
+    in property <string> error;
+    in property <[Route]> live-routes;
+    in-out property <[Route]> routes;
+    in-out property <string> fallback;
+    in property <bool> fallback-required;
+    in property <[Vpn]> profiles;
+    in property <[Vpn]> choices;
+    in property <[Vpn]> vpn-choices;
+    in property <[StandardListViewItem]> route-names;
+    in property <bool> can-edit-profiles;
+    in property <bool> login-supported;
+    in property <bool> launch-at-login;
+    in property <bool> management-supported;
+    in property <bool> checks-supported;
+    in property <bool> profile-name-supported;
+    in property <string> foreign-check;
+    in property <string> domestic-check;
+    in property <string> site-check;
+    in property <string> diagnostics;
+    in property <bool> traffic-supported;
+    in property <bool> watching-traffic;
+    in property <string> traffic;
+    in-out property <bool> dirty;
+    in-out property <int> selected: -1;
+    in-out property <int> page;
+    private property <[string]> pages: ["Обзор", "Маршруты", "VPN", "Общие", "Диагностика"];
+    private property <bool> has-route: selected >= 0 && selected < routes.length;
+    private property <Route> current: has-route ? routes[selected] : { id: "", name: "", vpn: "", enabled: false, block: true, rules: "", detail: "" };
+    private property <int> target-index: root.choice-index(root.choices, current.vpn);
+    private property <string> parent-id: target-index >= 0 && root.choices[target-index].parent != "" ? root.choices[target-index].parent : current.vpn;
+    private property <int> route-vpn: root.choice-index(root.vpn-choices, parent-id);
+    private property <[Vpn]> server-choices: root.servers-for(root.choices, parent-id);
+    private property <int> explicit-server: root.choice-index(root.server-choices, root.current.vpn);
+    private property <bool> adding-vpn;
+    private property <bool> show-traffic;
+
+    callback toggle-routing(bool);
+    callback toggle-direction(string, bool);
+    callback refresh();
+    callback add-route();
+    callback discard-routes();
+    callback save-routes();
+    callback copy-routes();
+    callback paste-routes();
+    callback import-file();
+    callback import-link(string, string, bool);
+    callback remove-vpn(string);
+    callback refresh-vpn(string);
+    callback server-rules(string);
+    callback edit-credentials(string);
+    callback set-login(bool);
+    callback manage(string);
+    callback load-diagnostics();
+    callback copy-diagnostics(string);
+    callback set-traffic(bool);
+    callback check-connection();
+    callback check-site(string);
+    callback about();
+
+    pure callback choice-index([Vpn], string) -> int;
+    pure callback servers-for([Vpn], string) -> [Vpn];
+    pure callback choice-names([Vpn]) -> [string];
+
+    function move-route(target: int) {
+        let row = routes[selected];
+        routes[selected] = routes[target];
+        routes[target] = row;
+        selected = target;
+        dirty = true;
+    }
+
+    function remove-route() {
+        let old-id = current.id;
+        root.remove-route-at(selected);
+        if fallback == old-id {
+            fallback = fallback-required && routes.length > 0 ? routes[routes.length - 1].id : "";
+        }
+        dirty = true;
+    }
+
+    callback remove-route-at(int);
+
+    MenuBar {
+        Menu {
+            title: "Коммутатор";
+            MenuItem { title: "О программе"; activated => { root.about(); } }
+        }
+    }
+
+    HorizontalLayout {
+        Rectangle {
+            width: 190px;
+            background: Palette.control-background;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                for label[index] in root.pages: Button {
+                    text: label;
+                    primary: root.page == index;
+                    clicked => { root.page = index; }
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Heading { text: "VPN"; }
+                        Hint { text: root.status; }
+                    }
+                    Switch {
+                        accessible-label: "Маршрутизация VPN";
+                        checked: root.running;
+                        enabled: root.online && root.can-toggle && !root.busy && !root.dirty;
+                        toggled => { root.toggle-routing(self.checked); }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            HorizontalLayout {
+                Heading { text: root.pages[root.page]; font-size: 19px; horizontal-stretch: 1; }
+                if root.page == 1: Button { text: "Скопировать маршруты"; enabled: root.online && !root.busy; clicked => { root.copy-routes(); } }
+                if root.page == 1: Button { text: "Вставить маршруты"; enabled: root.online && !root.busy; clicked => { root.paste-routes(); } }
+                if root.page == 2: Button { text: "Добавить VPN…"; enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty; clicked => { root.adding-vpn = !root.adding-vpn; } }
+                if !root.online: Button { text: "Повторить"; enabled: !root.busy; clicked => { root.refresh(); } }
+            }
+            if root.error != "": Hint { text: root.error; }
+            if root.page == 0 && root.online && root.profiles.length == 0: VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                Heading { text: "Сначала добавьте VPN"; horizontal-alignment: center; }
+                Hint { text: "Файл .ovpn или .conf, ссылка или подписка — на странице «VPN»."; horizontal-alignment: center; }
+                HorizontalLayout {
+                    alignment: center;
+                    Button { text: "Добавить VPN…"; clicked => { root.page = 2; root.adding-vpn = true; } }
+                }
+            }
+            if root.page == 0 && (!root.online || root.profiles.length != 0): ScrollView {
+                VerticalLayout {
+                    width: parent.width;
+                    spacing: 10px;
+                    Heading { text: "Направления"; }
+                    SectionBox {
+                        for row in root.live-routes: HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Heading { text: row.name; }
+                                Hint { text: row.detail; }
+                            }
+                            Switch {
+                                checked: row.enabled;
+                                enabled: root.online && !root.busy && !root.dirty && row.vpn != "";
+                                accessible-label: row.name;
+                                toggled => { root.toggle-direction(row.id, self.checked); }
+                            }
+                        }
+                    }
+                    if root.summary != "": Hint { text: root.summary; }
+                    if root.checks-supported: HorizontalLayout {
+                        Heading { text: "Проверка подключения"; horizontal-stretch: 1; }
+                        Button { text: "Проверить"; enabled: root.online && !root.busy; clicked => { root.check-connection(); } }
+                    }
+                    if root.checks-supported: SectionBox {
+                        Heading { text: "Зарубежные сайты"; }
+                        Hint { text: root.foreign-check; }
+                        Heading { text: "Российские сайты"; }
+                        Hint { text: root.domestic-check; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            site := LineEdit { placeholder-text: "Сайт или IP"; accessible-label: "Сайт или IP"; horizontal-stretch: 1; }
+                            Button { text: "Проверить сайт"; enabled: root.online && !root.busy && site.text != ""; clicked => { root.check-site(site.text); } }
+                        }
+                        if root.site-check != "": Hint { text: root.site-check; }
+                    }
+                }
+            }
+            if root.page == 1: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 14px;
+                    VerticalLayout {
+                        width: 200px;
+                        spacing: 8px;
+                        Hint { text: "Порядок направлений"; }
+                        StandardListView {
+                            model: root.route-names;
+                            current-item <=> root.selected;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button { text: "Выше"; enabled: root.online && !root.busy && root.selected > 0; clicked => { root.move-route(root.selected - 1); } }
+                            Button { text: "Ниже"; enabled: root.online && !root.busy && root.has-route && root.selected < root.routes.length - 1; clicked => { root.move-route(root.selected + 1); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button { text: "+"; accessible-label: "Добавить направление"; enabled: root.online && !root.busy; clicked => { root.add-route(); } }
+                            Button { text: "−"; accessible-label: "Удалить направление"; enabled: root.online && !root.busy && root.has-route; clicked => { root.remove-route(); } }
+                        }
+                    }
+                    if root.has-route: ScrollView {
+                        VerticalLayout {
+                            width: parent.width;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                Heading { text: root.current.name; horizontal-stretch: 1; }
+                                Switch {
+                                    accessible-label: "Направление включено";
+                                    checked: root.current.enabled;
+                                    enabled: root.online && !root.busy && root.current.vpn != "";
+                                    toggled => { root.routes[root.selected].enabled = self.checked; root.dirty = true; }
+                                }
+                            }
+                            SectionBox {
+                            Hint { text: "Название"; }
+                            LineEdit {
+                                text: root.current.name;
+                                enabled: root.online && !root.busy;
+                                accessible-label: "Название направления";
+                                edited(value) => { root.routes[root.selected].name = value; root.dirty = true; }
+                            }
+                            Hint { text: "VPN"; }
+                            ComboBox {
+                                model: root.choice-names(root.vpn-choices);
+                                current-index: root.route-vpn;
+                                enabled: root.online && !root.busy;
+                                accessible-label: "VPN";
+                                selected => {
+                                    if self.current-index >= 0 {
+                                        let target = root.vpn-choices[self.current-index];
+                                        if self.current-index > 0 && root.current.vpn == "" {
+                                            root.routes[root.selected].enabled = true;
+                                        }
+                                        root.routes[root.selected].vpn = target.default-target == "" ? target.id : target.default-target;
+                                        if self.current-index == 0 { root.routes[root.selected].enabled = false; }
+                                        root.dirty = true;
+                                    }
+                                }
+                            }
+                            if root.server-choices.length > 0: Hint { text: "Сервер"; }
+                            if root.server-choices.length > 0: ComboBox {
+                                model: root.choice-names(root.server-choices);
+                                current-index: root.explicit-server >= 0 ? root.explicit-server :
+                                    root.route-vpn >= 0 ? root.choice-index(root.server-choices, root.vpn-choices[root.route-vpn].default-target) : -1;
+                                accessible-label: "Сервер VPN";
+                                enabled: root.online && !root.busy;
+                                selected => {
+                                    if self.current-index >= 0 {
+                                        root.routes[root.selected].vpn = root.server-choices[self.current-index].id;
+                                        root.dirty = true;
+                                    }
+                                }
+                            }
+                            Button { text: "Добавить новый VPN…"; enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty; clicked => { root.page = 2; root.adding-vpn = true; } }
+                            Switch {
+                                text: "Для остального трафика";
+                                checked: root.current.id == root.fallback;
+                                enabled: root.online && !root.busy && (!self.checked || !root.fallback-required);
+                                toggled => { root.fallback = self.checked ? root.current.id : ""; root.dirty = true; }
+                            }
+                            if root.current.vpn != "" && root.current.vpn != "direct": Switch {
+                                text: "Блокировать, если VPN отключился";
+                                checked: root.current.block;
+                                enabled: root.online && !root.busy;
+                                toggled => { root.routes[root.selected].block = self.checked; root.dirty = true; }
+                            }
+                            }
+                            if root.current.id != root.fallback: Heading { text: "Правила"; }
+                            if root.current.id != root.fallback: TextEdit {
+                                text: root.current.rules;
+                                enabled: root.online && !root.busy;
+                                min-height: 126px;
+                                accessible-label: "Правила";
+                                edited(value) => { root.routes[root.selected].rules = value; root.dirty = true; }
+                            }
+                            if root.current.id != root.fallback: Hint { text: "Сайты, IP-адреса и диапазоны, по одному в строке."; }
+                            if root.route-vpn >= 0 && root.vpn-choices[root.route-vpn].detail == "OpenVPN": Button {
+                                text: "От сервера…";
+                                enabled: root.online && !root.busy;
+                                clicked => { root.server-rules(root.current.vpn); }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Hint { text: root.dirty ? "Есть неприменённые изменения" : "Маршруты применены"; horizontal-stretch: 1; }
+                    Button { text: "Отменить"; enabled: root.dirty && !root.busy; clicked => { root.discard-routes(); } }
+                    Button { text: "Применить"; primary: true; enabled: root.online && root.dirty && !root.busy; clicked => { root.save-routes(); } }
+                }
+            }
+            if root.page == 2: ScrollView {
+                VerticalLayout {
+                    width: parent.width;
+                    spacing: 10px;
+                    Heading { text: "Подключения"; }
+                    if root.profiles.length == 0 && root.online: Hint { text: "Добавьте профиль VPN."; }
+                    for profile in root.profiles: VerticalLayout {
+                        spacing: 5px;
+                        Heading { text: profile.name; wrap: word-wrap; }
+                        if profile.detail != "": Hint { text: profile.detail; }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            if profile.subscription: Button {
+                                text: "Обновить подписку";
+                                enabled: root.online && !root.busy;
+                                clicked => { root.refresh-vpn(profile.id); }
+                            }
+                            if profile.credentials: Button {
+                                text: "Данные входа…";
+                                enabled: root.online && root.can-edit-profiles && !root.busy;
+                                clicked => { root.edit-credentials(profile.id); }
+                            }
+                            if profile.editable: Button {
+                                text: "Удалить VPN…";
+                                enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty;
+                                clicked => { root.remove-vpn(profile.id); }
+                            }
+                        }
+                    }
+                    if root.adding-vpn: SectionBox {
+                    Heading { text: "Добавить VPN"; }
+                    Button {
+                        text: "Импортировать файл…";
+                        enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty;
+                        clicked => { root.import-file(); }
+                    }
+                    name := LineEdit { visible: root.profile-name-supported; placeholder-text: "Название VPN"; accessible-label: "Название VPN"; }
+                    link := LineEdit { placeholder-text: "Ссылка VPN или подписки Xray"; accessible-label: "Ссылка VPN или подписки Xray"; input-type: password; }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        Button {
+                            text: "Импортировать ссылку";
+                            enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty && link.text != "";
+                            clicked => { root.import-link(name.text, link.text, false); link.text = ""; }
+                        }
+                        Button {
+                            text: "Добавить подписку";
+                            enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty && link.text != "";
+                            clicked => { root.import-link(name.text, link.text, true); link.text = ""; }
+                        }
+                    }
+                    }
+                    if root.online && !root.can-edit-profiles: Hint { text: "Для изменения профилей выключите маршрутизацию."; }
+                }
+            }
+            if root.page == 3: VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                Heading { text: "Запуск и значок приложения"; }
+                if root.login-supported: Switch {
+                    text: "Открывать при входе в систему";
+                    checked: root.launch-at-login;
+                    enabled: root.online && !root.busy;
+                    toggled => { root.set-login(self.checked); }
+                }
+                Hint { text: "Окно можно закрыть и открыть из системного значка."; }
+                if root.management-supported: SectionBox {
+                    Heading { text: "Обновления"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Button { text: "Проверить сейчас"; enabled: !root.busy && !root.dirty; clicked => { root.manage("update"); } }
+                        Button { text: "Системный компонент…"; enabled: !root.busy; clicked => { root.manage("component"); } }
+                    }
+                }
+                if root.management-supported: Button { text: "Удалить Коммутатор…"; enabled: !root.busy && !root.dirty; clicked => { root.manage("uninstall"); } }
+            }
+            if root.page == 4: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    if root.traffic-supported: Button { text: "Журнал"; primary: !root.show-traffic; clicked => { root.show-traffic = false; } }
+                    if root.traffic-supported: Button { text: "Трафик"; primary: root.show-traffic; clicked => { root.show-traffic = true; } }
+                }
+                if !root.show-traffic: HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    Button { text: "Загрузить диагностику"; enabled: root.online && !root.busy; clicked => { root.load-diagnostics(); } }
+                    Button { text: "Скопировать"; enabled: root.diagnostics != ""; clicked => { root.copy-diagnostics(root.diagnostics); } }
+                }
+                if root.show-traffic: Switch {
+                    text: "Записывать трафик";
+                    checked: root.watching-traffic;
+                    enabled: root.online && !root.busy;
+                    toggled => { root.set-traffic(self.checked); }
+                }
+                TextEdit {
+                    text: root.show-traffic ? root.traffic : root.diagnostics;
+                    read-only: true;
+                    accessible-label: root.show-traffic ? "Трафик" : "Диагностика";
+                    vertical-stretch: 1;
+                }
+            }
+        }
+    }
+}

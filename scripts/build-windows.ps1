@@ -27,6 +27,7 @@ $arguments = @(
     "/out:$output"
     (Join-Path $sources 'AtomicFile.cs')
     (Join-Path $sources 'Program.cs')
+    (Join-Path $sources 'DesktopClient.cs')
     (Join-Path $sources 'MainWindow.cs')
     (Join-Path $sources 'ProfilesWindow.cs')
     (Join-Path $sources 'SubscriptionWindow.cs')

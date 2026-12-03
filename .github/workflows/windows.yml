@@ -22,3 +22,17 @@ jobs:
       - name: Check the VMware window probe and capture parser without starting a guest
         shell: powershell
         run: .\scripts\windows-stand\directions\check.ps1
+
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Build the Slint desktop executable
+        shell: powershell
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          $env:RUSTUP_TOOLCHAIN = '1.95.0'
+          .\scripts\build-desktop-windows.ps1

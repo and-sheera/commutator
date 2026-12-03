@@ -1,5 +1,7 @@
 # Third-party notices
 
+The shared Windows and macOS desktop shell includes Slint 1.19.1 from SixtyFPS GmbH under the [Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0](Sources/CommutatorDesktop/LICENSE-Slint.md). Both packages include the license text. The standard Slint attribution widget is available from **Коммутатор → О программе** and from the system tray menu.
+
 Commutator запускает следующие независимые исполняемые компоненты. Их исходные архивы и контрольные суммы добавляются в release bundle скриптом `build-vpn-tools.sh`.
 
 - OpenVPN Community `v2.6.23` — GNU GPL version 2. Source: https://github.com/OpenVPN/openvpn/tree/v2.6.23

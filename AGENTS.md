@@ -2,6 +2,8 @@
 Commutator — оконное приложение для macOS 14+ со значком в строке меню (Apple Silicon): сколько угодно VPN (OpenVPN, AmneziaWG, Xray) одновременно. Трафик раскладывается по направлениям: у каждого своё название, свой VPN и свои правила, а приоритет задаёт порядок направлений. Пользователи — не разработчики. Раздаётся неподписанным .pkg через GitHub Releases, без Apple Developer ID.
 README.md — для пользователей, DEVELOP.md — сборка, релизы, устройство.
 
+Общая оболочка находится в `Sources/CommutatorDesktop`. Раскладка следует окну macOS. Окно Slint использует штатный клиент именованного канала на Windows и действующий XPC-клиент в подписанном приложении на macOS.
+
 Стендовая сборка `Sources/VPNRouterWindows` поддерживает направления с OpenVPN TUN, AmneziaWG, WireGuard, ссылками и подписками Xray и прямым выходом. Служба выбирает DNS по порядку направлений и определяет путь IPv4 с учётом доменов, сетей и правил OpenVPN. Сохраняет отдельную настройку блокировки при обрыве для каждого направления и меняет только затронутые подключения. Системная служба Коммутатора управляет VPN, системной политикой DNS, маршрутами IPv4 и фильтрами Windows Filtering Platform. Фильтры блокируют исходящий IPv6 вне loopback до штатного выключения маршрутизации. Операторы из группы `Commutator Operators` управляют маршрутизацией и профилями через локальный именованный канал. При установке доступ оператора должен работать в текущем сеансе. Служба сверяет актуальный состав группы перед каждой командой. При изменении импорта, хранения или запуска сохраняйте границы доверия [OpenVPN](DEVELOP.md#сохранённые-профили-openvpn), [AmneziaWG и WireGuard](DEVELOP.md#профили-amneziawg-и-wireguard) и [Xray](DEVELOP.md#профили-xray). Живую сеть проверяйте на отдельном стенде.
 
 Для инженерных навыков Matt Pocock читайте [Agent skills](CLAUDE.md#agent-skills).
@@ -10,6 +12,7 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 macOS и VPNRouterCore — после изменений выполните `swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
 Windows — для задач с живой проверкой DNS, IPv4 или WFP начните с [проверки готовности VMware](scripts/windows-stand/directions/README.md). Для проверок службы запустите `scripts/build-windows.ps1 -Test` в Windows PowerShell. Остальные сценарии описаны в [инструкции стенда](DEVELOP.md#стенд-windows).
 Windows — единый установщик собирает `scripts/build-windows-installer.ps1`. Ручной ZIP стенда собирает `scripts/build-windows.ps1 -Package`. Установку, отказ и удаление проверяйте на отдельной чистой Windows 11 x64. [Поставка Windows](DEVELOP.md#пакет-для-windows)
+Оболочка Slint — Rust 1.95+ и Cargo с `Cargo.lock`. Отдельное окно Windows собирает `scripts/build-desktop-windows.ps1`, связку Slint и Swift на Mac — `zsh scripts/build-desktop-macos.sh`.
 make release публикует релиз — агенту не запускать.
 make app требует полный Xcode: actool собирает Config/Symbols.xcassets (свои SF Symbols: kommutator.bar.* — строка меню, kommutator.off — «Обзор»).
 После замены Config/IconArtwork.png или правки scripts/make-icon.swift — make icon, результат коммитится.

@@ -1,0 +1,4 @@
+module SlintDesktopABI {
+    header "desktop.h"
+    export *
+}

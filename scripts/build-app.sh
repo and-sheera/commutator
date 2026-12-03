@@ -38,12 +38,13 @@ cd "$ROOT"
 mkdir -p "$ROOT/.build/module-cache"
 export CLANG_MODULE_CACHE_PATH="$ROOT/.build/module-cache"
 export SWIFT_MODULECACHE_PATH="$ROOT/.build/module-cache"
-swift build --disable-sandbox -c release --arch arm64
+swift build --disable-sandbox -c release --arch arm64 --product VPNRouterDaemon
+/bin/zsh "$ROOT/scripts/build-desktop-macos.sh"
 BIN_DIR="$(swift build --disable-sandbox -c release --arch arm64 --show-bin-path)"
 
 [[ "$OUTPUT" == "$ROOT/Build/$APP_NAME.app" ]] || { print -u2 "Некорректный путь сборки"; exit 1; }
 rm -rf -- "$OUTPUT"
-mkdir -p "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Resources/VPNTools" "$OUTPUT/Contents/Library/LaunchDaemons"
+mkdir -p "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Frameworks" "$OUTPUT/Contents/Resources/VPNTools" "$OUTPUT/Contents/Library/LaunchDaemons"
 cp "$ROOT/Config/AppInfo.plist" "$OUTPUT/Contents/Info.plist"
 cp "$ROOT/Config/com.vpnrouter.daemon.plist" "$OUTPUT/Contents/Library/LaunchDaemons/com.vpnrouter.daemon.plist"
 cp "$ROOT/Config/com.vpnrouter.daemon.legacy.plist" "$OUTPUT/Contents/Resources/com.vpnrouter.daemon.legacy.plist"
@@ -60,6 +61,8 @@ xcrun actool "$ROOT/Config/Symbols.xcassets" --compile "$OUTPUT/Contents/Resourc
 # The Russian name macOS shows; the non-localized one has to match the file name.
 cp -R "$ROOT/Config/ru.lproj" "$OUTPUT/Contents/Resources/"
 cp "$BIN_DIR/VPNRouterApp" "$BIN_DIR/VPNRouterDaemon" "$OUTPUT/Contents/MacOS/"
+cp "$ROOT/Build/Slint/aarch64-apple-darwin/release/libcommutator_desktop.dylib" "$OUTPUT/Contents/Frameworks/"
+cp "$ROOT/Sources/CommutatorDesktop/LICENSE-Slint.md" "$OUTPUT/Contents/Resources/"
 cp "$TOOLS/openvpn" "$TOOLS/amneziawg-go" "$TOOLS/awg" "$TOOLS/xray" "$OUTPUT/Contents/Resources/VPNTools/"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$OUTPUT/Contents/Resources/"
 if [[ -f "$ROOT/Vendor/SHA256SUMS" ]]; then cp "$ROOT/Vendor/SHA256SUMS" "$OUTPUT/Contents/Resources/"; fi
@@ -86,6 +89,7 @@ codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OU
 codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Resources/VPNTools/xray"
 codesign --force --options runtime --timestamp=none --entitlements "$ROOT/Config/OpenVPN.entitlements" --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Resources/VPNTools/openvpn"
 codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/MacOS/VPNRouterDaemon"
+codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Frameworks/libcommutator_desktop.dylib"
 codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT"
 codesign --verify --deep --strict "$OUTPUT"
 

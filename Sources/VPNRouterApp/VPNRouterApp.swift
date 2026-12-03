@@ -2,7 +2,9 @@ import AppKit
 import SwiftUI
 import VPNRouterCore
 
+#if !SLINT_DESKTOP
 @main
+#endif
 struct VPNRouterApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     /// People, not the app, decide whether the icon takes menu bar space.

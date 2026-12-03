@@ -1,0 +1,405 @@
+#if SLINT_DESKTOP
+import AppKit
+import Darwin
+import SlintDesktopABI
+import VPNRouterCore
+
+@main
+@MainActor
+enum SlintDesktop {
+    fileprivate static var bridge: DesktopBridge?
+
+    static func main() {
+        if XPCClient.isDemo || ProcessInfo.processInfo.environment["VPNROUTER_SWIFTUI"] == "1" {
+            VPNRouterApp.main()
+            return
+        }
+        bridge = DesktopBridge()
+        if !commutator_desktop_run(desktopRequest) {
+            let alert = NSAlert()
+            alert.messageText = "Не удалось открыть окно Коммутатора"
+            alert.runModal()
+        }
+    }
+}
+
+private final class DesktopResponse: @unchecked Sendable {
+    let ready = DispatchSemaphore(value: 0)
+    var data = Data()
+}
+
+private func desktopRequest(_ source: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? {
+    let input = Data(String(cString: source).utf8)
+    let response = DesktopResponse()
+    // Rust calls from its service worker. AppKit and AppModel stay on the main actor.
+    Task { @MainActor in
+        if let bridge = SlintDesktop.bridge {
+            response.data = await bridge.reply(to: input)
+        }
+        response.ready.signal()
+    }
+    response.ready.wait()
+    return strdup(String(decoding: response.data, as: UTF8.self))
+}
+
+@MainActor
+private final class DesktopBridge {
+    private let model = AppModel()
+
+    init() {
+        model.presentUnsafeImport = { [weak model] in
+            guard let model, let pending = model.pendingUnsafe else { return }
+            let alert = NSAlert()
+            alert.messageText = "Доверенный системный профиль?"
+            alert.informativeText = "Эти строки смогут запускать код с правами root:\n\n" + pending.directives.joined(separator: "\n")
+            alert.addButton(withTitle: "Отмена")
+            alert.addButton(withTitle: "Разрешить").hasDestructiveAction = true
+            if alert.runModal() == .alertSecondButtonReturn { model.confirmUnsafeImport() }
+            else { model.cancelUnsafeImport() }
+        }
+    }
+
+    func reply(to data: Data) async -> Data {
+        let response: Reply
+        do {
+            let request = try JSONDecoder().decode(Request.self, from: data)
+            response = try await handle(request)
+        } catch {
+            response = Reply(error: error.localizedDescription)
+        }
+        return (try? JSONEncoder().encode(response)) ?? Data()
+    }
+
+    private func handle(_ request: Request) async throws -> Reply {
+        switch request.op {
+        case "copy":
+            model.copyDiagnostics((request.text ?? "").components(separatedBy: .newlines))
+            return Reply()
+        case "manage":
+            await manage(request.task)
+            return stateReply(error: model.visibleError)
+        case "poll", "snapshot":
+            return stateReply()
+        default:
+            guard model.desktopServiceReady else { return stateReply() }
+        }
+
+        model.errorMessage = nil
+        var error: String?
+        switch request.op {
+        case "set_routing":
+            model.setRouting(request.enabled == true)
+        case "set_direction":
+            guard let id = request.id.flatMap({ UUID(uuidString: $0) }) else {
+                throw invalid("Направление больше недоступно.")
+            }
+            model.setDirection(id, enabled: request.enabled == true)
+        case "save_routes":
+            try await model.applyDesktopRoutes(try draft(for: request))
+        case "copy_routes":
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(try draft(for: request).exported, forType: .string)
+            return Reply()
+        case "paste_routes":
+            let draft = try draft(for: request)
+            guard let text = NSPasteboard.general.string(forType: .string), let imported = draft.importing(text) else {
+                throw invalid("В буфере обмена нет маршрутов Коммутатора.")
+            }
+            return Reply(draft: Draft(routes: imported.directions.map { direction in
+                route(direction, in: imported)
+            }, fallback: imported.defaultDirection?.uuidString ?? ""))
+        case "import_file":
+            if let url = model.chooseProfileFile(nil) {
+                error = await model.addProfile(at: url)
+                if error == nil, let id = model.lastAdded, model.needsCredentials(id) {
+                    error = await editCredentials(id)
+                }
+            }
+        case "import_link":
+            let source = (request.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if request.subscription == true, URLComponents(string: source)?.scheme?.lowercased() != "https" {
+                throw invalid("Укажите HTTPS-адрес подписки Xray.")
+            }
+            error = await model.addLink(source)
+        case "delete_profile":
+            model.deleteConnection(try connection(request.id))
+        case "credentials":
+            error = await editCredentials(try connection(request.id).id)
+        case "refresh_subscription":
+            let id = try connection(request.id).id
+            model.updateXray(.init(connection: id, refresh: true))
+        case "server_rules":
+            let item = try connection(request.id)
+            let alert = NSAlert()
+            alert.messageText = "От сервера"
+            let rules = (item.profileRoutes ?? []) + (item.pushed?.routes ?? []) + (item.pushed?.domains ?? [])
+            alert.informativeText = rules.isEmpty ? "Появятся после подключения OpenVPN." : rules.joined(separator: "\n")
+            alert.runModal()
+            return Reply()
+        case "set_login":
+            model.settings.launchAtLogin = request.enabled == true
+            model.updateGeneralSettings()
+        case "set_traffic":
+            model.settings.watchTraffic = request.enabled == true
+            model.updateGeneralSettings()
+        case "diagnostics":
+            await model.refreshDiagnostics()
+            await model.refreshLog()
+            return Reply(diagnostics: ([model.diagnostics] + model.logLines.suffix(200)).joined(separator: "\n"))
+        case "check_connection":
+            model.runChecks()
+        case "check_site":
+            model.checkRoute(request.text ?? "")
+        default:
+            throw invalid("Действие недоступно в этой версии Коммутатора.")
+        }
+        await model.waitForDesktopAction()
+        let id = request.id.flatMap { UUID(uuidString: $0) }
+        return stateReply(error: error ?? model.visibleError ?? id.flatMap { model.connectionErrors[$0] })
+    }
+
+    private func invalid(_ text: String) -> RouterErrorInfo { .init(.invalidConfiguration, text) }
+
+    private func connection(_ value: String?) throws -> ConnectionSummary {
+        guard let id = value.flatMap({ UUID(uuidString: $0) }), let item = model.connection(id) else {
+            throw invalid("Профиль VPN больше недоступен.")
+        }
+        return item
+    }
+
+    private func stateReply(error: String? = nil) -> Reply {
+        guard model.desktopServiceReady else {
+            return Reply(state: snapshot(), error: error ?? model.systemComponentMessage ?? "Системный компонент Коммутатора недоступен.",
+                         unavailable: true)
+        }
+        return Reply(state: snapshot(), error: error ?? model.status.lastError?.message)
+    }
+
+    private func snapshot() -> Snapshot {
+        let status = model.status
+        let profiles = model.connections.map { item in
+            let defaultTarget = item.xray.flatMap { xray -> String? in
+                guard xray.servers.count > 1, xray.servers.indices.contains(xray.selected) else { return nil }
+                return vpnID(item.id, server: .init(xray.servers[xray.selected]))
+            }
+            return Choice(id: item.id.uuidString, name: item.title,
+                   detail: item.kind.title, editable: true,
+                   subscription: item.xray?.fromSubscription == true, credentials: item.needsLogin,
+                   default_target: defaultTarget ?? "")
+        }
+        var choices = profiles
+        for item in model.connections {
+            guard let xray = item.xray, xray.servers.count > 1 else { continue }
+            for server in xray.servers {
+                let id = vpnID(item.id, server: .init(server))
+                choices.append(Choice(id: id, name: "\(server.name) · \(server.protocolTitle)", parent: item.id.uuidString))
+            }
+        }
+        let routes = model.routing.directions.map { direction in
+            let row = route(direction, in: model.routing)
+            if let item = model.connection(direction.connection), !choices.contains(where: { $0.id == row.vpn }) {
+                choices.append(Choice(id: row.vpn, name: direction.server?.name ?? item.title, parent: item.id.uuidString))
+            }
+            return row
+        }
+        return Snapshot(status: status.protection.russianTitle, summary: status.summary(model.settings), running: status.desiredEnabled,
+                        can_toggle: model.pendingEnabled == nil, degraded: status.protection == .error || status.protection == .degraded,
+                        routes: routes, fallback: model.routing.defaultDirection?.uuidString ?? "", profiles: profiles, choices: choices,
+                        launch_at_login: model.settings.launchAtLogin,
+                        foreign_check: echo(model.report?.cloudflare), domestic_check: echo(model.report?.yandex),
+                        site_check: model.checkingRoute ? "Проверка…" : model.routeCheck.map { check in
+                            "\(check.host) · \(check.address) · \(model.via(check.interface)) · "
+                                + (check.milliseconds.map { "\($0) мс" } ?? "Нет ответа")
+                        } ?? "",
+                        watching_traffic: model.settings.watchTraffic,
+                        traffic: model.traffic.entries.prefix(200).map { entry in
+                            let time = entry.time.formatted(date: .omitted, time: .standard)
+                            return "\(time) · \(entry.owner.app) · \(entry.name ?? entry.flow.address) · \(entry.via)"
+                        }.joined(separator: "\n"))
+    }
+
+    private func echo(_ result: EchoResult?) -> String {
+        if model.checking { return "Проверка…" }
+        guard model.report != nil else { return "Ожидает проверки" }
+        guard let result else { return "Нет ответа" }
+        return [result.ip, result.city, result.org, model.via(result.interface), "\(result.milliseconds) мс"]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func route(_ direction: Direction, in draft: RoutingDraft) -> Route {
+        let status = model.status
+        let state = status.tunnels[direction.id]?.phase.russianTitle
+            ?? (direction.enabled ? status.protection.russianTitle : "Выключено")
+        let remainder = direction.id == draft.defaultDirection ? " · Остальной трафик" : ""
+        let vpn: String
+        switch direction.path {
+        case .direct: vpn = "direct"
+        case .unset: vpn = ""
+        case .vpn(let id): vpn = vpnID(id, server: direction.server)
+        }
+        return Route(id: direction.id.uuidString, name: direction.name, vpn: vpn, enabled: direction.enabled,
+                     block: direction.blockWhenDown, rules: draft.texts[direction.id] ?? "",
+                     detail: "\(model.vpnTitle(direction)) · \(state)\(remainder)")
+    }
+
+    private func vpnID(_ id: UUID, server: ServerChoice?) -> String {
+        guard let server, let data = try? JSONEncoder.sorted.encode(server) else { return id.uuidString }
+        return id.uuidString + "/" + data.base64EncodedString()
+    }
+
+    private func draft(for request: Request) throws -> RoutingDraft {
+        guard let rows = request.routes else { throw invalid("Маршруты не получены.") }
+        var draft = RoutingDraft(settings: model.settings)
+        draft.directions = []
+        draft.texts = [:]
+        for row in rows {
+            guard let id = UUID(uuidString: row.id) else { throw invalid("Не удалось определить направление.") }
+            let path: Direction.Path
+            var server: ServerChoice?
+            switch row.vpn {
+            case "direct": path = .direct
+            case "": path = .unset
+            default:
+                let parts = row.vpn.split(separator: "/", maxSplits: 1)
+                guard let vpn = parts.first.flatMap({ UUID(uuidString: String($0)) }), model.connection(vpn) != nil else {
+                    throw invalid("Профиль VPN больше недоступен.")
+                }
+                path = .vpn(vpn)
+                if parts.count == 2, let data = Data(base64Encoded: String(parts[1])) {
+                    server = try JSONDecoder().decode(ServerChoice.self, from: data)
+                }
+            }
+            draft.directions.append(.init(id: id, name: row.name, path: path, server: server,
+                                          enabled: row.enabled, blockWhenDown: row.block))
+            draft.texts[id] = row.rules
+        }
+        draft.defaultDirection = request.fallback.flatMap { UUID(uuidString: $0) }
+        return draft
+    }
+
+    private func editCredentials(_ id: UUID) async -> String? {
+        let alert = NSAlert()
+        alert.messageText = "Данные входа OpenVPN"
+        let username = NSTextField(string: model.connection(id)?.username ?? "")
+        username.placeholderString = "Логин"
+        let password = NSSecureTextField(string: "")
+        password.placeholderString = "Пароль"
+        let stack = NSStackView(views: [username, password])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        for field in [username, password] { field.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true }
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Сохранить")
+        alert.addButton(withTitle: "Отмена")
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        model.usernames[id] = username.stringValue
+        model.passwords[id] = password.stringValue
+        defer { model.usernames[id] = nil; model.passwords[id] = nil }
+        return await model.storeCredentials(id)
+    }
+
+    private func manage(_ task: String?) async {
+        switch task {
+        case "component": model.fixSystemComponent()
+        case "uninstall": model.uninstall()
+        case "update":
+            if model.update == nil { await model.checkForUpdate() }
+            let alert = NSAlert()
+            alert.messageText = "Обновление Коммутатора"
+            switch model.update {
+            case .available(let release):
+                alert.informativeText = "Доступна версия \(release.version)"
+                alert.addButton(withTitle: "Скачать")
+                alert.addButton(withTitle: "Позже")
+                if alert.runModal() == .alertFirstButtonReturn { model.downloadUpdate() }
+            case .ready(let release):
+                alert.informativeText = "Версия \(release.version) скачана"
+                alert.addButton(withTitle: "Установить")
+                alert.addButton(withTitle: "Позже")
+                if alert.runModal() == .alertFirstButtonReturn { model.installUpdate() }
+            case .downloading: alert.informativeText = "Обновление скачивается."; alert.runModal()
+            case .installing: alert.informativeText = "Обновление устанавливается."; alert.runModal()
+            case nil: alert.informativeText = model.updateCheckResult ?? "Проверка обновлений…"; alert.runModal()
+            }
+        default: break
+        }
+    }
+}
+
+private extension JSONEncoder {
+    static var sorted: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return encoder
+    }
+}
+
+private struct Request: Decodable {
+    var op: String
+    var enabled: Bool?
+    var fallback: String?
+    var routes: [Route]?
+    var id: String?
+    var source: String?
+    var subscription: Bool?
+    var text: String?
+    var task: String?
+}
+
+private struct Reply: Encodable {
+    var state: Snapshot?
+    var error: String?
+    var diagnostics: String?
+    var draft: Draft?
+    var unavailable = false
+}
+
+private struct Snapshot: Encodable {
+    var status: String
+    var summary: String
+    var running: Bool
+    var can_toggle: Bool
+    var degraded: Bool
+    var routes: [Route]
+    var fallback: String
+    var profiles: [Choice]
+    var choices: [Choice]
+    var can_edit_profiles = true
+    var login_supported = true
+    var launch_at_login: Bool
+    var management_supported = true
+    var checks_supported = true
+    var foreign_check: String
+    var domestic_check: String
+    var site_check: String
+    var traffic_supported = true
+    var watching_traffic: Bool
+    var traffic: String
+}
+
+private struct Draft: Encodable {
+    var routes: [Route]
+    var fallback: String
+}
+
+private struct Route: Codable {
+    var id: String
+    var name: String
+    var vpn: String
+    var enabled: Bool
+    var block: Bool
+    var rules: String
+    var detail: String?
+}
+
+private struct Choice: Encodable {
+    var id: String
+    var name: String
+    var detail = ""
+    var editable = false
+    var subscription = false
+    var credentials = false
+    var parent = ""
+    var default_target = ""
+}
+#endif

@@ -14,6 +14,10 @@ $maintenanceScript = Join-Path $maintenance 'windows-package.ps1'
 $appDirectory = Join-Path $programFiles 'Commutator'
 $appSetup = Join-Path $appDirectory 'setup-windows.ps1'
 $appExe = Join-Path $appDirectory 'Commutator.exe'
+$desktopExe = Join-Path $appDirectory 'CommutatorDesktop.exe'
+$serviceName = 'CommutatorRouting'
+$profilesDirectory = Join-Path $appDirectory 'Profiles'
+$shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Коммутатор.lnk'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator'
 $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -38,7 +42,7 @@ if ($Uninstall -and -not $Quiet) {
         exit
     }
     $confirmation = [Windows.Forms.MessageBox]::Show(
-        'Удалить Коммутатор, профили VPN и правила маршрутизации? Перед удалением закройте окно приложения.',
+        'Удалить Коммутатор, профили VPN и правила маршрутизации? Сначала выберите «Выйти из приложения» в системном трее.',
         'Удаление Коммутатора', 'YesNo', 'Question', 'Button2')
     if ($confirmation -ne 'Yes') { exit }
 }
@@ -48,28 +52,151 @@ function Write-Step([string]$Message) {
     [Console]::WriteLine($Message)
 }
 
-function Remove-Package {
-    $directory = Get-Item -LiteralPath $maintenance -Force
-    if (-not $directory.PSIsContainer -or $directory.FullName -ne $maintenance -or
-        ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Каталог обслуживания Коммутатора имеет неожиданный путь или тип.'
+function Assert-DesktopClosed {
+    if (Get-CimInstance Win32_Process -Filter "SessionId <> 0 AND (Name='Commutator.exe' OR Name='CommutatorDesktop.exe')" |
+        Where-Object { $_.ExecutablePath -in $appExe, $desktopExe }) {
+        throw 'Закройте окно прежней версии или выберите «Выйти из приложения» в системном трее и повторите.'
     }
+}
+
+function Assert-InstalledDirectory([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer -or $item.FullName -ne $Path -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Каталог установки Коммутатора имеет неожиданный путь или тип.'
+    }
+}
+
+function Remove-Package {
+    Assert-InstalledDirectory $maintenance
     $record = Get-ItemProperty -LiteralPath $uninstallKey
     $packageId = [guid]::ParseExact($record.PackageId, 'D')
     if (Test-Path -LiteralPath (Join-Path $appDirectory "package-$packageId")) {
-        if (Get-CimInstance Win32_Process -Filter "Name='Commutator.exe' AND SessionId <> 0" |
-            Where-Object ExecutablePath -eq $appExe) {
-            throw 'Закройте окно Коммутатора и повторите удаление.'
-        }
+        Assert-DesktopClosed
         Write-Step 'Остановка и удаление Коммутатора…'
         $result = & $appSetup -Uninstall -PackageId $packageId
         if ($result.RestartRequired) { $script:restart = $true }
     }
-    foreach ($file in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
-        [IO.File]::Delete((Join-Path $directory.FullName $file))
+    foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
+        [IO.File]::Delete((Join-Path $maintenance $file))
     }
-    [IO.Directory]::Delete($directory.FullName)
+    [IO.Directory]::Delete($maintenance)
     Remove-Item -LiteralPath $uninstallKey
+}
+
+function Assert-SameEngineFiles([string]$Archive, [string[]]$Names, [string]$Directory) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        foreach ($name in $Names) {
+            $entry = $zip.GetEntry($name)
+            if (-not $entry) { $entry = $zip.GetEntry($name.Replace('/', '\')) }
+            $installed = Join-Path $Directory $name
+            if (-not $entry -or -not (Test-Path -LiteralPath $installed -PathType Leaf)) {
+                throw 'Состав VPN-движков отличается от установленного.'
+            }
+            $stream = $entry.Open()
+            try {
+                if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
+                    throw 'Версии VPN-движков отличаются от установленных. Этот пакет обновляет окно и службу.'
+                }
+            }
+            finally { $stream.Dispose() }
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
+function Update-Package($Record, [string]$Version, $Dependencies) {
+    Assert-InstalledDirectory $maintenance
+    Assert-InstalledDirectory $appDirectory
+    Assert-InstalledDirectory $profilesDirectory
+    $packageId = [guid]::ParseExact($Record.PackageId, 'D')
+    $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+    if ($Record.InstallLocation -ne $appDirectory -or
+        -not (Test-Path -LiteralPath (Join-Path $appDirectory "package-$packageId") -PathType Leaf) -or
+        $service.PathName -ne ('"{0}" --service' -f $appExe)) {
+        throw 'Не удалось подтвердить, что прежняя установка принадлежит пакету Коммутатора.'
+    }
+    if ([version]$Version -lt [version]$Record.DisplayVersion) { throw 'Уже установлена более новая версия Коммутатора.' }
+    Assert-DesktopClosed
+    Assert-SameEngineFiles (Join-Path $PSScriptRoot 'EngineFiles.zip') @(
+        'OpenVPN/openvpn.exe', 'AmneziaWG/amneziawg.exe', 'AmneziaWG/awg.exe', 'TapDriver/tap0901.cat'
+    ) $profilesDirectory
+    Assert-SameEngineFiles (Join-Path $PSScriptRoot $Dependencies.Xray.File) @('xray.exe', 'wintun.dll') (Join-Path $profilesDirectory 'Xray')
+
+    $newShortcut = Join-Path $PSScriptRoot 'Commutator.lnk'
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($newShortcut)
+    $link.TargetPath = $desktopExe
+    $link.WorkingDirectory = $appDirectory
+    $link.IconLocation = "$appExe,0"
+    $link.Save()
+    $updates = [ordered]@{
+        'Commutator.exe' = $appExe
+        'CommutatorDesktop.exe' = $desktopExe
+        'Commutator.lnk' = $shortcut
+        'setup-windows.ps1' = $appSetup
+        'windows-package.ps1' = $maintenanceScript
+        'LICENSE' = Join-Path $maintenance 'LICENSE'
+        'LICENSE-Slint.md' = Join-Path $maintenance 'LICENSE-Slint.md'
+        'THIRD_PARTY_NOTICES.md' = Join-Path $maintenance 'THIRD_PARTY_NOTICES.md'
+    }
+    foreach ($name in $updates.Keys) {
+        $path = $updates[$name]
+        if (Test-Path -LiteralPath $path) {
+            $file = Get-Item -LiteralPath $path -Force
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Неожиданный тип файла $name."
+            }
+            [IO.File]::Copy($path, (Join-Path $PSScriptRoot ("previous-" + $name)))
+        }
+    }
+
+    Write-Step 'Обновление окна и системной службы…'
+    $changed = [Collections.Generic.List[string]]::new()
+    $restartOld = $service.State -eq 'Running'
+    $handle = Get-Service -Name $serviceName
+    try {
+        if ($restartOld) { Stop-Service -Name $serviceName }
+        $handle.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+        $stopped = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+        if ($stopped.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $profilesDirectory 'dns-policy.v1'))) {
+            throw 'Служба не подтвердила штатную остановку. Повторите после восстановления сети.'
+        }
+        Assert-DesktopClosed
+        foreach ($name in $updates.Keys) {
+            $changed.Add($name)
+            [IO.File]::Copy((Join-Path $PSScriptRoot $name), $updates[$name], $true)
+        }
+        Start-Service -Name $serviceName
+        Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Version
+        Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayIcon -Value $desktopExe
+    }
+    catch {
+        $failure = $_
+        try {
+            if ($changed.Count) {
+                $handle.Refresh()
+                if ($handle.Status -eq 'Running') { Stop-Service -Name $serviceName }
+                $handle.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+                foreach ($name in $changed) {
+                    $backup = Join-Path $PSScriptRoot ("previous-" + $name)
+                    if (Test-Path -LiteralPath $backup) { [IO.File]::Copy($backup, $updates[$name], $true) }
+                    else { [IO.File]::Delete($updates[$name]) }
+                }
+                Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Record.DisplayVersion
+                Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayIcon -Value $Record.DisplayIcon
+            }
+            $handle.Refresh()
+            if ($restartOld -and $handle.Status -eq 'Stopped') { Start-Service -Name $serviceName }
+        }
+        catch {
+            [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'KeepRollback'), '')
+            throw "$failure Откат обновления не завершился: $_. Резервные копии сохранены в $PSScriptRoot."
+        }
+        throw $failure
+    }
+    finally { $handle.Dispose() }
 }
 
 function Install-Package {
@@ -78,13 +205,6 @@ function Install-Package {
         (Get-CimInstance Win32_Processor | Where-Object Architecture -ne 9)) {
         throw 'Для этого пакета нужна Windows 11 x64.'
     }
-    if ((Test-Path -LiteralPath $maintenance) -or (Test-Path -LiteralPath $appDirectory) -or
-        (Test-Path -LiteralPath $uninstallKey) -or
-        (Get-Service CommutatorRouting -ErrorAction SilentlyContinue) -or
-        (Get-LocalGroup 'Commutator Operators' -ErrorAction SilentlyContinue)) {
-        throw 'Найдена прежняя установка Коммутатора. Удалите её перед установкой.'
-    }
-    $operatorAccount = [Security.Principal.SecurityIdentifier]::new($OperatorSid).Translate([Security.Principal.NTAccount]).Value
     $appInfo = [xml][IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AppInfo.plist'))
     $version = $appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
     if ($version -notmatch '\A\d+(?:\.\d+){1,3}\z') { throw 'В пакете не указана версия Коммутатора.' }
@@ -92,22 +212,33 @@ function Install-Package {
     if ((Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $dependencies.Xray.File) -Algorithm SHA256).Hash -ne $dependencies.Xray.Sha256) {
         throw 'Архив Xray повреждён. Получите установщик заново.'
     }
+    if (Test-Path -LiteralPath $uninstallKey) {
+        Update-Package (Get-ItemProperty -LiteralPath $uninstallKey) $version $dependencies
+        return
+    }
+    if ((Test-Path -LiteralPath $maintenance) -or (Test-Path -LiteralPath $appDirectory) -or
+        (Get-Service $serviceName -ErrorAction SilentlyContinue) -or
+        (Get-LocalGroup 'Commutator Operators' -ErrorAction SilentlyContinue)) {
+        throw 'Найдена ручная установка Коммутатора. Удалите её штатным способом перед установкой пакета.'
+    }
+    $operatorAccount = [Security.Principal.SecurityIdentifier]::new($OperatorSid).Translate([Security.Principal.NTAccount]).Value
 
     $packageId = [guid]::NewGuid().ToString()
     $permissions = [Security.AccessControl.DirectorySecurity]::new()
     $permissions.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)')
     $null = [IO.Directory]::CreateDirectory($maintenance, $permissions)
     try {
-        foreach ($file in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
+        foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $maintenance
         }
         $null = New-Item -Path $uninstallKey
         $properties = @{
             DisplayName = 'Коммутатор'
             DisplayVersion = $version
-            DisplayIcon = $appExe
+            DisplayIcon = $desktopExe
             InstallLocation = $appDirectory
             PackageId = $packageId
+            Desktop = $true
         }
         $properties.UninstallString = '"{0}" -WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File "{1}" -Uninstall' -f $powershell, $maintenanceScript
         $properties.QuietUninstallString = $properties.UninstallString + ' -Quiet'
@@ -135,7 +266,7 @@ function Install-Package {
                 Remove-Package
             }
             else {
-                foreach ($file in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
+                foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
                     [IO.File]::Delete((Join-Path $maintenance $file))
                 }
                 if (Test-Path -LiteralPath $uninstallKey) { Remove-Item -LiteralPath $uninstallKey }

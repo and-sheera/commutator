@@ -19,6 +19,11 @@ namespace Commutator
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (args.Length == 1 && args[0] == "--desktop-client")
+            {
+                DesktopClient.Run();
+                return;
+            }
             bool firstInstance;
             using (var instance = new Mutex(true, @"Local\Commutator.Windows", out firstInstance))
             {

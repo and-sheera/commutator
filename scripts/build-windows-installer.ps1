@@ -2,7 +2,9 @@
     [Parameter(Mandatory)][string]$OpenVpnMsi,
     [Parameter(Mandatory)][string]$AmneziaWgMsi,
     [Parameter(Mandatory)][string]$XrayArchive,
-    [Parameter(Mandatory)][string]$TapArchive
+    [Parameter(Mandatory)][string]$TapArchive,
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
+    [string]$DesktopTarget = 'x86_64-pc-windows-msvc'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +31,7 @@ foreach ($key in 'OpenVPN', 'AmneziaWG', 'Xray', 'TAP') {
 }
 
 $application = & (Join-Path $PSScriptRoot 'build-windows.ps1')
+$desktop = & (Join-Path $PSScriptRoot 'build-desktop-windows.ps1') -Target $DesktopTarget
 $build = Split-Path -Parent $application
 $output = Join-Path $build 'Commutator-Setup-x64.exe'
 $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
@@ -55,12 +58,14 @@ $resources = @(
     "/resource:$payload,EngineFiles.zip"
     "/resource:$($inputs.Xray),Xray.zip"
     "/resource:$application,Commutator.exe"
+    "/resource:$desktop,CommutatorDesktop.exe"
     "/resource:$manifest,windows-package-dependencies.psd1"
     "/resource:$PSScriptRoot\setup-windows.ps1,setup-windows.ps1"
     "/resource:$PSScriptRoot\windows-package.ps1,windows-package.ps1"
     "/resource:$project\Config\AppInfo.plist,AppInfo.plist"
     "/resource:$project\LICENSE,LICENSE"
     "/resource:$project\THIRD_PARTY_NOTICES.md,THIRD_PARTY_NOTICES.md"
+    "/resource:$project\Sources\CommutatorDesktop\LICENSE-Slint.md,LICENSE-Slint.md"
 )
 $source = Join-Path $project 'Sources\VPNRouterWindowsInstaller\Program.cs'
 $appManifest = Join-Path $project 'Sources\VPNRouterWindowsInstaller\App.manifest'

@@ -177,10 +177,13 @@ namespace CommutatorInstaller
             }
             finally
             {
-                foreach (string resource in resources)
-                    if (Path.GetFileName(resource) == resource)
-                        File.Delete(Path.Combine(staging, resource));
-                Directory.Delete(staging);
+                // Update keeps its backups only if restoration itself failed.
+                if (!File.Exists(Path.Combine(staging, "KeepRollback")))
+                {
+                    foreach (string file in Directory.EnumerateFiles(staging))
+                        File.Delete(file);
+                    Directory.Delete(staging);
+                }
             }
         }
     }

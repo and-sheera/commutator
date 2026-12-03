@@ -11,7 +11,8 @@ let package = Package(
     ],
     targets: [
         .target(name: "VPNRouterCore"),
-        .executableTarget(name: "VPNRouterApp", dependencies: ["VPNRouterCore"]),
+        .systemLibrary(name: "SlintDesktopABI"),
+        .executableTarget(name: "VPNRouterApp", dependencies: ["VPNRouterCore", "SlintDesktopABI"]),
         .executableTarget(name: "VPNRouterDaemon", dependencies: ["VPNRouterCore"]),
         .testTarget(name: "VPNRouterCoreTests", dependencies: ["VPNRouterCore", "VPNRouterDaemon"]),
     ]

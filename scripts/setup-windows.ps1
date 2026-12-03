@@ -5,6 +5,7 @@ param(
     [Parameter(ParameterSetName = 'Install')][string]$XrayArchive,
     [Parameter(ParameterSetName = 'Install')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$XraySha256,
     [Parameter(ParameterSetName = 'Install')][string]$VpnToolsArchive,
+    [Parameter(ParameterSetName = 'Install')][switch]$Desktop,
     [guid]$PackageId = [guid]::Empty,
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall,
     [Parameter(Mandatory, ParameterSetName = 'Restore')][switch]$RestoreAdapters
@@ -30,6 +31,7 @@ $groupName = 'Commutator Operators'
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
 $install = Join-Path $programFiles 'Commutator'
 $exe = Join-Path $install 'Commutator.exe'
+$desktopExe = Join-Path $install 'CommutatorDesktop.exe'
 $serviceCommand = '"{0}" --service' -f $exe
 $catalog = Join-Path $install 'Profiles'
 $installedSetup = Join-Path $install 'setup-windows.ps1'
@@ -209,10 +211,11 @@ function Remove-Installation {
     if (Test-Path -LiteralPath $shortcut) {
         [IO.File]::Copy($shortcut, $stagedShortcut, $true)
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut($stagedShortcut)
-        if ($link.TargetPath -eq $exe) { [IO.File]::Delete($shortcut) }
+        if ($link.TargetPath -in $exe, $desktopExe) { [IO.File]::Delete($shortcut) }
     }
     [IO.File]::Delete($stagedShortcut)
     # Keep the maintenance entry point available if a running window still locks the executable.
+    [IO.File]::Delete($desktopExe)
     [IO.File]::Delete($exe)
     if (Test-Path -LiteralPath $catalog) {
         $profiles = Get-Item -LiteralPath $catalog -Force
@@ -242,6 +245,10 @@ function Install-Commutator {
     $sourceExe = Join-Path $PSScriptRoot 'Commutator.exe'
     if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
         throw 'Распакуйте пакет целиком: рядом с setup-windows.ps1 должен быть Commutator.exe.'
+    }
+    $sourceDesktop = Join-Path $PSScriptRoot 'CommutatorDesktop.exe'
+    if ($Desktop -and -not (Test-Path -LiteralPath $sourceDesktop -PathType Leaf)) {
+        throw 'В пакете отсутствует оболочка Коммутатора.'
     }
     if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $shortcut) -or
         (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -or
@@ -299,6 +306,7 @@ function Install-Commutator {
             }
             $null = [IO.Directory]::CreateDirectory($catalog, $catalogAcl)
             Copy-Item -LiteralPath $sourceExe -Destination $exe
+            if ($Desktop) { Copy-Item -LiteralPath $sourceDesktop -Destination $desktopExe }
             if ($VpnToolsArchive) {
                 Expand-Archive -LiteralPath $VpnToolsArchive -DestinationPath $catalog
                 [IO.File]::WriteAllText($engineMarker, $OpenVpnConnections.ToString([Globalization.CultureInfo]::InvariantCulture))
@@ -330,7 +338,8 @@ function Install-Commutator {
             $service.Dispose()
             # WScript.Shell cannot save a path with characters outside the system ANSI code page.
             $link = (New-Object -ComObject WScript.Shell).CreateShortcut($stagedShortcut)
-            $link.TargetPath = $exe
+            $link.TargetPath = if ($Desktop) { $desktopExe } else { $exe }
+            if ($Desktop) { $link.IconLocation = "$exe,0" }
             $link.WorkingDirectory = $install
             $link.Save()
             [IO.File]::Move($stagedShortcut, $shortcut)

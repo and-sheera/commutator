@@ -130,6 +130,7 @@ final class AppModel: ObservableObject {
     private var syncedToDaemon = false
     private let settingsKey = "router-settings"
     private var unsafeImportContinuation: CheckedContinuation<String?, Never>?
+    var presentUnsafeImport: (() -> Void)?
     private var settingsPushPending = false
     private var settingsPushRunning = false
 
@@ -395,7 +396,10 @@ final class AppModel: ObservableObject {
                 if !inspected.dangerousDirectives.isEmpty {
                     guard unsafeImportContinuation == nil else { return "Другой профиль уже ждёт подтверждения" }
                     pendingUnsafe = .init(configuration: configuration, directives: inspected.dangerousDirectives, connection: connection)
-                    return await withCheckedContinuation { unsafeImportContinuation = $0 }
+                    return await withCheckedContinuation {
+                        unsafeImportContinuation = $0
+                        presentUnsafeImport?()
+                    }
                 }
             }
             return await storeAndSend(kind, configuration: configuration, authorization: nil, connection: connection)
@@ -1304,6 +1308,33 @@ final class AppModel: ObservableObject {
             status = try await client.request(.setEnabled, payload: enabled, as: RouterStatus.self)
             errorMessage = nil
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    var desktopServiceReady: Bool { syncedToDaemon && !installingUpdate }
+
+    func waitForDesktopAction() async {
+        while settingsPushPending || settingsPushRunning || pendingEnabled != nil || busyConnection != nil {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    func applyDesktopRoutes(_ draft: RoutingDraft) async throws {
+        var proposed = try draft.applied(to: settings)
+        // Preserve IDs and disabled flags for lists the editor did not change.
+        let original = freshDraft()
+        for index in proposed.directions.indices {
+            let id = proposed.directions[index].id
+            if id != proposed.defaultDirection, id != settings.defaultDirection, draft.texts[id] == original.texts[id],
+               let existing = settings.directions.first(where: { $0.id == id }) {
+                proposed.directions[index].rules = existing.rules
+            }
+        }
+        status = try await client.request(.updateRules, payload: proposed, as: RouterStatus.self)
+        settings = proposed
+        if let id = proposed.defaultDirection { parked[id] = draft.texts[id] ?? "" }
+        routing = freshDraft()
+        errorMessage = nil
+        try persistSettings()
     }
 
     private func startPolling() {
