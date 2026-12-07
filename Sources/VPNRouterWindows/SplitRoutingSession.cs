@@ -283,10 +283,13 @@ namespace Commutator
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
             {
                 deadline.CancelAfter(1200);
-                bool answered = SplitDnsProxy.CheckResolver(upstream, deadline.Token);
-                if (stop.IsCancellationRequested)
+                var result = SplitDnsProxy.CheckResolver(upstream, deadline.Token);
+                if (stop.IsCancellationRequested || result == SplitDnsProxy.ProbeResult.Changed)
                     return "Маршрутизация сейчас меняется.";
-                return connection + " · " + dns + (answered ? " отвечает." : " не ответил на тестовый запрос.");
+                if (result == SplitDnsProxy.ProbeResult.Busy)
+                    return connection + " · " + dns + " обрабатывает другие запросы. Повторите проверку.";
+                return connection + " · " + dns + (result == SplitDnsProxy.ProbeResult.Answered
+                    ? " отвечает." : " не ответил на тестовый запрос.");
             }
         }
 
@@ -313,7 +316,11 @@ namespace Commutator
                 if (address == null)
                     direction = policy.ForName(host);
                 else if (bindings.TryGetValue(address, out binding))
+                {
+                    if (binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
+                        return new[] { "Адрес зарезервирован для DNS.", "" };
                     direction = binding.Dns.DirectionFor(IPv4Network.Number(address), policy, connected.Contains, out named);
+                }
                 else
                     direction = policy.ForAddress(IPv4Network.Number(address), Array.Empty<string>());
 

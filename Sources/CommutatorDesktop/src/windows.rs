@@ -17,6 +17,7 @@ impl Bridge {
             let mut child = Command::new(executable)
                 .arg("--desktop-client")
                 .arg("--tray")
+                .arg(std::process::id().to_string())
                 .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

@@ -818,6 +818,7 @@ namespace Commutator
             var service = new RoutingController(catalog, async (updates, stop, status) =>
             {
                 updates.Diagnostics.Record(DnsFailure.NoResolvers, 17);
+                updates.Health = new Dictionary<string, DirectionHealth> { { "personal", DirectionHealth.Ready } };
                 status("private-server.example 198.51.100.8 sample-password", new[] { "personal", "private-site.example" });
                 await Task.Delay(Timeout.Infinite, stop);
             });
@@ -827,12 +828,15 @@ namespace Commutator
                 WaitUntil(() => service.Dispatch(new[] { "status" })[1].StartsWith("private-server.example", StringComparison.Ordinal));
                 var report = service.Dispatch(new[] { "directions.diagnostic-report" });
                 Equal("diagnostic-report", report[0]);
-                if (!report.Any(line => line.Contains("OpenVPN")) ||
+                if (!report.Any(line => line.Contains("Маршрутизация: подключена") && line.Contains("OpenVPN подключён")) ||
                     !report.Any(line => line.Contains("NoResolvers interface=17 code=0")))
                     throw new Exception("The diagnostic report omitted the engine or a DNS event.");
                 if (report.Any(line => line.Contains(".example") || line.Contains("198.51.100.8") ||
                     line.Contains("sample-password") || line.Contains("personal.ovpn")))
                     throw new Exception("The diagnostic report exposed private configuration.");
+                var window = service.Dispatch(new[] { "directions.desktop-status" });
+                Equal("Connected", window[2]);
+                Equal("Ready", window[6]);
             }
             finally
             {

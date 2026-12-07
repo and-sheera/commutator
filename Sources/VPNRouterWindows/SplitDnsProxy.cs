@@ -51,6 +51,8 @@ namespace Commutator
 
     internal sealed class SplitDnsProxy
     {
+        internal enum ProbeResult { Answered, NoAnswer, Busy, Changed }
+
         private const int DnsPort = 53;
         internal const int TimeoutMilliseconds = 2000;
         private const int ConcurrentRequests = 256;
@@ -262,19 +264,21 @@ namespace Commutator
             throw new OpenVpnSessionException("Не удалось разрешить имя сервера VPN через обычную сеть.");
         }
 
-        public static bool CheckResolver(DnsUpstream upstream, CancellationToken stop)
+        public static ProbeResult CheckResolver(DnsUpstream upstream, CancellationToken stop)
         {
             if (!upstream.Requests.Wait(0))
-                return false;
+                return ProbeResult.Busy;
             try
             {
                 // This probe uses only the selected resolver and never installs a traffic route.
                 var query = AddressQuery("example.org");
                 var question = DnsQuestion.Read(query);
                 var servers = upstream.Servers;
-                return servers.Any(server => !stop.IsCancellationRequested &&
-                    QueryAddresses(server, question, query, stop).Length != 0) &&
-                    !stop.IsCancellationRequested && ReferenceEquals(servers, upstream.Servers);
+                bool answered = servers.Any(server => !stop.IsCancellationRequested &&
+                    QueryAddresses(server, question, query, stop).Length != 0);
+                if (!ReferenceEquals(servers, upstream.Servers))
+                    return ProbeResult.Changed;
+                return answered && !stop.IsCancellationRequested ? ProbeResult.Answered : ProbeResult.NoAnswer;
             }
             finally { upstream.Requests.Release(); }
         }

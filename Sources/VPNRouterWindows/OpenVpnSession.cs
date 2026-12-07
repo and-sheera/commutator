@@ -315,7 +315,8 @@ namespace Commutator
                         item.Profile == RoutingDirections.Direct || connected.Contains(item.Profile) ? DirectionHealth.DnsUnavailable :
                         item.BlockWhenDown ? DirectionHealth.Blocked : DirectionHealth.DirectFallback, StringComparer.Ordinal);
                     updates.Degraded = applicationError != null || !available;
-                    showStatus(applicationError ?? (available ? "Маршрутизация IPv4 включена" : "Некоторые подключения недоступны."),
+                    showStatus(applicationError ?? (available ? "Маршрутизация IPv4 включена" :
+                        required.Any(ready.Contains) ? "Маршрутизация работает частично." : "Подключения недоступны."),
                         applied.Items.Where(item => item.Enabled).SelectMany(item =>
                         {
                             string state;
@@ -337,8 +338,10 @@ namespace Commutator
             if (failure != null && configured && !stop.IsCancellationRequested)
             {
                 updates.Degraded = true;
-                updates.Health = new Dictionary<string, DirectionHealth>(StringComparer.Ordinal);
-                showStatus(FailureMessage(failure.SourceException) + " Защита трафика действует.", Array.Empty<string>());
+                var active = (updates.Applied ?? updates.Current).Items.Where(item => item.Enabled).ToArray();
+                updates.Health = active.ToDictionary(item => item.Id, item => DirectionHealth.Failed, StringComparer.Ordinal);
+                showStatus(FailureMessage(failure.SourceException) + " Защита трафика действует.",
+                    active.SelectMany(item => new[] { item.Id, "Ошибка маршрутизации · Действует защита трафика" }).ToArray());
                 try { await Task.Delay(Timeout.Infinite, stop); }
                 catch (OperationCanceledException) { }
             }

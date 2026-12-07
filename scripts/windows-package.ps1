@@ -77,6 +77,15 @@ function Remove-Package {
         $result = & $appSetup -Uninstall -PackageId $packageId
         if ($result.RestartRequired) { $script:restart = $true }
     }
+    # UAC can run the uninstaller under a different account from the operator.
+    $startupCommand = '"{0}"' -f $desktopExe
+    foreach ($profile in Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue) {
+        if ($profile.PSChildName -notmatch '^S-1-[0-9]+(?:-[0-9]+)+$') { continue }
+        $run = Join-Path -Path ("Registry::{0}" -f $profile.Name) -ChildPath 'Software\Microsoft\Windows\CurrentVersion\Run'
+        if ((Get-ItemProperty -LiteralPath $run -Name 'Commutator' -ErrorAction SilentlyContinue).Commutator -eq $startupCommand) {
+            Remove-ItemProperty -LiteralPath $run -Name 'Commutator' -ErrorAction SilentlyContinue
+        }
+    }
     foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
         [IO.File]::Delete((Join-Path $maintenance $file))
     }

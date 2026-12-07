@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -21,24 +22,29 @@ namespace Commutator
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
         private readonly Dictionary<string, Choice[]> subscriptionChoices = new Dictionary<string, Choice[]>();
         private readonly WindowsTray tray;
+        private readonly Control trayDispatcher;
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValue = "Commutator";
         private static readonly string LoginCommand = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CommutatorDesktop.exe") + "\"";
         private string catalogVersion;
 
-        private DesktopClient(WindowsTray tray) { this.tray = tray; }
+        private DesktopClient(WindowsTray tray = null, Control trayDispatcher = null)
+        {
+            this.tray = tray;
+            this.trayDispatcher = trayDispatcher;
+        }
 
-        public static void Run(bool withTray)
+        public static void Run(int? parentId = null)
         {
             var utf8 = new UTF8Encoding(false, true);
             using (var input = new StreamReader(Console.OpenStandardInput(), utf8))
             using (var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true })
             {
-                if (withTray)
-                    RunWithTray(input, output);
+                if (parentId.HasValue)
+                    RunWithTray(input, output, parentId.Value);
                 else
                 {
-                    var client = new DesktopClient(null);
+                    var client = new DesktopClient();
                     string line;
                     while ((line = input.ReadLine()) != null)
                         output.WriteLine(client.Reply(line));
@@ -46,25 +52,31 @@ namespace Commutator
             }
         }
 
-        private static void RunWithTray(StreamReader input, StreamWriter output)
+        private static void RunWithTray(StreamReader input, StreamWriter output, int parentId)
         {
+            Process owner;
+            try { owner = Process.GetProcessById(parentId); }
+            catch (ArgumentException) { return; }
+            using (owner)
             using (var context = new ApplicationContext())
             using (var ui = new Control())
             using (var tray = new WindowsTray())
             {
-                var client = new DesktopClient(tray);
+                var client = new DesktopClient(tray, ui);
                 var handle = ui.Handle;
+                // A modal dialog can keep the bridge from reading EOF when Slint exits.
+                owner.SynchronizingObject = ui;
+                owner.Exited += (sender, args) => context.ExitThread();
+                owner.EnableRaisingEvents = true;
+                if (owner.HasExited)
+                    return;
                 var reader = new Thread(() =>
                 {
                     try
                     {
                         string line;
                         while ((line = input.ReadLine()) != null)
-                        {
-                            string command = line;
-                            string reply = (string)ui.Invoke(new Func<string>(() => client.Reply(command)));
-                            output.WriteLine(reply);
-                        }
+                            output.WriteLine(client.Reply(line));
                     }
                     catch (IOException) { }
                     catch (InvalidOperationException) { }
@@ -74,6 +86,8 @@ namespace Commutator
                         catch (InvalidOperationException) { }
                     }
                 }) { IsBackground = true };
+                // Dialogs and clipboard calls need STA, but service calls must leave the tray's pump free.
+                reader.SetApartmentState(ApartmentState.STA);
                 reader.Start();
                 Application.Run(context);
             }
@@ -90,16 +104,15 @@ namespace Commutator
             }
             catch (UnauthorizedAccessException)
             {
-                if (tray != null)
-                    tray.Update("Нет доступа к службе", "offline", false, false, Array.Empty<TrayDirection>());
+                UpdateTray("Нет доступа к службе", RoutingHealth.Offline, false, false, Array.Empty<TrayDirection>());
                 response = new ClientReply { unavailable = true, error = "Нет доступа к службе. Войдите в сеанс оператора Коммутатора." };
             }
             catch (Exception error)
             {
                 bool connectionFailed = error is TimeoutException || error is IOException || error is OperationCanceledException;
                 bool unavailable = connectionFailed || request != null && (request.op == "poll" || request.op == "snapshot");
-                if (unavailable && tray != null)
-                    tray.Update("Служба недоступна", "offline", false, false, Array.Empty<TrayDirection>());
+                if (unavailable)
+                    UpdateTray("Служба недоступна", RoutingHealth.Offline, false, false, Array.Empty<TrayDirection>());
                 response = new ClientReply
                 {
                     unavailable = unavailable,
@@ -107,8 +120,15 @@ namespace Commutator
                         error is OpenVpnSessionException ? error.Message : "Не удалось выполнить действие в Коммутаторе."
                 };
             }
-            response.tray_action = tray == null ? null : tray.TakeAction();
+            if (trayDispatcher != null)
+                response.tray_action = (WindowsTray.TrayCommand)trayDispatcher.Invoke(new Func<WindowsTray.TrayCommand>(tray.TakeAction));
             return json.Serialize(response);
+        }
+
+        private void UpdateTray(string status, RoutingHealth health, bool running, bool canToggle, TrayDirection[] directions)
+        {
+            if (trayDispatcher != null)
+                trayDispatcher.Invoke(new Action(() => tray.Update(status, health, running, canToggle, directions)));
         }
 
         private ClientReply Dispatch(Request request)
@@ -294,7 +314,7 @@ namespace Commutator
                 .Select(adapter => adapter.GetIPProperties())
                 .Any(properties => properties.GetIPv4Properties().Index == expected &&
                     properties.UnicastAddresses.Any(entry => entry.Address.Equals(source))))
-                return "TCP-порт 443 ответил, но интерфейс соединения не совпал с текущим правилом.";
+                return "По правилам: " + result[0] + " TCP-порт 443 фактически ответил через другой сетевой интерфейс.";
             return result[0] + " TCP-порт 443 ответил.";
         }
 
@@ -342,7 +362,8 @@ namespace Commutator
         private object Snapshot()
         {
             var status = Send("directions.desktop-status");
-            if (status.Length < 4 || (status.Length - 4) % 3 != 0)
+            RoutingHealth health;
+            if (status.Length < 4 || (status.Length - 4) % 3 != 0 || !Enum.TryParse(status[2], out health))
                 throw new InvalidDataException();
             if (catalogVersion != status[3])
             {
@@ -397,8 +418,7 @@ namespace Commutator
                 state.CanToggle = canToggle && status[0] != RoutingController.CleanupRequired && route.Profile != "";
                 return state;
             }).ToArray();
-            if (tray != null)
-                tray.Update(status[1], status[2], running, canToggle, directions);
+            UpdateTray(status[1], health, running, canToggle, directions);
             return new
             {
                 status = status[1],

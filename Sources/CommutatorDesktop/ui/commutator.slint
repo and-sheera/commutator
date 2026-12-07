@@ -273,8 +273,8 @@ export component DesktopWindow inherits Window {
                                 clicked => { root.direction-check = ""; root.check-direction(row.id); }
                             }
                             if root.direction-checks-supported && row.enabled && row.server-check-supported: Button {
-                                text: "Сервер";
-                                accessible-label: "Проверить сервер VPN";
+                                text: "Проверить сервер";
+                                accessible-label: "Проверить сервер VPN · " + row.name;
                                 enabled: root.online && root.running && !root.busy && !root.dirty;
                                 clicked => { root.direction-check = ""; root.check-server(row.id); }
                             }
@@ -575,7 +575,7 @@ export component DesktopWindow inherits Window {
                         selected => { root.load-diagnostics(); }
                     }
                     Button { text: "Загрузить диагностику"; enabled: root.online && !root.busy; clicked => { root.load-diagnostics(); } }
-                    Button { text: "Скопировать"; enabled: root.diagnostics != ""; clicked => { root.copy-diagnostics(root.diagnostics); } }
+                    Button { text: "Скопировать"; enabled: root.diagnostics != "" && !root.busy; clicked => { root.copy-diagnostics(root.diagnostics); } }
                 }
                 if root.show-traffic: Switch {
                     text: "Записывать трафик";

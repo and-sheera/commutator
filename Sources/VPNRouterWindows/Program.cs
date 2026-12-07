@@ -21,7 +21,11 @@ namespace Commutator
             Application.SetCompatibleTextRenderingDefault(false);
             if (args.Length >= 1 && args[0] == "--desktop-client")
             {
-                DesktopClient.Run(args.Length == 2 && args[1] == "--tray");
+                int parentId;
+                if (args.Length == 1)
+                    DesktopClient.Run();
+                else if (args.Length == 3 && args[1] == "--tray" && Int32.TryParse(args[2], out parentId) && parentId > 0)
+                    DesktopClient.Run(parentId);
                 return;
             }
             bool firstInstance;

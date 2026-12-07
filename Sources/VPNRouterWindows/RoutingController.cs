@@ -31,6 +31,8 @@ namespace Commutator
         private readonly Queue<string> stateEvents = new Queue<string>();
         private string latestStateEvent;
         private IReadOnlyDictionary<string, DirectionRules> serverRules = new Dictionary<string, DirectionRules>();
+        private IReadOnlyDictionary<string, DirectionHealth> directionHealth = new Dictionary<string, DirectionHealth>();
+        private bool directionDegraded, reported;
         private string[] directionStates = Array.Empty<string>();
         private string phase = Off, message = OffMessage;
 
@@ -89,6 +91,9 @@ namespace Commutator
             failed = false;
             message = "Включение маршрутизации…";
             directionUpdates = new RoutingUpdates(settings);
+            directionHealth = directionUpdates.Health;
+            directionDegraded = false;
+            reported = false;
             dnsDiagnostics = directionUpdates.Diagnostics;
             stateEvents.Clear();
             latestStateEvent = null;
@@ -104,6 +109,9 @@ namespace Commutator
                         return;
                     message = text;
                     directionStates = states;
+                    directionHealth = updates.Health;
+                    directionDegraded = updates.Degraded;
+                    reported = true;
                     serverRules = updates.ServerRules;
                     RecordState();
                 }
@@ -552,42 +560,76 @@ namespace Commutator
 
         private string DiagnosticState()
         {
+            string routing = "Маршрутизация: " + DescribeHealth(DesktopHealth());
             if (directionUpdates == null)
-                return "Маршрутизация: " + DesktopHealth();
+                return routing;
             var settings = directionUpdates.Applied ?? directionUpdates.Current;
-            var health = directionUpdates.Health;
-            return "Маршрутизация: " + DesktopHealth() + String.Concat(settings.Items.Where(item => item.Enabled).Select(item =>
+            return routing + String.Concat(settings.Items.Where(item => item.Enabled).Select(item =>
             {
                 var profile = Path.GetFileName(item.Profile);
                 string engine = profile == RoutingDirections.Direct ? "Прямой выход" : VpnProfiles.IsWireGuard(profile)
                     ? "AmneziaWG / WireGuard" : VpnProfiles.IsXray(profile) || VpnProfiles.IsSubscription(profile)
                     ? "Xray" : "OpenVPN";
                 DirectionHealth state;
-                return " · " + engine + " " + (health.TryGetValue(item.Id, out state) ? state : DirectionHealth.Connecting);
+                return " · " + engine + " " + DescribeDirection(directionHealth.TryGetValue(item.Id, out state) ? state : DirectionHealth.Connecting);
             }));
         }
 
-        private string DesktopHealth()
+        private static string DescribeHealth(RoutingHealth health)
         {
-            if (phase != Active)
-                return failed && phase == Off ? "failed" : phase;
-            var health = directionUpdates.Health.Values;
-            if (directionUpdates.Degraded || health.Any(state => state != DirectionHealth.Ready))
-                return health.Any(state => state == DirectionHealth.Ready || state == DirectionHealth.DnsUnavailable) ? "partial" : "disconnected";
-            return health.Any() ? "connected" : directionUpdates.Applied == null ? "starting" : "connected";
+            switch (health)
+            {
+                case RoutingHealth.Connected: return "подключена";
+                case RoutingHealth.Partial: return "работает частично";
+                case RoutingHealth.Disconnected: return "подключения недоступны";
+                case RoutingHealth.Starting: return "включается";
+                case RoutingHealth.Stopping: return "выключается";
+                case RoutingHealth.Cleanup: return "требуется восстановление сетевых настроек";
+                case RoutingHealth.Failed: return "завершилась с ошибкой";
+                default: return "выключена";
+            }
+        }
+
+        private static string DescribeDirection(DirectionHealth health)
+        {
+            switch (health)
+            {
+                case DirectionHealth.Ready: return "подключён";
+                case DirectionHealth.DnsUnavailable: return "DNS недоступен";
+                case DirectionHealth.Blocked: return "трафик заблокирован";
+                case DirectionHealth.DirectFallback: return "прямой выход при обрыве";
+                case DirectionHealth.Failed: return "ошибка маршрутизации";
+                default: return "подключается";
+            }
+        }
+
+        private RoutingHealth DesktopHealth()
+        {
+            if (phase == Off)
+                return failed ? RoutingHealth.Failed : RoutingHealth.Off;
+            if (phase == CleanupRequired)
+                return RoutingHealth.Cleanup;
+            if (phase == Stopping)
+                return RoutingHealth.Stopping;
+            if (!reported)
+                return RoutingHealth.Starting;
+            var health = directionHealth.Values;
+            if (directionDegraded || health.Any(state => state != DirectionHealth.Ready))
+                return health.Any(state => state == DirectionHealth.Ready || state == DirectionHealth.DnsUnavailable)
+                    ? RoutingHealth.Partial : RoutingHealth.Disconnected;
+            return RoutingHealth.Connected;
         }
 
         private string[] DesktopStatus()
         {
             var status = DirectionSnapshot();
-            return status.Take(2).Concat(new[] { DesktopHealth(), subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) })
+            return status.Take(2).Concat(new[] { DesktopHealth().ToString(), subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) })
                 .Concat(Enumerable.Range(0, (status.Length - 2) / 2).SelectMany(index =>
                 {
                     int offset = 2 + index * 2;
                     string id = status[offset];
                     DirectionHealth state;
-                    return new[] { id, status[offset + 1], directionUpdates != null &&
-                        directionUpdates.Health.TryGetValue(id, out state) ? state.ToString() : "" };
+                    return new[] { id, status[offset + 1], directionHealth.TryGetValue(id, out state) ? state.ToString() : "" };
                 })).ToArray();
         }
 
