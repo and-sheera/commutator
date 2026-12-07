@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
@@ -24,6 +26,8 @@ struct RouteData {
     rules: String,
     #[serde(default, skip_serializing)]
     detail: String,
+    #[serde(default, skip_serializing)]
+    server_check_supported: bool,
 }
 
 impl From<RouteData> for Route {
@@ -36,6 +40,7 @@ impl From<RouteData> for Route {
             block: row.block,
             rules: row.rules.into(),
             detail: row.detail.into(),
+            server_check_supported: row.server_check_supported,
         }
     }
 }
@@ -50,6 +55,7 @@ impl From<Route> for RouteData {
             block: row.block,
             rules: row.rules.into(),
             detail: String::new(),
+            server_check_supported: false,
         }
     }
 }
@@ -117,6 +123,8 @@ struct Snapshot {
     #[serde(default)]
     checks_supported: bool,
     #[serde(default)]
+    direction_checks_supported: bool,
+    #[serde(default)]
     profile_name_supported: bool,
     #[serde(default)]
     foreign_check: String,
@@ -149,10 +157,20 @@ pub struct Reply {
     state: Option<Snapshot>,
     error: Option<String>,
     diagnostics: Option<String>,
+    direction_check: Option<String>,
+    site_result: Option<String>,
+    tray_action: Option<TrayAction>,
     draft: Option<Draft>,
     assignment: Option<Assignment>,
     #[serde(default)]
     unavailable: bool,
+}
+
+#[derive(Deserialize)]
+struct TrayAction {
+    op: String,
+    id: String,
+    enabled: bool,
 }
 
 impl Reply {
@@ -209,6 +227,7 @@ fn apply_reply(
         window.set_subscription_agent_supported(state.subscription_agent_supported);
         window.set_subscription_agent(state.subscription_agent.into());
         window.set_checks_supported(state.checks_supported);
+        window.set_direction_checks_supported(state.direction_checks_supported);
         window.set_profile_name_supported(state.profile_name_supported);
         window.set_foreign_check(state.foreign_check.into());
         window.set_domestic_check(state.domestic_check.into());
@@ -310,7 +329,18 @@ fn apply_reply(
         window.set_error("".into());
     }
     if let Some(diagnostics) = reply.diagnostics {
+        #[cfg(windows)]
+        let diagnostics = format!(
+            "Версия оболочки Slint: {}\n{diagnostics}",
+            env!("CARGO_PKG_VERSION")
+        );
         window.set_diagnostics(diagnostics.into());
+    }
+    if let Some(result) = reply.direction_check {
+        window.set_direction_check(result.into());
+    }
+    if let Some(result) = reply.site_result {
+        window.set_site_result(result.into());
     }
     if operation == "poll" {
         window.set_polling(false);
@@ -491,6 +521,14 @@ pub fn run(
     );
     action!(on_check_connection, || json!({"op":"check_connection"}));
     action!(
+        on_check_direction,
+        |id| json!({"op":"check_direction","id":id.as_str()})
+    );
+    action!(
+        on_check_server,
+        |id| json!({"op":"check_server","id":id.as_str()})
+    );
+    action!(
         on_check_site,
         |site| json!({"op":"check_site","text":site.as_str()})
     );
@@ -604,14 +642,44 @@ pub fn run(
 
     let weak = window.as_weak();
     let weak_tray = tray.as_weak();
+    let action_tx = tx.clone();
+    let tray_actions = RefCell::new(VecDeque::new());
     let updates = Timer::default();
     updates.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         if let (Some(window), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
             if check_activation() {
                 show_window(&window);
             }
-            if let Ok((operation, reply)) = reply_rx.try_recv() {
+            if let Ok((operation, mut reply)) = reply_rx.try_recv() {
+                if let Some(action) = reply.tray_action.take() {
+                    tray_actions.borrow_mut().push_back(action);
+                }
                 apply_reply(&window, &tray, &draft, &saved_fallback, &operation, reply);
+            }
+            if !window.get_busy()
+                && let Some(action) = tray_actions.borrow_mut().pop_front()
+            {
+                match action.op.as_str() {
+                    "about" => tray.invoke_about(),
+                    "exit" => tray.invoke_exit_app(),
+                    "set_routing" | "set_direction" if window.get_dirty() => {
+                        window.set_page(1);
+                        window.set_error("Примените или отмените правки маршрутов.".into());
+                        show_window(&window);
+                    }
+                    "set_routing" | "set_direction"
+                        if window.get_online() && window.get_can_toggle() =>
+                    {
+                        dispatch(
+                            &window,
+                            &action_tx,
+                            json!({
+                                "op": action.op, "id": action.id, "enabled": action.enabled
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
     });
@@ -630,8 +698,14 @@ pub fn run(
     tray.set_state(2);
     tray.set_status(window.get_status());
     window.show()?;
+    #[cfg(windows)]
+    tray.hide()?;
+    #[cfg(not(windows))]
     tray.show()?;
     dispatch(&window, &tx, json!({"op":"snapshot"}));
+    #[cfg(windows)]
+    return slint::run_event_loop_until_quit();
+    #[cfg(not(windows))]
     slint::run_event_loop()
 }
 

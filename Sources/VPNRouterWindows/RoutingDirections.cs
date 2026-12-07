@@ -246,11 +246,19 @@ namespace Commutator
         }
     }
 
+    internal enum DirectionHealth { Connecting, Ready, DnsUnavailable, Blocked, DirectFallback }
+
     internal sealed class RoutingUpdates
     {
         public volatile RoutingDirections Current;
         public volatile RoutingDirections Applied;
         public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
+        public volatile IReadOnlyDictionary<string, DirectionHealth> Health =
+            new Dictionary<string, DirectionHealth>(StringComparer.Ordinal);
+        public volatile bool Degraded;
+        public volatile SplitRoutingSession Session;
+        public volatile IReadOnlyDictionary<string, XrayTunnel> XrayChecks =
+            new Dictionary<string, XrayTunnel>(StringComparer.OrdinalIgnoreCase);
         public volatile IReadOnlyDictionary<string, DirectionRules> ServerRules =
             new Dictionary<string, DirectionRules>(StringComparer.OrdinalIgnoreCase);
 

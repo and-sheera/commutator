@@ -16,6 +16,7 @@ impl Bridge {
                 .with_file_name("Commutator.exe");
             let mut child = Command::new(executable)
                 .arg("--desktop-client")
+                .arg("--tray")
                 .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

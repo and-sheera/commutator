@@ -41,6 +41,8 @@ namespace Commutator
                 Console.WriteLine("OK: Windows route transfers update drafts atomically and omit connection settings.");
                 ReportsBoundedDnsDiagnostics(catalog);
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
+                ReportsDiagnosticStateWithoutPrivateNames(catalog);
+                Console.WriteLine("OK: the diagnostic report includes engine and DNS status without private data.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
                 Console.WriteLine("OK: both tunnel states are visible and failed cleanup can be retried.");
                 ReportsStartupErrorAfterRollback(catalog);
@@ -808,6 +810,33 @@ namespace Commutator
                 byte[] checksum = BitConverter.GetBytes(IPAddress.HostToNetworkOrder((int)((b << 16) | a)));
                 buffer.Write(checksum, 0, checksum.Length);
                 return "vpn://" + Convert.ToBase64String(buffer.ToArray()).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            }
+        }
+
+        private static void ReportsDiagnosticStateWithoutPrivateNames(string catalog)
+        {
+            var service = new RoutingController(catalog, async (updates, stop, status) =>
+            {
+                updates.Diagnostics.Record(DnsFailure.NoResolvers, 17);
+                status("private-server.example 198.51.100.8 sample-password", new[] { "personal", "private-site.example" });
+                await Task.Delay(Timeout.Infinite, stop);
+            });
+            service.Dispatch(new[] { "start", "personal.ovpn", "", "", "" });
+            try
+            {
+                WaitUntil(() => service.Dispatch(new[] { "status" })[1].StartsWith("private-server.example", StringComparison.Ordinal));
+                var report = service.Dispatch(new[] { "directions.diagnostic-report" });
+                Equal("diagnostic-report", report[0]);
+                if (!report.Any(line => line.Contains("OpenVPN")) ||
+                    !report.Any(line => line.Contains("NoResolvers interface=17 code=0")))
+                    throw new Exception("The diagnostic report omitted the engine or a DNS event.");
+                if (report.Any(line => line.Contains(".example") || line.Contains("198.51.100.8") ||
+                    line.Contains("sample-password") || line.Contains("personal.ovpn")))
+                    throw new Exception("The diagnostic report exposed private configuration.");
+            }
+            finally
+            {
+                service.BeginShutdown().GetAwaiter().GetResult();
             }
         }
 

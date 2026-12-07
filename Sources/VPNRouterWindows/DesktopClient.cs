@@ -2,9 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace Commutator
 {
@@ -14,46 +20,98 @@ namespace Commutator
     {
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
         private readonly Dictionary<string, Choice[]> subscriptionChoices = new Dictionary<string, Choice[]>();
+        private readonly WindowsTray tray;
+        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string RunValue = "Commutator";
+        private static readonly string LoginCommand = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CommutatorDesktop.exe") + "\"";
         private string catalogVersion;
 
-        public static void Run()
+        private DesktopClient(WindowsTray tray) { this.tray = tray; }
+
+        public static void Run(bool withTray)
         {
-            var client = new DesktopClient();
             var utf8 = new UTF8Encoding(false, true);
             using (var input = new StreamReader(Console.OpenStandardInput(), utf8))
             using (var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true })
             {
-                string line;
-                while ((line = input.ReadLine()) != null)
-                    output.WriteLine(client.json.Serialize(client.Reply(line)));
+                if (withTray)
+                    RunWithTray(input, output);
+                else
+                {
+                    var client = new DesktopClient(null);
+                    string line;
+                    while ((line = input.ReadLine()) != null)
+                        output.WriteLine(client.Reply(line));
+                }
             }
         }
 
-        private object Reply(string line)
+        private static void RunWithTray(StreamReader input, StreamWriter output)
+        {
+            using (var context = new ApplicationContext())
+            using (var ui = new Control())
+            using (var tray = new WindowsTray())
+            {
+                var client = new DesktopClient(tray);
+                var handle = ui.Handle;
+                var reader = new Thread(() =>
+                {
+                    try
+                    {
+                        string line;
+                        while ((line = input.ReadLine()) != null)
+                        {
+                            string command = line;
+                            string reply = (string)ui.Invoke(new Func<string>(() => client.Reply(command)));
+                            output.WriteLine(reply);
+                        }
+                    }
+                    catch (IOException) { }
+                    catch (InvalidOperationException) { }
+                    finally
+                    {
+                        try { ui.BeginInvoke(new Action(context.ExitThread)); }
+                        catch (InvalidOperationException) { }
+                    }
+                }) { IsBackground = true };
+                reader.Start();
+                Application.Run(context);
+            }
+        }
+
+        private string Reply(string line)
         {
             Request request = null;
+            ClientReply response;
             try
             {
                 request = json.Deserialize<Request>(line);
-                return Dispatch(request);
+                response = Dispatch(request);
             }
             catch (UnauthorizedAccessException)
             {
-                return new { unavailable = true, error = "Нет доступа к службе. Войдите в сеанс оператора Коммутатора." };
+                if (tray != null)
+                    tray.Update("Нет доступа к службе", "offline", false, false, Array.Empty<TrayDirection>());
+                response = new ClientReply { unavailable = true, error = "Нет доступа к службе. Войдите в сеанс оператора Коммутатора." };
             }
             catch (Exception error)
             {
                 bool connectionFailed = error is TimeoutException || error is IOException || error is OperationCanceledException;
-                return new
+                bool unavailable = connectionFailed || request != null && (request.op == "poll" || request.op == "snapshot");
+                if (unavailable && tray != null)
+                    tray.Update("Служба недоступна", "offline", false, false, Array.Empty<TrayDirection>());
+                response = new ClientReply
                 {
-                    unavailable = connectionFailed || request != null && (request.op == "poll" || request.op == "snapshot"),
+                    unavailable = unavailable,
                     error = connectionFailed ? "Служба Коммутатора не отвечает. Проверьте, что она запущена." :
                         error is OpenVpnSessionException ? error.Message : "Не удалось выполнить действие в Коммутаторе."
                 };
             }
+            response.tray_action = tray == null ? null : tray.TakeAction();
+            return json.Serialize(response);
         }
 
-        private object Dispatch(Request request)
+        private ClientReply Dispatch(Request request)
         {
             var owner = new DialogOwner(new IntPtr(request.owner));
             string imported = null;
@@ -61,7 +119,7 @@ namespace Commutator
             {
                 case "poll":
                 case "snapshot":
-                    if (request.view_log) return new { state = Snapshot(), diagnostics = Diagnostics(request) };
+                    if (request.view_log) return new ClientReply { state = Snapshot(), diagnostics = Diagnostics(request) };
                     break;
                 case "set_routing":
                     Send(request.enabled ? "directions.start" : "directions.stop");
@@ -69,15 +127,18 @@ namespace Commutator
                 case "set_direction":
                     Send("directions.set-enabled.v2", request.id, request.enabled ? "1" : "0");
                     break;
+                case "set_login":
+                    SetLogin(request.enabled);
+                    break;
                 case "save_routes":
                     Send(Draft(request).Fields("directions.apply.v2"));
                     break;
                 case "copy_routes":
                     Clipboard.SetText(Draft(request).ExportRoutes());
-                    return new { };
+                    return new ClientReply();
                 case "paste_routes":
                     var pasted = Draft(request).ImportRoutes(Clipboard.GetText());
-                    return new { draft = new { fallback = pasted.Fallback,
+                    return new ClientReply { draft = new { fallback = pasted.Fallback,
                         routes = pasted.Items.Select(route => RouteFields(route, "")).ToArray() } };
                 case "import_file":
                     imported = ImportFile(owner);
@@ -105,17 +166,23 @@ namespace Commutator
                     var rules = Send("directions.server-rules", request.id);
                     MessageBox.Show(owner, rules.Length < 2 ? "Появятся после подключения OpenVPN." :
                         String.Join(Environment.NewLine, rules.Skip(1)), "От сервера");
-                    return new { };
+                    return new ClientReply();
                 case "diagnostics":
-                    return new { diagnostics = Diagnostics(request) };
+                    return new ClientReply { diagnostics = Diagnostics(request) };
+                case "check_direction":
+                    return new ClientReply { direction_check = Send("directions.check-connection", request.id)[0] };
+                case "check_server":
+                    return new ClientReply { direction_check = Send("directions.check-server", request.id)[0] };
+                case "check_site":
+                    return new ClientReply { site_result = CheckSite(request.text) };
                 case "copy":
                     if (!String.IsNullOrEmpty(request.text))
                         Clipboard.SetText(request.text);
-                    return new { };
+                    return new ClientReply();
                 default:
                     throw new OpenVpnSessionException("Действие недоступно в этой версии Коммутатора.");
             }
-            return new { state = Snapshot(), assignment = imported != null && !String.IsNullOrEmpty(request.direction)
+            return new ClientReply { state = Snapshot(), assignment = imported != null && !String.IsNullOrEmpty(request.direction)
                 ? new { direction = request.direction, vpn = imported } : null };
         }
 
@@ -128,12 +195,107 @@ namespace Commutator
 
         private static string Diagnostics(Request request)
         {
-            var diagnostics = Send("directions.dns-diagnostics");
+            var diagnostics = Send("directions.diagnostic-report");
+            if (diagnostics.Length < 3 || diagnostics[0] != "diagnostic-report")
+                throw new InvalidDataException();
             string query = request.query ?? "";
             int count = Math.Max(20, Math.Min(request.log_count, 200));
-            var lines = diagnostics.Skip(1).Where(line => line.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+            var lines = diagnostics.Skip(3).Where(line => line.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
                 .Reverse().Take(count).Reverse().ToArray();
-            return lines.Length == 0 ? "Подходящих записей диагностики DNS пока нет." : String.Join(Environment.NewLine, lines);
+            return String.Join(Environment.NewLine, new[] {
+                "Версия клиента Windows: " + typeof(DesktopClient).Assembly.GetName().Version.ToString(3),
+                diagnostics[1], diagnostics[2], ""
+            }.Concat(lines.Length == 0 ? new[] { "Подходящих записей пока нет." } : lines));
+        }
+
+        private static bool LaunchAtLogin()
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(RunKey))
+                return key != null && String.Equals(key.GetValue(RunValue) as string, LoginCommand, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void SetLogin(bool enabled)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(RunKey))
+                    if (enabled)
+                        key.SetValue(RunValue, LoginCommand, RegistryValueKind.String);
+                    else
+                        key.DeleteValue(RunValue, false);
+            }
+            catch (Exception error)
+            {
+                if (!(error is UnauthorizedAccessException || error is System.Security.SecurityException || error is IOException))
+                    throw;
+                throw new OpenVpnSessionException("Windows не разрешила изменить запуск при входе.");
+            }
+        }
+
+        private static IPAddress[] ResolveSite(string host)
+        {
+            var lookup = Dns.GetHostAddressesAsync(host + ".");
+            if (Task.WhenAny(lookup, Task.Delay(3500)).GetAwaiter().GetResult() != lookup)
+            {
+                lookup.ContinueWith(task => GC.KeepAlive(task.Exception), TaskContinuationOptions.OnlyOnFaulted);
+                return Array.Empty<IPAddress>();
+            }
+            try { return lookup.GetAwaiter().GetResult().Where(address => address.AddressFamily == AddressFamily.InterNetwork).ToArray(); }
+            catch (SocketException) { return Array.Empty<IPAddress>(); }
+        }
+
+        private static string CheckSite(string input)
+        {
+            string host = (input ?? "").Trim();
+            IPAddress literal;
+            if (IPAddress.TryParse(host, out literal))
+            {
+                if (literal.AddressFamily != AddressFamily.InterNetwork)
+                    throw new OpenVpnSessionException("Укажите IPv4-адрес. Проверка маршрутизации IPv6 недоступна.");
+                host = "";
+            }
+            else
+            {
+                host = DomainRules.Normalize(host);
+                if (host.Length == 0 || !host.Contains("."))
+                    throw new OpenVpnSessionException("Укажите полное имя сайта или IPv4-адрес.");
+            }
+            var addresses = literal == null ? ResolveSite(host) : new[] { literal };
+            if (addresses.Length == 0)
+                return Send("directions.site-route", host, "")[0] + " DNS не вернул адрес IPv4.";
+
+            IPAddress tested = addresses[0], source = null;
+            foreach (var address in addresses.Distinct().Take(3))
+            {
+                using (var connection = new TcpClient(AddressFamily.InterNetwork))
+                {
+                    try
+                    {
+                        var pending = connection.BeginConnect(address, 443, null, null);
+                        using (var ready = pending.AsyncWaitHandle)
+                        {
+                            if (!ready.WaitOne(1200))
+                                continue;
+                            connection.EndConnect(pending);
+                        }
+                        tested = address;
+                        source = ((IPEndPoint)connection.Client.LocalEndPoint).Address;
+                        break;
+                    }
+                    catch (SocketException) { }
+                }
+            }
+            var result = Send("directions.site-route", host, tested.ToString());
+            if (source == null)
+                return result[0] + " TCP-порт 443 не ответил.";
+            uint expected;
+            if (UInt32.TryParse(result[1], out expected) && !NetworkInterface.GetAllNetworkInterfaces()
+                .Where(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4))
+                .Select(adapter => adapter.GetIPProperties())
+                .Any(properties => properties.GetIPv4Properties().Index == expected &&
+                    properties.UnicastAddresses.Any(entry => entry.Address.Equals(source))))
+                return "TCP-порт 443 ответил, но интерфейс соединения не совпал с текущим правилом.";
+            return result[0] + " TCP-порт 443 ответил.";
         }
 
         private static RoutingDirections Draft(Request request)
@@ -145,7 +307,8 @@ namespace Commutator
         private static object RouteFields(RoutingDirection route, string detail)
         {
             return new { id = route.Id, name = route.Name, vpn = route.Profile, enabled = route.Enabled,
-                block = route.BlockWhenDown, rules = route.RuleText, detail };
+                block = route.BlockWhenDown, rules = route.RuleText, detail,
+                server_check_supported = VpnProfiles.IsXray(route.Profile) || VpnProfiles.IsSubscription(route.Profile) };
         }
 
         private static string ImportFile(IWin32Window owner)
@@ -178,17 +341,17 @@ namespace Commutator
 
         private object Snapshot()
         {
-            var status = Send("directions.window-status");
-            if (status.Length < 3 || status.Length % 2 == 0)
+            var status = Send("directions.desktop-status");
+            if (status.Length < 4 || (status.Length - 4) % 3 != 0)
                 throw new InvalidDataException();
-            if (catalogVersion != status[status.Length - 1])
+            if (catalogVersion != status[3])
             {
                 subscriptionChoices.Clear();
-                catalogVersion = status[status.Length - 1];
+                catalogVersion = status[3];
             }
-            var states = new Dictionary<string, string>(StringComparer.Ordinal);
-            for (int i = 2; i < status.Length - 1; i += 2)
-                states.Add(status[i], status[i + 1]);
+            var states = new Dictionary<string, TrayDirection>(StringComparer.Ordinal);
+            for (int i = 4; i < status.Length; i += 3)
+                states.Add(status[i], new TrayDirection { Detail = status[i + 1], Health = status[i + 2] });
             var saved = RoutingDirections.Parse(Send("directions.get.v2"), id => id);
             var profiles = Send("profiles.list");
             if (profiles.Length == 0 || profiles[0] != "profiles" || (profiles.Length - 1) % 3 != 0)
@@ -219,27 +382,44 @@ namespace Commutator
             }
             var titles = choices.ToDictionary(choice => choice.id, choice => choice.parent == "" ? choice.name :
                 catalog.First(profile => profile.id == choice.parent).name + " · " + choice.name, StringComparer.OrdinalIgnoreCase);
+            bool running = status[0] != RoutingController.Off, canToggle = status[0] != RoutingController.Stopping;
+            var directions = saved.Items.Select(route =>
+            {
+                TrayDirection state;
+                if (!states.TryGetValue(route.Id, out state))
+                {
+                    state.Detail = route.Enabled ? running ? "Ожидает подключения" : "Маршрутизация выключена" : "Выключено";
+                    state.Health = "";
+                }
+                state.Id = route.Id;
+                state.Name = route.Name;
+                state.Enabled = route.Enabled;
+                state.CanToggle = canToggle && status[0] != RoutingController.CleanupRequired && route.Profile != "";
+                return state;
+            }).ToArray();
+            if (tray != null)
+                tray.Update(status[1], status[2], running, canToggle, directions);
             return new
             {
                 status = status[1],
                 summary = status[0] == RoutingController.Off ? "Трафик идёт без VPN" : "",
-                running = status[0] != RoutingController.Off,
-                can_toggle = status[0] != RoutingController.Stopping,
-                degraded = status[0] == RoutingController.CleanupRequired,
+                running,
+                can_toggle = canToggle,
+                login_supported = true,
+                launch_at_login = LaunchAtLogin(),
+                direction_checks_supported = true,
                 can_edit_profiles = status[0] == RoutingController.Off,
                 fallback = saved.Fallback,
                 fallback_required = true,
                 profiles = catalog,
                 choices,
                 profile_name_supported = true,
-                routes = saved.Items.Select(route =>
+                routes = saved.Items.Select((route, index) =>
                 {
-                    string state, title;
+                    string title;
                     if (!titles.TryGetValue(route.Profile, out title))
                         title = route.Profile == RoutingDirections.Direct ? "Без VPN" : "VPN не выбран";
-                    if (!states.TryGetValue(route.Id, out state))
-                        state = route.Enabled ? status[0] == RoutingController.Off ? "Маршрутизация выключена" : "" : "Выключено";
-                    return RouteFields(route, title + (state == "" ? "" : " · " + state) +
+                    return RouteFields(route, title + " · " + directions[index].Detail +
                         (route.Id == saved.Fallback ? " · Остальной трафик" : ""));
                 }).ToArray()
             };
@@ -268,6 +448,19 @@ namespace Commutator
         {
             public DialogOwner(IntPtr handle) { Handle = handle; }
             public IntPtr Handle { get; private set; }
+        }
+
+        private sealed class ClientReply
+        {
+            public object state { get; set; }
+            public object draft { get; set; }
+            public object assignment { get; set; }
+            public bool unavailable { get; set; }
+            public string error { get; set; }
+            public string diagnostics { get; set; }
+            public string site_result { get; set; }
+            public string direction_check { get; set; }
+            public WindowsTray.TrayCommand tray_action { get; set; }
         }
 
         public sealed class Request

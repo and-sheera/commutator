@@ -28,6 +28,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать библи�
 Copy-Item -LiteralPath (Join-Path $routingBuild "$Target\release\commutator_routing.dll") -Destination $routingLibrary -Force
 
 $sources = Join-Path $projectRoot 'Sources\VPNRouterWindows'
+$appInfo = [xml](Get-Content -Raw -LiteralPath (Join-Path $projectRoot 'Config\AppInfo.plist'))
+$version = [version]$appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
+$versionSource = Join-Path $outputDirectory 'Version.cs'
+Set-Content -LiteralPath $versionSource -Encoding ASCII -Value ('[assembly: System.Reflection.AssemblyVersion("{0}")]' -f $version)
 $arguments = @(
     '/nologo'
     '/target:winexe'
@@ -42,9 +46,12 @@ $arguments = @(
     '/reference:System.Security.dll'
     '/reference:System.Web.Extensions.dll'
     "/out:$output"
+    "/resource:$projectRoot\Config\AppIcon.png,Commutator.AppIcon.png"
+    $versionSource
     (Join-Path $sources 'AtomicFile.cs')
     (Join-Path $sources 'Program.cs')
     (Join-Path $sources 'DesktopClient.cs')
+    (Join-Path $sources 'WindowsTray.cs')
     (Join-Path $sources 'MainWindow.cs')
     (Join-Path $sources 'ProfilesWindow.cs')
     (Join-Path $sources 'SubscriptionWindow.cs')

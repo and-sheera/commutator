@@ -28,6 +28,8 @@ namespace Commutator
         private int subscriptionCatalogVersion;
         private RoutingUpdates directionUpdates;
         private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
+        private readonly Queue<string> stateEvents = new Queue<string>();
+        private string latestStateEvent;
         private IReadOnlyDictionary<string, DirectionRules> serverRules = new Dictionary<string, DirectionRules>();
         private string[] directionStates = Array.Empty<string>();
         private string phase = Off, message = OffMessage;
@@ -36,6 +38,7 @@ namespace Commutator
         private Task operation = Task.FromResult(0);
         private Func<Task> retryCleanup;
         private bool shuttingDown;
+        private bool failed;
 
         public RoutingController(string catalog, RunDirections run,
             Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null)
@@ -83,9 +86,13 @@ namespace Commutator
         {
             RequireOff();
             phase = Active;
+            failed = false;
             message = "Включение маршрутизации…";
             directionUpdates = new RoutingUpdates(settings);
             dnsDiagnostics = directionUpdates.Diagnostics;
+            stateEvents.Clear();
+            latestStateEvent = null;
+            RecordState();
             stop = new CancellationTokenSource();
             var updates = directionUpdates;
             var token = stop.Token;
@@ -98,12 +105,17 @@ namespace Commutator
                     message = text;
                     directionStates = states;
                     serverRules = updates.ServerRules;
+                    RecordState();
                 }
             })));
         }
 
         public string[] Dispatch(string[] request)
         {
+            if (request.Length == 2 && request[0] == "directions.check-connection")
+                return CheckConnection(request[1]);
+            if (request.Length == 2 && request[0] == "directions.check-server")
+                return CheckServer(request[1]);
             lock (gate)
             {
                 if (request.Length == 1)
@@ -125,10 +137,14 @@ namespace Commutator
                             return DirectionSnapshot();
                         case "directions.dns-diagnostics":
                             return new[] { "dns-diagnostics" }.Concat(dnsDiagnostics.Snapshot()).ToArray();
+                        case "directions.diagnostic-report":
+                            return DiagnosticReport();
                         case "directions.status":
                             return DirectionSnapshot();
                         case "directions.window-status":
                             return DirectionSnapshot().Concat(new[] { subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) }).ToArray();
+                        case "directions.desktop-status":
+                            return DesktopStatus();
                         case "status":
                             return Snapshot();
                         case "profiles":
@@ -173,6 +189,8 @@ namespace Commutator
                         ? new[] { "server-rules" }.Concat(rules.ToString().Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)).ToArray()
                         : new[] { "server-rules" };
                 }
+                if (request.Length == 3 && request[0] == "directions.site-route")
+                    return DescribeSite(request[1], request[2]);
                 if (request.Length == 5 && request[0] == "start")
                 {
                     Start(request[1], request[2], request[3], request[4]);
@@ -445,12 +463,14 @@ namespace Commutator
             {
                 phase = Stopping;
                 message = StoppingMessage;
+                RecordState();
                 stop.Cancel();
             }
             else if (phase == CleanupRequired)
             {
                 phase = Stopping;
                 message = StoppingMessage;
+                RecordState();
                 operation = Task.Run(() => CompleteAsync(retryCleanup, retrying: true));
             }
         }
@@ -503,8 +523,10 @@ namespace Commutator
                 retryCleanup = cleanup;
                 phase = cleanup == null ? Off : CleanupRequired;
                 message = result;
+                failed = result != OffMessage;
                 directionStates = Array.Empty<string>();
                 directionUpdates = null;
+                RecordState();
             }
         }
 
@@ -526,6 +548,114 @@ namespace Commutator
             bool pending = phase == Active && directionUpdates != null && directionUpdates.Applied != null &&
                 directionUpdates.Applied != directionUpdates.Current;
             return new[] { phase, pending ? "Применение настроек…" : message }.Concat(directionStates).ToArray();
+        }
+
+        private string DiagnosticState()
+        {
+            if (directionUpdates == null)
+                return "Маршрутизация: " + DesktopHealth();
+            var settings = directionUpdates.Applied ?? directionUpdates.Current;
+            var health = directionUpdates.Health;
+            return "Маршрутизация: " + DesktopHealth() + String.Concat(settings.Items.Where(item => item.Enabled).Select(item =>
+            {
+                var profile = Path.GetFileName(item.Profile);
+                string engine = profile == RoutingDirections.Direct ? "Прямой выход" : VpnProfiles.IsWireGuard(profile)
+                    ? "AmneziaWG / WireGuard" : VpnProfiles.IsXray(profile) || VpnProfiles.IsSubscription(profile)
+                    ? "Xray" : "OpenVPN";
+                DirectionHealth state;
+                return " · " + engine + " " + (health.TryGetValue(item.Id, out state) ? state : DirectionHealth.Connecting);
+            }));
+        }
+
+        private string DesktopHealth()
+        {
+            if (phase != Active)
+                return failed && phase == Off ? "failed" : phase;
+            var health = directionUpdates.Health.Values;
+            if (directionUpdates.Degraded || health.Any(state => state != DirectionHealth.Ready))
+                return health.Any(state => state == DirectionHealth.Ready || state == DirectionHealth.DnsUnavailable) ? "partial" : "disconnected";
+            return health.Any() ? "connected" : directionUpdates.Applied == null ? "starting" : "connected";
+        }
+
+        private string[] DesktopStatus()
+        {
+            var status = DirectionSnapshot();
+            return status.Take(2).Concat(new[] { DesktopHealth(), subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) })
+                .Concat(Enumerable.Range(0, (status.Length - 2) / 2).SelectMany(index =>
+                {
+                    int offset = 2 + index * 2;
+                    string id = status[offset];
+                    DirectionHealth state;
+                    return new[] { id, status[offset + 1], directionUpdates != null &&
+                        directionUpdates.Health.TryGetValue(id, out state) ? state.ToString() : "" };
+                })).ToArray();
+        }
+
+        private RoutingDirection AppliedDirection(string id)
+        {
+            var settings = directionUpdates.Applied ?? directionUpdates.Current;
+            return settings.Items.FirstOrDefault(item => item.Id == id && item.Enabled);
+        }
+
+        private string[] CheckConnection(string id)
+        {
+            RoutingDirection direction;
+            SplitRoutingSession session;
+            CancellationToken token;
+            lock (gate)
+            {
+                if (phase != Active || (session = directionUpdates.Session) == null)
+                    return new[] { "Маршрутизация ещё не подключена." };
+                direction = AppliedDirection(id);
+                token = stop.Token;
+            }
+            return new[] { direction == null ? "Направление выключено или недоступно." :
+                direction.Name + " · " + session.CheckConnection(direction, token) };
+        }
+
+        private string[] CheckServer(string id)
+        {
+            XrayTunnel tunnel;
+            RoutingDirection direction;
+            CancellationToken token;
+            lock (gate)
+            {
+                if (phase != Active || directionUpdates.Session == null)
+                    return new[] { "Маршрутизация ещё не подключена." };
+                direction = AppliedDirection(id);
+                if (direction == null || !directionUpdates.XrayChecks.TryGetValue(direction.Profile, out tunnel))
+                    return new[] { "Проверка сервера для этого направления пока недоступна." };
+                token = stop.Token;
+            }
+            bool reachable = tunnel.ProbeAsync(1200, token).GetAwaiter().GetResult();
+            if (token.IsCancellationRequested)
+                return new[] { "Маршрутизация сейчас меняется." };
+            return new[] { direction.Name + (reachable ? " · Сервер Xray ответил." : " · Сервер Xray не ответил на тестовый запрос.") };
+        }
+
+        private string[] DescribeSite(string host, string ip)
+        {
+            if (phase == Off)
+                return new[] { "Маршрутизация выключена, используется обычная сеть.", "" };
+            var session = phase == Active ? directionUpdates.Session : null;
+            return session == null ? new[] { "Маршрутизация сейчас меняется.", "" } : session.DescribeSite(host, ip);
+        }
+
+        private void RecordState()
+        {
+            string state = DiagnosticState();
+            if (state == latestStateEvent)
+                return;
+            if (stateEvents.Count == 32)
+                stateEvents.Dequeue();
+            stateEvents.Enqueue(DateTime.UtcNow.ToString("HH:mm:ss' UTC'", CultureInfo.InvariantCulture) + " " + state);
+            latestStateEvent = state;
+        }
+
+        private string[] DiagnosticReport()
+        {
+            return new[] { "diagnostic-report", "Версия службы: " + typeof(RoutingController).Assembly.GetName().Version.ToString(3),
+                DiagnosticState() }.Concat(stateEvents).Concat(dnsDiagnostics.Snapshot()).ToArray();
         }
 
         private string[] Profiles()

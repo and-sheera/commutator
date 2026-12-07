@@ -263,6 +263,72 @@ namespace Commutator
             return profile == null ? 0 : profile == RoutingDirections.Direct ? direct.Index : upstreams[profile].Index;
         }
 
+        public string CheckConnection(RoutingDirection direction, CancellationToken stop)
+        {
+            DnsUpstream upstream;
+            string path, resolver;
+            lock (gate)
+            {
+                if (!policyReady || stop.IsCancellationRequested)
+                    return "Маршрутизация сейчас меняется.";
+                path = RoutingPolicy.TrafficProfile(direction, connected.Contains);
+                resolver = RoutingPolicy.ResolverProfile(path, ownDns.Contains);
+                if (resolver == null)
+                    return "VPN недоступен. Трафик заблокирован.";
+                upstream = resolver == RoutingDirections.Direct ? direct : upstreams[resolver];
+            }
+            string connection = path != RoutingDirections.Direct ? "VPN подключён" :
+                direction.Profile == RoutingDirections.Direct ? "Прямой выход" : "VPN недоступен, используется прямой выход";
+            string dns = resolver == RoutingDirections.Direct ? "DNS обычной сети" : "DNS VPN";
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
+            {
+                deadline.CancelAfter(1200);
+                bool answered = SplitDnsProxy.CheckResolver(upstream, deadline.Token);
+                if (stop.IsCancellationRequested)
+                    return "Маршрутизация сейчас меняется.";
+                return connection + " · " + dns + (answered ? " отвечает." : " не ответил на тестовый запрос.");
+            }
+        }
+
+        public string[] DescribeSite(string host, string ip)
+        {
+            IPAddress address = null;
+            if (ip.Length > 0 && (!IPAddress.TryParse(ip, out address) ||
+                address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork))
+                throw new OpenVpnSessionException("Укажите IPv4-адрес.");
+            host = DomainRules.Normalize(host);
+            if (host.Length == 0 && address == null)
+                throw new OpenVpnSessionException("Укажите сайт или IPv4-адрес.");
+            lock (gate)
+            {
+                if (!policyReady)
+                    return new[] { "Маршрутизация сейчас меняется.", "" };
+                if (address != null && !IsUnicast(address))
+                    return new[] { "Локальный или служебный IPv4-адрес.", "" };
+                if ((host.Length > 0 && IsEndpoint(host)) || (address != null && endpoints.ContainsKey(address)))
+                    return new[] { "Служебный адрес VPN.", "" };
+                RoutingDirection direction;
+                Binding binding;
+                bool named;
+                if (address == null)
+                    direction = policy.ForName(host);
+                else if (bindings.TryGetValue(address, out binding))
+                    direction = binding.Dns.DirectionFor(IPv4Network.Number(address), policy, connected.Contains, out named);
+                else
+                    direction = policy.ForAddress(IPv4Network.Number(address), Array.Empty<string>());
+
+                string path = RoutingPolicy.TrafficProfile(direction, connected.Contains);
+                string description = path == null ? "Трафик заблокирован: VPN недоступен." :
+                    path != RoutingDirections.Direct ? "Через VPN." :
+                    direction != null && direction.Profile != RoutingDirections.Direct
+                        ? "Прямой выход при обрыве VPN." : "Прямой выход.";
+                if (direction != null)
+                    description = direction.Name + " · " + description;
+                uint index = PathIndex(direction);
+                return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture) };
+            }
+        }
+
         private DnsUpstream SelectUpstream(string name)
         {
             lock (gate)

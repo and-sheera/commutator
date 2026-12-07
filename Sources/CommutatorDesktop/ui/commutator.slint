@@ -8,6 +8,7 @@ export struct Route {
     block: bool,
     rules: string,
     detail: string,
+    server-check-supported: bool,
 }
 
 export struct Vpn {
@@ -107,10 +108,13 @@ export component DesktopWindow inherits Window {
     in property <bool> subscription-agent-supported;
     in property <string> subscription-agent;
     in property <bool> checks-supported;
+    in property <bool> direction-checks-supported;
     in property <bool> profile-name-supported;
     in property <string> foreign-check;
     in property <string> domestic-check;
     in property <string> site-check;
+    in-out property <string> site-result;
+    in-out property <string> direction-check;
     in property <string> diagnostics;
     in property <bool> traffic-supported;
     in property <bool> watching-traffic;
@@ -122,7 +126,7 @@ export component DesktopWindow inherits Window {
     in-out property <int> page;
     private property <[string]> pages: ["Обзор", "Маршруты", "VPN", "Общие", "Диагностика"];
     private property <bool> has-route: selected >= 0 && selected < routes.length;
-    private property <Route> current: has-route ? routes[selected] : { id: "", name: "", vpn: "", enabled: false, block: true, rules: "", detail: "" };
+    private property <Route> current: has-route ? routes[selected] : { id: "", name: "", vpn: "", enabled: false, block: true, rules: "", detail: "", server-check-supported: false };
     private property <int> target-index: root.choice-index(root.choices, current.vpn);
     private property <string> parent-id: target-index >= 0 && root.choices[target-index].parent != "" ? root.choices[target-index].parent : current.vpn;
     private property <int> route-vpn: root.choice-index(root.vpn-choices, parent-id);
@@ -154,6 +158,8 @@ export component DesktopWindow inherits Window {
     callback copy-diagnostics(string);
     callback set-traffic(bool);
     callback check-connection();
+    callback check-direction(string);
+    callback check-server(string);
     callback check-site(string);
     callback about();
 
@@ -231,7 +237,7 @@ export component DesktopWindow inherits Window {
                 if !root.online: Button { text: "Повторить"; enabled: !root.busy; clicked => { root.refresh(); } }
             }
             if root.error != "": Hint { text: root.error; }
-            if root.page == 0 && root.online && root.profiles.length == 0: VerticalLayout {
+            if root.page == 0 && root.online && root.profiles.length == 0 && !root.direction-checks-supported: VerticalLayout {
                 alignment: center;
                 spacing: 8px;
                 Heading { text: "Сначала добавьте VPN"; horizontal-alignment: center; }
@@ -241,11 +247,17 @@ export component DesktopWindow inherits Window {
                     Button { text: "Добавить VPN…"; clicked => { root.page = 2; root.adding-vpn = true; root.import-direction = ""; } }
                 }
             }
-            if root.page == 0 && (!root.online || root.profiles.length != 0): ScrollView {
+            if root.page == 0 && (!root.online || root.profiles.length != 0 || root.direction-checks-supported): ScrollView {
                 VerticalLayout {
                     width: parent.width;
                     spacing: 10px;
-                    Heading { text: "Направления"; }
+                    HorizontalLayout {
+                        Heading { text: "Направления"; horizontal-stretch: 1; }
+                        if root.direction-checks-supported && root.online && root.profiles.length == 0: Button {
+                            text: "Добавить VPN…";
+                            clicked => { root.page = 2; root.adding-vpn = true; root.import-direction = ""; }
+                        }
+                    }
                     SectionBox {
                         for row in root.live-routes: HorizontalLayout {
                             spacing: 10px;
@@ -253,6 +265,18 @@ export component DesktopWindow inherits Window {
                                 horizontal-stretch: 1;
                                 Heading { text: row.name; }
                                 Hint { text: row.detail; }
+                            }
+                            if root.direction-checks-supported && row.enabled: Button {
+                                text: "Проверить";
+                                accessible-label: "Проверить подключение · " + row.name;
+                                enabled: root.online && root.running && !root.busy && !root.dirty;
+                                clicked => { root.direction-check = ""; root.check-direction(row.id); }
+                            }
+                            if root.direction-checks-supported && row.enabled && row.server-check-supported: Button {
+                                text: "Сервер";
+                                accessible-label: "Проверить сервер VPN";
+                                enabled: root.online && root.running && !root.busy && !root.dirty;
+                                clicked => { root.direction-check = ""; root.check-server(row.id); }
                             }
                             Switch {
                                 checked: row.enabled;
@@ -262,7 +286,30 @@ export component DesktopWindow inherits Window {
                             }
                         }
                     }
+                    if root.direction-checks-supported && root.direction-check != "": Hint { text: root.direction-check; }
                     if root.summary != "": Hint { text: root.summary; }
+                    if root.direction-checks-supported: SectionBox {
+                        HorizontalLayout {
+                            spacing: 8px;
+                            windows-site := LineEdit {
+                                placeholder-text: "Сайт или IPv4-адрес";
+                                accessible-label: "Сайт или IPv4-адрес";
+                                horizontal-stretch: 1;
+                                accepted => {
+                                    if root.online && !root.busy && !root.dirty && self.text != "" {
+                                        root.site-result = "";
+                                        root.check-site(self.text);
+                                    }
+                                }
+                            }
+                            Button {
+                                text: "Проверить сайт";
+                                enabled: root.online && !root.busy && !root.dirty && windows-site.text != "";
+                                clicked => { root.site-result = ""; root.check-site(windows-site.text); }
+                            }
+                        }
+                        if root.site-result != "": Hint { text: root.site-result; }
+                    }
                     if root.checks-supported: HorizontalLayout {
                         Heading { text: "Проверка подключения"; horizontal-stretch: 1; }
                         Button { text: "Проверить"; enabled: root.online && !root.busy; clicked => { root.check-connection(); } }

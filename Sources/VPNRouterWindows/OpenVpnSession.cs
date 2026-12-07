@@ -51,6 +51,7 @@ namespace Commutator
             var baseline = WindowsIPv4.ReadRoutes();
             var gateways = CheckBaseline(baseline);
             var routing = new SplitRoutingSession(catalog, gateways, updates.Diagnostics);
+            updates.Session = routing;
             var pool = new TunnelPool<RoutingTunnel>();
             var pendingCleanup = new List<RoutingTunnel>();
             var cleanedAdapters = new Dictionary<uint, RoutingTunnel>();
@@ -260,6 +261,8 @@ namespace Commutator
                             await stopTunnel(orphan);
                         applied = settings;
                         updates.Applied = applied;
+                        updates.XrayChecks = pool.Items.Where(pair => pair.Value is XrayTunnel)
+                            .ToDictionary(pair => pair.Key, pair => (XrayTunnel)pair.Value, StringComparer.OrdinalIgnoreCase);
                     }
 
                     if (!routing.IsRunning)
@@ -307,6 +310,11 @@ namespace Commutator
                     string[] required = applied.Items.Where(item => item.Enabled).Select(item => item.Profile)
                         .Concat(new[] { applied.FallbackProfile }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                     bool available = required.All(ready.Contains);
+                    updates.Health = applied.Items.Where(item => item.Enabled).ToDictionary(item => item.Id, item =>
+                        ready.Contains(item.Profile) ? DirectionHealth.Ready :
+                        item.Profile == RoutingDirections.Direct || connected.Contains(item.Profile) ? DirectionHealth.DnsUnavailable :
+                        item.BlockWhenDown ? DirectionHealth.Blocked : DirectionHealth.DirectFallback, StringComparer.Ordinal);
+                    updates.Degraded = applicationError != null || !available;
                     showStatus(applicationError ?? (available ? "Маршрутизация IPv4 включена" : "Некоторые подключения недоступны."),
                         applied.Items.Where(item => item.Enabled).SelectMany(item =>
                         {
@@ -325,8 +333,11 @@ namespace Commutator
                 if (!(error is OperationCanceledException) || !stop.IsCancellationRequested)
                     failure = ExceptionDispatchInfo.Capture(error);
             }
+            updates.Session = null;
             if (failure != null && configured && !stop.IsCancellationRequested)
             {
+                updates.Degraded = true;
+                updates.Health = new Dictionary<string, DirectionHealth>(StringComparer.Ordinal);
                 showStatus(FailureMessage(failure.SourceException) + " Защита трафика действует.", Array.Empty<string>());
                 try { await Task.Delay(Timeout.Infinite, stop); }
                 catch (OperationCanceledException) { }

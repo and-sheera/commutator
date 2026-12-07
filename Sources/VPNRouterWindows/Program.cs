@@ -19,9 +19,9 @@ namespace Commutator
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            if (args.Length == 1 && args[0] == "--desktop-client")
+            if (args.Length >= 1 && args[0] == "--desktop-client")
             {
-                DesktopClient.Run();
+                DesktopClient.Run(args.Length == 2 && args[1] == "--tray");
                 return;
             }
             bool firstInstance;

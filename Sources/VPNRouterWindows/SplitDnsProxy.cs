@@ -250,6 +250,37 @@ namespace Commutator
             IPAddress address;
             if (IPAddress.TryParse(name, out address) && address.AddressFamily == AddressFamily.InterNetwork)
                 return new[] { address };
+            var request = AddressQuery(name);
+            var question = DnsQuestion.Read(request);
+            foreach (var server in servers)
+            {
+                stop.ThrowIfCancellationRequested();
+                var addresses = QueryAddresses(new DnsServer(server, index), question, request, stop);
+                if (addresses.Length != 0)
+                    return addresses;
+            }
+            throw new OpenVpnSessionException("Не удалось разрешить имя сервера VPN через обычную сеть.");
+        }
+
+        public static bool CheckResolver(DnsUpstream upstream, CancellationToken stop)
+        {
+            if (!upstream.Requests.Wait(0))
+                return false;
+            try
+            {
+                // This probe uses only the selected resolver and never installs a traffic route.
+                var query = AddressQuery("example.org");
+                var question = DnsQuestion.Read(query);
+                var servers = upstream.Servers;
+                return servers.Any(server => !stop.IsCancellationRequested &&
+                    QueryAddresses(server, question, query, stop).Length != 0) &&
+                    !stop.IsCancellationRequested && ReferenceEquals(servers, upstream.Servers);
+            }
+            finally { upstream.Requests.Release(); }
+        }
+
+        private static byte[] AddressQuery(string name)
+        {
             var query = new List<byte>(Guid.NewGuid().ToByteArray().Take(2));
             query.AddRange(new byte[] { 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
             foreach (string label in name.TrimEnd('.').Split('.'))
@@ -260,31 +291,31 @@ namespace Commutator
                 query.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
             }
             query.AddRange(new byte[] { 0, 0, 1, 0, 1 });
-            var request = query.ToArray();
-            var question = DnsQuestion.Read(request);
-            foreach (var server in servers)
+            return query.ToArray();
+        }
+
+        private static IPAddress[] QueryAddresses(DnsServer server, DnsQuestion question, byte[] request, CancellationToken stop)
+        {
+            try
             {
-                stop.ThrowIfCancellationRequested();
-                try
+                var answer = server.TunnelQuery == null
+                    ? QueryServer(server.Address, server.Index, request, false, stop)
+                    : server.TunnelQuery(server.Address, request, stop);
+                question.ValidateResponse(request, answer);
+                if ((answer[2] & 2) != 0 && server.TunnelQuery == null)
                 {
-                    var answer = QueryServer(server, index, request, false, stop);
+                    answer = QueryServer(server.Address, server.Index, request, true, stop);
                     question.ValidateResponse(request, answer);
-                    if ((answer[2] & 2) != 0)
-                    {
-                        answer = QueryServer(server, index, request, true, stop);
-                        question.ValidateResponse(request, answer);
-                    }
-                    var addresses = question.IPv4Answers(answer).Distinct().ToArray();
-                    if (addresses.Length != 0)
-                        return addresses;
                 }
-                catch (IOException) { }
-                catch (InvalidDataException) { }
-                catch (SocketException) { }
-                catch (ObjectDisposedException) { }
-                catch (Win32Exception) { }
+                return question.IPv4Answers(answer).Distinct().ToArray();
             }
-            throw new OpenVpnSessionException("Не удалось разрешить имя сервера VPN через обычную сеть.");
+            catch (IOException) { }
+            catch (InvalidDataException) { }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+            catch (Win32Exception) { }
+            catch (OperationCanceledException) { if (!stop.IsCancellationRequested) throw; }
+            return Array.Empty<IPAddress>();
         }
 
         private static byte[] QueryServer(IPAddress server, uint index, byte[] query, bool overTcp, CancellationToken stop)

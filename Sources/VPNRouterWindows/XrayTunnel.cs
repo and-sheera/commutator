@@ -132,14 +132,14 @@ namespace Commutator
             return changed;
         }
 
-        private async Task<bool> ProbeAsync()
+        public async Task<bool> ProbeAsync(int milliseconds = 4000, CancellationToken stop = default(CancellationToken))
         {
             using (var client = new TcpClient(AddressFamily.InterNetwork))
             {
                 var request = RequestStatusAsync(client);
-                using (var timer = new CancellationTokenSource())
+                using (var timer = CancellationTokenSource.CreateLinkedTokenSource(stop))
                 {
-                    if (await Task.WhenAny(request, Task.Delay(4000, timer.Token)) != request)
+                    if (await Task.WhenAny(request, Task.Delay(milliseconds, timer.Token)) != request)
                         client.Client.Close();
                     timer.Cancel();
                     return await request;
