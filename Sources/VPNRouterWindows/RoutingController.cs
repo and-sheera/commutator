@@ -153,6 +153,19 @@ namespace Commutator
                 }
                 if (request.Length != 0 && request[0] == "directions.apply.v2")
                     return SaveDirections(request).Fields("directions.v2");
+                if (request.Length == 3 && request[0] == "directions.set-enabled.v2")
+                {
+                    if (request[2] != "0" && request[2] != "1")
+                        throw new OpenVpnSessionException("Укажите состояние направления.");
+                    var settings = LoadDirections();
+                    int index = Array.FindIndex(settings.Items, direction => direction.Id == request[1]);
+                    if (index < 0)
+                        throw new OpenVpnSessionException("Направление больше недоступно.");
+                    var item = settings.Items[index];
+                    settings.Items[index] = new RoutingDirection(item.Id, item.Name, request[2] == "1",
+                        item.Profile, item.RuleText, item.BlockWhenDown);
+                    return SaveDirections(settings.Fields("directions.apply.v2")).Fields("directions.v2");
+                }
                 if (request.Length == 2 && request[0] == "directions.server-rules")
                 {
                     DirectionRules rules;

@@ -73,19 +73,28 @@ private final class DesktopBridge {
     private func handle(_ request: Request) async throws -> Reply {
         switch request.op {
         case "copy":
-            model.copyDiagnostics((request.text ?? "").components(separatedBy: .newlines))
+            model.copyDiagnostics((request.text ?? "").components(separatedBy: .newlines), includeSummary: false)
             return Reply()
         case "manage":
             await manage(request.task)
             return stateReply(error: model.visibleError)
-        case "poll", "snapshot":
+        case "set_tray":
+            UserDefaults.standard.set(request.enabled == true, forKey: "showsMenuBarExtra")
             return stateReply()
+        case "poll", "snapshot":
+            var reply = stateReply()
+            if request.view_log == true, model.desktopServiceReady {
+                reply.diagnostics = await diagnostics(request)
+            }
+            return reply
         default:
             guard model.desktopServiceReady else { return stateReply() }
         }
 
         model.errorMessage = nil
         var error: String?
+        var imported: UUID?
+        let target = request.direction.flatMap { UUID(uuidString: $0) }
         switch request.op {
         case "set_routing":
             model.setRouting(request.enabled == true)
@@ -110,9 +119,10 @@ private final class DesktopBridge {
             }, fallback: imported.defaultDirection?.uuidString ?? ""))
         case "import_file":
             if let url = model.chooseProfileFile(nil) {
-                error = await model.addProfile(at: url)
-                if error == nil, let id = model.lastAdded, model.needsCredentials(id) {
-                    error = await editCredentials(id)
+                error = await model.addProfile(at: url, adoptAutomatically: target == nil)
+                if error == nil, let id = model.lastAdded {
+                    imported = id
+                    if model.needsCredentials(id) { error = await editCredentials(id) }
                 }
             }
         case "import_link":
@@ -120,7 +130,8 @@ private final class DesktopBridge {
             if request.subscription == true, URLComponents(string: source)?.scheme?.lowercased() != "https" {
                 throw invalid("Укажите HTTPS-адрес подписки Xray.")
             }
-            error = await model.addLink(source)
+            error = await model.addLink(source, adoptAutomatically: target == nil)
+            if error == nil { imported = model.lastAdded }
         case "delete_profile":
             model.deleteConnection(try connection(request.id))
         case "credentials":
@@ -142,10 +153,12 @@ private final class DesktopBridge {
         case "set_traffic":
             model.settings.watchTraffic = request.enabled == true
             model.updateGeneralSettings()
+        case "set_subscription_agent":
+            let agent = (request.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            model.settings.subscriptionUserAgent = agent.isEmpty ? nil : agent
+            model.updateGeneralSettings()
         case "diagnostics":
-            await model.refreshDiagnostics()
-            await model.refreshLog()
-            return Reply(diagnostics: ([model.diagnostics] + model.logLines.suffix(200)).joined(separator: "\n"))
+            return Reply(diagnostics: await diagnostics(request))
         case "check_connection":
             model.runChecks()
         case "check_site":
@@ -155,10 +168,23 @@ private final class DesktopBridge {
         }
         await model.waitForDesktopAction()
         let id = request.id.flatMap { UUID(uuidString: $0) }
-        return stateReply(error: error ?? model.visibleError ?? id.flatMap { model.connectionErrors[$0] })
+        var reply = stateReply(error: error ?? model.visibleError ?? id.flatMap { model.connectionErrors[$0] })
+        if target != nil, let direction = request.direction, let imported {
+            reply.assignment = Assignment(direction: direction, vpn: imported.uuidString)
+        }
+        return reply
     }
 
     private func invalid(_ text: String) -> RouterErrorInfo { .init(.invalidConfiguration, text) }
+
+    private func diagnostics(_ request: Request) async -> String {
+        await model.refreshDiagnostics()
+        await model.refreshLog()
+        let query = request.query ?? ""
+        let count = max(20, min(request.log_count ?? 20, 200))
+        let lines = model.logLines.lazy.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }.suffix(count)
+        return ([model.diagnostics] + Array(lines)).joined(separator: "\n")
+    }
 
     private func connection(_ value: String?) throws -> ConnectionSummary {
         guard let id = value.flatMap({ UUID(uuidString: $0) }), let item = model.connection(id) else {
@@ -206,6 +232,8 @@ private final class DesktopBridge {
                         can_toggle: model.pendingEnabled == nil, degraded: status.protection == .error || status.protection == .degraded,
                         routes: routes, fallback: model.routing.defaultDirection?.uuidString ?? "", profiles: profiles, choices: choices,
                         launch_at_login: model.settings.launchAtLogin,
+                        tray_visible: UserDefaults.standard.object(forKey: "showsMenuBarExtra") as? Bool ?? true,
+                        subscription_agent: model.settings.subscriptionUserAgent ?? "",
                         foreign_check: echo(model.report?.cloudflare), domestic_check: echo(model.report?.yandex),
                         site_check: model.checkingRoute ? "Проверка…" : model.routeCheck.map { check in
                             "\(check.host) · \(check.address) · \(model.via(check.interface)) · "
@@ -344,6 +372,10 @@ private struct Request: Decodable {
     var subscription: Bool?
     var text: String?
     var task: String?
+    var direction: String?
+    var view_log: Bool?
+    var log_count: Int?
+    var query: String?
 }
 
 private struct Reply: Encodable {
@@ -351,6 +383,7 @@ private struct Reply: Encodable {
     var error: String?
     var diagnostics: String?
     var draft: Draft?
+    var assignment: Assignment?
     var unavailable = false
 }
 
@@ -368,6 +401,9 @@ private struct Snapshot: Encodable {
     var login_supported = true
     var launch_at_login: Bool
     var management_supported = true
+    var tray_visible: Bool
+    var subscription_agent_supported = true
+    var subscription_agent: String
     var checks_supported = true
     var foreign_check: String
     var domestic_check: String
@@ -380,6 +416,11 @@ private struct Snapshot: Encodable {
 private struct Draft: Encodable {
     var routes: [Route]
     var fallback: String
+}
+
+private struct Assignment: Encodable {
+    var direction: String
+    var vpn: String
 }
 
 private struct Route: Codable {

@@ -297,31 +297,34 @@ final class AppModel: ObservableObject {
     }
 
     /// A new VPN from a file. nil means the daemon stored it.
-    func addProfile(at url: URL) async -> String? {
+    func addProfile(at url: URL, adoptAutomatically: Bool = true) async -> String? {
         guard let kind = Self.kind(of: url) else { return "Подходят файлы .ovpn и .conf" }
-        do { return await addConfiguration(try String(contentsOf: url, encoding: .utf8), as: kind) }
+        do {
+            return await addConfiguration(try String(contentsOf: url, encoding: .utf8),
+                                          as: kind, adoptAutomatically: adoptAutomatically)
+        }
         catch { return error.localizedDescription }
     }
 
     /// Whatever was pasted — Amnezia's «Поделиться VPN» link, a share link or a
     /// subscription — goes to the engine it is for.
-    func addLink(_ text: String) async -> String? {
+    func addLink(_ text: String, adoptAutomatically: Bool = true) async -> String? {
         switch ExitEngine(profile: text) {
-        case .amneziaWG: return await addConfiguration(text, as: .amneziaWG)
+        case .amneziaWG: return await addConfiguration(text, as: .amneziaWG, adoptAutomatically: adoptAutomatically)
         case .xray:
             let id = UUID()
             if let message = await xrayRequest(.init(connection: id, source: text)) { return message }
             lastAdded = id
-            adopt(id, openVPN: false)
+            if adoptAutomatically { adopt(id, openVPN: false) }
             return nil
         }
     }
 
-    private func addConfiguration(_ text: String, as kind: VPNKind) async -> String? {
+    private func addConfiguration(_ text: String, as kind: VPNKind, adoptAutomatically: Bool) async -> String? {
         let id = UUID()
         if let message = await importConfiguration(text, as: kind, connection: id) { return message }
         lastAdded = id
-        adopt(id, openVPN: kind == .openVPN)
+        if adoptAutomatically { adopt(id, openVPN: kind == .openVPN) }
         return nil
     }
 
@@ -630,12 +633,15 @@ final class AppModel: ObservableObject {
 
     func saveRules() {
         do {
-            settings = try routing.applied(to: settings)
-            if let id = settings.defaultDirection { parked[id] = routing.texts[id] ?? "" }
-            // Read back the way it was stored, so an applied edit shows no changes.
-            routing = freshDraft()
+            acceptRoutes(try routing.applied(to: settings), from: routing)
             applySettings()
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func acceptRoutes(_ applied: RouterSettings, from draft: RoutingDraft) {
+        settings = applied
+        if let id = applied.defaultDirection { parked[id] = draft.texts[id] ?? "" }
+        routing = freshDraft()
     }
 
     /// Compared with what the applied settings read back as.
@@ -856,7 +862,7 @@ final class AppModel: ObservableObject {
 
     /// The lines shown, plus what whoever reads them needs and the page does not:
     /// the Mac and which VPN kinds are set up. No names: those can be servers.
-    func copyDiagnostics(_ lines: [String]) {
+    func copyDiagnostics(_ lines: [String], includeSummary: Bool = true) {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         var size = 0
         sysctlbyname("hw.model", nil, &size, nil, 0)
@@ -867,7 +873,8 @@ final class AppModel: ObservableObject {
             + "VPN: \(kinds.isEmpty ? "нет" : kinds.joined(separator: ", ")) · "
             + "скопировано \(Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .colon)))"
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(diagnostics + "\n" + system + "\n\n" + lines.joined(separator: "\n"), forType: .string)
+        let summary = includeSummary ? diagnostics + "\n" : ""
+        NSPasteboard.general.setString(summary + system + "\n\n" + lines.joined(separator: "\n"), forType: .string)
     }
 
     /// Where foreign and Russian sites see you from, by an ordinary request
@@ -1330,9 +1337,7 @@ final class AppModel: ObservableObject {
             }
         }
         status = try await client.request(.updateRules, payload: proposed, as: RouterStatus.self)
-        settings = proposed
-        if let id = proposed.defaultDirection { parked[id] = draft.texts[id] ?? "" }
-        routing = freshDraft()
+        acceptRoutes(proposed, from: draft)
         errorMessage = nil
         try persistSettings()
     }

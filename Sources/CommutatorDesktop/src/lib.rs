@@ -109,6 +109,11 @@ struct Snapshot {
     launch_at_login: bool,
     #[serde(default)]
     management_supported: bool,
+    tray_visible: Option<bool>,
+    #[serde(default)]
+    subscription_agent_supported: bool,
+    #[serde(default)]
+    subscription_agent: String,
     #[serde(default)]
     checks_supported: bool,
     #[serde(default)]
@@ -133,12 +138,19 @@ struct Draft {
     fallback: String,
 }
 
+#[derive(Deserialize)]
+struct Assignment {
+    direction: String,
+    vpn: String,
+}
+
 #[derive(Default, Deserialize)]
 pub struct Reply {
     state: Option<Snapshot>,
     error: Option<String>,
     diagnostics: Option<String>,
     draft: Option<Draft>,
+    assignment: Option<Assignment>,
     #[serde(default)]
     unavailable: bool,
 }
@@ -194,6 +206,8 @@ fn apply_reply(
         window.set_login_supported(state.login_supported);
         window.set_launch_at_login(state.launch_at_login);
         window.set_management_supported(state.management_supported);
+        window.set_subscription_agent_supported(state.subscription_agent_supported);
+        window.set_subscription_agent(state.subscription_agent.into());
         window.set_checks_supported(state.checks_supported);
         window.set_profile_name_supported(state.profile_name_supported);
         window.set_foreign_check(state.foreign_check.into());
@@ -208,6 +222,12 @@ fn apply_reply(
             i32::from(state.running)
         });
         tray.set_status(window.get_status());
+        if let Some(visible) = state.tray_visible
+            && visible != window.get_tray_visible()
+        {
+            window.set_tray_visible(visible);
+            let _ = if visible { tray.show() } else { tray.hide() };
+        }
         let routes: Vec<Route> = state.routes.into_iter().map(Route::from).collect();
         if !window.get_live_routes().iter().eq(routes.iter().cloned()) {
             window.set_live_routes(model(routes));
@@ -264,6 +284,19 @@ fn apply_reply(
                 .unwrap_or(0) as i32,
         );
         window.set_dirty(true);
+    }
+    if let Some(assignment) = reply.assignment
+        && let Some(index) = draft
+            .iter()
+            .position(|row| row.id == assignment.direction.as_str())
+        && let Some(mut row) = draft.row_data(index)
+    {
+        row.vpn = assignment.vpn.into();
+        row.enabled = true;
+        draft.set_row_data(index, row);
+        window.set_selected(index as i32);
+        window.set_dirty(true);
+        window.set_page(1);
     }
     if reply.unavailable {
         window.set_online(false);
@@ -396,10 +429,17 @@ pub fn run(
         on_toggle_direction,
         |id, enabled| json!({"op":"set_direction","id":id.as_str(),"enabled":enabled})
     );
-    action!(on_import_file, || json!({"op":"import_file"}));
-    action!(on_import_link, |name, source, subscription| json!({
-        "op":"import_link", "name":name.as_str(), "source":source.as_str(), "subscription":subscription
-    }));
+    action!(
+        on_import_file,
+        |direction| json!({"op":"import_file","direction":direction.as_str()})
+    );
+    action!(
+        on_import_link,
+        |name, source, subscription, direction| json!({
+            "op":"import_link", "name":name.as_str(), "source":source.as_str(),
+            "subscription":subscription, "direction":direction.as_str()
+        })
+    );
     action!(
         on_remove_vpn,
         |id| json!({"op":"delete_profile","id":id.as_str()})
@@ -421,6 +461,14 @@ pub fn run(
         |enabled| json!({"op":"set_login","enabled":enabled})
     );
     action!(
+        on_set_tray,
+        |enabled| json!({"op":"set_tray","enabled":enabled})
+    );
+    action!(
+        on_set_subscription_agent,
+        |text| json!({"op":"set_subscription_agent","text":text.as_str()})
+    );
+    action!(
         on_set_traffic,
         |enabled| json!({"op":"set_traffic","enabled":enabled})
     );
@@ -428,7 +476,15 @@ pub fn run(
         on_manage,
         |task| json!({"op":"manage","task":task.as_str()})
     );
-    action!(on_load_diagnostics, || json!({"op":"diagnostics"}));
+    {
+        let weak = window.as_weak();
+        let tx = tx.clone();
+        window.on_load_diagnostics(move || {
+            if let Some(window) = weak.upgrade() {
+                dispatch(&window, &tx, diagnostic_request(&window, "diagnostics"));
+            }
+        });
+    }
     action!(
         on_copy_diagnostics,
         |text| json!({"op":"copy","text":text.as_str()})
@@ -566,7 +622,7 @@ pub fn run(
         if let Some(window) = weak.upgrade()
             && !window.get_busy()
             && !window.get_polling()
-            && poll_tx.send(json!({"op":"poll"})).is_ok()
+            && poll_tx.send(diagnostic_request(&window, "poll")).is_ok()
         {
             window.set_polling(true);
         }
@@ -577,4 +633,15 @@ pub fn run(
     tray.show()?;
     dispatch(&window, &tx, json!({"op":"snapshot"}));
     slint::run_event_loop()
+}
+
+fn diagnostic_request(window: &DesktopWindow, operation: &str) -> Value {
+    let count = [20, 50, 100, 200]
+        .get(window.get_log_size() as usize)
+        .copied()
+        .unwrap_or(20);
+    json!({
+        "op": operation, "view_log": window.get_page() == 4 && !window.get_show_traffic(),
+        "log_count": count, "query": window.get_log_query().as_str(),
+    })
 }

@@ -56,19 +56,18 @@ namespace Commutator
         private object Dispatch(Request request)
         {
             var owner = new DialogOwner(new IntPtr(request.owner));
+            string imported = null;
             switch (request.op)
             {
                 case "poll":
                 case "snapshot":
+                    if (request.view_log) return new { state = Snapshot(), diagnostics = Diagnostics(request) };
                     break;
                 case "set_routing":
                     Send(request.enabled ? "directions.start" : "directions.stop");
                     break;
                 case "set_direction":
-                    var current = RoutingDirections.Parse(Send("directions.get.v2"), id => id);
-                    var directions = current.Items.Select(route => route.Id == request.id ?
-                        new RoutingDirection(route.Id, route.Name, request.enabled, route.Profile, route.RuleText, route.BlockWhenDown) : route).ToArray();
-                    Send(new RoutingDirections(current.Fallback, directions).Fields("directions.apply.v2"));
+                    Send("directions.set-enabled.v2", request.id, request.enabled ? "1" : "0");
                     break;
                 case "save_routes":
                     Send(Draft(request).Fields("directions.apply.v2"));
@@ -77,17 +76,17 @@ namespace Commutator
                     Clipboard.SetText(Draft(request).ExportRoutes());
                     return new { };
                 case "paste_routes":
-                    var imported = Draft(request).ImportRoutes(Clipboard.GetText());
-                    return new { draft = new { fallback = imported.Fallback,
-                        routes = imported.Items.Select(route => RouteFields(route, "")).ToArray() } };
+                    var pasted = Draft(request).ImportRoutes(Clipboard.GetText());
+                    return new { draft = new { fallback = pasted.Fallback,
+                        routes = pasted.Items.Select(route => RouteFields(route, "")).ToArray() } };
                 case "import_file":
-                    ImportFile(owner);
+                    imported = ImportFile(owner);
                     break;
                 case "import_link":
                     if (request.subscription)
                         Send("subscription.import", NameOrDefault(request.name, "Подписка Xray"), request.source.Trim(), "");
                     else
-                        ImportProfile(owner, request.source.Trim(), request.name);
+                        imported = ImportProfile(owner, request.source.Trim(), request.name);
                     break;
                 case "credentials":
                     var details = Send("profile.details", request.id);
@@ -108,9 +107,7 @@ namespace Commutator
                         String.Join(Environment.NewLine, rules.Skip(1)), "От сервера");
                     return new { };
                 case "diagnostics":
-                    var diagnostics = Send("directions.dns-diagnostics");
-                    return new { diagnostics = diagnostics.Length < 2 ? "Записей диагностики DNS пока нет." :
-                        String.Join(Environment.NewLine, diagnostics.Skip(1)) };
+                    return new { diagnostics = Diagnostics(request) };
                 case "copy":
                     if (!String.IsNullOrEmpty(request.text))
                         Clipboard.SetText(request.text);
@@ -118,7 +115,8 @@ namespace Commutator
                 default:
                     throw new OpenVpnSessionException("Действие недоступно в этой версии Коммутатора.");
             }
-            return new { state = Snapshot() };
+            return new { state = Snapshot(), assignment = imported != null && !String.IsNullOrEmpty(request.direction)
+                ? new { direction = request.direction, vpn = imported } : null };
         }
 
         private static string[] Send(params string[] fields)
@@ -126,6 +124,16 @@ namespace Commutator
             if (fields.Any(field => field == null || field.IndexOf('\0') >= 0))
                 throw new OpenVpnSessionException("Введён недопустимый символ.");
             return RoutingService.SendAsync(fields).GetAwaiter().GetResult();
+        }
+
+        private static string Diagnostics(Request request)
+        {
+            var diagnostics = Send("directions.dns-diagnostics");
+            string query = request.query ?? "";
+            int count = Math.Max(20, Math.Min(request.log_count, 200));
+            var lines = diagnostics.Skip(1).Where(line => line.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                .Reverse().Take(count).Reverse().ToArray();
+            return lines.Length == 0 ? "Подходящих записей диагностики DNS пока нет." : String.Join(Environment.NewLine, lines);
         }
 
         private static RoutingDirections Draft(Request request)
@@ -140,27 +148,27 @@ namespace Commutator
                 block = route.BlockWhenDown, rules = route.RuleText, detail };
         }
 
-        private static void ImportFile(IWin32Window owner)
+        private static string ImportFile(IWin32Window owner)
         {
             using (var picker = new OpenFileDialog { Filter = "Профили VPN (*.ovpn;*.conf)|*.ovpn;*.conf",
                 Title = "Импортировать профиль VPN", RestoreDirectory = true })
             {
                 if (picker.ShowDialog(owner) != DialogResult.OK)
-                    return;
+                    return null;
                 string source;
                 try { source = OpenVpnProfile.ReadSource(picker.FileName); }
                 catch (DecoderFallbackException) { throw new OpenVpnSessionException("Сохраните файл профиля в кодировке UTF-8."); }
                 catch (IOException) { throw new OpenVpnSessionException("Не удалось прочитать файл профиля."); }
                 catch (UnauthorizedAccessException) { throw new OpenVpnSessionException("Нет доступа к файлу профиля."); }
-                ImportProfile(owner, source, Path.GetFileNameWithoutExtension(picker.FileName));
+                return ImportProfile(owner, source, Path.GetFileNameWithoutExtension(picker.FileName));
             }
         }
 
-        private static void ImportProfile(IWin32Window owner, string source, string name)
+        private static string ImportProfile(IWin32Window owner, string source, string name)
         {
             var details = Send("profile.inspect", source);
             using (var editor = new ProfileEditor(details, NameOrDefault(name, NameOrDefault(details[3], "Новый VPN")), source, null))
-                editor.ShowDialog(owner);
+                return editor.ShowDialog(owner) == DialogResult.OK ? editor.SavedId : null;
         }
 
         private static string NameOrDefault(string name, string fallback)
@@ -273,7 +281,11 @@ namespace Commutator
             public string id { get; set; }
             public string name { get; set; }
             public string source { get; set; }
+            public string direction { get; set; }
             public string text { get; set; }
+            public bool view_log { get; set; }
+            public int log_count { get; set; }
+            public string query { get; set; }
         }
 
         public sealed class Route

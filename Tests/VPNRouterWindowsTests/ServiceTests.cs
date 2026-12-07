@@ -285,6 +285,10 @@ namespace Commutator
             var saved = new RoutingController(catalog, run).Dispatch(new[] { "directions.get.v2" });
             Equal("0", saved[6]);
             Equal("office.test\n192.0.2.0/24\n203.0.113.8", saved[7]);
+            var toggled = service.Dispatch(new[] { "directions.set-enabled.v2", "office", "0" });
+            saved[4] = "0";
+            Equal(String.Join("\0", saved), String.Join("\0", toggled));
+            Reject(() => service.Dispatch(new[] { "directions.set-enabled.v2", "missing", "1" }));
             Reject(() => service.Dispatch(new[] { "directions.apply.v2", "office",
                 "office", "Работа", "1", "work.ovpn", "1", "0.0.0.0/1" }));
             File.Delete(Path.Combine(catalog, RoutingDirections.FileName));

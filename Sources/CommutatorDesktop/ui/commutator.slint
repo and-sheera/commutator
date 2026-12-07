@@ -103,6 +103,9 @@ export component DesktopWindow inherits Window {
     in property <bool> login-supported;
     in property <bool> launch-at-login;
     in property <bool> management-supported;
+    in property <bool> tray-visible: true;
+    in property <bool> subscription-agent-supported;
+    in property <string> subscription-agent;
     in property <bool> checks-supported;
     in property <bool> profile-name-supported;
     in property <string> foreign-check;
@@ -112,6 +115,8 @@ export component DesktopWindow inherits Window {
     in property <bool> traffic-supported;
     in property <bool> watching-traffic;
     in property <string> traffic;
+    in-out property <string> log-query;
+    in-out property <int> log-size;
     in-out property <bool> dirty;
     in-out property <int> selected: -1;
     in-out property <int> page;
@@ -124,7 +129,8 @@ export component DesktopWindow inherits Window {
     private property <[Vpn]> server-choices: root.servers-for(root.choices, parent-id);
     private property <int> explicit-server: root.choice-index(root.server-choices, root.current.vpn);
     private property <bool> adding-vpn;
-    private property <bool> show-traffic;
+    private property <string> import-direction;
+    in-out property <bool> show-traffic;
 
     callback toggle-routing(bool);
     callback toggle-direction(string, bool);
@@ -134,13 +140,15 @@ export component DesktopWindow inherits Window {
     callback save-routes();
     callback copy-routes();
     callback paste-routes();
-    callback import-file();
-    callback import-link(string, string, bool);
+    callback import-file(string);
+    callback import-link(string, string, bool, string);
     callback remove-vpn(string);
     callback refresh-vpn(string);
     callback server-rules(string);
     callback edit-credentials(string);
     callback set-login(bool);
+    callback set-tray(bool);
+    callback set-subscription-agent(string);
     callback manage(string);
     callback load-diagnostics();
     callback copy-diagnostics(string);
@@ -215,7 +223,11 @@ export component DesktopWindow inherits Window {
                 Heading { text: root.pages[root.page]; font-size: 19px; horizontal-stretch: 1; }
                 if root.page == 1: Button { text: "Скопировать маршруты"; enabled: root.online && !root.busy; clicked => { root.copy-routes(); } }
                 if root.page == 1: Button { text: "Вставить маршруты"; enabled: root.online && !root.busy; clicked => { root.paste-routes(); } }
-                if root.page == 2: Button { text: "Добавить VPN…"; enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty; clicked => { root.adding-vpn = !root.adding-vpn; } }
+                if root.page == 2: Button {
+                    text: root.adding-vpn ? "Закрыть форму добавления" : "Добавить VPN…";
+                    enabled: root.online && root.can-edit-profiles && !root.busy;
+                    clicked => { root.adding-vpn = !root.adding-vpn; root.import-direction = ""; }
+                }
                 if !root.online: Button { text: "Повторить"; enabled: !root.busy; clicked => { root.refresh(); } }
             }
             if root.error != "": Hint { text: root.error; }
@@ -226,7 +238,7 @@ export component DesktopWindow inherits Window {
                 Hint { text: "Файл .ovpn или .conf, ссылка или подписка — на странице «VPN»."; horizontal-alignment: center; }
                 HorizontalLayout {
                     alignment: center;
-                    Button { text: "Добавить VPN…"; clicked => { root.page = 2; root.adding-vpn = true; } }
+                    Button { text: "Добавить VPN…"; clicked => { root.page = 2; root.adding-vpn = true; root.import-direction = ""; } }
                 }
             }
             if root.page == 0 && (!root.online || root.profiles.length != 0): ScrollView {
@@ -322,7 +334,7 @@ export component DesktopWindow inherits Window {
                                 selected => {
                                     if self.current-index >= 0 {
                                         let target = root.vpn-choices[self.current-index];
-                                        if self.current-index > 0 && root.current.vpn == "" {
+                                        if target.id != "" && target.id != "direct" && root.current.vpn == "" {
                                             root.routes[root.selected].enabled = true;
                                         }
                                         root.routes[root.selected].vpn = target.default-target == "" ? target.id : target.default-target;
@@ -345,7 +357,15 @@ export component DesktopWindow inherits Window {
                                     }
                                 }
                             }
-                            Button { text: "Добавить новый VPN…"; enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty; clicked => { root.page = 2; root.adding-vpn = true; } }
+                            Button {
+                                text: "Добавить новый VPN…";
+                                enabled: root.online && root.can-edit-profiles && !root.busy;
+                                clicked => {
+                                    root.import-direction = root.current.id;
+                                    root.page = 2;
+                                    root.adding-vpn = true;
+                                }
+                            }
                             Switch {
                                 text: "Для остального трафика";
                                 checked: root.current.id == root.fallback;
@@ -417,8 +437,8 @@ export component DesktopWindow inherits Window {
                     Heading { text: "Добавить VPN"; }
                     Button {
                         text: "Импортировать файл…";
-                        enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty;
-                        clicked => { root.import-file(); }
+                        enabled: root.online && root.can-edit-profiles && !root.busy && (!root.dirty || root.import-direction != "");
+                        clicked => { root.import-file(root.import-direction); }
                     }
                     name := LineEdit { visible: root.profile-name-supported; placeholder-text: "Название VPN"; accessible-label: "Название VPN"; }
                     link := LineEdit { placeholder-text: "Ссылка VPN или подписки Xray"; accessible-label: "Ссылка VPN или подписки Xray"; input-type: password; }
@@ -427,13 +447,13 @@ export component DesktopWindow inherits Window {
                         spacing: 8px;
                         Button {
                             text: "Импортировать ссылку";
-                            enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty && link.text != "";
-                            clicked => { root.import-link(name.text, link.text, false); link.text = ""; }
+                            enabled: root.online && root.can-edit-profiles && !root.busy && (!root.dirty || root.import-direction != "") && link.text != "";
+                            clicked => { root.import-link(name.text, link.text, false, root.import-direction); link.text = ""; }
                         }
                         Button {
                             text: "Добавить подписку";
-                            enabled: root.online && root.can-edit-profiles && !root.busy && !root.dirty && link.text != "";
-                            clicked => { root.import-link(name.text, link.text, true); link.text = ""; }
+                            enabled: root.online && root.can-edit-profiles && !root.busy && (!root.dirty || root.import-direction != "") && link.text != "";
+                            clicked => { root.import-link(name.text, link.text, true, root.import-direction); link.text = ""; }
                         }
                     }
                     }
@@ -450,7 +470,30 @@ export component DesktopWindow inherits Window {
                     enabled: root.online && !root.busy;
                     toggled => { root.set-login(self.checked); }
                 }
+                if root.management-supported: Switch {
+                    text: "Показывать в строке меню";
+                    checked: root.tray-visible;
+                    enabled: !root.busy;
+                    toggled => { root.set-tray(self.checked); }
+                }
                 Hint { text: "Окно можно закрыть и открыть из системного значка."; }
+                if root.subscription-agent-supported: SectionBox {
+                    Heading { text: "Подписки"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        browser-agent := LineEdit {
+                            text: root.subscription-agent;
+                            placeholder-text: "User-Agent";
+                            accessible-label: "User-Agent подписок";
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "Сохранить";
+                            enabled: root.online && !root.busy && browser-agent.text != root.subscription-agent;
+                            clicked => { root.set-subscription-agent(browser-agent.text); }
+                        }
+                    }
+                }
                 if root.management-supported: SectionBox {
                     Heading { text: "Обновления"; }
                     HorizontalLayout {
@@ -471,6 +514,19 @@ export component DesktopWindow inherits Window {
                 if !root.show-traffic: HorizontalLayout {
                     alignment: start;
                     spacing: 8px;
+                    LineEdit {
+                        text <=> root.log-query;
+                        accessible-label: "Поиск по журналу";
+                        placeholder-text: "Поиск по журналу";
+                        horizontal-stretch: 1;
+                        accepted => { root.load-diagnostics(); }
+                    }
+                    ComboBox {
+                        model: ["20", "50", "100", "200"];
+                        current-index <=> root.log-size;
+                        accessible-label: "Число строк журнала";
+                        selected => { root.load-diagnostics(); }
+                    }
                     Button { text: "Загрузить диагностику"; enabled: root.online && !root.busy; clicked => { root.load-diagnostics(); } }
                     Button { text: "Скопировать"; enabled: root.diagnostics != ""; clicked => { root.copy-diagnostics(root.diagnostics); } }
                 }
