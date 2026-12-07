@@ -38,6 +38,7 @@ cd "$ROOT"
 mkdir -p "$ROOT/.build/module-cache"
 export CLANG_MODULE_CACHE_PATH="$ROOT/.build/module-cache"
 export SWIFT_MODULECACHE_PATH="$ROOT/.build/module-cache"
+/bin/zsh "$ROOT/scripts/build-routing-core-macos.sh"
 swift build --disable-sandbox -c release --arch arm64 --product VPNRouterDaemon
 /bin/zsh "$ROOT/scripts/build-desktop-macos.sh"
 BIN_DIR="$(swift build --disable-sandbox -c release --arch arm64 --show-bin-path)"

@@ -49,6 +49,8 @@ namespace Commutator
                     // NRPT survives a reboot even if Windows cut off the previous shutdown cleanup.
                     WaitForPendingOperation(new WindowsDnsPolicy(catalog).RestoreAsync());
                 }
+                // A failed native load must surface before Setup considers the service started.
+                using (RoutingCore.Create(0, -1)) { }
                 stopPipe = new CancellationTokenSource();
                 listener = RoutingPipe.ListenAsync(pipe, LocalOperators.ReadMembers, controller, stopPipe.Token);
                 subscriptionTimer = new Timer(_ => RefreshSubscriptions(), null, TimeSpan.Zero, TimeSpan.FromMinutes(1));

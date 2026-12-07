@@ -1,5 +1,9 @@
 // swift-tools-version: 6.0
 import PackageDescription
+import Foundation
+
+let routingArchive = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("Build/RoutingCore/aarch64-apple-darwin/release/libcommutator_routing.a").path
 
 let package = Package(
     name: "VPNRouter",
@@ -10,7 +14,9 @@ let package = Package(
         .executable(name: "VPNRouterDaemon", targets: ["VPNRouterDaemon"]),
     ],
     targets: [
-        .target(name: "VPNRouterCore"),
+        .target(name: "VPNRouterCore", dependencies: ["RoutingCoreABI"],
+                linkerSettings: [.unsafeFlags(["-Xlinker", routingArchive])]),
+        .systemLibrary(name: "RoutingCoreABI"),
         .systemLibrary(name: "SlintDesktopABI"),
         .executableTarget(name: "VPNRouterApp", dependencies: ["VPNRouterCore", "SlintDesktopABI"]),
         .executableTarget(name: "VPNRouterDaemon", dependencies: ["VPNRouterCore"]),

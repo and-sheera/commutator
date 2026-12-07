@@ -145,12 +145,6 @@ namespace Commutator
             return new DirectionRules(domains, networks);
         }
 
-        public bool Matches(string name)
-        {
-            return Domains.Any(domain => string.Equals(name, domain, StringComparison.OrdinalIgnoreCase) ||
-                name.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase));
-        }
-
         public override string ToString()
         {
             return string.Join("\n", Domains.Concat(Networks.Select(network => network.ToString())));

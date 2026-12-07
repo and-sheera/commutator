@@ -7,6 +7,7 @@ MODULE_CACHE := CLANG_MODULE_CACHE_PATH="$(CURDIR)/.build/module-cache" SWIFT_MO
 TOOLS := Vendor/bin/arm64/openvpn
 
 test:
+	zsh scripts/build-routing-core-macos.sh
 	mkdir -p .build/module-cache
 	$(MODULE_CACHE) swift test --disable-sandbox
 

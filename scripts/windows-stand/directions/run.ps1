@@ -128,6 +128,7 @@ Copy-ToWindows $buttonTest 'DirectionsButtons.exe'
 Copy-ToWindows (Join-Path $PSScriptRoot 'guest-setup.ps1') 'directions-setup.ps1'
 Copy-ToWindows (Join-Path $base 'fixtures\stand.ovpn') 'directions-fixture.ovpn'
 Copy-ToWindows (Join-Path $root 'Build\Windows\Commutator.exe') 'directions-build.exe'
+Copy-ToWindows (Join-Path $root 'Build\Windows\commutator_routing.dll') 'commutator_routing.dll'
 Invoke-Guest ($server + @('CopyFileFromHostToGuest', $linux, (Join-Path $PSScriptRoot 'server.sh'), '/root/commutator-directions.sh'))
 Invoke-Guest ($server + @('CopyFileFromHostToGuest', $linux, (Join-Path $PSScriptRoot 'services.py'), '/root/commutator-directions-services.py'))
 

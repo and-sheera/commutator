@@ -8,37 +8,39 @@ namespace Commutator
     {
         private readonly RoutingDirection[] active;
         private readonly DirectionRules[] user, server;
+        private readonly RoutingCore core;
         public readonly RoutingDirection Fallback;
 
         public RoutingPolicy(RoutingDirections settings, Func<string, DirectionRules> serverRules)
         {
             active = settings.Items.Where(item => item.Enabled).ToArray();
-            Fallback = active.FirstOrDefault(item => item.Id == settings.Fallback);
+            core = RoutingCore.Create(active.Length, Array.FindIndex(active, item => item.Id == settings.Fallback));
+            Fallback = DirectionAt(core.Select(-1));
             user = active.Select(item => item == Fallback ? DirectionRules.Empty : DirectionRules.Parse(item.RuleText)).ToArray();
             server = active.Select(item => serverRules(item.Profile)).ToArray();
-        }
-
-        private int DomainRank(string name)
-        {
             for (int i = 0; i < active.Length; i++)
-                if (user[i].Matches(name) || server[i].Matches(name))
-                    return i;
-            return active.Length;
+            {
+                foreach (string domain in user[i].Domains.Concat(server[i].Domains))
+                    core.AddDomain(i, domain);
+                foreach (var network in user[i].Networks.Concat(server[i].Networks))
+                    core.AddNetwork(i, network);
+            }
         }
 
         public RoutingDirection ForName(string name)
         {
-            int rank = DomainRank(name);
-            return rank == active.Length ? Fallback : active[rank];
+            return DirectionAt(core.MatchDomain(name)) ?? Fallback;
         }
 
         public static string TrafficProfile(RoutingDirection direction, Func<string, bool> connected)
         {
-            if (direction == null || direction.Profile == RoutingDirections.Direct)
-                return RoutingDirections.Direct;
-            if (connected(direction.Profile))
-                return direction.Profile;
-            return direction.BlockWhenDown ? null : RoutingDirections.Direct;
+            bool direct = direction == null || direction.Profile == RoutingDirections.Direct;
+            switch (RoutingCore.Evaluate(direct, !direct && connected(direction.Profile), !direct && direction.BlockWhenDown))
+            {
+                case RoutingCore.Traffic.Direct: return RoutingDirections.Direct;
+                case RoutingCore.Traffic.Tunnel: return direction.Profile;
+                default: return null;
+            }
         }
 
         public static string ResolverProfile(string trafficProfile, Func<string, bool> hasOwnDns)
@@ -72,14 +74,19 @@ namespace Commutator
 
         private RoutingDirection MatchAddress(uint address, IEnumerable<string> names)
         {
-            int rank = active.Length;
+            int rank = -1;
             foreach (string name in names)
-                rank = Math.Min(rank, DomainRank(name));
-            for (int i = 0; i < rank; i++)
-                if (user[i].Networks.Any(network => network.Contains(address)) ||
-                    server[i].Networks.Any(network => network.Contains(address)))
-                    return active[i];
-            return rank == active.Length ? null : active[rank];
+            {
+                int candidate = core.MatchDomain(name);
+                if (candidate >= 0 && (rank < 0 || candidate < rank))
+                    rank = candidate;
+            }
+            return DirectionAt(core.MatchAddress(address, rank));
+        }
+
+        private RoutingDirection DirectionAt(int rank)
+        {
+            return rank < 0 ? null : active[rank];
         }
 
         public IEnumerable<KeyValuePair<IPv4Network, RoutingDirection>> Networks(IEnumerable<IPv4Network> exceptions)

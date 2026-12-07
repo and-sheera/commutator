@@ -16,9 +16,16 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+      - name: Test the Rust routing policy
+        shell: powershell
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore
       - name: Build and test the Windows service
         shell: powershell
-        run: .\scripts\build-windows.ps1 -Test
+        run: |
+          $env:RUSTUP_TOOLCHAIN = '1.95.0'
+          .\scripts\build-windows.ps1 -Test
       - name: Check the VMware window probe and capture parser without starting a guest
         shell: powershell
         run: .\scripts\windows-stand\directions\check.ps1

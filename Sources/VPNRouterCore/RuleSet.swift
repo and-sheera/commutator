@@ -9,9 +9,10 @@ public struct RuleSet: Sendable {
 
     /// Rank is the route's place in the list: the lowest one matching wins,
     /// however much longer another route's match is.
-    private let domains: [(suffix: String, rank: Int)]
+    private let suffixes: Set<String>
     private let networks: [(cidr: CIDR, rank: Int)]
     private let order: [UUID]
+    private let core: RoutingCore
     /// The VPN servers' own names. Direct even under a work suffix: the server
     /// pushes its domain, and a reconnect then looked its own name up through
     /// the very tunnel that was down.
@@ -48,9 +49,10 @@ public struct RuleSet: Sendable {
                 }
             }
         }
-        self.domains = domains
+        self.suffixes = Set(domains.map(\.0))
         self.networks = networks
         self.order = lists.map(\.0)
+        self.core = RoutingCore(directionCount: lists.count, domains: domains, networks: networks)
         self.endpoints = Set(endpoints.compactMap(Self.normalizeDomain))
     }
 
@@ -58,13 +60,12 @@ public struct RuleSet: Sendable {
     public func classify(domain raw: String) -> Match? {
         guard let domain = Self.normalizeDomain(raw) else { return nil }
         if endpoints.contains(domain) { return .endpoint }
-        return domains.filter { domain == $0.suffix || domain.hasSuffix("." + $0.suffix) }
-            .map(\.rank).min().map { .direction(order[$0]) }
+        return core.domainRank(domain).map { .direction(order[$0]) }
     }
 
     public func classify(ip raw: String) -> UUID? {
         guard let address = IPAddress(raw) else { return nil }
-        return networks.filter { $0.cidr.contains(address) }.map(\.rank).min().map { order[$0] }
+        return core.addressRank(address).map { order[$0] }
     }
 
     /// Where a route stands in the list, for choosing between two that claim
@@ -72,7 +73,7 @@ public struct RuleSet: Sendable {
     public func rank(of direction: UUID) -> Int? { order.firstIndex(of: direction) }
 
     public var domainSuffixes: [String] {
-        Array(Set(domains.map(\.suffix)).union(endpoints)).sorted()
+        suffixes.union(endpoints).sorted()
     }
 
     public var explicitNetworks: [(CIDR, UUID)] { networks.map { ($0.cidr, order[$0.rank]) } }

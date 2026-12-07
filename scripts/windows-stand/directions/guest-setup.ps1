@@ -75,5 +75,6 @@ foreach ($i in 0..2) {
 }
 Stop-Service CommutatorRouting
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'directions-build.exe') -Destination (Join-Path $install 'Commutator.exe') -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'commutator_routing.dll') -Destination $install -Force
 Start-Service CommutatorRouting
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'DirectionsButtons.exe') -Destination $checks -Force

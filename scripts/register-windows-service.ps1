@@ -21,6 +21,7 @@ $openVpnService = 'OpenVPNServiceInteractive'
 $groupName = 'Commutator Operators'
 $project = Split-Path -Parent $PSScriptRoot
 $binary = Join-Path $project 'Build\Windows\Commutator.exe'
+$routingLibrary = Join-Path $project 'Build\Windows\commutator_routing.dll'
 $install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Commutator'
 $catalog = Join-Path $install 'Profiles'
 $executable = Join-Path $install 'Commutator.exe'
@@ -31,7 +32,8 @@ if (Get-Service -Name $service -ErrorAction SilentlyContinue) {
 if (Test-Path -LiteralPath $install) {
     throw 'Каталог установки уже существует. Проверьте прежнюю установку Коммутатора.'
 }
-if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath $binary -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $routingLibrary -PathType Leaf)) {
     throw 'Сначала соберите Commutator.exe.'
 }
 $null = Get-Service -Name $openVpnService
@@ -56,6 +58,7 @@ $catalogAcl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
 $null = [IO.Directory]::CreateDirectory($install, $appAcl)
 $null = [IO.Directory]::CreateDirectory($catalog, $catalogAcl)
 Copy-Item -LiteralPath $binary -Destination $executable
+Copy-Item -LiteralPath $routingLibrary -Destination $install
 foreach ($name in $files.Keys) {
     Copy-Item -LiteralPath $files[$name] -Destination (Join-Path $catalog $name)
 }

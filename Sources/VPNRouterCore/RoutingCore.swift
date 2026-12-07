@@ -1,0 +1,63 @@
+import RoutingCoreABI
+
+/// The Rust handle is populated during initialization and read concurrently by the DNS proxy and daemon.
+final class RoutingCore: @unchecked Sendable {
+    private let policy: OpaquePointer
+
+    init(directionCount: Int, domains: [(suffix: String, rank: Int)], networks: [(cidr: CIDR, rank: Int)]) {
+        policy = commutator_policy_new(Int32(directionCount), -1)!
+        for (domain, rank) in domains {
+            Array(domain.utf8).withUnsafeBufferPointer {
+                commutator_policy_add_domain(policy, Int32(rank), $0.baseAddress, UInt32($0.count))
+            }
+        }
+        for (network, rank) in networks {
+            let (family, high, low) = Self.addressParts(network.address)
+            commutator_policy_add_network(policy, Int32(rank), family, high, low, UInt32(network.prefixLength))
+        }
+    }
+
+    deinit { commutator_policy_free(policy) }
+
+    func domainRank(_ domain: String) -> Int? {
+        let rank = Array(domain.utf8).withUnsafeBufferPointer {
+            commutator_policy_match_domain(policy, $0.baseAddress, UInt32($0.count))
+        }
+        return rank < 0 ? nil : Int(rank)
+    }
+
+    func addressRank(_ address: IPAddress) -> Int? {
+        let (family, high, low) = Self.addressParts(address)
+        let rank = commutator_policy_match_address(policy, family, high, low, -1)
+        return rank < 0 ? nil : Int(rank)
+    }
+
+    private static func addressParts(_ address: IPAddress) -> (UInt32, UInt64, UInt64) {
+        func number(_ bytes: ArraySlice<UInt8>) -> UInt64 {
+            bytes.reduce(0) { ($0 << 8) | UInt64($1) }
+        }
+        if address.family == .v4 { return (4, 0, number(address.bytes[...])) }
+        return (6, number(address.bytes.prefix(8)), number(address.bytes.suffix(8)))
+    }
+}
+
+public enum RoutingPathState {
+    case direct, tunnelUp, tunnelDown, unavailable
+
+    public enum Traffic: Equatable { case blocked, direct, tunnel }
+
+    public func traffic(blockWhenDown: Bool) -> Traffic {
+        let path: Int32
+        switch self {
+        case .direct: path = COMMUTATOR_PATH_DIRECT
+        case .tunnelUp: path = COMMUTATOR_PATH_TUNNEL_UP
+        case .tunnelDown: path = COMMUTATOR_PATH_TUNNEL_DOWN
+        case .unavailable: path = COMMUTATOR_PATH_UNAVAILABLE
+        }
+        switch commutator_policy_traffic(UInt32(path), blockWhenDown ? 1 : 0) {
+        case UInt32(COMMUTATOR_TRAFFIC_DIRECT): return .direct
+        case UInt32(COMMUTATOR_TRAFFIC_TUNNEL): return .tunnel
+        default: return .blocked
+        }
+    }
+}

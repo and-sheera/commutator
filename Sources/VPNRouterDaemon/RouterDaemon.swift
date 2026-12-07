@@ -951,7 +951,11 @@ actor RouterCoordinator {
             lane.interface = direction.path == .direct ? nil : interface(of: plan)
             // Waiting for its VPN, a route may go direct if it allows that; one
             // with no VPN at all (.unset, or a profile gone) never does.
-            lane.direct = direction.path == .direct || (plan != nil && lane.interface == nil && !direction.blockWhenDown)
+            let path: RoutingPathState
+            if direction.path == .direct { path = .direct }
+            else if lane.interface != nil { path = .tunnelUp }
+            else { path = plan == nil ? .unavailable : .tunnelDown }
+            lane.direct = path.traffic(blockWhenDown: direction.blockWhenDown) == .direct
             if let plan {
                 if plan.isOpenVPN {
                     lane.addresses.formUnion(plan.staticRoutes + (pushed[plan.id]?.routes ?? []))
@@ -981,7 +985,8 @@ actor RouterCoordinator {
             let plan = plan(for: chosen)
             next.defaultInterface = interface(of: plan)
             next.defaultSupportsIPv6 = plan?.supportsIPv6 ?? false
-            next.directByDefault = next.defaultInterface == nil && !chosen.blockWhenDown
+            let path: RoutingPathState = next.defaultInterface == nil ? .tunnelDown : .tunnelUp
+            next.directByDefault = path.traffic(blockWhenDown: chosen.blockWhenDown) == .direct
         } else {
             next.defaultInterface = nil
             next.defaultSupportsIPv6 = false
@@ -1030,7 +1035,9 @@ actor RouterCoordinator {
             case .unset: return []
             case .vpn:
                 let plan = plan(for: direction)
-                guard let plan, tunnelStatus[plan.id]?.phase == .connected else { return direction.blockWhenDown ? [] : network }
+                guard let plan, tunnelStatus[plan.id]?.phase == .connected else {
+                    return RoutingPathState.tunnelDown.traffic(blockWhenDown: direction.blockWhenDown) == .direct ? network : []
+                }
                 let own = plan.isOpenVPN ? pushed[plan.id]?.dns ?? [] : plan.dnsServers
                 // No resolver of its own: the network's, or the route would not work at all.
                 return own.isEmpty ? network : Self.failover(own)

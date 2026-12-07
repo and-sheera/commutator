@@ -8,7 +8,7 @@
 
 Целевая среда приёмки — Windows 11 Enterprise LTSC 2024 x64 (сборка 26100). На отдельной ВМ проверяются установка, обновление прежнего офлайн-пакета, откат при отказе службы и удаление. DNS, IPv4, WFP и работу обычного оператора проверяйте на отдельном [стенде VMware](scripts/windows-stand/directions/README.md).
 
-Для сборки окна установите Rust 1.95+ с целью `x86_64-pc-windows-msvc`, MSVC Build Tools и Windows SDK. Запустите сборку в 64-разрядном Windows PowerShell, указав пути к закреплённым официальным файлам. Cargo берёт версии из `Cargo.lock`.
+Для сборки службы и окна установите Rust 1.95+ с целью `x86_64-pc-windows-msvc`, MSVC Build Tools и Windows SDK. Запустите сборку в 64-разрядном Windows PowerShell, указав пути к закреплённым официальным файлам. Cargo берёт версии из `Cargo.lock`.
 
 ```powershell
 .\scripts\build-windows-installer.ps1 -OpenVpnMsi .\OpenVPN-2.6.23-I002-amd64.msi -AmneziaWgMsi .\amneziawg-amd64-3.1.0.msi -XrayArchive .\Xray-windows-64.zip -TapArchive .\dist.win10.zip
@@ -47,7 +47,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramFiles\Commu
 
 Удаление запрашивает штатную остановку службы. При ошибке очистки сети установленные файлы сохраняются для повторной попытки. После остановки удаляются регистрация службы, созданные установщиком TAP-адаптеры, группа операторов, ярлык и каталог с профилями, секретами и настройками. OpenVPN Community и AmneziaWG устанавливаются и удаляются отдельно штатными средствами Windows. Удаляйте их после Коммутатора. Для прежней ручной регистрации действует инструкция стенда.
 
-Для сборки ZIP и файла `.sha256` запустите `powershell.exe -NoProfile -File .\scripts\build-windows.ps1 -Package`. Результат появится в `Build\Windows`. В ZIP входят исполняемый файл, сценарий установки и документы о лицензиях. Движки и драйверы распространяют их поставщики на своих условиях. [Сведения о компонентах](THIRD_PARTY_NOTICES.md)
+Для сборки ZIP и файла `.sha256` запустите `powershell.exe -NoProfile -File .\scripts\build-windows.ps1 -Package`. Результат появится в `Build\Windows`. В ZIP входят служба, её библиотека `commutator_routing.dll`, сценарий установки и документы о лицензиях. Движки и драйверы распространяют их поставщики на своих условиях. [Сведения о компонентах](THIRD_PARTY_NOTICES.md)
 
 Ручной ZIP запускает прежнее тестовое окно WinForms. Чтобы проверить Slint рядом с ним, соберите окно командой `scripts/build-desktop-windows.ps1` и разместите `CommutatorDesktop.exe` рядом с `Commutator.exe` на стенде.
 
@@ -55,7 +55,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramFiles\Commu
 
 ## Стенд Windows
 
-Соберите `Build\Windows\Commutator.exe` встроенным компилятором .NET Framework из Windows PowerShell. Установка .NET SDK для сборки не требуется.
+Соберите службу и её библиотеку из Windows PowerShell. Команда использует встроенный компилятор .NET Framework и Cargo. Файлы `Commutator.exe` и `commutator_routing.dll` появляются в `Build\Windows`. Их устанавливают в один каталог с правом записи только у администратора и системы.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\build-windows.ps1
@@ -325,6 +325,7 @@ VPNROUTER_DEMO=1 Build/Commutator.app/Contents/MacOS/VPNRouterApp
 - `VPNRouterWindows` — служба, совместимое окно стенда и клиент Slint. В пользовательском сеансе `Commutator.exe --desktop-client` вызывает службу с действующей проверкой её процесса. Rust и клиент обмениваются сообщениями через перенаправленные stdin/stdout.
 - `VPNRouterDaemon` — root-служба: management-сокеты OpenVPN, проверка handshake AmneziaWG, Xray и подписки, DNS-прокси, свои маршруты и PF anchor `com.apple/vpn-router`.
 - `VPNRouterCore` — модели, разбор профилей, DNS и CIDR, чистый генератор правил PF.
+- `CommutatorRouting` — библиотека Rust. Получает нормализованные правила в порядке направлений, сопоставляет домены и сети и определяет путь при обрыве VPN. Windows-служба загружает DLL из каталога установки, а macOS линкует библиотеку статически. Службы подготавливают исключения и DNS-привязки, управляют VPN и применяют маршруты, DNS и правила фильтрации.
 
 **Подключения и направления.** Подключение (`StoredConnection` в daemon, `ConnectionSummary` в приложении) — один сохранённый VPN: профиль OpenVPN, профиль AmneziaWG или ссылки/подписка Xray. Направление (`Direction` в `RouterSettings`) — это название, путь, для подписки выбранный сервер, правила и kill switch (`blockWhenDown`). Путь бывает `.direct`, `.vpn(id подключения)` или `.unset` («VPN не выбран»): такое направление не запускается и никогда не считается «напрямую». Сервер подписки хранится как `ServerChoice` — по имени, хосту, порту и протоколу, потому что индекс меняется при обновлении (порт и протокол необязательны: выбор, сохранённый без них, находит первый сервер с таким именем и хостом; сравнивает `ServerChoice.matches`). Названия направлений не повторяются (без учёта регистра): экспорт и импорт различают направления только по названию. Направление для остального трафика — `defaultDirection`. Настройки хранят и приложение (UserDefaults), и daemon; приложение отправляет свои при каждом запуске (`updateRules`).
 
@@ -367,6 +368,9 @@ VPNROUTER_DEMO=1 Build/Commutator.app/Contents/MacOS/VPNRouterApp
 ## Тесты
 
 ```sh
+cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore
+zsh scripts/build-routing-core-macos.sh
+swift build
 make test
 ```
 

@@ -1,0 +1,4 @@
+module RoutingCoreABI {
+    header "routing_core.h"
+    export *
+}

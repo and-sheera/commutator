@@ -31,6 +31,7 @@ $groupName = 'Commutator Operators'
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
 $install = Join-Path $programFiles 'Commutator'
 $exe = Join-Path $install 'Commutator.exe'
+$routingLibrary = Join-Path $install 'commutator_routing.dll'
 $desktopExe = Join-Path $install 'CommutatorDesktop.exe'
 $serviceCommand = '"{0}" --service' -f $exe
 $catalog = Join-Path $install 'Profiles'
@@ -217,6 +218,7 @@ function Remove-Installation {
     # Keep the maintenance entry point available if a running window still locks the executable.
     [IO.File]::Delete($desktopExe)
     [IO.File]::Delete($exe)
+    [IO.File]::Delete($routingLibrary)
     if (Test-Path -LiteralPath $catalog) {
         $profiles = Get-Item -LiteralPath $catalog -Force
         if (-not $profiles.PSIsContainer -or $profiles.FullName -ne $catalog -or
@@ -243,8 +245,10 @@ function Install-Commutator {
         throw 'Для этого пакета нужна Windows 11 x64.'
     }
     $sourceExe = Join-Path $PSScriptRoot 'Commutator.exe'
-    if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
-        throw 'Распакуйте пакет целиком: рядом с setup-windows.ps1 должен быть Commutator.exe.'
+    $sourceRoutingLibrary = Join-Path $PSScriptRoot 'commutator_routing.dll'
+    if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $sourceRoutingLibrary -PathType Leaf)) {
+        throw 'Распакуйте пакет целиком: нужны Commutator.exe и commutator_routing.dll.'
     }
     $sourceDesktop = Join-Path $PSScriptRoot 'CommutatorDesktop.exe'
     if ($Desktop -and -not (Test-Path -LiteralPath $sourceDesktop -PathType Leaf)) {
@@ -306,6 +310,7 @@ function Install-Commutator {
             }
             $null = [IO.Directory]::CreateDirectory($catalog, $catalogAcl)
             Copy-Item -LiteralPath $sourceExe -Destination $exe
+            Copy-Item -LiteralPath $sourceRoutingLibrary -Destination $routingLibrary
             if ($Desktop) { Copy-Item -LiteralPath $sourceDesktop -Destination $desktopExe }
             if ($VpnToolsArchive) {
                 Expand-Archive -LiteralPath $VpnToolsArchive -DestinationPath $catalog

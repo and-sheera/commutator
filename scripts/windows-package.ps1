@@ -133,6 +133,7 @@ function Update-Package($Record, [string]$Version, $Dependencies) {
     $link.Save()
     $updates = [ordered]@{
         'Commutator.exe' = $appExe
+        'commutator_routing.dll' = Join-Path $appDirectory 'commutator_routing.dll'
         'CommutatorDesktop.exe' = $desktopExe
         'Commutator.lnk' = $shortcut
         'setup-windows.ps1' = $appSetup

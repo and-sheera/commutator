@@ -1,4 +1,9 @@
-﻿param([switch]$Test, [switch]$Package)
+﻿param(
+    [switch]$Test,
+    [switch]$Package,
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
+    [string]$Target = 'x86_64-pc-windows-msvc'
+)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -10,6 +15,18 @@ if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
 }
 
 $null = New-Item -ItemType Directory -Force -Path $outputDirectory
+$routingManifest = Join-Path $projectRoot 'Sources\CommutatorRouting\Cargo.toml'
+$routingBuild = Join-Path $projectRoot 'Build\RoutingCore'
+$routingLibrary = Join-Path $outputDirectory 'commutator_routing.dll'
+$cargo = Get-Command cargo -CommandType Application
+$linkOptions = @()
+# The offline package must load the routing DLL before a VC redistributable is installed.
+if ($Target -eq 'x86_64-pc-windows-msvc') { $linkOptions = @('--', '-C', 'target-feature=+crt-static') }
+& $cargo.Source rustc --locked --release --manifest-path $routingManifest --lib --crate-type cdylib `
+    --target $Target --target-dir $routingBuild @linkOptions | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать библиотеку маршрутизации Коммутатора.' }
+Copy-Item -LiteralPath (Join-Path $routingBuild "$Target\release\commutator_routing.dll") -Destination $routingLibrary -Force
+
 $sources = Join-Path $projectRoot 'Sources\VPNRouterWindows'
 $arguments = @(
     '/nologo'
@@ -54,6 +71,7 @@ $arguments = @(
     (Join-Path $sources 'WindowsIPv4.cs')
     (Join-Path $sources 'RoutingController.cs')
     (Join-Path $sources 'RoutingDirections.cs')
+    (Join-Path $sources 'RoutingCore.cs')
     (Join-Path $sources 'RoutingPolicy.cs')
     (Join-Path $sources 'LocalOperators.cs')
     (Join-Path $sources 'RoutingPipe.cs')
@@ -81,6 +99,7 @@ if ($Package) {
     $archive = Join-Path $outputDirectory 'Commutator-Windows-x64.zip'
     $packageFiles = @(
         $output
+        $routingLibrary
         (Join-Path $PSScriptRoot 'setup-windows.ps1')
         (Join-Path $projectRoot 'LICENSE')
         (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md')

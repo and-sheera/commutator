@@ -30,7 +30,7 @@ foreach ($key in 'OpenVPN', 'AmneziaWG', 'Xray', 'TAP') {
     $inputs[$key] = $file
 }
 
-$application = & (Join-Path $PSScriptRoot 'build-windows.ps1')
+$application = & (Join-Path $PSScriptRoot 'build-windows.ps1') -Target $DesktopTarget
 $desktop = & (Join-Path $PSScriptRoot 'build-desktop-windows.ps1') -Target $DesktopTarget
 $build = Split-Path -Parent $application
 $output = Join-Path $build 'Commutator-Setup-x64.exe'
@@ -58,6 +58,7 @@ $resources = @(
     "/resource:$payload,EngineFiles.zip"
     "/resource:$($inputs.Xray),Xray.zip"
     "/resource:$application,Commutator.exe"
+    "/resource:$build\commutator_routing.dll,commutator_routing.dll"
     "/resource:$desktop,CommutatorDesktop.exe"
     "/resource:$manifest,windows-package-dependencies.psd1"
     "/resource:$PSScriptRoot\setup-windows.ps1,setup-windows.ps1"

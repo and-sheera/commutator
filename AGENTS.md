@@ -9,7 +9,8 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 Для инженерных навыков Matt Pocock читайте [Agent skills](CLAUDE.md#agent-skills).
 
 # Commands
-macOS и VPNRouterCore — после изменений выполните `swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
+macOS и VPNRouterCore — выполните `zsh scripts/build-routing-core-macos.sh`, `swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
+Общее ядро маршрутизации — Rust 1.95+. Запустите `cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore`.
 Windows — для задач с живой проверкой DNS, IPv4 или WFP начните с [проверки готовности VMware](scripts/windows-stand/directions/README.md). Для проверок службы запустите `scripts/build-windows.ps1 -Test` в Windows PowerShell. Остальные сценарии описаны в [инструкции стенда](DEVELOP.md#стенд-windows).
 Windows — единый установщик собирает `scripts/build-windows-installer.ps1`. Ручной ZIP стенда собирает `scripts/build-windows.ps1 -Package`. Установку, отказ и удаление проверяйте на отдельной чистой Windows 11 x64. [Поставка Windows](DEVELOP.md#пакет-для-windows)
 Оболочка Slint — Rust 1.95+ и Cargo с `Cargo.lock`. Отдельное окно Windows собирает `scripts/build-desktop-windows.ps1`, связку Slint и Swift на Mac — `zsh scripts/build-desktop-macos.sh`.
@@ -21,7 +22,7 @@ make app требует полный Xcode: actool собирает Config/Symbo
 - Имя в интерфейсе и текстах — «Коммутатор» (склоняется), его задаёт Config/ru.lproj/InfoPlist.strings. Латиницей — Commutator: файл .app, pkg, репозиторий. CFBundleDisplayName в AppInfo.plist совпадает с именем файла, иначе Finder не подставит русское имя.
 - Не переименовывать, иначе сломается обновление установленных копий: com.vpnrouter.*, VPNRouter*, VPNROUTER_*, PF-anchor com.apple/vpn-router, /var/log/vpn-router.log, /var/run/vpn-router-pf.conf.
 - Specs, планы, todo, разборы кладём в local/ (в .gitignore).
-- VPNRouterCore — чистая логика без системных вызовов, всё тестируемое здесь. На macOS маршруты, PF и DNS меняет только VPNRouterDaemon (root) и только через CommandRunner. VPNRouterApp — UI и XPC-клиент без root.
+- CommutatorRouting и VPNRouterCore вычисляют политику без системных вызовов. На macOS маршруты, PF и DNS меняет только VPNRouterDaemon (root) и только через CommandRunner. VPNRouterApp — UI и XPC-клиент без root.
 - Тексты для пользователя — по-русски, комментарии в коде — по-английски и объясняют «почему».
 - Интерфейс — по максимуму из готового SwiftUI: стандартные контролы, стили и раскладки (Form, List, Table, Picker, Toggle, `.bordered`/`.borderedProminent`, системные листы и меню). Своё — только если готового нет: без самодельных кнопок, значков-бейджей, хитбоксов (`contentShape`), подобранных вручную размеров и отступов. Прежде чем писать своё, объясни, почему стандартное не подходит. В одной Form id строк во всех ForEach должны быть уникальны на всю страницу: Form — одна таблица, и совпавшие id разных секций ломают раскладку.
 - Версия живёт в Config/AppInfo.plist и VPNRouterVersion.current, меняет обе make version. Разойдутся — приложение будет просить пароль при каждом запуске.
