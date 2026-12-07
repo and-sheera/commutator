@@ -32,12 +32,32 @@ final class RoutingCore: @unchecked Sendable {
         return rank < 0 ? nil : Int(rank)
     }
 
-    private static func addressParts(_ address: IPAddress) -> (UInt32, UInt64, UInt64) {
+    static func select(matched: Int? = nil, fallback: Int?) -> Int? {
+        let rank = commutator_select_direction(Int32(matched ?? -1), Int32(fallback ?? -1))
+        return rank < 0 ? nil : Int(rank)
+    }
+
+    fileprivate static func addressParts(_ address: IPAddress) -> (UInt32, UInt64, UInt64) {
         func number(_ bytes: ArraySlice<UInt8>) -> UInt64 {
             bytes.reduce(0) { ($0 << 8) | UInt64($1) }
         }
         if address.family == .v4 { return (4, 0, number(address.bytes[...])) }
         return (6, number(address.bytes.prefix(8)), number(address.bytes.suffix(8)))
+    }
+}
+
+/// A single route calculation records which networks the earlier lanes already cover.
+public final class RoutingNetworkClaims {
+    private let claims = commutator_network_claims_new()!
+
+    public init() {}
+
+    deinit { commutator_network_claims_free(claims) }
+
+    @discardableResult
+    public func claim(_ network: CIDR) -> Bool {
+        let (family, high, low) = RoutingCore.addressParts(network.address)
+        return commutator_network_claim(claims, family, high, low, UInt32(network.prefixLength)) != 0
     }
 }
 

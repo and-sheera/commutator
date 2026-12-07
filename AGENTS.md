@@ -9,7 +9,7 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 Для инженерных навыков Matt Pocock читайте [Agent skills](CLAUDE.md#agent-skills).
 
 # Commands
-macOS и VPNRouterCore — выполните `zsh scripts/build-routing-core-macos.sh`, `swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
+macOS и VPNRouterCore — выполните `zsh scripts/build-routing-core-macos.sh swift build` и `make test` на Mac. Приложение собирает `make app`, пакет — `make installer`.
 Общее ядро маршрутизации — Rust 1.95+. Запустите `cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore`.
 Windows — для задач с живой проверкой DNS, IPv4 или WFP начните с [проверки готовности VMware](scripts/windows-stand/directions/README.md). Для проверок службы запустите `scripts/build-windows.ps1 -Test` в Windows PowerShell. Остальные сценарии описаны в [инструкции стенда](DEVELOP.md#стенд-windows).
 Windows — единый установщик собирает `scripts/build-windows-installer.ps1`. Ручной ZIP стенда собирает `scripts/build-windows.ps1 -Package`. Установку, отказ и удаление проверяйте на отдельной чистой Windows 11 x64. [Поставка Windows](DEVELOP.md#пакет-для-windows)

@@ -55,7 +55,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramFiles\Commu
 
 ## Стенд Windows
 
-Соберите службу и её библиотеку из Windows PowerShell. Команда использует встроенный компилятор .NET Framework и Cargo. Файлы `Commutator.exe` и `commutator_routing.dll` появляются в `Build\Windows`. Их устанавливают в один каталог с правом записи только у администратора и системы.
+Соберите службу и её библиотеку из Windows PowerShell. Нужны встроенный компилятор .NET Framework, Rust 1.95+, MSVC Build Tools и Windows SDK. Файлы `Commutator.exe` и `commutator_routing.dll` появляются в `Build\Windows`. Их устанавливают в один каталог с правом записи только у администратора и системы.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\build-windows.ps1
@@ -369,8 +369,7 @@ VPNROUTER_DEMO=1 Build/Commutator.app/Contents/MacOS/VPNRouterApp
 
 ```sh
 cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore
-zsh scripts/build-routing-core-macos.sh
-swift build
+zsh scripts/build-routing-core-macos.sh swift build
 make test
 ```
 

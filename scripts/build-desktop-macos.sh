@@ -8,9 +8,9 @@ LIBRARY="$OUT/$TARGET/release/libcommutator_desktop.dylib"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 cd "$ROOT"
 
-/bin/zsh "$ROOT/scripts/build-routing-core-macos.sh"
 cargo rustc --locked --release --manifest-path Sources/CommutatorDesktop/Cargo.toml \
     --lib --crate-type cdylib --target "$TARGET" --target-dir "$OUT" -- -C link-arg=-Wl,-headerpad_max_install_names
 install_name_tool -id @rpath/libcommutator_desktop.dylib "$LIBRARY"
-swift build --disable-sandbox -c release --arch arm64 --product VPNRouterApp \
+/bin/zsh "$ROOT/scripts/build-routing-core-macos.sh" \
+    swift build --disable-sandbox -c release --arch arm64 --product VPNRouterApp \
     -Xswiftc -DSLINT_DESKTOP -Xlinker "$LIBRARY" -Xlinker -rpath -Xlinker @executable_path/../Frameworks

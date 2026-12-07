@@ -29,7 +29,7 @@ namespace Commutator
 
         public RoutingDirection ForName(string name)
         {
-            return DirectionAt(core.MatchDomain(name)) ?? Fallback;
+            return DirectionAt(core.Select(core.MatchDomain(name)));
         }
 
         public static string TrafficProfile(RoutingDirection direction, Func<string, bool> connected)
@@ -51,16 +51,16 @@ namespace Commutator
 
         public RoutingDirection ForAddress(uint address, IEnumerable<string> names)
         {
-            return MatchAddress(address, names) ?? Fallback;
+            return DirectionAt(core.Select(MatchAddressRank(address, names)));
         }
 
         public RoutingDirection ForKnownAddress(uint address, string[] names, IEnumerable<string> expired,
             Func<string, bool> connected, out bool named)
         {
             named = names.Length != 0;
-            var winner = MatchAddress(address, names);
-            if (named || winner != null)
-                return winner ?? Fallback;
+            int winner = MatchAddressRank(address, names);
+            if (named || winner >= 0)
+                return DirectionAt(core.Select(winner));
 
             // Only use history when there is no current claim on the address.
             var duringOutage = expired.Where(name =>
@@ -72,7 +72,7 @@ namespace Commutator
             return ForAddress(address, duringOutage);
         }
 
-        private RoutingDirection MatchAddress(uint address, IEnumerable<string> names)
+        private int MatchAddressRank(uint address, IEnumerable<string> names)
         {
             int rank = -1;
             foreach (string name in names)
@@ -81,7 +81,7 @@ namespace Commutator
                 if (candidate >= 0 && (rank < 0 || candidate < rank))
                     rank = candidate;
             }
-            return DirectionAt(core.MatchAddress(address, rank));
+            return core.MatchAddress(address, rank);
         }
 
         private RoutingDirection DirectionAt(int rank)

@@ -1,4 +1,4 @@
-use commutator_routing::{Path, Policy, Traffic};
+use commutator_routing::{NetworkClaims, Path, Policy, Traffic};
 
 #[test]
 fn list_order_wins_over_the_longer_domain_suffix() {
@@ -53,4 +53,15 @@ fn outage_blocks_or_goes_direct_according_to_the_winning_direction() {
     assert_eq!(Path::TunnelDown.traffic(false), Traffic::Direct);
     assert_eq!(Path::Direct.traffic(true), Traffic::Direct);
     assert_eq!(Path::Unavailable.traffic(false), Traffic::Blocked);
+}
+
+#[test]
+fn a_route_is_skipped_when_an_earlier_claim_covers_its_entire_network() {
+    let mut claims = NetworkClaims::default();
+    assert!(claims.claim("192.0.2.10".parse().unwrap(), 32));
+    assert!(claims.claim("192.0.2.0".parse().unwrap(), 24));
+    assert!(!claims.claim("192.0.2.128".parse().unwrap(), 25));
+    assert!(claims.claim("2001:db8::".parse().unwrap(), 32));
+    assert!(!claims.claim("2001:db8:1::".parse().unwrap(), 48));
+    assert!(claims.claim("198.51.100.0".parse().unwrap(), 24));
 }

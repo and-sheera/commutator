@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 typedef struct CommutatorPolicy CommutatorPolicy;
+typedef struct CommutatorNetworkClaims CommutatorNetworkClaims;
 
 // Ranks are zero-based, with -1 for no match. Build before sharing the handle.
 CommutatorPolicy *commutator_policy_new(int32_t direction_count, int32_t fallback);
@@ -17,6 +18,12 @@ int32_t commutator_policy_match_domain(const CommutatorPolicy *policy, const uin
 int32_t commutator_policy_match_address(const CommutatorPolicy *policy, uint32_t family, uint64_t high,
                                         uint64_t low, int32_t name_rank);
 int32_t commutator_policy_select(const CommutatorPolicy *policy, int32_t matched);
+int32_t commutator_select_direction(int32_t matched, int32_t fallback);
+
+CommutatorNetworkClaims *commutator_network_claims_new(void);
+void commutator_network_claims_free(CommutatorNetworkClaims *claims);
+uint32_t commutator_network_claim(CommutatorNetworkClaims *claims, uint32_t family, uint64_t high,
+                                  uint64_t low, uint32_t prefix);
 
 #define COMMUTATOR_PATH_DIRECT 0
 #define COMMUTATOR_PATH_TUNNEL_UP 1

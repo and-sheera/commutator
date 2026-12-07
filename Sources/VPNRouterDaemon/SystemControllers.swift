@@ -227,20 +227,17 @@ final class RouteController {
     // interval tree if thousands of live addresses ever make this slow.
     static func routes(for state: PolicyState) -> Set<Route> {
         var desired = Set<Route>()
-        var claimed: [CIDR] = []
+        let claimed = RoutingNetworkClaims()
         func network(_ value: String) -> CIDR? {
             CIDR(value) ?? IPAddress(value).map { CIDR(address: $0, prefixLength: $0.family == .v4 ? 32 : 128) }
         }
         for address in state.control.sorted() {
             if let route = Route.physical(address, snapshot: state.snapshot) { desired.insert(route) }
-            if let cidr = network(address) { claimed.append(cidr) }
+            if let cidr = network(address) { claimed.claim(cidr) }
         }
         for lane in state.lanes {
             for address in lane.addresses.sorted() {
-                guard let cidr = network(address),
-                      !claimed.contains(where: { $0.prefixLength <= cidr.prefixLength && $0.contains(cidr.address) })
-                else { continue }
-                claimed.append(cidr)
+                guard let cidr = network(address), claimed.claim(cidr) else { continue }
                 // A lane down and blocking gets no route: PF drops it wherever it goes.
                 if let interface = lane.interface {
                     if let route = Route.tunnel(address, interface: interface) { desired.insert(route) }

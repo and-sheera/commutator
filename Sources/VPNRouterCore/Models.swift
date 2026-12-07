@@ -416,7 +416,8 @@ public struct RouterSettings: Codable, Equatable, Sendable {
 
     /// What carries the rest, if a route that is on does.
     public var activeDefault: Direction? {
-        directions.first { $0.id == defaultDirection && $0.enabled }
+        let fallback = directions.firstIndex { $0.id == defaultDirection && $0.enabled }
+        return RoutingCore.select(fallback: fallback).map { directions[$0] }
     }
 }
 

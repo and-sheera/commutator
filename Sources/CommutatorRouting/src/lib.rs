@@ -17,6 +17,10 @@ pub enum Traffic {
     Tunnel = 2,
 }
 
+pub fn select_direction(matched: Option<usize>, fallback: Option<usize>) -> Option<usize> {
+    matched.or(fallback)
+}
+
 impl Path {
     pub fn traffic(&self, block_when_down: bool) -> Traffic {
         match self {
@@ -44,6 +48,24 @@ impl Network {
             }
             _ => false,
         }
+    }
+}
+
+/// Claims made by routes in the order they will be applied.
+#[derive(Default)]
+pub struct NetworkClaims(Vec<Network>);
+
+impl NetworkClaims {
+    pub fn claim(&mut self, address: IpAddr, prefix: u32) -> bool {
+        if self
+            .0
+            .iter()
+            .any(|network| network.prefix <= prefix && network.contains(address))
+        {
+            return false;
+        }
+        self.0.push(Network { address, prefix });
+        true
     }
 }
 
@@ -89,7 +111,7 @@ impl Policy {
     }
 
     pub fn select(&self, matched: Option<usize>) -> Option<usize> {
-        matched.or(self.fallback)
+        select_direction(matched, self.fallback)
     }
 
     pub fn match_address(&self, address: IpAddr, name_rank: Option<usize>) -> Option<usize> {

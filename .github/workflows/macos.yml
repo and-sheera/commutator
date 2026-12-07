@@ -22,8 +22,7 @@ jobs:
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Build and test Swift targets
         run: |
-          zsh scripts/build-routing-core-macos.sh
-          swift build
+          zsh scripts/build-routing-core-macos.sh swift build
           make test
       - name: Build the Slint app and XPC adapter
         run: zsh scripts/build-desktop-macos.sh

@@ -1,4 +1,4 @@
-use crate::{Path, Policy};
+use crate::{NetworkClaims, Path, Policy, select_direction};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::slice;
 
@@ -94,6 +94,38 @@ unsafe extern "C" fn commutator_policy_match_address(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn commutator_policy_select(policy: *const Policy, matched: i32) -> i32 {
     result_rank(unsafe { policy.as_ref() }.and_then(|policy| policy.select(rank(matched))))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn commutator_select_direction(matched: i32, fallback: i32) -> i32 {
+    result_rank(select_direction(rank(matched), rank(fallback)))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn commutator_network_claims_new() -> *mut NetworkClaims {
+    Box::into_raw(Box::new(NetworkClaims::default()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_network_claims_free(claims: *mut NetworkClaims) {
+    if !claims.is_null() {
+        drop(unsafe { Box::from_raw(claims) });
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_network_claim(
+    claims: *mut NetworkClaims,
+    family: u32,
+    high: u64,
+    low: u64,
+    prefix: u32,
+) -> u32 {
+    let (Some(claims), Some(address)) = (unsafe { claims.as_mut() }, address(family, high, low))
+    else {
+        return 0;
+    };
+    u32::from(claims.claim(address, prefix))
 }
 
 #[unsafe(no_mangle)]
