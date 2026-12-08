@@ -29,11 +29,10 @@ namespace CommutatorInstaller
                     if (arguments.Length == 2 && arguments[0] == "--install" && administrator)
                         return Run(new SecurityIdentifier(arguments[1]), true, true);
                     Version updateVersion;
-                    if (arguments.Length == 4 && arguments[0] == "--update" && administrator &&
+                    if (arguments.Length == 3 && arguments[0] == "--update" && administrator &&
                         Version.TryParse(arguments[2], out updateVersion) &&
-                        updateVersion == Assembly.GetExecutingAssembly().GetName().Version &&
-                        (arguments[3] == "resume" || arguments[3] == "off"))
-                        return Run(new SecurityIdentifier(arguments[1]), true, true, updateVersion, arguments[3] == "resume");
+                        updateVersion == Assembly.GetExecutingAssembly().GetName().Version)
+                        return Run(new SecurityIdentifier(arguments[1]), true, true, updateVersion);
                     if (arguments.Length != 0)
                         throw new InvalidOperationException("Запустите установщик обычным способом.");
                     return Run(identity.User, administrator, false);
@@ -47,7 +46,7 @@ namespace CommutatorInstaller
         }
 
         private static int Run(SecurityIdentifier operatorSid, bool administrator, bool confirmed,
-            Version updateVersion = null, bool resumeRouting = false)
+            Version updateVersion = null)
         {
             string account = operatorSid.Translate(typeof(NTAccount)).Value;
             using (var window = new Form
@@ -108,7 +107,7 @@ namespace CommutatorInstaller
                     var reporter = new Progress<string>(message => status.Text = message);
                     try
                     {
-                        exitCode = await Task.Run(() => Install(operatorSid, reporter, updateVersion, resumeRouting));
+                        exitCode = await Task.Run(() => Install(operatorSid, reporter, updateVersion));
                     }
                     catch (Exception error)
                     {
@@ -140,7 +139,7 @@ namespace CommutatorInstaller
             }
         }
 
-        private static int Install(SecurityIdentifier operatorSid, IProgress<string> progress, Version updateVersion, bool resumeRouting)
+        private static int Install(SecurityIdentifier operatorSid, IProgress<string> progress, Version updateVersion)
         {
             string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             string staging = Path.Combine(programFiles, "Commutator-Setup-" + Guid.NewGuid().ToString("N"));
@@ -164,7 +163,7 @@ namespace CommutatorInstaller
                 string arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
                     script + "\" -Install -OperatorSid " + operatorSid.Value + " -PublisherSource \"" + assembly.Location + "\"";
                 if (updateVersion != null)
-                    arguments += " -UpdateVersion " + updateVersion.ToString(4) + (resumeRouting ? " -ResumeRouting" : "");
+                    arguments += " -UpdateVersion " + updateVersion.ToString(4);
                 var start = new ProcessStartInfo(powershell, arguments)
                 {
                     UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,

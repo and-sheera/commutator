@@ -56,7 +56,9 @@ namespace Commutator
                 SavesXraySubscriptionServersAcrossRefreshAndRestart(catalog);
                 Console.WriteLine("OK: Xray subscriptions preserve per-direction servers, refresh on schedule and report failures.");
                 SelectsOnlyNewerWindowsReleaseAssets();
+                ReportsFailedRoutingResume(catalog);
                 Console.WriteLine("OK: Windows updates select newer stable releases with the expected asset and SHA-256.");
+                Console.WriteLine("OK: a routing failure during update is reported before setup commits the version.");
                 AuthenticatesPipeAndRecoversAfterStalledClient(catalog).GetAwaiter().GetResult();
                 Console.WriteLine("OK: pipe enforces and revokes operator access in the same session, verifies the server, and recovers after timeout.");
                 return 0;
@@ -98,6 +100,18 @@ namespace Commutator
                 throw new Exception("An equal Windows release was offered as an update.");
         }
 
+        private static void ReportsFailedRoutingResume(string catalog)
+        {
+            var service = new RoutingController(catalog, (updates, stop, report) =>
+            {
+                throw new OpenVpnSessionException("Synthetic network startup failure");
+            });
+            var ready = service.ResumeSavedDirections();
+            if (!ready.Wait(3000) || ready.Result)
+                throw new Exception("Routing startup failure was not reported.");
+            Equal("Synthetic network startup failure", service.Dispatch(new[] { "directions.status" })[1]);
+        }
+
         private static void SavesXraySubscriptionServersAcrossRefreshAndRestart(string catalog)
         {
             const string first = "vless://11111111-1111-4111-8111-111111111111@first.example:443#First";
@@ -121,6 +135,8 @@ namespace Commutator
             {
                 activeUpdates = updates;
                 running = updates.Current.TunnelProfiles.ToArray();
+                updates.Applied = updates.Current;
+                status("Routing rules applied", Array.Empty<string>());
                 return Task.Delay(Timeout.Infinite, stop);
             };
             var controller = new RoutingController(catalog, run, fetch);
@@ -141,8 +157,8 @@ namespace Commutator
                     new RoutingDirection("personal", "Личный", true, secondId, "")
                 }).Fields("directions.apply.v2"));
                 controller = new RoutingController(catalog, run, fetch);
-                controller.ResumeSavedDirections();
-                if (!SpinWait.SpinUntil(() => Volatile.Read(ref running) != null, 3000))
+                var ready = controller.ResumeSavedDirections();
+                if (!ready.Wait(3000) || !ready.Result)
                     throw new Exception("Routing did not start.");
                 Equal(firstId + "," + secondId, string.Join(",", running));
                 var original = activeUpdates.Current;

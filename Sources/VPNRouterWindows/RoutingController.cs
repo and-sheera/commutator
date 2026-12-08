@@ -84,7 +84,7 @@ namespace Commutator
             return settings;
         }
 
-        private void StartDirections(RoutingDirections settings)
+        private void StartDirections(RoutingDirections settings, TaskCompletionSource<bool> readiness = null)
         {
             RequireOff();
             phase = Active;
@@ -101,21 +101,34 @@ namespace Commutator
             stop = new CancellationTokenSource();
             var updates = directionUpdates;
             var token = stop.Token;
-            operation = Task.Run(() => CompleteAsync(() => runDirections(updates, token, (text, states) =>
+            operation = Task.Run(async () =>
             {
-                lock (gate)
+                await CompleteAsync(() => runDirections(updates, token, (text, states) =>
                 {
-                    if (phase != Active)
-                        return;
-                    message = text;
-                    directionStates = states;
-                    directionHealth = updates.Health;
-                    directionDegraded = updates.Degraded;
-                    reported = true;
-                    serverRules = updates.ServerRules;
-                    RecordState();
-                }
-            })));
+                    lock (gate)
+                    {
+                        if (phase != Active)
+                            return;
+                        message = text;
+                        directionStates = states;
+                        directionHealth = updates.Health;
+                        directionDegraded = updates.Degraded;
+                        reported = true;
+                        serverRules = updates.ServerRules;
+                        RecordState();
+                        // The policy can be ready with disconnected VPNs in their configured outage state.
+                        if (readiness != null)
+                        {
+                            if (updates.Health.Values.Contains(DirectionHealth.Failed))
+                                readiness.TrySetResult(false);
+                            else if (updates.Applied != null)
+                                readiness.TrySetResult(true);
+                        }
+                    }
+                }));
+                if (readiness != null)
+                    readiness.TrySetResult(false);
+            });
         }
 
         public string[] Dispatch(string[] request)
@@ -135,7 +148,7 @@ namespace Commutator
                         case "directions.get.v2":
                             return LoadDirections().Fields("directions.v2");
                         case "directions.start":
-                            ResumeSavedDirections();
+                            StartDirections(LoadResolvedDirections());
                             return DirectionSnapshot();
                         case "directions.stop":
                             if (!shuttingDown)
@@ -225,14 +238,19 @@ namespace Commutator
             }
         }
 
-        public void ResumeSavedDirections()
+        private RoutingDirections LoadResolvedDirections()
         {
+            var profiles = Profiles();
+            var subscriptions = new Dictionary<string, XraySubscription>();
+            return LoadDirections().Resolve(profile => ResolveProfile(profiles, profile, subscriptions));
+        }
+
+        public Task<bool> ResumeSavedDirections()
+        {
+            var readiness = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (gate)
-            {
-                var profiles = Profiles();
-                var subscriptions = new Dictionary<string, XraySubscription>();
-                StartDirections(LoadDirections().Resolve(profile => ResolveProfile(profiles, profile, subscriptions)));
-            }
+                StartDirections(LoadResolvedDirections(), readiness);
+            return readiness.Task;
         }
 
         private string[] DeleteProfile(string id)
@@ -493,8 +511,15 @@ namespace Commutator
 
         public Task BeginShutdown()
         {
+            bool resume;
+            return BeginShutdown(out resume);
+        }
+
+        public Task BeginShutdown(out bool resume)
+        {
             lock (gate)
             {
+                resume = phase == Active;
                 shuttingDown = true;
                 Stop();
                 return operation;

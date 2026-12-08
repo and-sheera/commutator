@@ -172,7 +172,7 @@ namespace Commutator
             finally { File.Delete(temporary); }
         }
 
-        public bool Install(IWin32Window owner, int parentId, Func<bool> routingActive)
+        public bool Install(IWin32Window owner, int parentId)
         {
             if (downloaded == null)
                 throw new OpenVpnSessionException("Сначала скачайте обновление.");
@@ -181,13 +181,12 @@ namespace Commutator
                 "Обновление Коммутатора", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return false;
-            bool resume = routingActive();
             using (var identity = WindowsIdentity.GetCurrent())
             using (var current = Process.GetCurrentProcess())
             {
                 string arguments = "-ApplyUpdate" + PackageArguments(downloaded) +
                     " -UpdateOperatorSid " + identity.User.Value + " -DesktopProcess " + parentId +
-                    " -ClientProcess " + current.Id + (resume ? " -ResumeRouting" : "");
+                    " -ClientProcess " + current.Id;
                 var start = Maintenance(arguments);
                 start.UseShellExecute = true;
                 start.Verb = "runas";

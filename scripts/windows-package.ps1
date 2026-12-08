@@ -7,9 +7,6 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')]
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')]
     [version]$UpdateVersion,
-    [Parameter(ParameterSetName = 'Install')]
-    [Parameter(ParameterSetName = 'ApplyUpdate')]
-    [switch]$ResumeRouting,
     [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')][switch]$VerifyUpdate,
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][switch]$ApplyUpdate,
     [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')]
@@ -34,6 +31,7 @@ $appExe = Join-Path $appDirectory 'Commutator.exe'
 $desktopExe = Join-Path $appDirectory 'CommutatorDesktop.exe'
 $serviceName = 'CommutatorRouting'
 $profilesDirectory = Join-Path $appDirectory 'Profiles'
+$routingUpdate = Join-Path $profilesDirectory 'routing-update.v1'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Коммутатор.lnk'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator'
 $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
@@ -145,9 +143,8 @@ function Invoke-VerifiedUpdate {
                 throw 'Выберите «Выйти из приложения» в системном трее и повторите обновление.'
             }
         }
-        $routing = if ($ResumeRouting) { 'resume' } else { 'off' }
         $process = Start-Process -FilePath $package -WorkingDirectory $stage -ArgumentList @(
-            '--update', $sid.Value, $UpdateVersion.ToString(4), $routing) -Wait -PassThru
+            '--update', $sid.Value, $UpdateVersion.ToString(4)) -Wait -PassThru
         $process.Dispose()
     }
     finally {
@@ -221,9 +218,38 @@ function Assert-SameEngineFiles([string]$Archive, [string[]]$Names, [string]$Dir
 }
 
 function Start-InstalledService($Handle, [bool]$Resume) {
-    if ($Resume) { $Handle.Start([string[]]@('resume-directions')) }
+    if ($Resume) {
+        [IO.File]::WriteAllText($routingUpdate, 'starting')
+        $Handle.Start([string[]]@('resume-directions'))
+    }
     else { $Handle.Start() }
     $Handle.WaitForStatus('Running', [TimeSpan]::FromSeconds(60))
+    if (-not $Resume) { return }
+
+    Write-Step 'Восстановление маршрутизации…'
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $state = [IO.File]::ReadAllText($routingUpdate)
+        if ($state -eq 'restored') { return }
+        $Handle.Refresh()
+        if ($state -eq 'failed' -or $Handle.Status -ne 'Running') {
+            throw 'Служба не смогла восстановить маршрутизацию.'
+        }
+        Start-Sleep -Milliseconds 250
+    } while ($elapsed.Elapsed -lt [TimeSpan]::FromMinutes(5))
+    throw 'Служба не подтвердила восстановление маршрутизации.'
+}
+
+function Stop-InstalledService($Handle) {
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $Handle.Refresh()
+    while ($Handle.Status -eq 'StartPending') {
+        if ($elapsed.Elapsed -ge [TimeSpan]::FromSeconds(60)) { throw 'Служба не завершила запуск.' }
+        Start-Sleep -Milliseconds 250
+        $Handle.Refresh()
+    }
+    if ($Handle.Status -notin 'Stopped', 'StopPending') { $Handle.Stop() }
+    $Handle.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
 }
 
 function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publisher) {
@@ -236,6 +262,9 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         -not (Test-Path -LiteralPath (Join-Path $appDirectory "package-$packageId") -PathType Leaf) -or
         $service.PathName -ne ('"{0}" --service' -f $appExe)) {
         throw 'Не удалось подтвердить, что прежняя установка принадлежит пакету Коммутатора.'
+    }
+    if ($service.State -notin 'Running', 'Stopped') {
+        throw 'Дождитесь завершения запуска или остановки службы Коммутатора и повторите обновление.'
     }
     $packageVersion = Get-NormalizedVersion $Version
     if ($UpdateVersion) {
@@ -284,10 +313,17 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     Write-Step 'Обновление окна и системной службы…'
     $changed = [Collections.Generic.List[string]]::new()
     $restartOld = $service.State -eq 'Running'
+    $captureRouting = $restartOld -and $null -ne $UpdateVersion
+    $resume = $false
     $handle = Get-Service -Name $serviceName
     try {
-        if ($restartOld) { Stop-Service -Name $serviceName }
-        $handle.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+        if ($captureRouting) { [IO.File]::WriteAllText($routingUpdate, 'prepare') }
+        Stop-InstalledService $handle
+        if ($captureRouting) {
+            $state = [IO.File]::ReadAllText($routingUpdate)
+            if ($state -notin 'active', 'off') { throw 'Служба не сохранила состояние маршрутизации.' }
+            $resume = $state -eq 'active'
+        }
         $stopped = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
         if ($stopped.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $profilesDirectory 'dns-policy.v1'))) {
             throw 'Служба не подтвердила штатную остановку. Повторите после восстановления сети.'
@@ -297,7 +333,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             $changed.Add($name)
             [IO.File]::Copy((Join-Path $PSScriptRoot $name), $updates[$name], $true)
         }
-        Start-InstalledService $handle ($restartOld -and $ResumeRouting)
+        Start-InstalledService $handle $resume
         Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Version
         Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayIcon -Value $desktopExe
         Set-ItemProperty -LiteralPath $uninstallKey -Name UpdatePublisher -Value $Publisher
@@ -306,9 +342,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         $failure = $_
         try {
             if ($changed.Count) {
-                $handle.Refresh()
-                if ($handle.Status -eq 'Running') { Stop-Service -Name $serviceName }
-                $handle.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+                Stop-InstalledService $handle
                 foreach ($name in $changed) {
                     $backup = Join-Path $PSScriptRoot ("previous-" + $name)
                     if (Test-Path -LiteralPath $backup) { [IO.File]::Copy($backup, $updates[$name], $true) }
@@ -324,7 +358,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
                 else { Set-ItemProperty -LiteralPath $uninstallKey -Name UpdatePublisher -Value $Record.UpdatePublisher }
             }
             $handle.Refresh()
-            if ($restartOld -and $handle.Status -eq 'Stopped') { Start-InstalledService $handle $ResumeRouting }
+            if ($restartOld -and $handle.Status -eq 'Stopped') { Start-InstalledService $handle $resume }
         }
         catch {
             [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'KeepRollback'), '')
@@ -332,7 +366,10 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         }
         throw "$failure Прежняя версия сохранена."
     }
-    finally { $handle.Dispose() }
+    finally {
+        $handle.Dispose()
+        if ($captureRouting) { Remove-Item -LiteralPath $routingUpdate -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Install-Package {

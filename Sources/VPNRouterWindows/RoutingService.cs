@@ -15,6 +15,7 @@ namespace Commutator
         private const string NameInScm = "CommutatorRouting";
         private readonly RoutingController controller;
         private readonly string catalog;
+        private readonly string updateState;
         private CancellationTokenSource stopPipe;
         private Task listener;
         private Timer subscriptionTimer;
@@ -24,6 +25,7 @@ namespace Commutator
             // The command-line build targets the legacy .NET Framework TLS defaults.
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             catalog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Profiles");
+            updateState = Path.Combine(catalog, "routing-update.v1");
             var profiles = new VpnProfiles(catalog);
             controller = new RoutingController(catalog, (updates, stop, status) =>
                 OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status));
@@ -52,7 +54,10 @@ namespace Commutator
                 // A failed native load must surface before Setup considers the service started.
                 using (RoutingCore.Create(0, -1)) { }
                 if (args.Length == 1 && args[0] == "resume-directions")
-                    controller.ResumeSavedDirections();
+                {
+                    var readiness = controller.ResumeSavedDirections();
+                    Task.Run(async () => WriteUpdateState(await readiness ? "restored" : "failed"));
+                }
                 stopPipe = new CancellationTokenSource();
                 listener = RoutingPipe.ListenAsync(pipe, LocalOperators.ReadMembers, controller, stopPipe.Token);
                 subscriptionTimer = new Timer(_ => RefreshSubscriptions(), null, TimeSpan.Zero, TimeSpan.FromMinutes(1));
@@ -66,12 +71,16 @@ namespace Commutator
 
         protected override void OnStop()
         {
-            WaitForPendingOperation(controller.BeginShutdown());
+            bool upgrading = File.Exists(updateState) && File.ReadAllText(updateState) == "prepare";
+            bool resume;
+            WaitForPendingOperation(controller.BeginShutdown(out resume));
             controller.ConfirmShutdown();
             subscriptionTimer.Dispose();
             stopPipe.Cancel();
             try { listener.GetAwaiter().GetResult(); }
             finally { stopPipe.Dispose(); }
+            if (upgrading)
+                WriteUpdateState(resume ? "active" : "off");
         }
 
         protected override void OnShutdown()
@@ -86,6 +95,24 @@ namespace Commutator
             try { controller.RefreshDueSubscriptions(DateTimeOffset.UtcNow); }
             catch (IOException) { /* Retry when the catalog is available again. */ }
             catch (UnauthorizedAccessException) { /* The catalog may temporarily be unavailable during maintenance. */ }
+        }
+
+        private void WriteUpdateState(string state)
+        {
+            string temporary = updateState + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, state);
+                AtomicFile.Commit(temporary, updateState, File.Exists(updateState));
+            }
+            catch (IOException) { /* Setup will time out if it cannot get a routing result. */ }
+            catch (UnauthorizedAccessException) { /* Setup will time out if the catalog is unavailable. */ }
+            finally
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
 
         private void WaitForPendingOperation(Task operation)

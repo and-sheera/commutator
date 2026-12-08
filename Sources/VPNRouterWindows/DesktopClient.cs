@@ -226,13 +226,7 @@ namespace Commutator
                     default:
                         if (parentId == 0)
                             throw new OpenVpnSessionException("Откройте окно Коммутатора для установки обновления.");
-                        bool started = updater.Install(owner, parentId, () =>
-                        {
-                            string phase = Send("directions.status")[0];
-                            if (phase != RoutingController.Off && phase != RoutingController.Active)
-                                throw new OpenVpnSessionException("Дождитесь штатного выключения маршрутизации и повторите.");
-                            return phase == RoutingController.Active;
-                        });
+                        bool started = updater.Install(owner, parentId);
                         return new ClientReply { quit = started, update = updater.Current(started
                             ? "Запускается установка обновления…" : "Установка отменена. Пакет готов к повторной попытке.") };
                 }
@@ -240,7 +234,7 @@ namespace Commutator
             catch (Exception error)
             {
                 string message = error is OpenVpnSessionException ? error.Message :
-                    operation == "update_install" ? "Не удалось запустить обновление. Проверьте доступ к службе и повторите." :
+                    operation == "update_install" ? "Не удалось запустить установщик. Проверьте разрешение на повышение прав и повторите." :
                     operation == "update_download" ? "Не удалось скачать пакет. Проверьте подключение и повторите." :
                     "Не удалось проверить обновления. Проверьте подключение и повторите.";
                 return new ClientReply { update = updater.Current(message) };
