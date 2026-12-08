@@ -137,6 +137,7 @@ namespace Commutator
                 running = updates.Current.TunnelProfiles.ToArray();
                 updates.Applied = updates.Current;
                 status("Routing rules applied", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
                 return Task.Delay(Timeout.Infinite, stop);
             };
             var controller = new RoutingController(catalog, run, fetch);

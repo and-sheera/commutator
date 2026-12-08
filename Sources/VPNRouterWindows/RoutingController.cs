@@ -84,7 +84,7 @@ namespace Commutator
             return settings;
         }
 
-        private void StartDirections(RoutingDirections settings, TaskCompletionSource<bool> readiness = null)
+        private Task<bool> StartDirections(RoutingDirections settings)
         {
             RequireOff();
             phase = Active;
@@ -116,19 +116,11 @@ namespace Commutator
                         reported = true;
                         serverRules = updates.ServerRules;
                         RecordState();
-                        // The policy can be ready with disconnected VPNs in their configured outage state.
-                        if (readiness != null)
-                        {
-                            if (updates.Health.Values.Contains(DirectionHealth.Failed))
-                                readiness.TrySetResult(false);
-                            else if (updates.Applied != null)
-                                readiness.TrySetResult(true);
-                        }
                     }
                 }));
-                if (readiness != null)
-                    readiness.TrySetResult(false);
+                updates.InitialPolicy.TrySetResult(false);
             });
+            return updates.InitialPolicy.Task;
         }
 
         public string[] Dispatch(string[] request)
@@ -247,10 +239,8 @@ namespace Commutator
 
         public Task<bool> ResumeSavedDirections()
         {
-            var readiness = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (gate)
-                StartDirections(LoadResolvedDirections(), readiness);
-            return readiness.Task;
+                return StartDirections(LoadResolvedDirections());
         }
 
         private string[] DeleteProfile(string id)

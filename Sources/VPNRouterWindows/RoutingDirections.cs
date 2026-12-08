@@ -253,6 +253,7 @@ namespace Commutator
     {
         public volatile RoutingDirections Current;
         public volatile RoutingDirections Applied;
+        public readonly TaskCompletionSource<bool> InitialPolicy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
         public volatile IReadOnlyDictionary<string, DirectionHealth> Health =
             new Dictionary<string, DirectionHealth>(StringComparer.Ordinal);

@@ -326,6 +326,8 @@ namespace Commutator
                                 state += item.BlockWhenDown ? " · Трафик заблокирован" : " · Прямой выход";
                             return new[] { item.Id, state };
                         }).ToArray());
+                    // Outage policy can be in effect even when a VPN has not connected.
+                    updates.InitialPolicy.TrySetResult(true);
                     await Task.Delay(500, stop);
                 }
             }
@@ -337,6 +339,7 @@ namespace Commutator
             updates.Session = null;
             if (failure != null && configured && !stop.IsCancellationRequested)
             {
+                updates.InitialPolicy.TrySetResult(false);
                 updates.Degraded = true;
                 var active = (updates.Applied ?? updates.Current).Items.Where(item => item.Enabled).ToArray();
                 updates.Health = active.ToDictionary(item => item.Id, item => DirectionHealth.Failed, StringComparer.Ordinal);
