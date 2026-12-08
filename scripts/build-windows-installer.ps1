@@ -93,7 +93,7 @@ try {
         throw 'Не удалось подтвердить подпись TAP-Windows6.'
     }
     Compress-Archive -LiteralPath @($openVpn, $amnezia, $tap) -DestinationPath $payload
-    & $compiler @arguments @resources $source
+    & $compiler @arguments @resources (Join-Path $build 'Version.cs') $source
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать установщик Коммутатора.' }
 }
 finally {

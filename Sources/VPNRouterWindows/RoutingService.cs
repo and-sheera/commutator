@@ -51,6 +51,8 @@ namespace Commutator
                 }
                 // A failed native load must surface before Setup considers the service started.
                 using (RoutingCore.Create(0, -1)) { }
+                if (args.Length == 1 && args[0] == "resume-directions")
+                    controller.ResumeSavedDirections();
                 stopPipe = new CancellationTokenSource();
                 listener = RoutingPipe.ListenAsync(pipe, LocalOperators.ReadMembers, controller, stopPipe.Token);
                 subscriptionTimer = new Timer(_ => RefreshSubscriptions(), null, TimeSpan.Zero, TimeSpan.FromMinutes(1));

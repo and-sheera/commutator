@@ -23,15 +23,18 @@ namespace Commutator
         private readonly Dictionary<string, Choice[]> subscriptionChoices = new Dictionary<string, Choice[]>();
         private readonly WindowsTray tray;
         private readonly Control trayDispatcher;
+        private readonly WindowsUpdater updater = new WindowsUpdater();
+        private readonly int parentId;
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValue = "Commutator";
         private static readonly string LoginCommand = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CommutatorDesktop.exe") + "\"";
         private string catalogVersion;
 
-        private DesktopClient(WindowsTray tray = null, Control trayDispatcher = null)
+        private DesktopClient(WindowsTray tray = null, Control trayDispatcher = null, int parentId = 0)
         {
             this.tray = tray;
             this.trayDispatcher = trayDispatcher;
+            this.parentId = parentId;
         }
 
         public static void Run(int? parentId = null)
@@ -62,7 +65,7 @@ namespace Commutator
             using (var ui = new Control())
             using (var tray = new WindowsTray())
             {
-                var client = new DesktopClient(tray, ui);
+                var client = new DesktopClient(tray, ui, parentId);
                 var handle = ui.Handle;
                 // A modal dialog can keep the bridge from reading EOF when Slint exits.
                 owner.SynchronizingObject = ui;
@@ -137,6 +140,10 @@ namespace Commutator
             string imported = null;
             switch (request.op)
             {
+                case "update_check":
+                case "update_download":
+                case "update_install":
+                    return Update(request.op, owner);
                 case "poll":
                 case "snapshot":
                     if (request.view_log) return new ClientReply { state = Snapshot(), diagnostics = Diagnostics(request) };
@@ -204,6 +211,40 @@ namespace Commutator
             }
             return new ClientReply { state = Snapshot(), assignment = imported != null && !String.IsNullOrEmpty(request.direction)
                 ? new { direction = request.direction, vpn = imported } : null };
+        }
+
+        private ClientReply Update(string operation, IWin32Window owner)
+        {
+            try
+            {
+                switch (operation)
+                {
+                    case "update_check":
+                        return new ClientReply { update = updater.Current(updater.Check()) };
+                    case "update_download":
+                        return new ClientReply { update = updater.Current(updater.Download()) };
+                    default:
+                        if (parentId == 0)
+                            throw new OpenVpnSessionException("Откройте окно Коммутатора для установки обновления.");
+                        bool started = updater.Install(owner, parentId, () =>
+                        {
+                            string phase = Send("directions.status")[0];
+                            if (phase != RoutingController.Off && phase != RoutingController.Active)
+                                throw new OpenVpnSessionException("Дождитесь штатного выключения маршрутизации и повторите.");
+                            return phase == RoutingController.Active;
+                        });
+                        return new ClientReply { quit = started, update = updater.Current(started
+                            ? "Запускается установка обновления…" : "Установка отменена. Пакет готов к повторной попытке.") };
+                }
+            }
+            catch (Exception error)
+            {
+                string message = error is OpenVpnSessionException ? error.Message :
+                    operation == "update_install" ? "Не удалось запустить обновление. Проверьте доступ к службе и повторите." :
+                    operation == "update_download" ? "Не удалось скачать пакет. Проверьте подключение и повторите." :
+                    "Не удалось проверить обновления. Проверьте подключение и повторите.";
+                return new ClientReply { update = updater.Current(message) };
+            }
         }
 
         private static string[] Send(params string[] fields)
@@ -479,6 +520,8 @@ namespace Commutator
             public string error { get; set; }
             public string diagnostics { get; set; }
             public string site_result { get; set; }
+            public WindowsUpdater.Status update { get; set; }
+            public bool quit { get; set; }
             public string direction_check { get; set; }
             public WindowsTray.TrayCommand tray_action { get; set; }
         }

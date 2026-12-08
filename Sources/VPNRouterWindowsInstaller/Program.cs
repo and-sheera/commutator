@@ -28,6 +28,12 @@ namespace CommutatorInstaller
                     bool administrator = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
                     if (arguments.Length == 2 && arguments[0] == "--install" && administrator)
                         return Run(new SecurityIdentifier(arguments[1]), true, true);
+                    Version updateVersion;
+                    if (arguments.Length == 4 && arguments[0] == "--update" && administrator &&
+                        Version.TryParse(arguments[2], out updateVersion) &&
+                        updateVersion == Assembly.GetExecutingAssembly().GetName().Version &&
+                        (arguments[3] == "resume" || arguments[3] == "off"))
+                        return Run(new SecurityIdentifier(arguments[1]), true, true, updateVersion, arguments[3] == "resume");
                     if (arguments.Length != 0)
                         throw new InvalidOperationException("Запустите установщик обычным способом.");
                     return Run(identity.User, administrator, false);
@@ -40,7 +46,8 @@ namespace CommutatorInstaller
             }
         }
 
-        private static int Run(SecurityIdentifier operatorSid, bool administrator, bool confirmed)
+        private static int Run(SecurityIdentifier operatorSid, bool administrator, bool confirmed,
+            Version updateVersion = null, bool resumeRouting = false)
         {
             string account = operatorSid.Translate(typeof(NTAccount)).Value;
             using (var window = new Form
@@ -52,7 +59,8 @@ namespace CommutatorInstaller
             using (var layout = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(20) })
             using (var description = new Label
             {
-                Text = "Коммутатор установит VPN-движки и драйверы.\r\nОператор: " + account, AutoSize = true
+                Text = (updateVersion == null ? "Коммутатор установит VPN-движки и драйверы." :
+                    "Коммутатор обновит окно и системную службу.") + "\r\nОператор: " + account, AutoSize = true
             })
             using (var status = new Label { AutoSize = true })
             using (var progress = new ProgressBar { Width = 400, Style = ProgressBarStyle.Marquee, Visible = false })
@@ -100,12 +108,13 @@ namespace CommutatorInstaller
                     var reporter = new Progress<string>(message => status.Text = message);
                     try
                     {
-                        exitCode = await Task.Run(() => Install(operatorSid, reporter));
+                        exitCode = await Task.Run(() => Install(operatorSid, reporter, updateVersion, resumeRouting));
                     }
                     catch (Exception error)
                     {
                         exitCode = 1;
-                        MessageBox.Show(window, error.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        string recovery = updateVersion == null ? "" : "\r\nОткройте «Коммутатор» из меню «Пуск».";
+                        MessageBox.Show(window, error.Message + recovery, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                     finally
                     {
@@ -115,7 +124,8 @@ namespace CommutatorInstaller
                     if (exitCode == 0 || exitCode == 3010)
                     {
                         string next = exitCode == 3010 ? "Перезагрузите компьютер. Затем откройте" : "Откройте";
-                        MessageBox.Show(window, "Коммутатор установлен. " + next + " «Коммутатор» из меню «Пуск».",
+                        string result = updateVersion == null ? "Коммутатор установлен. " : "Коммутатор обновлён. ";
+                        MessageBox.Show(window, result + next + " «Коммутатор» из меню «Пуск».",
                             Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                     window.Close();
@@ -130,7 +140,7 @@ namespace CommutatorInstaller
             }
         }
 
-        private static int Install(SecurityIdentifier operatorSid, IProgress<string> progress)
+        private static int Install(SecurityIdentifier operatorSid, IProgress<string> progress, Version updateVersion, bool resumeRouting)
         {
             string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             string staging = Path.Combine(programFiles, "Commutator-Setup-" + Guid.NewGuid().ToString("N"));
@@ -151,8 +161,11 @@ namespace CommutatorInstaller
                 }
                 string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
                 string script = Path.Combine(staging, "windows-package.ps1");
-                var start = new ProcessStartInfo(powershell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
-                    script + "\" -Install -OperatorSid " + operatorSid.Value)
+                string arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+                    script + "\" -Install -OperatorSid " + operatorSid.Value + " -PublisherSource \"" + assembly.Location + "\"";
+                if (updateVersion != null)
+                    arguments += " -UpdateVersion " + updateVersion.ToString(4) + (resumeRouting ? " -ResumeRouting" : "");
+                var start = new ProcessStartInfo(powershell, arguments)
                 {
                     UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                     StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = staging

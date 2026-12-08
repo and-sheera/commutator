@@ -104,6 +104,10 @@ export component DesktopWindow inherits Window {
     in property <bool> login-supported;
     in property <bool> launch-at-login;
     in property <bool> management-supported;
+    in property <bool> windows-updates;
+    in-out property <string> update-message;
+    in property <bool> update-can-download;
+    in property <bool> update-can-install;
     in property <bool> tray-visible: true;
     in property <bool> subscription-agent-supported;
     in property <string> subscription-agent;
@@ -154,6 +158,9 @@ export component DesktopWindow inherits Window {
     callback set-tray(bool);
     callback set-subscription-agent(string);
     callback manage(string);
+    callback update-check();
+    callback update-download();
+    callback update-install();
     callback load-diagnostics();
     callback copy-diagnostics(string);
     callback set-traffic(bool);
@@ -548,6 +555,29 @@ export component DesktopWindow inherits Window {
                         alignment: start;
                         Button { text: "Проверить сейчас"; enabled: !root.busy && !root.dirty; clicked => { root.manage("update"); } }
                         Button { text: "Системный компонент…"; enabled: !root.busy; clicked => { root.manage("component"); } }
+                    }
+                }
+                if root.windows-updates: SectionBox {
+                    Heading { text: "Обновления"; }
+                    if root.update-message != "": Hint { text: root.update-message; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Button {
+                            text: "Проверить сейчас";
+                            enabled: !root.busy;
+                            clicked => { root.update-message = "Проверка обновлений…"; root.update-check(); }
+                        }
+                        if root.update-can-download: Button {
+                            text: "Скачать";
+                            enabled: !root.busy;
+                            clicked => { root.update-message = "Загрузка и проверка пакета…"; root.update-download(); }
+                        }
+                        if root.update-can-install: Button {
+                            text: "Установить…";
+                            enabled: !root.busy && !root.dirty;
+                            clicked => { root.update-install(); }
+                        }
                     }
                 }
                 if root.management-supported: Button { text: "Удалить Коммутатор…"; enabled: !root.busy && !root.dirty; clicked => { root.manage("uninstall"); } }

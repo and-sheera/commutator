@@ -2,12 +2,29 @@
 param(
     [Parameter(Mandatory, ParameterSetName = 'Install')][switch]$Install,
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$OperatorSid,
+    [Parameter(Mandatory, ParameterSetName = 'Install')][string]$PublisherSource,
+    [Parameter(ParameterSetName = 'Install')]
+    [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')]
+    [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')]
+    [version]$UpdateVersion,
+    [Parameter(ParameterSetName = 'Install')]
+    [Parameter(ParameterSetName = 'ApplyUpdate')]
+    [switch]$ResumeRouting,
+    [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')][switch]$VerifyUpdate,
+    [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][switch]$ApplyUpdate,
+    [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')]
+    [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][string]$UpdatePath,
+    [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][string]$UpdateOperatorSid,
+    [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][int]$DesktopProcess,
+    [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][int]$ClientProcess,
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall,
     [Parameter(ParameterSetName = 'Uninstall')][switch]$Quiet
 )
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+# A process elevated over a standard user's session must load only inbox PowerShell modules.
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
 $maintenance = Join-Path $programFiles 'Commutator Maintenance'
 $maintenanceScript = Join-Path $maintenance 'windows-package.ps1'
@@ -46,7 +63,7 @@ if ($Uninstall -and -not $Quiet) {
         'Удаление Коммутатора', 'YesNo', 'Question', 'Button2')
     if ($confirmation -ne 'Yes') { exit }
 }
-elseif (-not $administrator) { throw 'Нужны права администратора.' }
+elseif (-not $administrator -and -not $VerifyUpdate) { throw 'Нужны права администратора.' }
 
 function Write-Step([string]$Message) {
     [Console]::WriteLine($Message)
@@ -65,6 +82,93 @@ function Assert-InstalledDirectory([string]$Path) {
         ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Каталог установки Коммутатора имеет неожиданный путь или тип.'
     }
+}
+
+function Get-NormalizedVersion([version]$Version) {
+    [version]::new($Version.Major, $Version.Minor, [Math]::Max(0, $Version.Build), [Math]::Max(0, $Version.Revision))
+}
+
+function Get-PackagePublisher([string]$Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -eq 'NotSigned') { return '' }
+    if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode') {
+        throw 'Не удалось подтвердить подпись пакета Коммутатора.'
+    }
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha256.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '') }
+    finally { $sha256.Dispose() }
+}
+
+function Assert-UpdateVersion($Record, [version]$Version) {
+    if ($Record.InstallLocation -ne $appDirectory -or $Version -le (Get-NormalizedVersion $Record.DisplayVersion)) {
+        throw 'Для обновления нужна более новая версия официального пакета Коммутатора.'
+    }
+}
+
+function Assert-UpdatePackage([string]$Path) {
+    $record = Get-ItemProperty -LiteralPath $uninstallKey
+    Assert-UpdateVersion $record $UpdateVersion
+    if (-not $record.UpdatePublisher -or (Get-PackagePublisher $Path) -cne $record.UpdatePublisher) {
+        throw 'Подпись пакета не совпадает с подписью установленного издателя.'
+    }
+    if ([Reflection.AssemblyName]::GetAssemblyName($Path).Version -ne $UpdateVersion) {
+        throw 'Версия скачанного пакета не совпадает с версией выпуска.'
+    }
+}
+
+function Invoke-VerifiedUpdate {
+    Assert-InstalledDirectory $maintenance
+    $sid = [Security.Principal.SecurityIdentifier]::new($UpdateOperatorSid)
+    if ($UpdatePath -notmatch '\A[A-Za-z]:\\[^:]+\\Commutator-Setup-x64\.exe\z') {
+        throw 'Не удалось найти скачанный установщик.'
+    }
+    $stage = Join-Path $programFiles ('Commutator-Update-' + [guid]::NewGuid().ToString('N'))
+    $permissions = [Security.AccessControl.DirectorySecurity]::new()
+    $permissions.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    $null = [IO.Directory]::CreateDirectory($stage, $permissions)
+    $package = Join-Path $stage 'Commutator-Setup-x64.exe'
+    try {
+        # Validate the protected copy that will run. The downloaded file belongs to the operator.
+        $source = [IO.File]::Open($UpdatePath, 'Open', 'Read', 'Read')
+        try {
+            if ($source.Length -le 0 -or $source.Length -gt 256MB) { throw 'Недопустимый размер пакета обновления.' }
+            $destination = [IO.File]::Open($package, 'CreateNew', 'Write', 'None')
+            try { $source.CopyTo($destination) }
+            finally { $destination.Dispose() }
+        }
+        finally { $source.Dispose() }
+        Assert-UpdatePackage $package
+
+        # Wait only for this window and its client. Setup also checks other sessions under the package mutex.
+        foreach ($process in @(Get-Process -Id $DesktopProcess, $ClientProcess -ErrorAction SilentlyContinue)) {
+            if ($process.Path -in $appExe, $desktopExe -and -not $process.WaitForExit(15000)) {
+                throw 'Выберите «Выйти из приложения» в системном трее и повторите обновление.'
+            }
+        }
+        $routing = if ($ResumeRouting) { 'resume' } else { 'off' }
+        $process = Start-Process -FilePath $package -WorkingDirectory $stage -ArgumentList @(
+            '--update', $sid.Value, $UpdateVersion.ToString(4), $routing) -Wait -PassThru
+        $process.Dispose()
+    }
+    finally {
+        [IO.File]::Delete($package)
+        [IO.Directory]::Delete($stage)
+    }
+}
+
+if ($VerifyUpdate) {
+    try { Assert-UpdatePackage $UpdatePath; exit 0 }
+    catch { exit 1 }
+}
+if ($ApplyUpdate) {
+    try { Invoke-VerifiedUpdate }
+    catch {
+        Add-Type -AssemblyName System.Windows.Forms
+        $null = [Windows.Forms.MessageBox]::Show(
+            "$($_.Exception.Message) Откройте «Коммутатор» из меню «Пуск».", 'Обновление Коммутатора', 'OK', 'Error')
+        exit 1
+    }
+    exit
 }
 
 function Remove-Package {
@@ -116,7 +220,13 @@ function Assert-SameEngineFiles([string]$Archive, [string[]]$Names, [string]$Dir
     finally { $zip.Dispose() }
 }
 
-function Update-Package($Record, [string]$Version, $Dependencies) {
+function Start-InstalledService($Handle, [bool]$Resume) {
+    if ($Resume) { $Handle.Start([string[]]@('resume-directions')) }
+    else { $Handle.Start() }
+    $Handle.WaitForStatus('Running', [TimeSpan]::FromSeconds(60))
+}
+
+function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publisher) {
     Assert-InstalledDirectory $maintenance
     Assert-InstalledDirectory $appDirectory
     Assert-InstalledDirectory $profilesDirectory
@@ -127,7 +237,16 @@ function Update-Package($Record, [string]$Version, $Dependencies) {
         $service.PathName -ne ('"{0}" --service' -f $appExe)) {
         throw 'Не удалось подтвердить, что прежняя установка принадлежит пакету Коммутатора.'
     }
-    if ([version]$Version -lt [version]$Record.DisplayVersion) { throw 'Уже установлена более новая версия Коммутатора.' }
+    $packageVersion = Get-NormalizedVersion $Version
+    if ($UpdateVersion) {
+        Assert-UpdateVersion $Record $UpdateVersion
+        if ($packageVersion -ne $UpdateVersion -or -not $Publisher -or $Publisher -cne $Record.UpdatePublisher) {
+            throw 'Издатель или версия пакета изменились. Повторите проверку обновлений.'
+        }
+    }
+    elseif ($packageVersion -lt (Get-NormalizedVersion $Record.DisplayVersion)) {
+        throw 'Уже установлена более новая версия Коммутатора.'
+    }
     Assert-DesktopClosed
     Assert-SameEngineFiles (Join-Path $PSScriptRoot 'EngineFiles.zip') @(
         'OpenVPN/openvpn.exe', 'AmneziaWG/amneziawg.exe', 'AmneziaWG/awg.exe', 'TapDriver/tap0901.cat'
@@ -178,9 +297,10 @@ function Update-Package($Record, [string]$Version, $Dependencies) {
             $changed.Add($name)
             [IO.File]::Copy((Join-Path $PSScriptRoot $name), $updates[$name], $true)
         }
-        Start-Service -Name $serviceName
+        Start-InstalledService $handle ($restartOld -and $ResumeRouting)
         Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Version
         Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayIcon -Value $desktopExe
+        Set-ItemProperty -LiteralPath $uninstallKey -Name UpdatePublisher -Value $Publisher
     }
     catch {
         $failure = $_
@@ -196,15 +316,21 @@ function Update-Package($Record, [string]$Version, $Dependencies) {
                 }
                 Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Record.DisplayVersion
                 Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayIcon -Value $Record.DisplayIcon
+                if ($null -eq $Record.UpdatePublisher) {
+                    if ($null -ne (Get-ItemProperty -LiteralPath $uninstallKey).UpdatePublisher) {
+                        Remove-ItemProperty -LiteralPath $uninstallKey -Name UpdatePublisher
+                    }
+                }
+                else { Set-ItemProperty -LiteralPath $uninstallKey -Name UpdatePublisher -Value $Record.UpdatePublisher }
             }
             $handle.Refresh()
-            if ($restartOld -and $handle.Status -eq 'Stopped') { Start-Service -Name $serviceName }
+            if ($restartOld -and $handle.Status -eq 'Stopped') { Start-InstalledService $handle $ResumeRouting }
         }
         catch {
             [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'KeepRollback'), '')
             throw "$failure Откат обновления не завершился: $_. Резервные копии сохранены в $PSScriptRoot."
         }
-        throw $failure
+        throw "$failure Прежняя версия сохранена."
     }
     finally { $handle.Dispose() }
 }
@@ -218,14 +344,16 @@ function Install-Package {
     $appInfo = [xml][IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AppInfo.plist'))
     $version = $appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
     if ($version -notmatch '\A\d+(?:\.\d+){1,3}\z') { throw 'В пакете не указана версия Коммутатора.' }
+    $publisher = Get-PackagePublisher $PublisherSource
     $dependencies = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'windows-package-dependencies.psd1')
     if ((Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $dependencies.Xray.File) -Algorithm SHA256).Hash -ne $dependencies.Xray.Sha256) {
         throw 'Архив Xray повреждён. Получите установщик заново.'
     }
     if (Test-Path -LiteralPath $uninstallKey) {
-        Update-Package (Get-ItemProperty -LiteralPath $uninstallKey) $version $dependencies
+        Update-Package (Get-ItemProperty -LiteralPath $uninstallKey) $version $dependencies $publisher
         return
     }
+    if ($UpdateVersion) { throw 'Прежняя установка Коммутатора не найдена. Запустите установщик вручную.' }
     if ((Test-Path -LiteralPath $maintenance) -or (Test-Path -LiteralPath $appDirectory) -or
         (Get-Service $serviceName -ErrorAction SilentlyContinue) -or
         (Get-LocalGroup 'Commutator Operators' -ErrorAction SilentlyContinue)) {
@@ -245,6 +373,7 @@ function Install-Package {
         $properties = @{
             DisplayName = 'Коммутатор'
             DisplayVersion = $version
+            UpdatePublisher = $publisher
             DisplayIcon = $desktopExe
             InstallLocation = $appDirectory
             PackageId = $packageId

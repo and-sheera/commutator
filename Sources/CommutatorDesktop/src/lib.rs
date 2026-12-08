@@ -162,8 +162,18 @@ pub struct Reply {
     tray_action: Option<TrayAction>,
     draft: Option<Draft>,
     assignment: Option<Assignment>,
+    update: Option<UpdateStatus>,
+    #[serde(default)]
+    quit: bool,
     #[serde(default)]
     unavailable: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdateStatus {
+    message: String,
+    can_download: bool,
+    can_install: bool,
 }
 
 #[derive(Deserialize)]
@@ -342,6 +352,14 @@ fn apply_reply(
     if let Some(result) = reply.site_result {
         window.set_site_result(result.into());
     }
+    if let Some(update) = reply.update {
+        window.set_update_message(update.message.into());
+        window.set_update_can_download(update.can_download);
+        window.set_update_can_install(update.can_install);
+    }
+    if reply.quit {
+        let _ = slint::quit_event_loop();
+    }
     if operation == "poll" {
         window.set_polling(false);
     } else {
@@ -397,6 +415,7 @@ pub fn run(
     check_activation: impl Fn() -> bool + 'static,
 ) -> Result<(), slint::PlatformError> {
     let window = DesktopWindow::new()?;
+    window.set_windows_updates(cfg!(windows));
     let tray = Tray::new()?;
     let about = AboutWindow::new()?;
     let draft = Rc::new(VecModel::<Route>::default());
@@ -506,6 +525,9 @@ pub fn run(
         on_manage,
         |task| json!({"op":"manage","task":task.as_str()})
     );
+    action!(on_update_check, || json!({"op":"update_check"}));
+    action!(on_update_download, || json!({"op":"update_download"}));
+    action!(on_update_install, || json!({"op":"update_install"}));
     {
         let weak = window.as_weak();
         let tx = tx.clone();

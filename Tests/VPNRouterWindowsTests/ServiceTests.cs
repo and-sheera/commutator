@@ -55,6 +55,8 @@ namespace Commutator
                 Console.WriteLine("OK: direct Xray links persist and can be assigned alongside OpenVPN.");
                 SavesXraySubscriptionServersAcrossRefreshAndRestart(catalog);
                 Console.WriteLine("OK: Xray subscriptions preserve per-direction servers, refresh on schedule and report failures.");
+                SelectsOnlyNewerWindowsReleaseAssets();
+                Console.WriteLine("OK: Windows updates select newer stable releases with the expected asset and SHA-256.");
                 AuthenticatesPipeAndRecoversAfterStalledClient(catalog).GetAwaiter().GetResult();
                 Console.WriteLine("OK: pipe enforces and revokes operator access in the same session, verifies the server, and recovers after timeout.");
                 return 0;
@@ -67,6 +69,33 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void SelectsOnlyNewerWindowsReleaseAssets()
+        {
+            const string digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            Func<string, bool, string, string, string> release = (tag, preview, repository, hash) =>
+                "{\"tag_name\":\"" + tag + "\",\"prerelease\":" + (preview ? "true" : "false") +
+                ",\"assets\":[{\"name\":\"Commutator-Setup-x64.exe\",\"size\":123,\"digest\":\"" + hash +
+                "\",\"browser_download_url\":\"https://github.com/" + repository +
+                "/releases/download/" + tag + "/Commutator-Setup-x64.exe\"}]}";
+            const string official = "and-sheera/commutator";
+            string json = "[" + String.Join(",", new[] {
+                "{\"tag_name\":\"v4.0.0\",\"assets\":[]}",
+                release("v3.0.0", true, official, digest),
+                release("v2.8.0", false, "other/commutator", digest),
+                release("v2.7.0", false, official, ""),
+                release("v2.1.0", false, official, digest),
+                release("v2.2.0", false, official, digest),
+                release("v2.0.0", false, official, digest)
+            }) + "]";
+            var available = WindowsRelease.Find(json, new Version(2, 0, 0, 0));
+            Equal("2.2.0.0", available.Version.ToString());
+            if (available.Length != 123)
+                throw new Exception("The Windows release lost its declared asset size.");
+            Equal(digest.Substring(7), available.Sha256);
+            if (WindowsRelease.Find(json, new Version(2, 2)) != null)
+                throw new Exception("An equal Windows release was offered as an update.");
         }
 
         private static void SavesXraySubscriptionServersAcrossRefreshAndRestart(string catalog)
@@ -112,7 +141,7 @@ namespace Commutator
                     new RoutingDirection("personal", "Личный", true, secondId, "")
                 }).Fields("directions.apply.v2"));
                 controller = new RoutingController(catalog, run, fetch);
-                controller.Dispatch(new[] { "directions.start" });
+                controller.ResumeSavedDirections();
                 if (!SpinWait.SpinUntil(() => Volatile.Read(ref running) != null, 3000))
                     throw new Exception("Routing did not start.");
                 Equal(firstId + "," + secondId, string.Join(",", running));

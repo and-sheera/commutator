@@ -135,9 +135,7 @@ namespace Commutator
                         case "directions.get.v2":
                             return LoadDirections().Fields("directions.v2");
                         case "directions.start":
-                            var profiles = Profiles();
-                            var subscriptions = new Dictionary<string, XraySubscription>();
-                            StartDirections(LoadDirections().Resolve(profile => ResolveProfile(profiles, profile, subscriptions)));
+                            ResumeSavedDirections();
                             return DirectionSnapshot();
                         case "directions.stop":
                             if (!shuttingDown)
@@ -224,6 +222,16 @@ namespace Commutator
                 if (request.Length > 0 && request[0].StartsWith("subscription.", StringComparison.Ordinal))
                     return DispatchSubscription(request);
                 throw new OpenVpnSessionException("Служба Коммутатора не распознала команду.");
+            }
+        }
+
+        public void ResumeSavedDirections()
+        {
+            lock (gate)
+            {
+                var profiles = Profiles();
+                var subscriptions = new Dictionary<string, XraySubscription>();
+                StartDirections(LoadDirections().Resolve(profile => ResolveProfile(profiles, profile, subscriptions)));
             }
         }
 
