@@ -12,6 +12,7 @@ namespace Commutator
     {
         private readonly Icon icon;
         private readonly NotifyIcon notification;
+        private readonly string activationEvent;
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
         private readonly Queue<TrayCommand> commands = new Queue<TrayCommand>();
         private string currentStatus;
@@ -21,6 +22,8 @@ namespace Commutator
 
         public WindowsTray()
         {
+            activationEvent = Environment.GetEnvironmentVariable("COMMUTATOR_DESKTOP_ACTIVATION_EVENT")
+                ?? @"Local\Commutator.Desktop.Activate";
             using (var stream = typeof(WindowsTray).Assembly.GetManifestResourceStream("Commutator.AppIcon.png"))
             using (var original = new Bitmap(stream))
             using (var bitmap = new Bitmap(original, SystemInformation.SmallIconSize))
@@ -96,10 +99,10 @@ namespace Commutator
             menu.Items.Add(new ToolStripMenuItem("Выйти из приложения", null, (sender, args) => Enqueue("exit")));
         }
 
-        private static void OpenWindow()
+        private void OpenWindow()
         {
             EventWaitHandle activation;
-            if (EventWaitHandle.TryOpenExisting(@"Local\Commutator.Desktop.Activate", out activation))
+            if (EventWaitHandle.TryOpenExisting(activationEvent, out activation))
                 using (activation)
                     activation.Set();
         }
