@@ -240,9 +240,9 @@ function Remove-Installation {
 
 function Install-Commutator {
     $windows = Get-CimInstance Win32_OperatingSystem
-    if ($windows.ProductType -ne 1 -or [int]$windows.BuildNumber -lt 22000 -or
+    if ($windows.ProductType -ne 1 -or [int]$windows.BuildNumber -lt 19044 -or
         (Get-CimInstance Win32_Processor | Where-Object Architecture -ne 9)) {
-        throw 'Для этого пакета нужна Windows 11 x64.'
+        throw 'Для этого пакета нужна Windows 10 21H2 (сборка 19044) или новее, x64.'
     }
     $sourceExe = Join-Path $PSScriptRoot 'Commutator.exe'
     $sourceRoutingLibrary = Join-Path $PSScriptRoot 'commutator_routing.dll'

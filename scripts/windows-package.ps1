@@ -374,9 +374,9 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
 
 function Install-Package {
     $system = Get-CimInstance Win32_OperatingSystem
-    if ($system.ProductType -ne 1 -or [int]$system.BuildNumber -lt 22000 -or
+    if ($system.ProductType -ne 1 -or [int]$system.BuildNumber -lt 19044 -or
         (Get-CimInstance Win32_Processor | Where-Object Architecture -ne 9)) {
-        throw 'Для этого пакета нужна Windows 11 x64.'
+        throw 'Для этого пакета нужна Windows 10 21H2 (сборка 19044) или новее, x64.'
     }
     $appInfo = [xml][IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AppInfo.plist'))
     $version = $appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
@@ -428,6 +428,7 @@ function Install-Package {
         $registration = @{
             Operator = $operatorAccount
             PackageId = $packageId
+            Desktop = $true
             VpnToolsArchive = Join-Path $PSScriptRoot 'EngineFiles.zip'
             XrayArchive = Join-Path $PSScriptRoot $dependencies.Xray.File
             XraySha256 = $dependencies.Xray.Sha256
