@@ -66,6 +66,8 @@ namespace Commutator
             uint servicePid = 0;
             string openVpn = null;
             var subscriptionProfiles = new Dictionary<string, XrayProfile>(StringComparer.OrdinalIgnoreCase);
+            // What each saved profile was when its tunnel started, so a new login or server restarts it alone.
+            var startedFingerprints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             Func<RoutingTunnel, IPAddress, bool> reserve = (tunnel, endpoint) =>
             {
@@ -76,6 +78,8 @@ namespace Commutator
             };
             Func<string, Task<RoutingTunnel>> startTunnel = async profile =>
             {
+                // Taken before the profile is read: a change made meanwhile restarts it once more.
+                startedFingerprints[profile] = profiles.Fingerprint(profile);
                 if (VpnProfiles.IsXray(profile))
                 {
                     XrayProfile config;
@@ -167,6 +171,8 @@ namespace Commutator
                                 subscriptionProfiles.ContainsKey(pair.Key) &&
                                 ((XrayTunnel)pair.Value).ProfileFingerprint != subscriptionProfiles[pair.Key].Fingerprint)
                                 .Select(pair => pair.Key), StringComparer.OrdinalIgnoreCase);
+                            changedProfiles.UnionWith(VpnProfiles.Changed(pool.Items.Keys.Where(desired.Contains),
+                                startedFingerprints, profiles.Fingerprint));
                             var adapters = Tunnel.AdapterNames();
                             int openVpnCount = desired.Count(profile => !VpnProfiles.IsWireGuard(profile) && !VpnProfiles.IsXray(profile));
                             bool needsWireGuard = desired.Any(VpnProfiles.IsWireGuard);

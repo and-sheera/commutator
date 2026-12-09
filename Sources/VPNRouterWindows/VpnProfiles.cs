@@ -143,6 +143,56 @@ namespace Commutator
             File.Delete(ExistingPath(id));
         }
 
+        /// <summary>
+        /// What a running tunnel of a saved profile was started with: its server, login and
+        /// configuration, not its name. A changed fingerprint means the tunnel must restart.
+        /// Trusted files and subscription servers have none here.
+        /// </summary>
+        public string Fingerprint(string id)
+        {
+            if (!ManagedId.IsMatch(id) || IsSubscription(id))
+                return null;
+            try
+            {
+                var saved = Read(id);
+                // Only a digest, kept in the service's memory, so the secrets themselves are not held twice.
+                using (var hash = SHA256.Create())
+                using (var buffer = new MemoryStream())
+                using (var writer = new BinaryWriter(buffer, OpenVpnProfile.Utf8))
+                {
+                    writer.Write(saved.Server);
+                    writer.Write(saved.Username);
+                    writer.Write(saved.Password);
+                    writer.Write(saved.KeyPassword);
+                    writer.Write(saved.Source);
+                    string digest = BitConverter.ToString(hash.ComputeHash(buffer.GetBuffer(), 0, (int)buffer.Length));
+                    Array.Clear(buffer.GetBuffer(), 0, (int)buffer.Length);
+                    return digest;
+                }
+            }
+            catch (OpenVpnSessionException) { return null; }
+        }
+
+        /// <summary>
+        /// The running tunnels whose saved profile changed since they started. A profile that is
+        /// gone keeps its tunnel until the directions drop it.
+        /// </summary>
+        public static HashSet<string> Changed(IEnumerable<string> running, IDictionary<string, string> started,
+            Func<string, string> fingerprint)
+        {
+            var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string profile in running)
+            {
+                string before;
+                if (!started.TryGetValue(profile, out before) || before == null)
+                    continue;
+                string now = fingerprint(profile);
+                if (now != null && now != before)
+                    changed.Add(profile);
+            }
+            return changed;
+        }
+
         public WireGuardProfile ReadWireGuard(string id)
         {
             return WireGuardProfile.Parse(Read(id).Source);

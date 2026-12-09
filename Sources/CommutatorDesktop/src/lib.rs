@@ -2979,11 +2979,11 @@ mod tests {
         );
         harness.reply(
             "delete_profile",
-            json!({"error": "Дождитесь выключения текущей маршрутизации."}),
+            json!({"error": "Сохранённый профиль VPN отсутствует."}),
         );
         assert!(exists(
             window,
-            "⛔ Дождитесь выключения текущей маршрутизации.",
+            "⛔ Сохранённый профиль VPN отсутствует.",
             AccessibleRole::Text
         ));
         assert_eq!(window.get_error(), "", "said in the VPN's own section");

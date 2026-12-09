@@ -68,6 +68,8 @@ namespace Commutator
                 Console.WriteLine("OK: connection errors are reported after rollback.");
                 SavesProfilesAcrossServiceRestarts(catalog);
                 Console.WriteLine("OK: OpenVPN profiles can be imported, edited, selected and deleted.");
+                ChangesProfilesWhileRoutingRuns(catalog);
+                Console.WriteLine("OK: VPNs change while routing runs and only the tunnels of a changed profile restart.");
                 SavesWireGuardProfilesAcrossServiceRestarts(catalog);
                 Console.WriteLine("OK: WireGuard and Amnezia share the saved profile and direction workflow.");
                 SavesXrayProfilesAcrossServiceRestarts(catalog);
@@ -1129,6 +1131,97 @@ namespace Commutator
                     throw new InvalidOperationException("The login state disclosed a credential.");
             }
             finally { service.Dispatch(new[] { "profile.delete", id }); }
+        }
+
+        private static void ChangesProfilesWhileRoutingRuns(string catalog)
+        {
+            const string config = "client\ndev tun\nremote first.example 1194\nremote second.example 443 tcp\nauth-user-pass\n";
+            var profiles = new VpnProfiles(catalog);
+            var pool = new TunnelPool<object>();
+            var fingerprints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            int started = 0, stopped = 0, applied = 0;
+            // The session's own rule: a tunnel restarts when its saved profile no longer matches.
+            RunDirections run = async (updates, stop, report) =>
+            {
+                RoutingDirections previous = null;
+                while (!stop.IsCancellationRequested)
+                {
+                    var current = updates.Current;
+                    if (current != previous)
+                    {
+                        var desired = current.TunnelProfiles.ToArray();
+                        var changed = VpnProfiles.Changed(pool.Items.Keys.Where(desired.Contains), fingerprints, profiles.Fingerprint);
+                        await pool.ApplyAsync(desired,
+                            profile =>
+                            {
+                                fingerprints[profile] = profiles.Fingerprint(profile);
+                                Interlocked.Increment(ref started);
+                                return Task.FromResult(new object());
+                            },
+                            tunnel => { Interlocked.Increment(ref stopped); return Task.FromResult(0); }, changed);
+                        updates.Applied = previous = current;
+                        Interlocked.Increment(ref applied);
+                    }
+                    Thread.Sleep(10);
+                }
+            };
+            var service = new RoutingController(catalog, run);
+            string work = service.Dispatch(new[] { "profile.import", "Работа", config, "0", "user", "first", "" })[1];
+            string home = service.Dispatch(new[] { "profile.import", "Дом", config, "0", "user", "first", "" })[1];
+            string spare = null;
+            try
+            {
+                service.Dispatch(new RoutingDirections("home", new[]
+                {
+                    new RoutingDirection("work", "Работа", true, work, "work.test"),
+                    new RoutingDirection("home", "Личный", true, home, "")
+                }).Fields("directions.apply.v2"));
+                service.Dispatch(new[] { "directions.start" });
+                WaitUntil(() => Volatile.Read(ref applied) == 1);
+                Equal("2", Volatile.Read(ref started).ToString());
+                var homeTunnel = pool.Items[home];
+
+                spare = service.Dispatch(new[] { "profile.import", "Запасной", config, "0", "", "", "" })[1];
+                Equal("1", Volatile.Read(ref applied).ToString());
+
+                // A new name is not a new connection.
+                service.Dispatch(new[] { "profile.update", work, "Офис", "0", "", "", "" });
+                WaitUntil(() => Volatile.Read(ref applied) == 2);
+                Equal("0", Volatile.Read(ref stopped).ToString());
+
+                service.Dispatch(new[] { "profile.update", work, "Офис", "0", "", "second", "" });
+                WaitUntil(() => Volatile.Read(ref applied) == 3);
+                Equal("1", Volatile.Read(ref stopped).ToString());
+                Equal("3", Volatile.Read(ref started).ToString());
+                if (!ReferenceEquals(homeTunnel, pool.Items[home]))
+                    throw new Exception("A tunnel of another profile must keep running.");
+
+                service.Dispatch(new[] { "profile.update", home, "Дом", "1", "", "", "" });
+                WaitUntil(() => Volatile.Read(ref applied) == 4);
+                Equal("2", Volatile.Read(ref stopped).ToString());
+
+                service.Dispatch(new[] { "profile.delete", spare });
+                spare = null;
+                Reject(() => service.Dispatch(new[] { "profile.delete", work }));
+                service.Dispatch(new RoutingDirections("home", new[]
+                {
+                    new RoutingDirection("work", "Работа", false, "", "work.test"),
+                    new RoutingDirection("home", "Личный", true, home, "")
+                }).Fields("directions.apply.v2"));
+                WaitUntil(() => Volatile.Read(ref applied) == 5);
+                service.Dispatch(new[] { "profile.delete", work });
+                work = null;
+                Equal("3", Volatile.Read(ref stopped).ToString());
+                Equal("active", service.Dispatch(new[] { "directions.status" })[0]);
+            }
+            finally
+            {
+                service.BeginShutdown().GetAwaiter().GetResult();
+                service.ConfirmShutdown();
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+                foreach (string id in new[] { work, home, spare }.Where(id => id != null))
+                    new RoutingController(catalog, run).Dispatch(new[] { "profile.delete", id });
+            }
         }
 
         private static void SavesWireGuardProfilesAcrossServiceRestarts(string catalog)

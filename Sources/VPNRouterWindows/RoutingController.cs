@@ -75,6 +75,15 @@ namespace Commutator
             return settings;
         }
 
+        /// <summary>
+        /// The same directions as a new value, so the running session looks at its profiles again.
+        /// </summary>
+        private void ReapplyDirections()
+        {
+            if (phase == Active && directionUpdates != null)
+                directionUpdates.Current = new RoutingDirections(directionUpdates.Current.Fallback, directionUpdates.Current.Items);
+        }
+
         private void RequireDirectionsEditable()
         {
             if (shuttingDown || (phase != Off && (phase != Active || directionUpdates == null)))
@@ -225,17 +234,19 @@ namespace Commutator
                     return savedProfiles.Details(request[1]);
                 if (request.Length == 2 && request[0] == "profile.login")
                     return savedProfiles.LoginState(request[1]);
+                // As on the Mac, VPNs change while routing runs: only tunnels of a changed profile restart.
                 if (request.Length == 7 && (request[0] == "profile.import" || request[0] == "profile.update"))
                 {
-                    RequireOff();
+                    RequireDirectionsEditable();
                     if (request[0] == "profile.import")
                         return new[] { "saved", savedProfiles.Import(request[1], request[2], request[3], request[4], request[5], request[6]) };
                     savedProfiles.Update(request[1], request[2], request[3], request[4], request[5], request[6]);
+                    ReapplyDirections();
                     return new[] { "saved", request[1] };
                 }
                 if (request.Length == 2 && request[0] == "profile.delete")
                 {
-                    RequireOff();
+                    RequireDirectionsEditable();
                     return DeleteProfile(request[1]);
                 }
                 if (request.Length > 0 && request[0].StartsWith("subscription.", StringComparison.Ordinal))
