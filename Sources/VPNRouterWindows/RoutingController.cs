@@ -62,8 +62,7 @@ namespace Commutator
 
         private RoutingDirections SaveDirections(string[] request)
         {
-            if (shuttingDown || (phase != Off && (phase != Active || directionUpdates == null)))
-                throw new OpenVpnSessionException("Дождитесь выключения текущей маршрутизации.");
+            RequireDirectionsEditable();
             var profiles = Profiles();
             var subscriptions = new Dictionary<string, XraySubscription>();
             var settings = RoutingDirections.Parse(request, profile =>
@@ -72,6 +71,18 @@ namespace Commutator
                 return Path.GetFileName(resolvedProfile);
             });
             var resolved = settings.Resolve(profile => ResolveProfile(profiles, profile, subscriptions));
+            WriteDirections(settings, resolved);
+            return settings;
+        }
+
+        private void RequireDirectionsEditable()
+        {
+            if (shuttingDown || (phase != Off && (phase != Active || directionUpdates == null)))
+                throw new OpenVpnSessionException("Дождитесь выключения текущей маршрутизации.");
+        }
+
+        private void WriteDirections(RoutingDirections settings, RoutingDirections resolved)
+        {
             string temporary = SettingsPath + ".tmp";
             try
             {
@@ -81,7 +92,6 @@ namespace Commutator
             finally { File.Delete(temporary); }
             if (directionUpdates != null)
                 directionUpdates.Current = resolved;
-            return settings;
         }
 
         private Task<bool> StartDirections(RoutingDirections settings)
@@ -702,6 +712,7 @@ namespace Commutator
 
         private string AddSiteRule(string id, string host)
         {
+            RequireDirectionsEditable();
             string domain = DomainRules.Normalize(host);
             if (!domain.Contains("."))
                 throw new OpenVpnSessionException("Укажите полное имя сайта.");
@@ -713,8 +724,15 @@ namespace Commutator
             if (DirectionRules.Parse(item.RuleText).Domains.Contains(domain))
                 return domain;
             var rules = item.RuleText.Length == 0 ? domain : item.RuleText + "\n" + domain;
-            settings.Items[index] = new RoutingDirection(item.Id, item.Name, item.Enabled, item.Profile, rules, item.BlockWhenDown);
-            SaveDirections(settings.Fields("directions.apply.v2"));
+            Func<RoutingDirection, RoutingDirection> update = direction => direction.Id == id
+                ? new RoutingDirection(direction.Id, direction.Name, direction.Enabled, direction.Profile, rules, direction.BlockWhenDown)
+                : direction;
+            settings.Items[index] = update(item);
+            settings = RoutingDirections.Parse(settings.Fields("directions.v2"), profile => profile);
+            // A rule edit keeps the runtime's resolved profile paths, including unaffected directions.
+            var active = directionUpdates == null ? null : directionUpdates.Current;
+            var resolved = active == null ? null : new RoutingDirections(active.Fallback, active.Items.Select(update).ToArray());
+            WriteDirections(settings, resolved);
             return domain;
         }
 

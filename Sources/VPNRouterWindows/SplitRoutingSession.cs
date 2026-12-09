@@ -331,8 +331,7 @@ namespace Commutator
                         ? "Прямой выход при обрыве VPN." : "Прямой выход.";
                 if (direction != null)
                     description = direction.Name + " · " + description;
-                if (host.Length != 0 && named && binding.Dns.HasOtherLiveName(host) &&
-                    direction != policy.ForAddress(IPv4Network.Number(address), new[] { host }))
+                if (host.Length != 0 && named && binding.Dns.HasOtherLiveName(host))
                     description += " Общий IPv4 уже используется другим доменом.";
                 uint index = PathIndex(direction);
                 return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture) };

@@ -92,15 +92,16 @@ namespace Commutator
                             new[] { "off", "VPN выключен", "Offline", "0" };
                     case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
                     case "profiles.list": return new[] { "profiles" };
+                    case "directions.site-route": return new[] { "Работа · Через VPN.", "" };
                     default: throw new Exception("Unexpected command: " + fields[0]);
                 }
             }, uri =>
             {
                 if (uri.Host == "cloudflare.com")
-                    return "ip=203.0.113." + Interlocked.Increment(ref foreignCalls) + "\nloc=DE\n";
+                    return new OverviewChecks.Response("ip=203.0.113." + Interlocked.Increment(ref foreignCalls) + "\nloc=DE\n");
                 if (uri.Host == "yandex.ru")
-                    return "\"198.51.100.8\"";
-                return "{\"country\":\"RU\",\"city\":\"Москва\",\"org\":\"Example Network\"}";
+                    return new OverviewChecks.Response("\"198.51.100.8\"", "192.0.2.9", "192.0.2.11");
+                return new OverviewChecks.Response("{\"country\":\"RU\",\"city\":\"Москва\",\"org\":\"Example Network\"}");
             });
             var json = new JavaScriptSerializer();
             Func<string, Dictionary<string, object>> state = operation =>
@@ -129,6 +130,8 @@ namespace Commutator
             Equal("198.51.100.8", (string)domestic["address"]);
             Equal("RU, Москва", (string)domestic["location"]);
             Equal("Example Network", (string)domestic["provider"]);
+            if (!((string)domestic["route"]).Contains("Работа · Через VPN."))
+                throw new Exception("The route for the HTTPS connection was missing.");
             if (!((string)domestic["duration"]).EndsWith(" мс") || String.IsNullOrEmpty((string)first["checked_at"]))
                 throw new Exception("The displayed probe time was missing.");
             state("check_connection");
@@ -151,7 +154,15 @@ namespace Commutator
                 service.Dispatch(new[] { "directions.apply.v2", "personal",
                     "work", "Работа", "0", "", "1", "existing.example",
                     "personal", "Личный", "0", "", "1", "" });
-                var client = new DesktopClient(service.Dispatch, uri => null);
+                File.WriteAllText(Path.Combine(catalog, RoutingDirections.FileName), String.Join("\0", new[] {
+                    "directions.v2", "personal", "work", "Работа", "0", "", "1", "existing.example",
+                    "personal", "Личный", "0", "removed.ovpn", "1", "" }), OpenVpnProfile.Utf8);
+                var client = new DesktopClient(fields =>
+                {
+                    if (fields[0] != "directions.add-site-rule.v2")
+                        throw new IOException("Synthetic client refresh failure after saving a rule.");
+                    return service.Dispatch(fields);
+                }, uri => null);
                 var json = new JavaScriptSerializer();
                 Func<string, Dictionary<string, object>> add = id => json.Deserialize<Dictionary<string, object>>(
                     client.Reply("{\"op\":\"add_site_rule\",\"id\":\"" + id + "\",\"text\":\"Check.Example.\"}"));

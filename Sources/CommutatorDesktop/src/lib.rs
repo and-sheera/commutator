@@ -194,7 +194,7 @@ struct SiteRule {
 }
 
 impl SiteRule {
-    fn merge_into(&self, draft: &VecModel<Route>) {
+    fn merge_into(&self, draft: &impl Model<Data = Route>) {
         let Some((index, mut row)) = draft.iter().enumerate().find(|(_, row)| row.id == self.id)
         else {
             return;
@@ -442,9 +442,8 @@ fn apply_reply(
         window.set_site_rule_host(host.into());
     }
     if let Some(rule) = reply.site_rule {
-        if window.get_dirty() {
-            rule.merge_into(draft);
-        }
+        rule.merge_into(&window.get_live_routes());
+        rule.merge_into(draft);
         window.set_site_rule_notice("Правило добавлено.".into());
     }
     if let Some(update) = reply.update {

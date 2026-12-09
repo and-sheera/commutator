@@ -32,17 +32,17 @@ namespace Commutator
         private static readonly string LoginCommand = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CommutatorDesktop.exe") + "\"";
         private string catalogVersion;
 
-        internal DesktopClient(Func<string[], string[]> pipe, Func<Uri, string> fetch)
-            : this(pipe: pipe, overview: new OverviewChecks(fetch)) { }
+        internal DesktopClient(Func<string[], string[]> pipe, Func<Uri, OverviewChecks.Response> fetch)
+            : this(null, null, 0, pipe, fetch) { }
 
         private DesktopClient(WindowsTray tray = null, Control trayDispatcher = null, int parentId = 0,
-            Func<string[], string[]> pipe = null, OverviewChecks overview = null)
+            Func<string[], string[]> pipe = null, Func<Uri, OverviewChecks.Response> fetch = null)
         {
             this.tray = tray;
             this.trayDispatcher = trayDispatcher;
             this.parentId = parentId;
             this.pipe = pipe ?? (fields => RoutingService.SendAsync(fields).GetAwaiter().GetResult());
-            this.overview = overview ?? new OverviewChecks();
+            overview = new OverviewChecks(fetch, DescribeSiteRoute);
         }
 
         public static void Run(int? parentId = null)
@@ -218,7 +218,7 @@ namespace Commutator
                     return CheckSite(request.text);
                 case "add_site_rule":
                     var added = Send("directions.add-site-rule.v2", request.id, request.text);
-                    return new ClientReply { state = Snapshot(), site_rule = new { id = request.id, host = added[0] } };
+                    return new ClientReply { site_rule = new { id = request.id, host = added[0] } };
                 case "copy":
                     if (!String.IsNullOrEmpty(request.text))
                         Clipboard.SetText(request.text);
@@ -361,18 +361,25 @@ namespace Commutator
                     catch (SocketException) { }
                 }
             }
-            var result = Send("directions.site-route", host, tested.ToString());
+            return SiteResult(host, label, tested, DescribeSiteRoute(host, tested, source),
+                source == null ? "TCP-порт 443 не ответил." : "TCP-порт 443 ответил.");
+        }
+
+        private string DescribeSiteRoute(string host, IPAddress address, IPAddress source)
+        {
+            var decision = Send("directions.site-route", host,
+                address.AddressFamily == AddressFamily.InterNetwork ? address.ToString() : "");
             if (source == null)
-                return SiteResult(host, label, tested, result[0], "TCP-порт 443 не ответил.");
+                return "По правилам: " + decision[0];
+            var adapter = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(candidate =>
+                candidate.GetIPProperties().UnicastAddresses.Any(entry => entry.Address.Equals(source)));
             uint expected;
-            if (UInt32.TryParse(result[1], out expected) && !NetworkInterface.GetAllNetworkInterfaces()
-                .Where(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4))
-                .Select(adapter => adapter.GetIPProperties())
-                .Any(properties => properties.GetIPv4Properties().Index == expected &&
-                    properties.UnicastAddresses.Any(entry => entry.Address.Equals(source))))
-                return SiteResult(host, label, tested, "По правилам: " + result[0],
-                    "TCP-порт 443 фактически ответил через другой сетевой интерфейс.");
-            return SiteResult(host, label, tested, result[0], "TCP-порт 443 ответил.");
+            if (UInt32.TryParse(decision[1], out expected) && adapter != null &&
+                adapter.Supports(NetworkInterfaceComponent.IPv4) &&
+                adapter.GetIPProperties().GetIPv4Properties().Index == expected)
+                return decision[0];
+            string actual = adapter == null ? "Локальный адрес " + source : "Интерфейс «" + adapter.Name + "»";
+            return actual + ". По правилам: " + decision[0];
         }
 
         private static ClientReply SiteResult(string host, string label, IPAddress address, string route, string availability)

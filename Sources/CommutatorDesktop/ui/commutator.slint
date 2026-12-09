@@ -88,6 +88,7 @@ component CheckField inherits HorizontalLayout {
 
 component CheckResult inherits VerticalLayout {
     in property <string> label;
+    in property <string> request;
     in property <ConnectionCheck> result;
 
     spacing: 4px;
@@ -95,6 +96,7 @@ component CheckResult inherits VerticalLayout {
         Heading { text: root.label; horizontal-stretch: 1; }
         Hint { text: root.result.status; }
     }
+    CheckField { label: "Запрос"; value: root.request; }
     if root.result.address != "": CheckField { label: "Видят адрес"; value: root.result.address; }
     if root.result.location != "": CheckField { label: "Откуда"; value: root.result.location; }
     if root.result.provider != "": CheckField { label: "Провайдер"; value: root.result.provider; }
@@ -261,6 +263,12 @@ export component DesktopWindow inherits Window {
     MenuBar {
         Menu {
             title: "Коммутатор";
+            MenuItem {
+                title: "Проверить подключение";
+                shortcut: root.windows-updates ? @keys(Control + R) : @keys(Meta + R);
+                enabled: root.page == 0 && root.online && root.checks-supported && root.profiles.length > 0 && !root.busy;
+                activated => { root.check-connection(); }
+            }
             MenuItem { title: "О программе"; activated => { root.about(); } }
         }
     }
@@ -306,7 +314,7 @@ export component DesktopWindow inherits Window {
                     enabled: root.online && root.can-edit-profiles && !root.busy;
                     clicked => { root.adding-vpn = !root.adding-vpn; root.import-direction = ""; }
                 }
-                if !root.online: Button { text: "Повторить"; enabled: !root.busy; clicked => { root.refresh(); } }
+                if !root.online && !(root.page == 0 && root.waiting-for-data): Button { text: "Повторить"; enabled: !root.busy; clicked => { root.refresh(); } }
             }
             if root.page == 0 && root.waiting-for-data: FormPage {
                 side-inset: root.content-inset;
@@ -345,13 +353,13 @@ export component DesktopWindow inherits Window {
                                 Text { text: row.name; color: Palette.foreground; wrap: word-wrap; }
                                 Hint { text: row.detail; }
                             }
-                            if root.direction-checks-supported && row.enabled: Button {
+                            if root.direction-checks-supported && row.enabled && !row.fix-profile: Button {
                                 text: "Проверить";
                                 accessible-label: "Проверить подключение · " + row.name;
                                 enabled: root.online && root.running && !root.busy && !root.dirty;
                                 clicked => { root.direction-check = ""; root.check-direction(row.id); }
                             }
-                            if root.direction-checks-supported && row.enabled && row.server-check-supported: Button {
+                            if root.direction-checks-supported && row.enabled && row.server-check-supported && !row.fix-profile: Button {
                                 text: "Проверить сервер";
                                 accessible-label: "Проверить сервер VPN · " + row.name;
                                 enabled: root.online && root.running && !root.busy && !root.dirty;
@@ -391,9 +399,9 @@ export component DesktopWindow inherits Window {
                 if root.checks-supported || root.direction-checks-supported: SectionBox {
                     if root.checks-supported: VerticalLayout {
                         spacing: 8px;
-                        CheckResult { label: "Зарубежные сайты"; result: root.foreign-check; }
+                        CheckResult { label: "Зарубежные сайты"; request: "cloudflare.com/cdn-cgi/trace"; result: root.foreign-check; }
                         Divider {}
-                        CheckResult { label: "Российские сайты"; result: root.domestic-check; }
+                        CheckResult { label: "Российские сайты"; request: "yandex.ru/internet/api/v0/ip"; result: root.domestic-check; }
                         Divider {}
                     }
                     HorizontalLayout {
