@@ -50,9 +50,17 @@ namespace Commutator
         private bool shuttingDown;
         private bool failed;
 
+        // «Включить» outlives the service, as enabledByUser on the Mac. The network the running
+        // session started on, and the one a resume last tried, so a failed start is retried only
+        // on a different network and our own tunnels never restart it.
+        private readonly Func<string> bootId, networkIdentity;
+        private string sessionIdentity, lastResumeIdentity;
+        private bool resumeAfterStop;
+
         public RoutingController(string catalog, RunDirections run,
             Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null,
-            TrafficMonitor traffic = null, Func<IEnumerable<TrafficConnection>> trafficSample = null)
+            TrafficMonitor traffic = null, Func<IEnumerable<TrafficConnection>> trafficSample = null,
+            Func<string> bootId = null, Func<string> networkIdentity = null)
         {
             this.catalog = catalog;
             savedProfiles = new VpnProfiles(catalog);
@@ -62,6 +70,124 @@ namespace Commutator
             this.trafficSample = trafficSample ?? SystemTraffic.Connections;
             if (File.Exists(TrafficWatchPath))
                 WatchTraffic(true);
+            this.bootId = bootId ?? SystemNetwork.SafeBootId;
+            this.networkIdentity = networkIdentity ?? SystemNetwork.Identity;
+            ForgetEnabledAfterBoot();
+        }
+
+        private string EnabledPath { get { return Path.Combine(catalog, "routing-enabled"); } }
+
+        private string LoginPath { get { return Path.Combine(catalog, "launch-at-login"); } }
+
+        // A new boot, not a service restart: unless the window opens at login to show it, VPN
+        // waits for the user's «Включить» rather than come up unseen, as on the Mac.
+        private void ForgetEnabledAfterBoot()
+        {
+            try
+            {
+                if (!File.Exists(EnabledPath) || File.ReadAllText(EnabledPath).Trim() == bootId())
+                    return;
+                if (File.Exists(LoginPath))
+                    WriteMarker(EnabledPath, bootId());
+                else
+                {
+                    File.Delete(EnabledPath);
+                    RecordEvent("Новая загрузка Windows: VPN не включается сам — окно не открывается при входе");
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        private static void WriteMarker(string path, string text)
+        {
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, text);
+                AtomicFile.Commit(temporary, path, File.Exists(path));
+            }
+            finally { File.Delete(temporary); }
+        }
+
+        private void RecordEvent(string text)
+        {
+            if (stateEvents.Count == 32)
+                stateEvents.Dequeue();
+            stateEvents.Enqueue(DateTime.UtcNow.ToString("HH:mm:ss' UTC'", CultureInfo.InvariantCulture) + " " + text);
+        }
+
+        /// <summary>
+        /// Routing the user turned on comes back after a service restart, or after a boot when the
+        /// window opens at login, as RouterDaemon.resumeIfWanted. A start that failed is retried
+        /// only on a different network: the same one would fail the same way.
+        /// </summary>
+        public Task<bool> ResumeIfWanted()
+        {
+            lock (gate)
+            {
+                if (shuttingDown || phase != Off || !File.Exists(EnabledPath))
+                    return Task.FromResult(false);
+                string identity = networkIdentity();
+                if (identity == null)
+                {
+                    message = "Нет подключения к сети. Маршрутизация включится, когда сеть появится.";
+                    RecordState();
+                    return Task.FromResult(false);
+                }
+                if (identity == lastResumeIdentity)
+                    return Task.FromResult(false);
+                lastResumeIdentity = identity;
+                RecordEvent("Восстановление включённой маршрутизации");
+                try { return StartDirections(LoadResolvedDirections()); }
+                catch (Exception error)
+                {
+                    if (!(error is OpenVpnSessionException || error is IOException || error is InvalidDataException))
+                        throw;
+                    message = OpenVpnSession.FailureMessage(error);
+                    failed = true;
+                    RecordState();
+                    return Task.FromResult(false);
+                }
+            }
+        }
+
+        /// <summary>
+        /// A network change, or a wake. A session on a network that is no longer there starts over,
+        /// as RouterDaemon.networkChanged; our own tunnels and DNS leave the identity as it was.
+        /// </summary>
+        public void NetworkChanged()
+        {
+            lock (gate)
+            {
+                if (shuttingDown)
+                    return;
+                if (phase == Off)
+                {
+                    ResumeIfWanted();
+                    return;
+                }
+                if (phase != Active || resumeAfterStop)
+                    return;
+                string identity = networkIdentity();
+                if (identity == sessionIdentity)
+                    return;
+                RecordEvent(identity == null ? "Пропала сеть: маршрутизация перезапустится, когда она появится"
+                    : "Изменилась сеть: перезапуск маршрутизации");
+                resumeAfterStop = true;
+                Stop();
+            }
+        }
+
+        private string[] SetLaunchAtLogin(string value)
+        {
+            if (value != "0" && value != "1")
+                throw new OpenVpnSessionException("Укажите, открывается ли окно при входе.");
+            if (value == "1")
+                WriteMarker(LoginPath, "1");
+            else
+                File.Delete(LoginPath);
+            return new[] { "login", value };
         }
 
         internal TrafficMonitor Traffic { get { return traffic; } }
@@ -228,6 +354,8 @@ namespace Commutator
             phase = Active;
             failed = false;
             message = "Включение маршрутизации…";
+            sessionIdentity = networkIdentity();
+            WriteMarker(EnabledPath, bootId());
             directionUpdates = new RoutingUpdates(settings);
             directionHealth = directionUpdates.Health;
             directionDegraded = false;
@@ -281,10 +409,17 @@ namespace Commutator
                             return LoadDirections().Fields("directions.v2");
                         case "directions.start":
                             StartDirections(LoadResolvedDirections());
+                            // The user's own «Включить»: if it fails, the next network look may retry it once.
+                            lastResumeIdentity = null;
                             return DirectionSnapshot();
                         case "directions.stop":
                             if (!shuttingDown)
+                            {
+                                // Only the user's «Выключить» forgets it; a shutdown keeps it for the next start.
+                                resumeAfterStop = false;
+                                File.Delete(EnabledPath);
                                 Stop();
+                            }
                             return DirectionSnapshot();
                         case "directions.dns-diagnostics":
                             return new[] { "dns-diagnostics" }.Concat(dnsDiagnostics.Snapshot()).ToArray();
@@ -338,6 +473,8 @@ namespace Commutator
                 }
                 if (request.Length == 3 && request[0] == "directions.add-site-rule.v2")
                     return new[] { AddSiteRule(request[1], request[2]) };
+                if (request.Length == 2 && request[0] == "routing.launch-at-login")
+                    return SetLaunchAtLogin(request[1]);
                 if (request.Length == 3 && request[0] == "directions.set-enabled.v2")
                 {
                     if (request[2] != "0" && request[2] != "1")
@@ -731,6 +868,13 @@ namespace Commutator
                 directionStates = Array.Empty<string>();
                 directionUpdates = null;
                 RecordState();
+                if (resumeAfterStop)
+                {
+                    resumeAfterStop = false;
+                    lastResumeIdentity = null;
+                    if (phase == Off)
+                        { Task resumed = ResumeIfWanted(); }
+                }
             }
         }
 

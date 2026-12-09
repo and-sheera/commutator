@@ -35,7 +35,8 @@ namespace Commutator
         private readonly int parentId;
         private readonly Func<string[], string[]> pipe;
         private readonly OverviewChecks overview;
-        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        // Where Windows starts the window at login; tests point it elsewhere.
+        internal string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValue = "Commutator";
         // The window's own choices for this user, such as whether the tray icon shows.
         internal string SettingsKey = @"Software\Commutator";
@@ -66,6 +67,7 @@ namespace Commutator
                 else
                 {
                     var client = new DesktopClient();
+                    client.SyncLogin();
                     string line;
                     while ((line = input.ReadLine()) != null)
                         output.WriteLine(client.Reply(line));
@@ -84,6 +86,7 @@ namespace Commutator
             using (var ui = new Control())
             {
                 var client = new DesktopClient(parentId);
+                System.Threading.Tasks.Task.Run(() => client.SyncLogin());
                 var handle = ui.Handle;
                 Action<string> write = message =>
                 {
@@ -204,6 +207,7 @@ namespace Commutator
                     break;
                 case "set_login":
                     SetLogin(request.enabled);
+                    SendLogin(request.enabled);
                     break;
                 case "set_tray":
                     SetTray(request.enabled);
@@ -469,13 +473,32 @@ namespace Commutator
             catch (OpenVpnSessionException) { return null; }
         }
 
-        private static bool LaunchAtLogin()
+        // The service decides after a boot whether routing comes back by itself, as the Mac's
+        // daemon reads launchAtLogin: only when this window will open to show it.
+        private void SendLogin(bool enabled)
+        {
+            Send("routing.launch-at-login", enabled ? "1" : "0");
+        }
+
+        // An older client set the Run value without telling the service.
+        internal void SyncLogin()
+        {
+            try { SendLogin(LaunchAtLogin()); }
+            catch (Exception error)
+            {
+                if (!(error is OpenVpnSessionException || error is IOException || error is TimeoutException ||
+                    error is UnauthorizedAccessException || error is OperationCanceledException))
+                    throw;
+            }
+        }
+
+        private bool LaunchAtLogin()
         {
             using (var key = Registry.CurrentUser.OpenSubKey(RunKey))
                 return key != null && String.Equals(key.GetValue(RunValue) as string, LoginCommand, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void SetLogin(bool enabled)
+        private void SetLogin(bool enabled)
         {
             try
             {

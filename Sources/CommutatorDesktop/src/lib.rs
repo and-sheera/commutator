@@ -3606,7 +3606,7 @@ mod tests {
         assert!(exists(window, "1.2.3", AccessibleRole::Text), "«Версия»");
         assert!(exists(
             window,
-            "После перезагрузки Windows VPN включается вручную",
+            "Без этого после перезагрузки Windows VPN выключен, пока вы не откроете приложение",
             AccessibleRole::Text
         ));
 

@@ -1699,8 +1699,8 @@ export component DesktopWindow inherits Window {
                             enabled: root.online && !root.busy;
                             toggled => { root.set-login(self.checked); }
                         }
-                        // Windows does not turn routing back on after a reboot, with or without this.
-                        Hint { text: root.on-windows ? "После перезагрузки Windows VPN включается вручную" : "Без этого после перезагрузки Mac VPN выключен, пока вы не откроете приложение"; }
+                        // Both services bring routing back after a boot only when the window opens to show it.
+                        Hint { text: "Без этого после перезагрузки " + (root.on-windows ? "Windows" : "Mac") + " VPN выключен, пока вы не откроете приложение"; }
                     }
                     if root.tray-supported: Switch {
                         text: root.on-windows ? "Показывать в области уведомлений" : "Показывать в строке меню";

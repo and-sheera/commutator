@@ -91,6 +91,7 @@ $arguments = @(
     (Join-Path $sources 'DnsDiagnostics.cs')
     (Join-Path $sources 'DnsAddressBinding.cs')
     (Join-Path $sources 'TrafficMonitor.cs')
+    (Join-Path $sources 'SystemNetwork.cs')
     (Join-Path $sources 'WindowsIPv4.cs')
     (Join-Path $sources 'RoutingController.cs')
     (Join-Path $sources 'RoutingDirections.cs')

@@ -96,6 +96,10 @@ namespace Commutator
                 Console.WriteLine("OK: one User-Agent loads every subscription, as on the Mac.");
                 SelectsOnlyNewerWindowsReleaseAssets();
                 ReportsFailedRoutingResume(catalog);
+                ResumesAndRestartsLikeTheMac(catalog);
+                Console.WriteLine("OK: routing resumes after a restart, after a boot only with the window at login, and restarts on a new network.");
+                TellsTheServiceAboutLaunchAtLogin();
+                Console.WriteLine("OK: the client tells the service both values of the window at login.");
                 Console.WriteLine("OK: Windows updates select newer stable releases with the expected asset and SHA-256.");
                 Console.WriteLine("OK: a routing failure during update is reported before setup commits the version.");
                 AuthenticatesPipeAndRecoversAfterStalledClient(catalog).GetAwaiter().GetResult();
@@ -693,6 +697,147 @@ namespace Commutator
             Equal(digest.Substring(7), available.Sha256);
             if (WindowsRelease.Find(json, new Version(2, 2)) != null)
                 throw new Exception("An equal Windows release was offered as an update.");
+        }
+
+        // RouterDaemon on the Mac: «Включить» outlives a service restart, a boot brings it back only
+        // when the window opens at login, a new network restarts the session and a failed start is
+        // retried only on a different network.
+        private static void ResumesAndRestartsLikeTheMac(string catalog)
+        {
+            string boot = "boot-1", network = "net-a";
+            int runs = 0;
+            bool failing = false;
+            var ended = new System.Collections.Concurrent.ConcurrentBag<int>();
+            RunDirections run = (updates, stop, status) =>
+            {
+                int number = Interlocked.Increment(ref runs);
+                if (failing)
+                    return Task.Run(() => { throw new OpenVpnSessionException("Synthetic failure"); });
+                updates.Applied = updates.Current;
+                status("Routing rules applied", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
+                return Task.Delay(Timeout.Infinite, stop).ContinueWith(task => ended.Add(number));
+            };
+            string enabled = Path.Combine(catalog, "routing-enabled"), login = Path.Combine(catalog, "launch-at-login");
+            File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+            Func<RoutingController> make = () => new RoutingController(catalog, run, null, null, null, () => boot, () => network);
+            Func<RoutingController, string> phase = item => item.Dispatch(new[] { "directions.status" })[0];
+            Action<Func<bool>, string> wait = (condition, what) =>
+            {
+                if (!SpinWait.SpinUntil(condition, 5000))
+                    throw new Exception(what);
+            };
+            var controllers = new List<RoutingController>();
+            Func<RoutingController> next = () => { var item = make(); controllers.Add(item); return item; };
+            try
+            {
+                var service = next();
+                service.Dispatch(new[] { "directions.start" });
+                wait(() => runs == 1 && phase(service) == "active", "Routing did not start.");
+
+                // Our own tunnels and DNS leave the network as it was: nothing restarts.
+                service.NetworkChanged();
+                Thread.Sleep(100);
+                Equal("1", runs.ToString());
+
+                network = "net-b";
+                service.NetworkChanged();
+                wait(() => runs == 2 && ended.Contains(1) && phase(service) == "active", "A new network must restart routing.");
+
+                network = null;
+                service.NetworkChanged();
+                wait(() => phase(service) == "off" && ended.Contains(2), "Losing the network must stop the old session.");
+                Equal("Нет подключения к сети. Маршрутизация включится, когда сеть появится.",
+                    service.Dispatch(new[] { "directions.status" })[1]);
+                network = "net-c";
+                service.NetworkChanged();
+                wait(() => runs == 3 && phase(service) == "active", "Routing must come back with the network.");
+
+                // A service restart in the same boot brings «Включить» back.
+                service.BeginShutdown().GetAwaiter().GetResult();
+                if (!File.Exists(enabled))
+                    throw new Exception("A shutdown must keep the user's «Включить».");
+                service = next();
+                service.ResumeIfWanted();
+                wait(() => runs == 4 && phase(service) == "active", "Routing must resume after a service restart.");
+
+                // A new boot without the window at login waits for «Включить».
+                service.BeginShutdown().GetAwaiter().GetResult();
+                boot = "boot-2";
+                service = next();
+                if (service.ResumeIfWanted().Result || File.Exists(enabled))
+                    throw new Exception("A new boot must not start routing unseen.");
+                if (!service.Dispatch(new[] { "directions.diagnostic-report" }).Any(line =>
+                    line.Contains("Новая загрузка Windows: VPN не включается сам — окно не открывается при входе")))
+                    throw new Exception("The log must say why routing stayed off.");
+
+                // With the window at login it comes back by itself.
+                Equal("login|1", string.Join("|", service.Dispatch(new[] { "routing.launch-at-login", "1" })));
+                service.Dispatch(new[] { "directions.start" });
+                wait(() => runs == 5 && phase(service) == "active", "Routing did not start.");
+                service.BeginShutdown().GetAwaiter().GetResult();
+                boot = "boot-3";
+                service = next();
+                service.ResumeIfWanted();
+                wait(() => runs == 6 && phase(service) == "active", "The window at login brings routing back after a boot.");
+                Reject(() => service.Dispatch(new[] { "routing.launch-at-login", "yes" }));
+                Equal("login|0", string.Join("|", service.Dispatch(new[] { "routing.launch-at-login", "0" })));
+                if (File.Exists(login))
+                    throw new Exception("Turning the window at login off must reach the service.");
+
+                // Only the user's «Выключить» forgets it.
+                service.Dispatch(new[] { "directions.stop" });
+                wait(() => phase(service) == "off", "Routing did not stop.");
+                if (File.Exists(enabled) || next().ResumeIfWanted().Result)
+                    throw new Exception("«Выключить» must outlive the service too.");
+
+                // A start that fails is retried once the network differs, not on our own changes.
+                failing = true;
+                service.Dispatch(new[] { "directions.start" });
+                wait(() => runs == 7 && phase(service) == "off", "The failing start did not end.");
+                service.NetworkChanged();
+                wait(() => runs == 8 && phase(service) == "off", "A failed start is retried on the next look.");
+                service.NetworkChanged();
+                Thread.Sleep(100);
+                Equal("8", runs.ToString());
+                network = "net-d";
+                service.NetworkChanged();
+                wait(() => runs == 9 && phase(service) == "off", "A different network retries a failed start.");
+            }
+            finally
+            {
+                foreach (var item in controllers)
+                    item.BeginShutdown().GetAwaiter().GetResult();
+                File.Delete(enabled);
+                File.Delete(login);
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+            }
+        }
+
+        private static void TellsTheServiceAboutLaunchAtLogin()
+        {
+            var sent = new List<string>();
+            var client = new DesktopClient(fields =>
+            {
+                sent.Add(string.Join("|", fields));
+                if (fields[0] == "routing.launch-at-login")
+                    return new[] { "login", fields[1] };
+                throw new Exception("Unexpected command: " + fields[0]);
+            }, uri => null);
+            client.RunKey = @"Software\Commutator.Tests\" + Guid.NewGuid().ToString("N");
+            try
+            {
+                client.SyncLogin();
+                client.Reply("{\"op\":\"set_login\",\"enabled\":true}");
+                client.SyncLogin();
+                client.Reply("{\"op\":\"set_login\",\"enabled\":false}");
+                Equal("routing.launch-at-login|0,routing.launch-at-login|1,routing.launch-at-login|1,routing.launch-at-login|0",
+                    string.Join(",", sent.Where(line => line.StartsWith("routing.", StringComparison.Ordinal))));
+            }
+            finally
+            {
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(client.RunKey, false);
+            }
         }
 
         private static void ReportsFailedRoutingResume(string catalog)
