@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::network::{Network, layout};
 use crate::settings::Settings;
-use crate::{legacy, rules, settings, transfer, version, wireguard};
+use crate::{legacy, openvpn, rules, settings, transfer, version, wireguard};
 
 #[derive(Deserialize)]
 struct Text {
@@ -74,6 +74,8 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
             json!(version::is_newer(&request.candidate, &request.installed))
         }
         "read_macos_settings" => json!(legacy::read(&value)?),
+        "parse_openvpn" => json!(openvpn::parse(&input::<Text>(value)?.text)?),
+        "openvpn_push" => json!(openvpn::pushed(&input::<Text>(value)?.text)),
         "parse_wireguard" => json!(wireguard::parse(&input::<Text>(value)?.text)?),
         "unpack_vpn_link" => json!(wireguard::unpack_link(&input::<Text>(value)?.text)?),
         _ => return Err(MALFORMED.into()),

@@ -7,6 +7,7 @@ mod call;
 mod ffi;
 pub mod legacy;
 pub mod network;
+pub mod openvpn;
 pub mod rules;
 pub mod settings;
 pub mod transfer;

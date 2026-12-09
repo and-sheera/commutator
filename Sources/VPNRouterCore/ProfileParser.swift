@@ -15,227 +15,90 @@ public struct OpenVPNRemote: Codable, Hashable, Sendable {
 
 public struct OpenVPNProfile: Sendable {
     public let sanitizedConfiguration: String
+    /// Always empty: the shared core refuses scripts and plugins outright
+    /// (local/rust-desktop-shell №04). The admin approval flow that read this
+    /// goes in the Mac acceptance run, where it can be built.
     public let dangerousDirectives: [String]
     public let staticRoutes: [String]
     public let remoteHosts: [String]
     public let requiresCredentials: Bool
     /// In the profile's order, which is the order openvpn tries them in.
     public let remotes: [OpenVPNRemote]
-    /// Where each remote's line sits in the sanitized configuration.
-    let remoteLines: [Int]
+    let options: [String]
+    let trailer: [String]
+    let remoteRandom: Bool
 
     /// The configuration with `remote` tried first; openvpn falls back to the
     /// rest in their order, as it would have anyway.
     public func configuration(preferring remote: OpenVPNRemote?) -> String {
         guard let remote, let chosen = remotes.firstIndex(of: remote) else { return sanitizedConfiguration }
-        var lines = sanitizedConfiguration.components(separatedBy: "\n")
-        let line = lines.remove(at: remoteLines[chosen])
-        lines.insert(line, at: remoteLines[0])
+        var ordered = remotes
+        ordered.insert(ordered.remove(at: chosen), at: 0)
         // A picked server is no pick under remote-random, which reshuffles them all.
-        lines.removeAll { line in
-            let directive = OpenVPNProfileParser.tokenize(line.trimmingCharacters(in: .whitespaces)).first?.lowercased()
-            return directive == "remote-random" || directive == "--remote-random"
-        }
-        return lines.joined(separator: "\n")
+        return Self.render(options: options, remotes: ordered, remoteRandom: false, trailer: trailer)
+    }
+
+    static func render(options: [String], remotes: [OpenVPNRemote], remoteRandom: Bool, trailer: [String]) -> String {
+        let servers = remotes.map { (["remote", $0.host] + [$0.port, $0.proto].compactMap { $0 }).joined(separator: " ") }
+        return (["client", "dev tun"] + options + servers + (remoteRandom ? ["remote-random"] : []) + trailer)
+            .joined(separator: "\n") + "\n"
     }
 }
 
+/// The shared core checks the profile against one list of allowed options, as
+/// on Windows: what only steers routing, DNS or logging is dropped, and anything
+/// that runs code, reads a file or is unknown refuses the import. This side
+/// renders what openvpn takes.
 public enum OpenVPNProfileParser {
-    // "engine", and any provider but OpenSSL's own, load native code as root even
-    // without script-security, which is all that gates the script hooks.
-    private static let dangerous = Set([
-        "up", "down", "route-up", "route-pre-down", "ipchange", "plugin", "engine",
-        "tls-verify", "auth-user-pass-verify", "client-connect", "client-disconnect", "learn-address",
-    ])
-    private static let linuxDNSHelpers = Set(["update-resolv-conf", "update-resolv-conf.sh", "update-systemd-resolved"])
-    private static let builtinProviders = Set(["default", "legacy", "base", "fips", "null"])
-    private static let controlled = Set([
-        "management", "management-client", "management-hold", "management-query-passwords",
-        "management-up-down", "daemon", "writepid", "route-noexec", "redirect-gateway",
-        "redirect-private", "log", "log-append", "status", "script-security", "tmp-dir",
-        "replay-persist", "cd", "chroot", "user", "group", "nice", "syslog",
-    ])
-    private static let externalFiles = Set([
-        "ca", "cert", "key", "pkcs12", "tls-auth", "tls-crypt", "tls-crypt-v2", "crl-verify",
-        "secret", "askpass", "http-proxy-user-pass", "auth-gen-token-secret", "extra-certs",
-    ])
+    private struct Parsed: Decodable {
+        struct Remote: Decodable { let host: String; let port: String?; let proto: String? }
+        struct Block: Decodable { let tag: String; let lines: [String] }
+        let options: [[String]]
+        let blocks: [Block]
+        let remotes: [Remote]
+        let remoteRandom: Bool
+        let routes: [String]
+        let needsLogin: Bool
+    }
 
+    private struct Pushed: Decodable {
+        let routes: [String]
+        let dns: [String]
+        let domains: [String]
+    }
+
+    /// `allowUnsafe` no longer changes anything; it stays until the Mac run
+    /// removes the approval flow that passes it.
     public static func parse(_ text: String, allowUnsafe: Bool = false) throws -> OpenVPNProfile {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw RouterErrorInfo(.invalidConfiguration, "OpenVPN-конфигурация пуста")
+        let parsed = try CoreCall.run("parse_openvpn", CoreCall.Text(text: text), as: Parsed.self)
+        let options = parsed.options.map { option in
+            ([option[0]] + option.dropFirst().map { "\"\($0)\"" }).joined(separator: " ")
         }
-
-        let lines = text.components(separatedBy: .newlines)
-        var output: [String] = []
-        var dangerousLines: [String] = []
-        var routes: [String] = []
-        var remoteHosts: [String] = []
-        var remotes: [OpenVPNRemote] = []
-        var remoteLines: [Int] = []
-        var currentInline: String?
-        var hasTun = false
-        var hasTap = false
-        var requiresCredentials = false
-
-        for original in lines {
-            let trimmed = original.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("<"), trimmed.hasSuffix(">"), !trimmed.hasPrefix("</") {
-                let tag = String(trimmed.dropFirst().dropLast()).lowercased()
-                // Its directives would skip every check below, and its remote would
-                // never reach the firewall's pass list, so it could not connect anyway.
-                guard tag != "connection" else {
-                    throw RouterErrorInfo(.invalidConfiguration, "Блоки <connection> не поддерживаются: перенесите remote в основной профиль")
-                }
-                currentInline = tag
-                output.append(original)
-                continue
-            }
-            if trimmed.hasPrefix("</") {
-                currentInline = nil
-                output.append(original)
-                continue
-            }
-            if currentInline != nil {
-                output.append(original)
-                continue
-            }
-            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
-                output.append(original)
-                continue
-            }
-
-            let tokens = tokenize(trimmed)
-            guard let rawDirective = tokens.first?.lowercased() else { continue }
-            let directive = rawDirective.hasPrefix("--") ? String(rawDirective.dropFirst(2)) : rawDirective
-            if directive == "config" {
-                throw RouterErrorInfo(.invalidConfiguration, "Вложенные OpenVPN config-файлы не поддерживаются")
-            }
-            if directive == "dev" || directive == "dev-type" {
-                let value = tokens.dropFirst().first?.lowercased() ?? ""
-                hasTap = hasTap || value.hasPrefix("tap")
-                hasTun = hasTun || value.hasPrefix("tun")
-            }
-            if directive == "auth-user-pass" {
-                requiresCredentials = true
-                if tokens.count > 1 {
-                    throw RouterErrorInfo(.invalidConfiguration, "Файл auth-user-pass не поддерживается; введите логин и пароль в приложении")
-                }
-            }
-            // Only the inline form: a path here is a file that root openvpn would read.
-            if externalFiles.contains(directive), tokens.count > 1, tokens[1].lowercased() != "[inline]" {
-                throw RouterErrorInfo(.invalidConfiguration, "Профиль должен содержать <\(directive)> внутри .ovpn")
-            }
-            if directive == "route", tokens.count >= 2 {
-                let mask = tokens.count >= 3 ? tokens[2] : "255.255.255.255"
-                guard let route = normalizedIPv4Route(tokens[1], mask: mask) else {
-                    throw RouterErrorInfo(.invalidConfiguration, "Некорректный OpenVPN route: \(trimmed)")
-                }
-                if !route.coversDefault { routes.append(route.description) }
-                continue
-            }
-            if directive == "route-ipv6", tokens.count >= 2 {
-                guard let route = CIDR(tokens[1]), route.address.family == .v6 else {
-                    throw RouterErrorInfo(.invalidConfiguration, "Некорректный OpenVPN route-ipv6: \(trimmed)")
-                }
-                if !route.coversDefault { routes.append(route.description) }
-                continue
-            }
-            if directive == "remote", tokens.count >= 2 {
-                remoteHosts.append(tokens[1])
-                remotes.append(.init(host: tokens[1], port: tokens.count > 2 ? tokens[2] : nil, proto: tokens.count > 3 ? tokens[3] : nil))
-                // Appended below as it is: nothing filters a remote line out.
-                remoteLines.append(output.count)
-            }
-            // Linux DNS helpers that providers ship profiles with: absent on macOS,
-            // where openvpn refuses to start over them, and the daemon sets DNS itself.
-            if directive == "up" || directive == "down", tokens.count > 1,
-               linuxDNSHelpers.contains(tokens[1].components(separatedBy: "/").last ?? "") { continue }
-            let loadsCode = dangerous.contains(directive)
-                || (directive == "providers" && !tokens.dropFirst().allSatisfy { builtinProviders.contains($0.lowercased()) })
-            if loadsCode {
-                dangerousLines.append(trimmed)
-                if !allowUnsafe { continue }
-            }
-            if controlled.contains(directive) || directive.hasPrefix("management-") { continue }
-            output.append(original)
-        }
-
-        guard !hasTap else { throw RouterErrorInfo(.invalidConfiguration, "TAP/bridge не поддерживается; требуется TUN-профиль") }
-        guard hasTun else { throw RouterErrorInfo(.invalidConfiguration, "В профиле отсутствует dev tun") }
-
-        output.append(contentsOf: [
-            "route-noexec",
-            "pull-filter ignore redirect-gateway",
-            "auth-retry interact",
-        ])
-        if allowUnsafe, !dangerousLines.isEmpty { output.append("script-security 2") }
+        // The password, for the login or the private key, comes through the management link.
+        let trailer = (parsed.needsLogin ? ["auth-user-pass"] : [])
+            + parsed.blocks.flatMap { ["<\($0.tag)>"] + $0.lines + ["</\($0.tag)>"] }
+            + ["route-noexec", "pull-filter ignore redirect-gateway", "auth-retry interact"]
+        let remotes = parsed.remotes.map { OpenVPNRemote(host: $0.host, port: $0.port, proto: $0.proto) }
         return OpenVPNProfile(
-            sanitizedConfiguration: output.joined(separator: "\n") + "\n",
-            dangerousDirectives: dangerousLines,
-            staticRoutes: routes,
-            remoteHosts: remoteHosts,
-            requiresCredentials: requiresCredentials,
+            sanitizedConfiguration: OpenVPNProfile.render(
+                options: options, remotes: remotes, remoteRandom: parsed.remoteRandom, trailer: trailer
+            ),
+            dangerousDirectives: [],
+            staticRoutes: parsed.routes,
+            remoteHosts: remotes.map(\.host),
+            requiresCredentials: parsed.needsLogin,
             remotes: remotes,
-            remoteLines: remoteLines
+            options: options,
+            trailer: trailer,
+            remoteRandom: parsed.remoteRandom
         )
     }
 
     public static func pushedOptions(from line: String) -> (routes: [String], dns: [String], domains: [String]) {
-        guard let range = line.range(of: "PUSH_REPLY,") else { return ([], [], []) }
-        let values = line[range.upperBound...].split(separator: ",").map(String.init)
-        var routes: [String] = []
-        var dns: [String] = []
-        var domains: [String] = []
-        for value in values {
-            let tokens = tokenize(value)
-            guard !tokens.isEmpty else { continue }
-            switch tokens[0].lowercased() {
-            case "route" where tokens.count >= 2:
-                let mask = tokens.count >= 3 ? tokens[2] : "255.255.255.255"
-                if let route = normalizedIPv4Route(tokens[1], mask: mask), !route.coversDefault { routes.append(route.description) }
-            case "route-ipv6" where tokens.count >= 2:
-                if let route = CIDR(tokens[1]), route.address.family == .v6, !route.coversDefault { routes.append(route.description) }
-            case "dhcp-option" where tokens.count >= 3 && tokens[1].uppercased() == "DNS":
-                if let address = IPAddress(tokens[2]) { dns.append(address.description) }
-            case "dhcp-option" where tokens.count >= 3 && ["DOMAIN", "DOMAIN-SEARCH"].contains(tokens[1].uppercased()):
-                domains.append(tokens[2])
-            default: break
-            }
+        guard let pushed = try? CoreCall.run("openvpn_push", CoreCall.Text(text: line), as: Pushed.self) else {
+            return ([], [], [])
         }
-        return (routes, dns, domains)
-    }
-
-    fileprivate static func tokenize(_ line: String) -> [String] {
-        var result: [String] = []
-        var token = ""
-        var quote: Character?
-        for character in line {
-            if let activeQuote = quote {
-                if character == activeQuote { quote = nil } else { token.append(character) }
-            } else if character == "\"" || character == "'" {
-                quote = character
-            } else if character == " " || character == "\t" {
-                if !token.isEmpty { result.append(token); token = "" }
-            } else {
-                token.append(character)
-            }
-        }
-        if !token.isEmpty { result.append(token) }
-        return result
-    }
-
-    private static func prefixLength(fromIPv4Mask mask: String) -> Int? {
-        guard let address = IPAddress(mask), address.family == .v4 else { return nil }
-        let bits = address.bytes.flatMap { byte in (0..<8).reversed().map { (byte >> $0) & 1 } }
-        guard !bits.enumerated().contains(where: { index, value in value == 1 && bits.prefix(index).contains(0) }) else { return nil }
-        return bits.reduce(0) { $0 + Int($1) }
-    }
-
-    private static func normalizedIPv4Route(_ value: String, mask: String) -> CIDR? {
-        guard let address = IPAddress(value), address.family == .v4,
-              let prefix = prefixLength(fromIPv4Mask: mask)
-        else { return nil }
-        return CIDR(address: address, prefixLength: prefix)
+        return (pushed.routes, pushed.dns, pushed.domains)
     }
 }
 

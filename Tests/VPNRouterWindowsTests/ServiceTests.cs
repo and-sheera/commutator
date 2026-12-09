@@ -1305,7 +1305,7 @@ namespace Commutator
                 "ping-exit 60\nsession-timeout 7200\nreneg-bytes 1048576\nreneg-pkts 1000\n" +
                 "hand-window 45\ntran-window 120\ntls-timeout 2\ntls-cert-profile preferred\n" +
                 "tun-mtu-extra 32\nrcvbuf 262144\nsndbuf 262144\nsocket-flags TCP_NODELAY\n" +
-                "replay-window 128 15\nmute-replay-warnings\nauth-retry nointeract\ntls-exit\ntopology subnet\n";
+                "replay-window 128 15\nmute-replay-warnings\ntls-exit\ntopology subnet\n";
             const string fingerprint = "<peer-fingerprint>\n" +
                 "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\n" +
                 "</peer-fingerprint>\n";
@@ -1320,14 +1320,19 @@ namespace Commutator
             if (!runtime.Contains(fingerprint) || runtime.Contains("block-outside-dns"))
                 throw new InvalidOperationException("OpenVPN must keep certificate pins and leave DNS policy to the service.");
 
-            foreach (string option in new[] { "plugin unsafe.dll", "up unsafe.cmd", "ca external.crt", "redirect-gateway def1",
-                "dhcp-option DNS 192.0.2.1", "pull-filter ignore route", "http-proxy proxy.example 8080", "auth-retry interact" })
+            foreach (string option in new[] { "plugin unsafe.dll", "up unsafe.cmd", "ca external.crt", "http-proxy proxy.example 8080" })
             {
                 Reject(() => OpenVpnProfile.Parse(client + option + "\n"));
                 Reject(() => OpenVpnProfile.Parse(client + "setenv opt " + option + "\n"));
             }
-            Reject(() => OpenVpnProfile.Parse(client + "setenv arbitrary value\n"));
-            Reject(() => OpenVpnProfile.Parse(client + "setenv opt\n"));
+            // The shared core drops what the service owns, as the Mac did, instead of refusing the profile.
+            foreach (string option in new[] { "redirect-gateway def1", "dhcp-option DNS 192.0.2.1", "pull-filter ignore route",
+                "auth-retry interact", "setenv arbitrary value", "setenv opt", "script-security 2", "verb 4" })
+            {
+                string kept = OpenVpnProfile.Parse(client + option + "\n").RuntimeConfig(0);
+                if (kept.Contains(option) || kept.Contains("auth-retry") || kept.Contains("setenv"))
+                    throw new InvalidOperationException("OpenVPN must not receive " + option + ".");
+            }
 
             string defaultRuntime = OpenVpnProfile.Parse(client + "ping 10\n").RuntimeConfig(0);
             if (!defaultRuntime.Contains("\nping-restart 30\n"))
@@ -1346,7 +1351,9 @@ namespace Commutator
             var profile = OpenVpnProfile.Parse(source);
             if (profile.RuntimeConfig(0).Contains("route 192.0.2.19"))
                 throw new Exception("OpenVPN must leave profile routes to the service.");
-            Reject(() => OpenVpnProfile.Parse(source + "route 198.51.100.10 255.255.255.255 net_gateway\n"));
+            // net_gateway leaves through the ordinary network, not the direction's tunnel.
+            Equal("192.0.2.0/24", string.Join(",", OpenVpnProfile.Parse(source + "route 198.51.100.10 255.255.255.255 net_gateway\n")
+                .Networks.Select(network => network.ToString())));
             Reject(() => OpenVpnProfile.Parse(source + "route 198.51.100.10 255.255.255.255 vpn_gateway invalid\n"));
             string path = Path.Combine(catalog, "test-openvpn.log");
             var reader = new OpenVpnRuleReader(path, profile.Networks);

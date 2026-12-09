@@ -151,36 +151,35 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
 
 @Test func openVPNRejectsTapAndExtractsRoutes() throws {
     #expect(throws: RouterErrorInfo.self) {
-        try OpenVPNProfileParser.parse("client\ndev tap\n<ca>\nx\n</ca>\n")
+        try OpenVPNProfileParser.parse("client\ndev tap\nremote vpn.example\n<ca>\nx\n</ca>\n")
     }
     let profile = try OpenVPNProfileParser.parse("""
         client
         dev tun
+        remote vpn.example 1194
         auth-user-pass
         route 10.20.0.0 255.255.0.0
+        route 198.51.100.10 255.255.255.255 net_gateway
         redirect-gateway def1
-        up /trusted/script
         <ca>
         test
         </ca>
         """)
     #expect(profile.requiresCredentials)
+    // net_gateway leaves through the ordinary network, not this tunnel.
     #expect(profile.staticRoutes == ["10.20.0.0/16"])
-    #expect(profile.dangerousDirectives == ["up /trusted/script"])
+    #expect(profile.dangerousDirectives.isEmpty)
     #expect(!profile.sanitizedConfiguration.contains("redirect-gateway def1"))
-    let trusted = try OpenVPNProfileParser.parse("client\ndev tun\nup /trusted/script\n", allowUnsafe: true)
-    #expect(trusted.sanitizedConfiguration.contains("script-security 2"))
-    #expect(throws: RouterErrorInfo.self) {
-        try OpenVPNProfileParser.parse("client\ndev tun\nconfig /tmp/other.conf\n")
+    #expect(profile.sanitizedConfiguration.contains("auth-user-pass\n<ca>\ntest\n</ca>\nroute-noexec\n"))
+    // Scripts and plugins refuse the import now, approved or not.
+    for line in ["up /trusted/script", "--up /trusted/script", "config /tmp/other.conf", "route not-an-ip 255.255.255.0"] {
+        #expect(throws: RouterErrorInfo.self) {
+            try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\n\(line)\n", allowUnsafe: true)
+        }
     }
-    #expect(throws: RouterErrorInfo.self) {
-        try OpenVPNProfileParser.parse("client\ndev tun\nroute not-an-ip 255.255.255.0\n")
-    }
-    let prefixed = try OpenVPNProfileParser.parse("client\ndev tun\n--up /trusted/script\n")
-    #expect(prefixed.dangerousDirectives == ["--up /trusted/script"])
-    let linux = try OpenVPNProfileParser.parse("client\ndev tun\nscript-security 2\nup /etc/openvpn/update-resolv-conf\ndown /etc/openvpn/update-resolv-conf\n")
-    #expect(linux.dangerousDirectives.isEmpty)
+    let linux = try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\nscript-security 2\nup /etc/openvpn/update-resolv-conf\ndown /etc/openvpn/update-resolv-conf\n")
     #expect(!linux.sanitizedConfiguration.contains("update-resolv-conf"))
+    #expect(!linux.sanitizedConfiguration.contains("script-security"))
 }
 
 @Test func pushedOpenVPNOptionsDiscardInvalidAddresses() {
@@ -935,7 +934,7 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect(profile.supportsIPv6)
 }
 
-@Test func openVPNKeepsFilesInlineAndNativeCodeBehindApproval() throws {
+@Test func openVPNKeepsFilesInlineAndRefusesNativeCode() throws {
     // A path after the inline block used to pass, because the block had been seen.
     #expect(throws: RouterErrorInfo.self) {
         try OpenVPNProfileParser.parse("client\ndev tun\n<ca>\nx\n</ca>\nca /etc/other.pem\n")
@@ -943,8 +942,13 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect(throws: RouterErrorInfo.self) {
         try OpenVPNProfileParser.parse("client\ndev tun\n<connection>\nremote vpn.example 1194\n</connection>\n")
     }
-    let profile = try OpenVPNProfileParser.parse("client\ndev tun\nproviders legacy default\nengine dynamic\nproviders /tmp/module\n")
-    #expect(profile.dangerousDirectives == ["engine dynamic", "providers /tmp/module"])
+    let profile = try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\nproviders legacy default\n")
+    #expect(profile.sanitizedConfiguration.contains("providers \"legacy\" \"default\"\n"))
+    for line in ["engine dynamic", "providers /tmp/module"] {
+        #expect(throws: RouterErrorInfo.self) {
+            try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\n\(line)\n")
+        }
+    }
 }
 
 @Test func routesCoveringTheDefaultAreRefused() {

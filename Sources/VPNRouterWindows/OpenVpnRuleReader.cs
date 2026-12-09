@@ -72,29 +72,24 @@ namespace Commutator
                     domains.Clear();
                     routeGateway = peerAddress = null;
                 }
-                continuing = false;
-                foreach (string option in value.Substring(push.Length, value.Length - push.Length - 1).Split(','))
+                // The shared core reads pushed options, as on the Mac.
+                var pushed = (Dictionary<string, object>)RoutingCore.Call("openvpn_push", new { text = value });
+                foreach (string route in (object[])pushed["routes"])
                 {
-                    var fields = Fields(option);
-                    if (fields.Length == 0)
-                        continue;
                     IPv4Network network;
-                    if (fields[0] == "route" && networks.Count < DirectionRules.Limit &&
-                        IPv4Network.TryOpenVpnRoute(fields, out network))
+                    if (networks.Count < DirectionRules.Limit && IPv4Network.TryParse(route, out network))
                         networks.Add(network);
-                    else if (fields.Length == 3 && fields[0] == "dhcp-option" &&
-                        (fields[1] == "DOMAIN" || fields[1] == "DOMAIN-SEARCH") && domains.Count < DirectionRules.Limit)
-                    {
-                        try { domains.Add(DomainRules.Normalize(fields[2])); }
-                        catch (OpenVpnSessionException) { }
-                    }
-                    else if (fields.Length == 2 && fields[0] == "push-continuation")
-                        continuing = fields[1] == "2";
-                    else if (fields.Length == 2 && fields[0] == "route-gateway")
-                        routeGateway = TunnelAddress(fields[1]);
-                    else if (fields.Length == 3 && fields[0] == "ifconfig")
-                        peerAddress = TunnelAddress(fields[2]);
                 }
+                foreach (string domain in (object[])pushed["domains"])
+                    if (domains.Count < DirectionRules.Limit)
+                        domains.Add(domain);
+                continuing = (bool)pushed["continuation"];
+                var gateway = pushed["route_gateway"] as string;
+                if (gateway != null)
+                    routeGateway = TunnelAddress(gateway);
+                var ifconfig = pushed["ifconfig"] as object[];
+                if (ifconfig != null)
+                    peerAddress = TunnelAddress((string)ifconfig[1]);
             }
             else if (value == "Initialization Sequence Completed")
             {
