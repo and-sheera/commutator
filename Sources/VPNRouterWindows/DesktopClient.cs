@@ -37,6 +37,8 @@ namespace Commutator
         private readonly OverviewChecks overview;
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValue = "Commutator";
+        // The window's own choices for this user, such as whether the tray icon shows.
+        internal string SettingsKey = @"Software\Commutator";
         private static readonly string LoginCommand = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CommutatorDesktop.exe") + "\"";
         private string catalogVersion;
 
@@ -203,6 +205,22 @@ namespace Commutator
                 case "set_login":
                     SetLogin(request.enabled);
                     break;
+                case "set_tray":
+                    SetTray(request.enabled);
+                    break;
+                case "set_subscription_agent":
+                    Send("subscription.set-agent", request.text ?? "");
+                    break;
+                case "release_notes":
+                    var notes = updater.ReleaseNotes();
+                    MessageBox.Show(owner, notes.Item2, notes.Item1, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return new ClientReply();
+                case "manage":
+                    if (request.task != "uninstall")
+                        throw new OpenVpnSessionException("Действие недоступно в Windows.");
+                    if (WindowsUninstaller.Start(owner))
+                        return new ClientReply { quit = true };
+                    break;
                 case "set_traffic":
                     ReadTraffic(Send("traffic.watch", request.enabled ? "1" : "0"));
                     break;
@@ -341,7 +359,8 @@ namespace Commutator
                     default:
                         if (parentId == 0)
                             throw new OpenVpnSessionException("Откройте окно Коммутатора для установки обновления.");
-                        bool started = updater.Install(owner, parentId);
+                        bool started = updater.Install(owner, parentId,
+                            Send("directions.desktop-status")[0] != RoutingController.Off);
                         return new ClientReply { quit = started, update = updater.Current(started
                             ? "Запускается установка обновления…" : "Установка отменена. Пакет готов к повторной попытке.") };
                 }
@@ -416,6 +435,38 @@ namespace Commutator
             }
             catch (System.Security.SecurityException) { }
             return "Windows " + Environment.OSVersion.Version;
+        }
+
+        internal bool TrayVisible()
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(SettingsKey))
+                return key == null || !(key.GetValue("ShowTrayIcon") is int) || (int)key.GetValue("ShowTrayIcon") != 0;
+        }
+
+        private void SetTray(bool visible)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(SettingsKey))
+                    key.SetValue("ShowTrayIcon", visible ? 1 : 0, RegistryValueKind.DWord);
+            }
+            catch (Exception error)
+            {
+                if (!(error is UnauthorizedAccessException || error is System.Security.SecurityException || error is IOException))
+                    throw;
+                throw new OpenVpnSessionException("Windows не разрешила сохранить настройку значка.");
+            }
+        }
+
+        // Null while a service from before the shared User-Agent still runs, as during an update.
+        private string SubscriptionAgent()
+        {
+            try
+            {
+                var reply = Send("subscription.agent");
+                return reply.Length == 2 && reply[0] == "agent" ? reply[1] : null;
+            }
+            catch (OpenVpnSessionException) { return null; }
         }
 
         private static bool LaunchAtLogin()
@@ -918,6 +969,7 @@ namespace Commutator
             }
             bool running = status[0] != RoutingController.Off, canToggle = status[0] != RoutingController.Stopping;
             var checks = overview.Observe(String.Join("\0", status.Where((value, index) => index != 3)), refreshChecks);
+            string agent = SubscriptionAgent();
             return new
             {
                 phase = Phase(health),
@@ -927,6 +979,11 @@ namespace Commutator
                 version = typeof(DesktopClient).Assembly.GetName().Version.ToString(3),
                 login_supported = true,
                 launch_at_login = LaunchAtLogin(),
+                tray_visible = TrayVisible(),
+                subscription_agent_supported = agent != null,
+                subscription_agent = agent ?? "",
+                default_user_agent = XraySubscription.DefaultUserAgent,
+                uninstall_supported = WindowsUninstaller.Installed() != null,
                 traffic_supported = true,
                 watching_traffic = trafficShown.Item1,
                 traffic = viewingTraffic ? trafficShown.Item2 : new object[0],
@@ -1020,6 +1077,7 @@ namespace Commutator
             public string source { get; set; }
             public string direction { get; set; }
             public string text { get; set; }
+            public string task { get; set; }
             public bool view_log { get; set; }
             public bool view_traffic { get; set; }
             public string title { get; set; }

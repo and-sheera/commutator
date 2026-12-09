@@ -13,6 +13,8 @@ namespace Commutator
 {
     internal sealed class XraySubscription
     {
+        // What an empty User-Agent sends to the provider.
+        public const string DefaultUserAgent = "Commutator/Windows";
         public string Address { get; set; }
         public string UserAgent { get; set; }
         public long NextAttempt { get; set; }
@@ -58,7 +60,7 @@ namespace Commutator
                     request.Proxy = null;
                     request.Credentials = null;
                     request.AllowAutoRedirect = false;
-                    request.UserAgent = userAgent.Length == 0 ? "Commutator/Windows" : userAgent;
+                    request.UserAgent = userAgent.Length == 0 ? DefaultUserAgent : userAgent;
                     request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.BypassCache);
                     request.Timeout = request.ReadWriteTimeout = remaining;
                     request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;

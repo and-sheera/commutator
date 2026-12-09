@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Security.AccessControl;
@@ -25,13 +26,16 @@ namespace Commutator
         public readonly Uri Download;
         public readonly long Length;
         public readonly string Sha256;
+        // The release's description, for «Что нового».
+        public readonly string Notes;
 
-        private WindowsRelease(Version version, Uri download, long length, string sha256)
+        private WindowsRelease(Version version, Uri download, long length, string sha256, string notes)
         {
             Version = version;
             Download = download;
             Length = length;
             Sha256 = sha256;
+            Notes = notes;
         }
 
         internal static Version Normalize(Version version)
@@ -63,7 +67,8 @@ namespace Commutator
                         !Regex.IsMatch(asset.digest ?? "", @"\Asha256:[a-f0-9]{64}\z"))
                         continue;
                     newest = version;
-                    result = new WindowsRelease(version, new Uri(expected), asset.size, asset.digest.Substring(7));
+                    result = new WindowsRelease(version, new Uri(expected), asset.size, asset.digest.Substring(7),
+                        (release.body ?? "").Trim());
                     break;
                 }
             }
@@ -75,6 +80,7 @@ namespace Commutator
             public string tag_name { get; set; }
             public bool draft { get; set; }
             public bool prerelease { get; set; }
+            public string body { get; set; }
             public Asset[] assets { get; set; }
         }
 
@@ -84,6 +90,101 @@ namespace Commutator
             public string browser_download_url { get; set; }
             public long size { get; set; }
             public string digest { get; set; }
+        }
+    }
+
+    // «Удалить Коммутатор…»: the standard uninstaller of this installed copy, as Windows Settings
+    // starts it. Inno writes unins000.exe at install time, so it carries no Authenticode signature
+    // of its own: trust comes from the HKLM record and from a file and folder only administrators
+    // can change, otherwise an operator could swap what UAC runs elevated.
+    internal static class WindowsUninstaller
+    {
+        private const string PackageKey = @"SOFTWARE\Commutator";
+        private const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator_is1";
+
+        internal static string Find(string command, string installLocation, string baseDirectory, string programFiles)
+        {
+            if (String.IsNullOrWhiteSpace(command) || String.IsNullOrEmpty(installLocation) ||
+                !String.Equals(installLocation.TrimEnd('\\'), baseDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                return null;
+            string expected = Path.Combine(programFiles, "Commutator Uninstall", "unins000.exe");
+            return String.Equals(command.Trim().Trim('"'), expected, StringComparison.OrdinalIgnoreCase) ? expected : null;
+        }
+
+        // Null for a copy the package did not install, such as the stand's ZIP.
+        internal static string Installed()
+        {
+            try
+            {
+                using (var package = Registry.LocalMachine.OpenSubKey(PackageKey))
+                using (var record = Registry.LocalMachine.OpenSubKey(UninstallKey))
+                {
+                    if (package == null || record == null)
+                        return null;
+                    string path = Find(record.GetValue("UninstallString") as string, package.GetValue("InstallLocation") as string,
+                        AppDomain.CurrentDomain.BaseDirectory,
+                        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+                    return path != null && File.Exists(path) && AdministratorsOnly(path) &&
+                        AdministratorsOnly(Path.GetDirectoryName(path)) ? path : null;
+                }
+            }
+            catch (System.Security.SecurityException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        // No one but SYSTEM, TrustedInstaller and Administrators may write, delete or re-permit it.
+        internal static bool AdministratorsOnly(string path)
+        {
+            const FileSystemRights changing = FileSystemRights.WriteData | FileSystemRights.AppendData |
+                FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes | FileSystemRights.Delete |
+                FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+            var trusted = new[]
+            {
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                new SecurityIdentifier("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+            };
+            FileSystemSecurity security = Directory.Exists(path)
+                ? (FileSystemSecurity)Directory.GetAccessControl(path) : File.GetAccessControl(path);
+            var owner = security.GetOwner(typeof(SecurityIdentifier));
+            if (!trusted.Contains(owner))
+                return false;
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                // An inherit-only entry such as CREATOR OWNER does not apply to this object itself.
+                if (rule.AccessControlType == AccessControlType.Allow &&
+                    (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
+                    (rule.FileSystemRights & changing) != 0 && !trusted.Contains(rule.IdentityReference))
+                    return false;
+            }
+            return true;
+        }
+
+        internal const string Question = "Удалить Коммутатор?";
+        internal const string Consequences = "VPN выключится, сеть вернётся в состояние до установки. Удалятся приложение, системный компонент, профили и настройки.";
+
+        // True once the uninstaller runs: the window quits so its files can go.
+        public static bool Start(IWin32Window owner)
+        {
+            string path = Installed();
+            if (path == null)
+                throw new OpenVpnSessionException("Удалить из окна можно копию, установленную пакетом. Откройте «Параметры» → «Приложения».");
+            if (MessageBox.Show(owner, Question + "\n\n" + Consequences, "Коммутатор", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return false;
+            // The question was asked here: the uninstaller shows only its progress.
+            var start = new ProcessStartInfo(path, "/SILENT") { UseShellExecute = true, Verb = "runas" };
+            try
+            {
+                using (var uninstaller = Process.Start(start))
+                    return uninstaller != null;
+            }
+            catch (Win32Exception error)
+            {
+                if (error.NativeErrorCode != 1223)
+                    throw new OpenVpnSessionException("Не удалось запустить удаление. Откройте «Параметры» → «Приложения».");
+                return false;
+            }
         }
     }
 
@@ -102,12 +203,38 @@ namespace Commutator
             public bool can_install { get; set; }
             // The release found, for «Доступна версия» in the window's title bar.
             public string version { get; set; }
+            public bool notes { get; set; }
         }
 
         public Status Current(string message)
         {
             return new Status { message = message, can_download = release != null && downloaded == null,
-                can_install = downloaded != null, version = release == null ? "" : DisplayVersion };
+                can_install = downloaded != null, version = release == null ? "" : DisplayVersion, notes = release != null };
+        }
+
+        // «Что нового в версии N», as AppModel.showReleaseNotes words it. Long notes are cut: a
+        // message box does not scroll.
+        public Tuple<string, string> ReleaseNotes()
+        {
+            if (release == null)
+                throw new OpenVpnSessionException("Сначала проверьте наличие обновления.");
+            return Notes(DisplayVersion, release.Notes);
+        }
+
+        internal static Tuple<string, string> Notes(string version, string notes)
+        {
+            string text = String.IsNullOrWhiteSpace(notes) ? "Описания нет." :
+                notes.Length > 3000 ? notes.Substring(0, 3000).TrimEnd() + "…" : notes;
+            return Tuple.Create("Что нового в версии " + version, text);
+        }
+
+        // What installing asks first, as AppModel.installUpdate: only while VPN is on, since the
+        // install turns it off for up to a minute and the service turns it back on afterwards.
+        internal static Tuple<string, string> InstallQuestion(bool routing)
+        {
+            return routing ? Tuple.Create("Выключить VPN и обновить?",
+                "На время обновления трафик пойдёт без туннелей, обычно это до минуты. После перезапуска Коммутатор включит VPN снова.")
+                : null;
         }
 
         public string Check()
@@ -172,14 +299,13 @@ namespace Commutator
             finally { File.Delete(temporary); }
         }
 
-        public bool Install(IWin32Window owner, int parentId)
+        public bool Install(IWin32Window owner, int parentId, bool routing)
         {
             if (downloaded == null)
                 throw new OpenVpnSessionException("Сначала скачайте обновление.");
-            if (MessageBox.Show(owner, "Установить версию " + DisplayVersion +
-                "? Окно закроется, а маршрутизация на время обновления остановится.",
-                "Обновление Коммутатора", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            var question = InstallQuestion(routing);
+            if (question != null && MessageBox.Show(owner, question.Item1 + "\n\n" + question.Item2, "Коммутатор",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return false;
             using (var current = Process.GetCurrentProcess())
             {

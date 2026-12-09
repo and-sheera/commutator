@@ -68,6 +68,54 @@ namespace Commutator
 
         private string TrafficWatchPath { get { return Path.Combine(catalog, "traffic-watch"); } }
 
+        private string SubscriptionAgentPath { get { return Path.Combine(catalog, "subscription-agent"); } }
+
+        // One User-Agent for every subscription, as subscriptionUserAgent on the Mac. Before it
+        // existed each subscription kept its own; the first one set stands for all until changed,
+        // so a provider that needed it keeps answering after the update.
+        internal string SubscriptionAgent()
+        {
+            try
+            {
+                if (File.Exists(SubscriptionAgentPath))
+                    return XraySubscription.ValidateUserAgent(File.ReadAllText(SubscriptionAgentPath, OpenVpnProfile.Utf8));
+                foreach (string id in savedProfiles.Ids().Where(VpnProfiles.IsSubscription).OrderBy(id => id, StringComparer.Ordinal))
+                {
+                    string name;
+                    string agent = savedProfiles.ReadSubscription(id, out name).UserAgent ?? "";
+                    if (agent.Length != 0)
+                        return XraySubscription.ValidateUserAgent(agent);
+                }
+            }
+            catch (OpenVpnSessionException) { }
+            catch (IOException) { }
+            return "";
+        }
+
+        // A new User-Agent reloads every subscription at once, as the Mac does after «Применить».
+        private string[] SetSubscriptionAgent(string value)
+        {
+            string agent = XraySubscription.ValidateUserAgent(value);
+            if (agent != SubscriptionAgent() || !File.Exists(SubscriptionAgentPath))
+            {
+                string temporary = SubscriptionAgentPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                File.WriteAllText(temporary, agent, OpenVpnProfile.Utf8);
+                AtomicFile.Commit(temporary, SubscriptionAgentPath, File.Exists(SubscriptionAgentPath));
+                foreach (string id in savedProfiles.Ids().Where(VpnProfiles.IsSubscription).ToArray())
+                {
+                    if (refreshingSubscriptions.Contains(id))
+                        continue;
+                    string name;
+                    var subscription = savedProfiles.ReadSubscription(id, out name);
+                    subscription.UserAgent = agent;
+                    subscription.NextAttempt = 0;
+                    savedProfiles.SaveSubscription(id, name, subscription);
+                    StartSubscriptionRefresh(id, name, subscription);
+                }
+            }
+            return new[] { "agent", agent };
+        }
+
         // Call under the gate or from the constructor.
         private void WatchTraffic(bool enabled)
         {
@@ -378,6 +426,8 @@ namespace Commutator
         private string[] DispatchSubscription(string[] request)
         {
             string id = request.Length > 1 ? request[1] : "";
+            if (request.Length == 1 && request[0] == "subscription.agent")
+                return new[] { "agent", SubscriptionAgent() };
             if (request.Length == 2 && request[0] == "subscription.details")
                 return SubscriptionDetails(id);
             if (request.Length == 2 && request[0] == "subscription.choices")
@@ -388,6 +438,8 @@ namespace Commutator
             }
             if (shuttingDown)
                 throw new OpenVpnSessionException("Служба Коммутатора выключается.");
+            if (request.Length == 2 && request[0] == "subscription.set-agent")
+                return SetSubscriptionAgent(request[1]);
             if (request.Length == 4 && request[0] == "subscription.import")
             {
                 id = savedProfiles.AddSubscription(request[1], request[2], request[3]);
@@ -413,15 +465,11 @@ namespace Commutator
                 string originalName;
                 var subscription = savedProfiles.ReadSubscription(id, out originalName);
                 string userAgent = XraySubscription.ValidateUserAgent(request[3]);
-                bool changed = subscription.UserAgent != userAgent;
-                subscription.UserAgent = userAgent;
-                if (changed)
-                    subscription.NextAttempt = 0;
                 savedProfiles.SaveSubscription(id, request[2], subscription);
                 if (originalName != request[2].Trim())
                     subscriptionCatalogVersion++;
-                if (changed)
-                    StartSubscriptionRefresh(id);
+                if (userAgent != SubscriptionAgent())
+                    SetSubscriptionAgent(userAgent);
                 return new[] { "saved", id };
             }
             if (request.Length == 2 && request[0] == "subscription.delete" && VpnProfiles.IsSubscription(id))
@@ -437,7 +485,7 @@ namespace Commutator
             return new[] { "subscription", name, refreshingSubscriptions.Contains(id) ? "1" : "0",
                 subscriptionSaveErrors.TryGetValue(id, out saveError) ? saveError : subscription.Error ?? "",
                 data.Title, data.Announcement, data.Used, data.Total, data.Expires, data.Hours.ToString(CultureInfo.InvariantCulture),
-                data.SupportPage, data.ProviderPage, subscription.UserAgent }
+                data.SupportPage, data.ProviderPage, SubscriptionAgent() }
                 .Concat(ServerChoices(id, subscription)).ToArray();
         }
 
@@ -497,6 +545,7 @@ namespace Commutator
         {
             refreshingSubscriptions.Add(id);
             subscriptionSchedule.Remove(id);
+            string agent = SubscriptionAgent();
             Task.Run(async () =>
             {
                 await subscriptionDownloads.WaitAsync();
@@ -506,7 +555,7 @@ namespace Commutator
                         if (shuttingDown)
                             return;
                     XraySubscriptionSnapshot downloaded = null;
-                    try { downloaded = fetchSubscription(subscription.Address, subscription.UserAgent); }
+                    try { downloaded = fetchSubscription(subscription.Address, agent); }
                     catch (OpenVpnSessionException error) { subscription.Error = error.Message; }
                     catch (Exception) { subscription.Error = "Не удалось загрузить список серверов подписки Xray."; }
                     lock (gate)

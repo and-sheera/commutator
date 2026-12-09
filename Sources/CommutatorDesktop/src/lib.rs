@@ -3616,6 +3616,11 @@ mod tests {
             AccessibleRole::Button
         ));
         assert!(exists(window, "1.2.3", AccessibleRole::Text), "«Версия»");
+        assert!(exists(
+            window,
+            "После перезагрузки Windows VPN включается вручную",
+            AccessibleRole::Text
+        ));
 
         switch(window, "Открывать при входе в Windows").invoke_accessible_default_action();
         assert_eq!(

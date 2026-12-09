@@ -31,6 +31,10 @@ namespace Commutator
             SendsOpenVpnServerRulesWhileRoutingRuns();
             CopiesTheLogWithVersionsKindsAndChecksOnly();
             Console.WriteLine("OK: the window's log and its copy carry versions, states, VPN kinds and DNS checks, no names of VPNs.");
+            ServesGeneralSettingsLikeTheMac();
+            Console.WriteLine("OK: «Общие» keep the tray icon, one subscription User-Agent and refuse what Windows lacks.");
+            AsksBeforeUpdatingAndUninstallingLikeTheMac();
+            Console.WriteLine("OK: release notes, the update question and uninstall follow the Mac and trust only this copy's uninstaller.");
             AnswersQuestionsByButtonPlace();
             Console.WriteLine("OK: the window gets what the OpenVPN server sent and the answers to its questions.");
             if (args.SequenceEqual(new[] { "--overview" }))
@@ -86,6 +90,8 @@ namespace Commutator
                 Console.WriteLine("OK: direct Xray links persist and can be assigned alongside OpenVPN.");
                 SavesXraySubscriptionServersAcrossRefreshAndRestart(catalog);
                 Console.WriteLine("OK: Xray subscriptions preserve per-direction servers, refresh on schedule and report failures.");
+                SharesOneUserAgentAcrossSubscriptions(catalog);
+                Console.WriteLine("OK: one User-Agent loads every subscription, as on the Mac.");
                 SelectsOnlyNewerWindowsReleaseAssets();
                 ReportsFailedRoutingResume(catalog);
                 Console.WriteLine("OK: Windows updates select newer stable releases with the expected asset and SHA-256.");
@@ -150,6 +156,7 @@ namespace Commutator
             {
                 switch (fields[0])
                 {
+                    case "subscription.agent": return new[] { "agent", "" };
                     case "directions.desktop-status":
                         return running ? new[] { "active", "VPN включён", "Connected", "0" } :
                             new[] { "off", "VPN выключен", "Offline", "0" };
@@ -178,6 +185,114 @@ namespace Commutator
             Equal("corp.example", string.Join(",", ((System.Collections.ArrayList)rules["domains"]).Cast<string>()));
         }
 
+        private static void ServesGeneralSettingsLikeTheMac()
+        {
+            var sent = new List<string>();
+            var client = new DesktopClient(fields =>
+            {
+                sent.Add(string.Join("|", fields));
+                switch (fields[0])
+                {
+                    case "subscription.agent": return new[] { "agent", "Happ/1.0" };
+                    case "subscription.set-agent": return new[] { "agent", fields[1] };
+                    case "directions.desktop-status": return new[] { "off", "VPN выключен", "Offline", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => null);
+            client.SettingsKey = @"Software\Commutator.Tests\" + Guid.NewGuid().ToString("N");
+            var json = new JavaScriptSerializer();
+            Func<string, Dictionary<string, object>> reply = line => json.Deserialize<Dictionary<string, object>>(client.Reply(line));
+            try
+            {
+                var state = (Dictionary<string, object>)reply("{\"op\":\"snapshot\"}")["state"];
+                Equal("True", state["tray_visible"].ToString());
+                Equal("True", state["subscription_agent_supported"].ToString());
+                Equal("Happ/1.0", (string)state["subscription_agent"]);
+                Equal("Commutator/Windows", (string)state["default_user_agent"]);
+                if (!(state["uninstall_supported"] is bool))
+                    throw new Exception("The window must know whether this copy can uninstall itself.");
+
+                // The icon's choice outlives the window, per user.
+                reply("{\"op\":\"set_tray\",\"enabled\":false}");
+                state = (Dictionary<string, object>)reply("{\"op\":\"snapshot\"}")["state"];
+                Equal("False", state["tray_visible"].ToString());
+                reply("{\"op\":\"set_tray\",\"enabled\":true}");
+                Equal("True", client.TrayVisible().ToString());
+
+                reply("{\"op\":\"set_subscription_agent\",\"text\":\"Happ/2.0\"}");
+                Equal("subscription.set-agent|Happ/2.0", sent.Last(line => line.StartsWith("subscription.set-agent", StringComparison.Ordinal)));
+
+                Equal("Действие недоступно в Windows.", (string)reply("{\"op\":\"manage\",\"task\":\"update\"}")["error"]);
+                Equal("Сначала проверьте наличие обновления.", (string)reply("{\"op\":\"release_notes\"}")["error"]);
+            }
+            finally
+            {
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(client.SettingsKey, false);
+            }
+
+            // A service from before the shared User-Agent hides the row instead of failing the window.
+            var older = new DesktopClient(fields =>
+            {
+                switch (fields[0])
+                {
+                    case "subscription.agent": throw new OpenVpnSessionException("Служба Коммутатора не распознала команду подписки.");
+                    case "directions.desktop-status": return new[] { "off", "VPN выключен", "Offline", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => null);
+            var olderState = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
+                older.Reply("{\"op\":\"snapshot\"}"))["state"];
+            Equal("False", olderState["subscription_agent_supported"].ToString());
+        }
+
+        private static void AsksBeforeUpdatingAndUninstallingLikeTheMac()
+        {
+            // «Что нового в версии N» from the release found.
+            const string digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            string json = "[{\"tag_name\":\"v2.1.0\",\"body\":\"  Исправлен импорт.\\n\",\"assets\":[{\"name\":\"Commutator-Setup-x64.exe\"," +
+                "\"size\":123,\"digest\":\"" + digest + "\",\"browser_download_url\":" +
+                "\"https://github.com/and-sheera/commutator/releases/download/v2.1.0/Commutator-Setup-x64.exe\"}]}]";
+            Equal("Исправлен импорт.", WindowsRelease.Find(json, new Version(2, 0)).Notes);
+            var notes = WindowsUpdater.Notes("2.1.0", "Исправлен импорт.");
+            Equal("Что нового в версии 2.1.0|Исправлен импорт.", notes.Item1 + "|" + notes.Item2);
+            Equal("Описания нет.", WindowsUpdater.Notes("2.1.0", " ").Item2);
+            var cut = WindowsUpdater.Notes("2.1.0", new string('а', 5000)).Item2;
+            if (cut.Length != 3001 || !cut.EndsWith("…", StringComparison.Ordinal))
+                throw new Exception("Long release notes are cut for the message box.");
+
+            // Installing asks only while VPN is on, as AppModel.installUpdate.
+            Equal("Выключить VPN и обновить?", WindowsUpdater.InstallQuestion(true).Item1);
+            if (WindowsUpdater.InstallQuestion(false) != null)
+                throw new Exception("With VPN off the update installs without a question.");
+
+            // Only the uninstaller the package recorded for this very copy.
+            const string programFiles = @"C:\Program Files";
+            const string app = @"C:\Program Files\Commutator\";
+            const string uninstaller = @"C:\Program Files\Commutator Uninstall\unins000.exe";
+            Equal(uninstaller, WindowsUninstaller.Find("\"" + uninstaller + "\"", @"C:\Program Files\Commutator", app, programFiles));
+            if (WindowsUninstaller.Find("\"" + uninstaller + "\"", @"C:\Program Files\Commutator", @"C:\Stand\Commutator\", programFiles) != null ||
+                WindowsUninstaller.Find(@"C:\Users\Public\unins000.exe", @"C:\Program Files\Commutator", app, programFiles) != null ||
+                WindowsUninstaller.Find("", @"C:\Program Files\Commutator", app, programFiles) != null)
+                throw new Exception("Another copy's or another path's uninstaller must not run elevated.");
+            Equal("Удалить Коммутатор?", WindowsUninstaller.Question);
+
+            // A folder an operator can change would let UAC run their file.
+            if (!WindowsUninstaller.AdministratorsOnly(Environment.SystemDirectory))
+                throw new Exception("System32 is changed only by administrators.");
+            string own = Path.Combine(Path.GetTempPath(), "commutator-acl-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(own);
+            try
+            {
+                if (WindowsUninstaller.AdministratorsOnly(own))
+                    throw new Exception("A folder the user owns is not administrators-only.");
+            }
+            finally { Directory.Delete(own); }
+        }
+
         private static void CopiesTheLogWithVersionsKindsAndChecksOnly()
         {
             // The window's state needs no VPNs here; the copy lists the kinds of these.
@@ -186,6 +301,7 @@ namespace Commutator
             {
                 switch (fields[0])
                 {
+                    case "subscription.agent": return new[] { "agent", "" };
                     case "directions.desktop-status": return new[] { "off", "VPN выключен", "Offline", "0" };
                     case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
                     case "profiles.list":
@@ -241,6 +357,7 @@ namespace Commutator
             {
                 switch (fields[0])
                 {
+                    case "subscription.agent": return new[] { "agent", "" };
                     case "directions.desktop-status": return new[] { "active", "VPN включён", "Connected", "0" };
                     case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
                     case "profiles.list": return new[] { "profiles" };
@@ -283,6 +400,7 @@ namespace Commutator
                     sent.Add(string.Join("|", fields));
                 switch (fields[0])
                 {
+                    case "subscription.agent": return new[] { "agent", "" };
                     case "directions.desktop-status": return new[] { "off", "VPN выключен", "Offline", "0" };
                     case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
                     case "profiles.list": return new[] { "profiles", ovpn, "Работа", "1", wg, "Дом", "1", xray, "Ссылка", "1", sub, "Провайдер", "2" };
@@ -410,6 +528,7 @@ namespace Commutator
             {
                 switch (fields[0])
                 {
+                    case "subscription.agent": return new[] { "agent", "" };
                     case "directions.desktop-status":
                         return running ? new[] { "active", "VPN включён", "Connected", "0" } :
                             new[] { "off", "VPN выключен", "Offline", "0" };
@@ -690,7 +809,59 @@ namespace Commutator
             finally
             {
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+                File.Delete(Path.Combine(catalog, "subscription-agent"));
                 new VpnProfiles(catalog).Delete(id);
+            }
+        }
+
+        private static void SharesOneUserAgentAcrossSubscriptions(string catalog)
+        {
+            var fetched = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            Func<string, string, XraySubscriptionSnapshot> fetch = (url, userAgent) =>
+            {
+                fetched.Enqueue(url + " " + userAgent);
+                return XraySubscriptionSnapshot.Parse("vless://11111111-1111-4111-8111-111111111111@one.example:443#One",
+                    new WebHeaderCollection());
+            };
+            RunDirections run = (updates, stop, status) => Task.Delay(Timeout.Infinite, stop);
+            var controller = new RoutingController(catalog, run, fetch);
+            string agentFile = Path.Combine(catalog, "subscription-agent");
+            // A subscription from before the shared User-Agent keeps the one it had.
+            string first = controller.Dispatch(new[] { "subscription.import", "First", "https://one.example/a", "Old/1" })[1];
+            string second = controller.Dispatch(new[] { "subscription.import", "Second", "https://two.example/b", "" })[1];
+            try
+            {
+                WaitForSubscription(controller, first);
+                WaitForSubscription(controller, second);
+                Equal("agent|Old/1", string.Join("|", controller.Dispatch(new[] { "subscription.agent" })));
+                if (!fetched.Contains("https://two.example/b Old/1"))
+                    throw new Exception("Every subscription loads with the one User-Agent.");
+
+                Reject(() => controller.Dispatch(new[] { "subscription.set-agent", "Хапп" }));
+                string before = string.Join(",", fetched);
+                Equal("agent|Happ/2.0", string.Join("|", controller.Dispatch(new[] { "subscription.set-agent", "  Happ/2.0 " })));
+                WaitForSubscription(controller, first);
+                WaitForSubscription(controller, second);
+                var after = fetched.Skip(before.Split(',').Length).ToArray();
+                Equal("https://one.example/a Happ/2.0,https://two.example/b Happ/2.0",
+                    string.Join(",", after.OrderBy(line => line, StringComparer.Ordinal)));
+                Equal("Happ/2.0", controller.Dispatch(new[] { "subscription.details", second })[12]);
+                Equal("agent|Happ/2.0", string.Join("|",
+                    new RoutingController(catalog, run, fetch).Dispatch(new[] { "subscription.agent" })));
+
+                // Empty is the default, sent as Commutator/Windows.
+                Equal("agent|", string.Join("|", controller.Dispatch(new[] { "subscription.set-agent", "" })));
+                WaitForSubscription(controller, first);
+                WaitForSubscription(controller, second);
+                Equal("agent|", string.Join("|", controller.Dispatch(new[] { "subscription.agent" })));
+                Equal("Commutator/Windows", XraySubscription.DefaultUserAgent);
+            }
+            finally
+            {
+                controller.BeginShutdown().GetAwaiter().GetResult();
+                new VpnProfiles(catalog).Delete(first);
+                new VpnProfiles(catalog).Delete(second);
+                File.Delete(agentFile);
             }
         }
 
@@ -1698,6 +1869,7 @@ namespace Commutator
                 sent.Add(string.Join("|", fields));
                 switch (fields[0])
                 {
+                    case "subscription.agent": return new[] { "agent", "" };
                     case "directions.desktop-status": return new[] { "active", "VPN включён", "Connected", "0" };
                     case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
                     case "profiles.list": return new[] { "profiles" };
