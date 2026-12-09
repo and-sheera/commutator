@@ -1,4 +1,4 @@
-import { AboutSlint, Button, ComboBox, LineEdit, Palette, ListView, ScrollView, Spinner, Switch, TextEdit } from "std-widgets.slint";
+import { AboutSlint, Button, CheckBox, ComboBox, LineEdit, Palette, ListView, ScrollView, Spinner, Switch, TextEdit } from "std-widgets.slint";
 
 export struct Route {
     id: string,
@@ -274,6 +274,37 @@ component LoginFields inherits GridLayout {
     }
 }
 
+// The log as one selectable text, as LogText on the Mac: with a Text per line, a selection could
+// never span more than one line. It keeps to the newest line while «Прокручивать к новым» is on.
+component LogText inherits ScrollView {
+    in property <styled-text> text;
+    in property <string> plain;
+    in property <bool> follow;
+    in property <string> font;
+    out property <bool> selected: body.has-selection;
+    accessible-role: AccessibleRole.text;
+    accessible-label: "Журнал";
+    accessible-value: root.plain;
+    content-width: root.visible-width;
+    content-height: body.height + 16px;
+    body := StyledText {
+        x: 8px;
+        y: 8px;
+        width: root.visible-width - 16px;
+        height: self.preferred-height;
+        text: root.text;
+        selectable: true;
+        default-font-family: root.font;
+        default-font-size: 11px;
+        changed height => { root.to-end(); }
+    }
+    function to-end() {
+        if root.follow { root.content-y = min(0px, root.visible-height - root.content-height); }
+    }
+    changed follow => { root.to-end(); }
+    changed visible-height => { root.to-end(); }
+}
+
 component ErrorText inherits Text {
     color: #ff3b30;
     wrap: word-wrap;
@@ -429,7 +460,15 @@ export component DesktopWindow inherits Window {
     in-out property <string> site-note;
     in-out property <string> site-rule-host;
     in property <[Route]> rule-directions;
-    in property <string> diagnostics;
+    // The log page: the lines over the log, the shown lines (styled, and plain for the screen
+    // reader and tests), how many, and whether text in it is selected.
+    in property <string> log-summary;
+    in property <styled-text> log-text;
+    in property <string> log-plain;
+    in property <int> log-count;
+    in-out property <bool> log-selected;
+    in-out property <bool> log-follow: true;
+    in-out property <bool> log-copied;
     in property <bool> traffic-supported;
     in-out property <bool> watching-traffic;
     in property <string> traffic;
@@ -514,8 +553,9 @@ export component DesktopWindow inherits Window {
     callback update-check();
     callback update-download();
     callback update-install();
-    callback load-diagnostics();
-    callback copy-diagnostics(string);
+    callback load-log();
+    callback log-filter-changed();
+    callback copy-log();
     callback set-traffic(bool);
     callback check-connection();
     callback check-site(string);
@@ -731,9 +771,9 @@ export component DesktopWindow inherits Window {
                                 if row.show-log: Button {
                                     text: "Журнал";
                                     clicked => {
-                                        root.open-page(4);
                                         root.show-traffic = false;
-                                        if root.online { root.load-diagnostics(); }
+                                        root.open-page(4);
+                                        if root.online { root.load-log(); }
                                     }
                                 }
                                 if row.fix-profile: Button {
@@ -1398,27 +1438,54 @@ export component DesktopWindow inherits Window {
                 padding-bottom: 20px;
                 spacing: 10px;
                 HorizontalLayout {
-                    if root.traffic-supported: Button { text: "Журнал"; primary: !root.show-traffic; clicked => { root.show-traffic = false; } }
-                    if root.traffic-supported: Button { text: "Трафик"; primary: root.show-traffic; clicked => { root.show-traffic = true; } }
-                }
-                if !root.show-traffic: HorizontalLayout {
-                    alignment: start;
                     spacing: 8px;
-                    LineEdit {
+                    if root.traffic-supported: Button { text: "Журнал"; checkable: true; checked: !root.show-traffic; clicked => { root.show-traffic = false; if root.online { root.load-log(); } } }
+                    if root.traffic-supported: Button { text: "Трафик"; checkable: true; checked: root.show-traffic; clicked => { root.show-traffic = true; } }
+                    // One search field, as the Mac's toolbar has; the log filters as you type.
+                    if !root.show-traffic: LineEdit {
                         text <=> root.log-query;
                         accessible-label: "Поиск по журналу";
                         placeholder-text: "Поиск по журналу";
                         horizontal-stretch: 1;
-                        accepted => { root.load-diagnostics(); }
+                        edited => { root.log-filter-changed(); }
                     }
+                }
+                if !root.show-traffic: HorizontalLayout {
+                    spacing: 8px;
+                    CheckBox { text: "Прокручивать к новым"; checked <=> root.log-follow; }
                     ComboBox {
-                        model: ["20", "50", "100", "200"];
+                        model: ["Последние 20", "Последние 50", "Последние 100", "Последние 200"];
                         current-index <=> root.log-size;
-                        accessible-label: "Число строк журнала";
-                        selected => { root.load-diagnostics(); }
+                        accessible-label: "Показывать";
+                        selected => { root.log-filter-changed(); }
                     }
-                    Button { text: "Загрузить диагностику"; enabled: root.online && !root.loading-log; clicked => { root.load-diagnostics(); } }
-                    Button { text: "Скопировать"; enabled: root.diagnostics != "" && !root.loading-log; clicked => { root.copy-diagnostics(root.diagnostics); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: root.log-copied ? "Скопировано" : "Скопировать";
+                        enabled: root.online && !root.loading-log;
+                        accessible-description: "Показанные строки журнала вместе со сведениями о компьютере и приложении для разбора. Пароли в журнал не попадают";
+                        clicked => { root.copy-log(); }
+                    }
+                }
+                // «Скопировано» for a moment, as the Mac button says it.
+                Timer {
+                    interval: 1.5s;
+                    running: root.log-copied;
+                    triggered => { root.log-copied = false; }
+                }
+                if !root.show-traffic: Hint { text: root.log-summary; wrap: word-wrap; }
+                if !root.show-traffic: Divider {}
+                if !root.show-traffic: LogText {
+                    text: root.log-text;
+                    plain: root.log-plain;
+                    follow: root.log-follow;
+                    font: root.mono-font;
+                    vertical-stretch: 1;
+                    changed selected => {
+                        root.log-selected = self.selected;
+                        // Lines that waited under the selection come in once it goes.
+                        if !self.selected { root.log-filter-changed(); }
+                    }
                 }
                 if root.show-traffic: Switch {
                     text: "Записывать трафик";
@@ -1426,10 +1493,10 @@ export component DesktopWindow inherits Window {
                     enabled: root.online && !root.busy;
                     toggled => { root.set-traffic(self.checked); }
                 }
-                TextEdit {
-                    text: root.show-traffic ? root.traffic : root.diagnostics;
+                if root.show-traffic: TextEdit {
+                    text: root.traffic;
                     read-only: true;
-                    accessible-label: root.show-traffic ? "Трафик" : "Диагностика";
+                    accessible-label: "Трафик";
                     vertical-stretch: 1;
                 }
             }

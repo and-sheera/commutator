@@ -862,7 +862,7 @@ final class AppModel: ObservableObject {
 
     /// The lines shown, plus what whoever reads them needs and the page does not:
     /// the Mac and which VPN kinds are set up. No names: those can be servers.
-    func copyDiagnostics(_ lines: [String], includeSummary: Bool = true) {
+    func copyDiagnostics(_ lines: [String]) {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         var size = 0
         sysctlbyname("hw.model", nil, &size, nil, 0)
@@ -873,7 +873,7 @@ final class AppModel: ObservableObject {
             + "VPN: \(kinds.isEmpty ? "нет" : kinds.joined(separator: ", ")) · "
             + "скопировано \(Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .colon)))"
         NSPasteboard.general.clearContents()
-        let summary = includeSummary ? diagnostics + "\n" : ""
+        let summary = diagnostics + "\n"
         NSPasteboard.general.setString(summary + system + "\n\n" + lines.joined(separator: "\n"), forType: .string)
     }
 

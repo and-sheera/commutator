@@ -73,8 +73,9 @@ private final class DesktopBridge {
 
     private func handle(_ request: Request) async throws -> Reply {
         switch request.op {
-        case "copy":
-            model.copyDiagnostics((request.text ?? "").components(separatedBy: .newlines), includeSummary: false)
+        // The shown lines, copied with the summary and the Mac's details as LogView copies them.
+        case "copy_log":
+            model.copyDiagnostics(request.lines ?? [])
             return Reply()
         case "manage":
             await manage(request.task)
@@ -105,7 +106,7 @@ private final class DesktopBridge {
         case "poll", "snapshot":
             var reply = stateReply()
             if request.view_log == true, model.desktopServiceReady {
-                reply.diagnostics = await diagnostics(request)
+                reply.log = await log()
             }
             return reply
         default:
@@ -223,8 +224,6 @@ private final class DesktopBridge {
             let agent = (request.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             model.settings.subscriptionUserAgent = agent.isEmpty ? nil : agent
             model.updateGeneralSettings()
-        case "diagnostics":
-            return Reply(diagnostics: await diagnostics(request))
         case "check_connection":
             model.runChecks()
         case "check_site":
@@ -243,13 +242,11 @@ private final class DesktopBridge {
 
     private func invalid(_ text: String) -> RouterErrorInfo { .init(.invalidConfiguration, text) }
 
-    private func diagnostics(_ request: Request) async -> String {
+    // Every line kept: the shared window searches and counts them, as LogView does.
+    private func log() async -> LogData {
         await model.refreshDiagnostics()
         await model.refreshLog()
-        let query = request.query ?? ""
-        let count = max(20, min(request.log_count ?? 20, 200))
-        let lines = model.logLines.lazy.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }.suffix(count)
-        return ([model.diagnostics] + Array(lines)).joined(separator: "\n")
+        return LogData(summary: model.diagnostics, lines: model.logLines)
     }
 
     private func connection(_ value: String?) throws -> ConnectionSummary {
@@ -520,17 +517,21 @@ private struct Request: Decodable {
     var task: String?
     var direction: String?
     var view_log: Bool?
-    var log_count: Int?
-    var query: String?
+    var lines: [String]?
     var title: String?
     var buttons: [String]?
     var destructive: Bool?
 }
 
+private struct LogData: Encodable {
+    var summary: String
+    var lines: [String]
+}
+
 private struct Reply: Encodable {
     var state: Snapshot?
     var error: String?
-    var diagnostics: String?
+    var log: LogData?
     var draft: Draft?
     var imported: Imported?
     var replaced = false

@@ -481,7 +481,7 @@ impl SiteRule {
 pub struct Reply {
     state: Option<Snapshot>,
     error: Option<String>,
-    diagnostics: Option<String>,
+    log: Option<LogData>,
     site: Option<SiteCheck>,
     site_rule_host: Option<String>,
     site_rule: Option<SiteRule>,
@@ -498,6 +498,17 @@ pub struct Reply {
     /// The button the user pressed in the system's question, from 0; the last one cancels.
     choice: Option<i32>,
 }
+
+/// The log page's data: the lines over the log, and every log line the client keeps.
+#[derive(Deserialize, Default)]
+struct LogData {
+    summary: String,
+    #[serde(default)]
+    lines: Vec<String>,
+}
+
+/// «Последние N» on the log page, as LogView offers them.
+const LOG_SIZES: [usize; 4] = [20, 50, 100, 200];
 
 #[derive(Deserialize)]
 struct UpdateStatus {
@@ -644,6 +655,9 @@ struct Shell {
     /// An action on one VPN in flight, and the errors shown in each VPN's section.
     vpn_action: RefCell<Option<(String, String)>>,
     vpn_errors: RefCell<HashMap<String, String>>,
+    /// Every log line the client sent, and those the page shows and «Скопировать» copies.
+    log_lines: RefCell<Vec<String>>,
+    log_shown: RefCell<Option<Vec<String>>>,
 }
 
 /// A question the window puts to the user through the system's dialog.
@@ -749,6 +763,8 @@ impl Shell {
             clock: Cell::default(),
             vpn_action: RefCell::default(),
             vpn_errors: RefCell::default(),
+            log_lines: RefCell::default(),
+            log_shown: RefCell::default(),
         });
         window.set_routes(shell.draft.clone().into());
         let weak = window.as_weak();
@@ -1277,6 +1293,42 @@ impl Shell {
         Next::Send(json!({"op": "import_path", "text": path, "direction": direction.as_str()}))
     }
 
+    /// The search, «Последние N» and new lines, applied to the log on the page. As LogText on the
+    /// Mac, new lines wait while text is selected: replaced under it, the selection would go.
+    fn show_log(&self, window: &DesktopWindow) {
+        if window.get_log_selected() {
+            return;
+        }
+        let limit = LOG_SIZES
+            .get(window.get_log_size() as usize)
+            .copied()
+            .unwrap_or(LOG_SIZES[0]);
+        let shown = view::log_tail(
+            &self.log_lines.borrow(),
+            window.get_log_query().as_str(),
+            limit,
+        );
+        if self.log_shown.borrow().as_ref() == Some(&shown) {
+            return;
+        }
+        let plain = shown.join("\n");
+        let styled = slint::StyledText::from_markdown(&view::log_markup(&shown))
+            .unwrap_or_else(|_| slint::StyledText::from_plain_text(&plain));
+        window.set_log_text(styled);
+        window.set_log_plain(plain.into());
+        window.set_log_count(shown.len() as i32);
+        *self.log_shown.borrow_mut() = Some(shown);
+    }
+
+    /// «Скопировать»: the shown lines with the lines over them; the client adds the system,
+    /// the VPN kinds and its checks.
+    fn copy_log(&self, window: &DesktopWindow) -> Next {
+        let lines = self.log_shown.borrow().clone().unwrap_or_default();
+        Next::Send(
+            json!({"op": "copy_log", "text": window.get_log_summary().as_str(), "lines": lines}),
+        )
+    }
+
     /// «Удалить направление…»: confirmed first, as on the Mac.
     fn request_delete(&self, window: &DesktopWindow, id: &str) -> Next {
         let Some(row) = self.draft.iter().find(|row| row.id == id) else {
@@ -1649,6 +1701,7 @@ impl Shell {
             .then(|| self.vpn_action.take().map(|(_, id)| id))
             .flatten();
         let mut reply_error = reply.error.clone();
+        let copied = operation == "copy_log" && !reply.unavailable && reply.error.is_none();
         if operation.starts_with("replace_") && window.get_sheet() == "replace" {
             reply_error = None;
         }
@@ -1692,13 +1745,28 @@ impl Shell {
             }
             self.show_error(window);
         }
-        if let Some(diagnostics) = reply.diagnostics {
+        if let Some(log) = reply.log {
+            // The Windows client and the shell are separate programs: both versions are named.
             #[cfg(windows)]
-            let diagnostics = format!(
-                "Версия оболочки Slint: {}\n{diagnostics}",
-                env!("CARGO_PKG_VERSION")
-            );
-            window.set_diagnostics(diagnostics.into());
+            let summary = match log.summary.split_once('\n') {
+                Some((head, rest)) => format!(
+                    "{head}, оболочка Slint {}\n{rest}",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                None => format!(
+                    "{}, оболочка Slint {}",
+                    log.summary,
+                    env!("CARGO_PKG_VERSION")
+                ),
+            };
+            #[cfg(not(windows))]
+            let summary = log.summary;
+            window.set_log_summary(summary.into());
+            *self.log_lines.borrow_mut() = log.lines;
+            self.show_log(window);
+        }
+        if copied {
+            window.set_log_copied(true);
         }
         if let Some(site) = &reply.site {
             show_site(window, site);
@@ -1823,7 +1891,7 @@ fn lane(operation: &str) -> Option<&'static str> {
         "ping" => Some("pinging"),
         "open_url" => Some("opening"),
         "check_site" => Some("checking-site"),
-        "diagnostics" => Some("loading-log"),
+        "copy_log" => Some("loading-log"),
         "update_check" | "update_download" => Some("checking-update"),
         _ => None,
     }
@@ -2056,16 +2124,28 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
     {
         let weak = window.as_weak();
         let tx = tx.clone();
-        window.on_load_diagnostics(move || {
+        window.on_load_log(move || {
             if let Some(window) = weak.upgrade() {
-                dispatch(&window, &tx, diagnostic_request(&window, "diagnostics"));
+                dispatch(&window, &tx, diagnostic_request(&window, "snapshot"));
             }
         });
     }
-    action!(
-        on_copy_diagnostics,
-        |text| json!({"op":"copy","text":text.as_str()})
-    );
+    {
+        let (weak, filtering) = (window.as_weak(), shell.clone());
+        window.on_log_filter_changed(move || {
+            if let Some(window) = weak.upgrade() {
+                filtering.show_log(&window);
+            }
+        });
+    }
+    {
+        let (weak, copying, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_copy_log(move || {
+            if let Some(window) = weak.upgrade() {
+                follow(copying.copy_log(&window), &window, &commands);
+            }
+        });
+    }
     action!(on_check_connection, || json!({"op":"check_connection"}));
     action!(
         on_check_site,
@@ -2312,8 +2392,12 @@ pub fn run(
     let weak = window.as_weak();
     let poll_commands = tx.clone();
     let poll = Timer::default();
-    poll.start(TimerMode::Repeated, Duration::from_secs(3), move || {
+    let ticks = Cell::new(0u32);
+    // The log refreshes every second while it is shown, as LogView does; the rest every three.
+    poll.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+        ticks.set(ticks.get().wrapping_add(1));
         if let Some(window) = weak.upgrade()
+            && (ticks.get() % 3 == 0 || (window.get_page() == 4 && !window.get_show_traffic()))
             && !window.get_polling()
             && poll_lane.send(diagnostic_request(&window, "poll")).is_ok()
         {
@@ -2332,14 +2416,7 @@ pub fn run(
 }
 
 fn diagnostic_request(window: &DesktopWindow, operation: &str) -> Value {
-    let count = [20, 50, 100, 200]
-        .get(window.get_log_size() as usize)
-        .copied()
-        .unwrap_or(20);
-    json!({
-        "op": operation, "view_log": window.get_page() == 4 && !window.get_show_traffic(),
-        "log_count": count, "query": window.get_log_query().as_str(),
-    })
+    json!({"op": operation, "view_log": window.get_page() == 4 && !window.get_show_traffic()})
 }
 
 #[cfg(test)]
@@ -3138,6 +3215,106 @@ mod tests {
             {"id":"link","name":"Ссылка","detail":"VLESS","kind":"xray","editable":true}
         ]);
         snapshot
+    }
+
+    fn log_shown(window: &DesktopWindow) -> String {
+        element(window, "Журнал", AccessibleRole::Text)
+            .accessible_value()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    const LOG_SUMMARY: &str =
+        "Коммутатор 1.0, служба 1.0 · Маршрутизация: выключена\nВключённых направлений нет";
+
+    fn with_log(harness: &Harness, lines: &[String]) {
+        harness.reply(
+            "poll",
+            json!({"log": {"summary": LOG_SUMMARY, "lines": lines}}),
+        );
+    }
+
+    #[test]
+    fn the_log_filters_as_typed_and_shows_the_last_lines_asked_for() {
+        let harness = Harness::new(state(false, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        settle();
+        let lines: Vec<String> = (1..=30).map(|n| format!("{n:02} Событие")).collect();
+        with_log(&harness, &lines);
+        let shown = log_shown(window);
+        assert_eq!(shown.lines().count(), 20, "«Последние 20» at first");
+        assert!(shown.starts_with("11 Событие") && shown.ends_with("30 Событие"));
+        assert!(
+            window
+                .get_log_summary()
+                .starts_with("Коммутатор 1.0, служба 1.0")
+        );
+        #[cfg(windows)]
+        assert!(
+            window.get_log_summary().contains(", оболочка Slint ")
+                && window
+                    .get_log_summary()
+                    .ends_with("\nВключённых направлений нет"),
+            "the shell names its own version on the first line"
+        );
+
+        // Filtered as typed, case ignored, over every line kept.
+        field(window, "Поиск по журналу").set_accessible_value("0 СОБЫТИЕ");
+        settle();
+        assert_eq!(log_shown(window).lines().count(), 3);
+        assert!(log_shown(window).starts_with("10 Событие"));
+        field(window, "Поиск по журналу").set_accessible_value("");
+        window.set_log_size(1);
+        window.invoke_log_filter_changed();
+        assert_eq!(log_shown(window).lines().count(), 30, "«Последние 50»");
+        assert!(
+            exists(window, "Прокручивать к новым", AccessibleRole::Checkbox),
+            "as the Mac's checkbox"
+        );
+        assert!(!exists(
+            window,
+            "Загрузить диагностику",
+            AccessibleRole::Button
+        ));
+
+        // New lines wait while text is selected, so the selection stays.
+        window.set_log_selected(true);
+        with_log(&harness, &["31 Событие".to_string()]);
+        assert!(log_shown(window).starts_with("01 Событие"));
+        window.set_log_selected(false);
+        window.invoke_log_filter_changed();
+        assert_eq!(log_shown(window), "31 Событие");
+    }
+
+    #[test]
+    fn the_log_copies_the_shown_lines_and_says_so_for_a_moment() {
+        let harness = Harness::new(state(false, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        settle();
+        window.invoke_load_log();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"snapshot","view_log":true}),
+            "the log loads as soon as it is opened"
+        );
+        let lines: Vec<String> = ["первое", "Ошибка: второе", "третье"]
+            .map(String::from)
+            .to_vec();
+        with_log(&harness, &lines);
+        field(window, "Поиск по журналу").set_accessible_value("е");
+        settle();
+        button(window, "Скопировать").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"copy_log","text":window.get_log_summary().as_str(),"lines":lines})
+        );
+        harness.reply("copy_log", json!({}));
+        assert!(exists(window, "Скопировано", AccessibleRole::Button));
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1600));
+        settle();
+        assert!(exists(window, "Скопировать", AccessibleRole::Button));
     }
 
     #[test]

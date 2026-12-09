@@ -4,6 +4,59 @@
 
 use serde::Deserialize;
 
+/// The lines the log shows: those with the search text in them, case ignored, the last `limit`.
+/// As LogView on the Mac, the search runs over every line kept, not only the shown ones.
+pub fn log_tail(lines: &[String], query: &str, limit: usize) -> Vec<String> {
+    let needle = query.trim().to_lowercase();
+    let found: Vec<&String> = lines
+        .iter()
+        .filter(|line| needle.is_empty() || line.to_lowercase().contains(&needle))
+        .collect();
+    found[found.len().saturating_sub(limit)..]
+        .iter()
+        .map(|line| (*line).clone())
+        .collect()
+}
+
+/// LogText on the Mac paints these lines red.
+pub fn log_line_failed(line: &str) -> bool {
+    line.to_lowercase().contains("ошибк") || line.contains("ERROR")
+}
+
+/// The shown lines as the markup StyledText reads: one paragraph a line, so a copied selection
+/// keeps the line breaks, failures in red. Every ASCII punctuation mark is escaped, so a log line
+/// never turns into a list, a link or a tag.
+pub fn log_markup(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| {
+            let mut text = String::with_capacity(line.len() + 8);
+            let mut leading = true;
+            for c in line.chars() {
+                // Leading spaces would start a code block, and an empty paragraph would vanish.
+                if leading && (c == ' ' || c == '\t') {
+                    text.push('\u{a0}');
+                    continue;
+                }
+                leading = false;
+                if c.is_ascii_punctuation() {
+                    text.push('\\');
+                }
+                text.push(c);
+            }
+            if text.is_empty() {
+                text.push('\u{a0}');
+            }
+            if log_line_failed(line) {
+                format!("<font color=\"#ff3b30\">{text}</font>")
+            } else {
+                text
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Routing as a whole. The first five are the macOS ProtectionState; Windows adds the two steps
 /// its service takes on the way down.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -586,6 +639,32 @@ pub fn clean_rules(old: &str, new: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_log_markup_keeps_every_line_as_written_and_paints_failures() {
+        let lines: Vec<String> = [
+            "  1. *важно* [ссылка](https://x) <i>тег</i> # `код` \\ _",
+            "Ошибка подключения",
+            "",
+            "tunnel ERROR 5",
+            "обычная строка",
+        ]
+        .map(String::from)
+        .to_vec();
+        let markup = log_markup(&lines);
+        assert!(
+            slint::StyledText::from_markdown(&markup).is_ok(),
+            "{markup}"
+        );
+        assert_eq!(markup.matches("<font color=").count(), 2);
+        assert!(markup.starts_with("\u{a0}\u{a0}1\\. \\*важно\\* \\[ссылка\\]"));
+        assert_eq!(markup.split("\n\n").count(), lines.len());
+        assert_eq!(
+            log_tail(&lines, " СТРОКА ", 20),
+            vec!["обычная строка".to_string()]
+        );
+        assert_eq!(log_tail(&lines, "", 2), lines[3..].to_vec());
+    }
+
     #[test]
     fn vpn_page_lines_read_like_the_mac() {
         assert_eq!(ping_text(Some(0)), "<1 мс");

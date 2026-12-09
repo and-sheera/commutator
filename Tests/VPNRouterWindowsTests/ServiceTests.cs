@@ -29,6 +29,8 @@ namespace Commutator
             AnswersPollsWhileAnotherRequestWaits();
             Console.WriteLine("OK: the desktop client answers polls during a dialog or a site check and numbers its replies.");
             SendsOpenVpnServerRulesWhileRoutingRuns();
+            CopiesTheLogWithVersionsKindsAndChecksOnly();
+            Console.WriteLine("OK: the window's log and its copy carry versions, states, VPN kinds and DNS checks, no names of VPNs.");
             AnswersQuestionsByButtonPlace();
             Console.WriteLine("OK: the window gets what the OpenVPN server sent and the answers to its questions.");
             if (args.SequenceEqual(new[] { "--overview" }))
@@ -129,6 +131,53 @@ namespace Commutator
             var rules = (Dictionary<string, object>)office()["server_rules"];
             Equal("10.8.0.0/16", string.Join(",", ((System.Collections.ArrayList)rules["networks"]).Cast<string>()));
             Equal("corp.example", string.Join(",", ((System.Collections.ArrayList)rules["domains"]).Cast<string>()));
+        }
+
+        private static void CopiesTheLogWithVersionsKindsAndChecksOnly()
+        {
+            // The window's state needs no VPNs here; the copy lists the kinds of these.
+            bool copying = false;
+            var client = new DesktopClient(fields =>
+            {
+                switch (fields[0])
+                {
+                    case "directions.desktop-status": return new[] { "off", "VPN выключен", "Offline", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list":
+                        return !copying ? new[] { "profiles" } : new[] { "profiles", "managed-" + new string('a', 32) + ".ovpn", "Офис office.example", "1",
+                            "managed-" + new string('b', 32) + ".conf", "Дом", "1", "managed-" + new string('c', 32) + ".xray", "Ссылка", "1",
+                            "managed-" + new string('d', 32) + ".xsub", "Подписка", "2" };
+                    case "directions.diagnostic-report":
+                        return new[] { "diagnostic-report", "1.2.3", "Маршрутизация: подключена · «Работа» (OpenVPN): подключён",
+                            "10:00:00 UTC Ready", "NoResolvers interface=17 code=0" };
+                    case "directions.dns-check":
+                        return new[] { "dns-check", "Проверка DNS: Работа · VPN подключён · DNS VPN отвечает." };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => null);
+            var json = new JavaScriptSerializer();
+            string polled = client.Reply("{\"op\":\"poll\",\"view_log\":true}");
+            var log = json.Deserialize<Dictionary<string, object>>(polled)["log"] as Dictionary<string, object>;
+            if (log == null)
+                throw new Exception("The log was not sent: " + polled);
+            Equal("Коммутатор " + typeof(DesktopClient).Assembly.GetName().Version.ToString(3) +
+                ", служба 1.2.3\nМаршрутизация: подключена · «Работа» (OpenVPN): подключён", (string)log["summary"]);
+            Equal("10:00:00 UTC Ready|NoResolvers interface=17 code=0",
+                string.Join("|", ((System.Collections.ArrayList)log["lines"]).Cast<string>()));
+
+            copying = true;
+            var report = client.LogReport((string)log["summary"], new[] { "NoResolvers interface=17 code=0" })
+                .Split(new[] { Environment.NewLine }, StringSplitOptions.None);
+            Equal("6", report.Length.ToString());
+            Equal("Маршрутизация: подключена · «Работа» (OpenVPN): подключён", report[1]);
+            if (!report[2].StartsWith("Windows ", StringComparison.Ordinal) ||
+                !report[2].Contains(" · VPN: OpenVPN, AmneziaWG, Xray, Xray · скопировано "))
+                throw new Exception("The copy names the system and VPN kinds: " + report[2]);
+            Equal("Проверка DNS: Работа · VPN подключён · DNS VPN отвечает.", report[3]);
+            Equal("", report[4]);
+            Equal("NoResolvers interface=17 code=0", report[5]);
+            if (report.Any(line => line.Contains("Офис") || line.Contains(".example") || line.Contains("Ссылка") || line.Contains("Подписка")))
+                throw new Exception("The copied log named a VPN.");
         }
 
         private static void AnswersQuestionsByButtonPlace()
@@ -1460,12 +1509,17 @@ namespace Commutator
                 WaitUntil(() => service.Dispatch(new[] { "status" })[1].StartsWith("private-server.example", StringComparison.Ordinal));
                 var report = service.Dispatch(new[] { "directions.diagnostic-report" });
                 Equal("diagnostic-report", report[0]);
-                if (!report.Any(line => line.Contains("Маршрутизация: подключена") && line.Contains("OpenVPN подключён")) ||
+                if (!report.Any(line => line.Contains("Маршрутизация: подключена") && line.Contains("«Личный» (OpenVPN): подключён")) ||
                     !report.Any(line => line.Contains("NoResolvers interface=17 code=0")))
                     throw new Exception("The diagnostic report omitted the engine or a DNS event.");
                 if (report.Any(line => line.Contains(".example") || line.Contains("198.51.100.8") ||
                     line.Contains("sample-password") || line.Contains("personal.ovpn")))
                     throw new Exception("The diagnostic report exposed private configuration.");
+                if (!System.Text.RegularExpressions.Regex.IsMatch(report[1], @"^\d+\.\d+\.\d+$"))
+                    throw new Exception("The report starts with the service's version: " + report[1]);
+                // The runner here has no routing session, so there is no resolver to ask.
+                Equal("dns-check|Проверка DNS: маршрутизация не подключена.",
+                    string.Join("|", service.Dispatch(new[] { "directions.dns-check" })));
                 var window = service.Dispatch(new[] { "directions.desktop-status" });
                 Equal("Connected", window[2]);
                 Equal("Ready", window[6]);

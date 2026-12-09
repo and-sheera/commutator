@@ -148,6 +148,8 @@ namespace Commutator
                 return CheckConnection(request[1]);
             if (request.Length == 2 && request[0] == "directions.check-server")
                 return CheckServer(request[1]);
+            if (request.Length == 1 && request[0] == "directions.dns-check")
+                return CheckDirectionsDns();
             lock (gate)
             {
                 if (request.Length == 1)
@@ -619,14 +621,18 @@ namespace Commutator
             if (directionUpdates == null)
                 return routing;
             var settings = directionUpdates.Applied ?? directionUpdates.Current;
+            // As AppModel.diagnostics on the Mac: the direction's name is the user's own, its VPN
+            // only by kind, since a profile's name can be a server.
             return routing + String.Concat(settings.Items.Where(item => item.Enabled).Select(item =>
             {
                 var profile = Path.GetFileName(item.Profile);
-                string engine = profile == RoutingDirections.Direct ? "Прямой выход" : VpnProfiles.IsWireGuard(profile)
-                    ? "AmneziaWG / WireGuard" : VpnProfiles.IsXray(profile) || VpnProfiles.IsSubscription(profile)
-                    ? "Xray" : "OpenVPN";
+                if (profile == RoutingDirections.Direct)
+                    return " · «" + item.Name + "»: без VPN";
+                string engine = VpnProfiles.IsWireGuard(profile) ? "AmneziaWG" :
+                    VpnProfiles.IsXray(profile) || VpnProfiles.IsSubscription(profile) ? "Xray" : "OpenVPN";
                 DirectionHealth state;
-                return " · " + engine + " " + DescribeDirection(directionHealth.TryGetValue(item.Id, out state) ? state : DirectionHealth.Connecting);
+                return " · «" + item.Name + "» (" + engine + "): " +
+                    DescribeDirection(directionHealth.TryGetValue(item.Id, out state) ? state : DirectionHealth.Connecting);
             }));
         }
 
@@ -710,6 +716,21 @@ namespace Commutator
                 direction.Name + " · " + session.CheckConnection(direction, token) };
         }
 
+        // The direction's DNS check, which the overview no longer offers (decision №04), for the
+        // copied log: one line a direction that is on, its name and what answered.
+        private string[] CheckDirectionsDns()
+        {
+            string[] ids;
+            lock (gate)
+            {
+                if (phase != Active || directionUpdates == null || directionUpdates.Session == null)
+                    return new[] { "dns-check", "Проверка DNS: маршрутизация не подключена." };
+                var settings = directionUpdates.Applied ?? directionUpdates.Current;
+                ids = settings.Items.Where(item => item.Enabled).Select(item => item.Id).ToArray();
+            }
+            return new[] { "dns-check" }.Concat(ids.Select(id => "Проверка DNS: " + CheckConnection(id)[0])).ToArray();
+        }
+
         private string[] CheckServer(string id)
         {
             XrayTunnel tunnel;
@@ -777,7 +798,7 @@ namespace Commutator
 
         private string[] DiagnosticReport()
         {
-            return new[] { "diagnostic-report", "Версия службы: " + typeof(RoutingController).Assembly.GetName().Version.ToString(3),
+            return new[] { "diagnostic-report", typeof(RoutingController).Assembly.GetName().Version.ToString(3),
                 DiagnosticState() }.Concat(stateEvents).Concat(dnsDiagnostics.Snapshot()).ToArray();
         }
 

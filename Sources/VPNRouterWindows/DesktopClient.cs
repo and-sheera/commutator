@@ -178,7 +178,7 @@ namespace Commutator
                     return Update(request.op, owner);
                 case "poll":
                 case "snapshot":
-                    if (request.view_log) return new ClientReply { state = Snapshot(), diagnostics = Diagnostics(request) };
+                    if (request.view_log) return new ClientReply { state = Snapshot(), log = Log() };
                     break;
                 case "set_routing":
                     Send(request.enabled ? "directions.start" : "directions.stop");
@@ -255,8 +255,6 @@ namespace Commutator
                 case "refresh_subscription":
                     Send("subscription.refresh", request.id);
                     break;
-                case "diagnostics":
-                    return new ClientReply { diagnostics = Diagnostics(request) };
                 case "check_connection":
                     return new ClientReply { state = Snapshot(true) };
                 case "check_site":
@@ -264,9 +262,8 @@ namespace Commutator
                 case "add_site_rule":
                     var added = Send("directions.add-site-rule.v2", request.id, request.text);
                     return new ClientReply { site_rule = new { id = request.id, host = added[0] } };
-                case "copy":
-                    if (!String.IsNullOrEmpty(request.text))
-                        Clipboard.SetText(request.text);
+                case "copy_log":
+                    Clipboard.SetText(LogReport(request.text, request.lines));
                     return new ClientReply();
                 default:
                     throw new OpenVpnSessionException("Действие недоступно в этой версии Коммутатора.");
@@ -349,19 +346,58 @@ namespace Commutator
                 return pipe(fields);
         }
 
-        private string Diagnostics(Request request)
+        // The log page: the versions and states over the log, and every line the service keeps.
+        // The window searches and counts them itself, as LogView on the Mac does.
+        private LogData Log()
         {
-            var diagnostics = Send("directions.diagnostic-report");
-            if (diagnostics.Length < 3 || diagnostics[0] != "diagnostic-report")
+            var report = Send("directions.diagnostic-report");
+            if (report.Length < 3 || report[0] != "diagnostic-report")
                 throw new InvalidDataException();
-            string query = request.query ?? "";
-            int count = Math.Max(20, Math.Min(request.log_count, 200));
-            var lines = diagnostics.Skip(3).Where(line => line.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
-                .Reverse().Take(count).Reverse().ToArray();
-            return String.Join(Environment.NewLine, new[] {
-                "Версия клиента Windows: " + typeof(DesktopClient).Assembly.GetName().Version.ToString(3),
-                diagnostics[1], diagnostics[2], ""
-            }.Concat(lines.Length == 0 ? new[] { "Подходящих записей пока нет." } : lines));
+            return new LogData
+            {
+                summary = "Коммутатор " + typeof(DesktopClient).Assembly.GetName().Version.ToString(3) + ", служба " + report[1] +
+                    "\n" + report[2],
+                lines = report.Skip(3).ToArray()
+            };
+        }
+
+        // «Скопировать», as AppModel.copyDiagnostics: the lines over the log, the system and the
+        // kinds of VPN set up (no names: those can be servers), each direction's DNS check, then
+        // the shown lines.
+        internal string LogReport(string summary, string[] lines)
+        {
+            var checks = Send("directions.dns-check");
+            if (checks.Length == 0 || checks[0] != "dns-check")
+                throw new InvalidDataException();
+            var profiles = Send("profiles.list");
+            var kinds = new List<string>();
+            for (int i = 1; i + 2 < profiles.Length; i += 3)
+                kinds.Add(profiles[i + 2] == "2" || VpnProfiles.IsXray(profiles[i]) ? "Xray" :
+                    VpnProfiles.IsWireGuard(profiles[i]) ? "AmneziaWG" : "OpenVPN");
+            string system = WindowsVersion() + " · VPN: " + (kinds.Count == 0 ? "нет" : String.Join(", ", kinds)) +
+                " · скопировано " + DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
+            var head = (summary ?? "").Split('\n').Concat(new[] { system }).Concat(checks.Skip(1));
+            return String.Join(Environment.NewLine, head.Concat(new[] { "" }).Concat(lines ?? new string[0]));
+        }
+
+        // Environment.OSVersion stops at Windows 8 for an application without a compatibility manifest.
+        private static string WindowsVersion()
+        {
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    if (key == null)
+                        return "Windows " + Environment.OSVersion.Version;
+                    object major = key.GetValue("CurrentMajorVersionNumber"), minor = key.GetValue("CurrentMinorVersionNumber");
+                    string build = key.GetValue("CurrentBuildNumber") as string;
+                    if (major is int && minor is int && build != null)
+                        return "Windows " + major + "." + minor + "." + build + (key.GetValue("UBR") is int ? "." + key.GetValue("UBR") : "") +
+                            (Environment.Is64BitOperatingSystem ? " x64" : "");
+                }
+            }
+            catch (System.Security.SecurityException) { }
+            return "Windows " + Environment.OSVersion.Version;
         }
 
         private static bool LaunchAtLogin()
@@ -886,6 +922,12 @@ namespace Commutator
             public IntPtr Handle { get; private set; }
         }
 
+        private sealed class LogData
+        {
+            public string summary { get; set; }
+            public string[] lines { get; set; }
+        }
+
         private sealed class ClientReply
         {
             public long seq { get; set; }
@@ -896,7 +938,7 @@ namespace Commutator
             public bool replaced { get; set; }
             public bool unavailable { get; set; }
             public string error { get; set; }
-            public string diagnostics { get; set; }
+            public LogData log { get; set; }
             public object site { get; set; }
             public string site_rule_host { get; set; }
             public object site_rule { get; set; }
@@ -920,10 +962,9 @@ namespace Commutator
             public string direction { get; set; }
             public string text { get; set; }
             public bool view_log { get; set; }
-            public int log_count { get; set; }
-            public string query { get; set; }
             public string title { get; set; }
             public string[] buttons { get; set; }
+            public string[] lines { get; set; }
             public bool destructive { get; set; }
             public string username { get; set; }
             public string password { get; set; }
