@@ -372,13 +372,28 @@ struct Snapshot {
     login_supported: bool,
     #[serde(default)]
     launch_at_login: bool,
+    /// The installed version, for «Версия».
     #[serde(default)]
-    management_supported: bool,
+    version: String,
+    /// Set where the platform lets the icon be hidden.
     tray_visible: Option<bool>,
     #[serde(default)]
     subscription_agent_supported: bool,
     #[serde(default)]
     subscription_agent: String,
+    /// What an empty User-Agent means.
+    #[serde(default)]
+    default_user_agent: String,
+    /// An update the platform follows on its own, as the Mac's AppModel does.
+    update: Option<UpdateStatus>,
+    #[serde(default)]
+    uninstall_supported: bool,
+    /// What the system component needs, as the Mac's «Системный компонент» alert says it, and
+    /// what fixes it: "install", "settings" or nothing.
+    #[serde(default)]
+    component_message: String,
+    #[serde(default)]
+    component_fix: String,
     #[serde(default)]
     checks_supported: bool,
     #[serde(default)]
@@ -510,11 +525,36 @@ struct LogData {
 /// «Последние N» on the log page, as LogView offers them.
 const LOG_SIZES: [usize; 4] = [20, 50, 100, 200];
 
-#[derive(Deserialize)]
+/// An update as UpdateControl knows it. Without a phase the Windows client says only what can be
+/// done next.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 struct UpdateStatus {
     message: String,
     can_download: bool,
     can_install: bool,
+    /// "", available, downloading, ready or installing.
+    phase: String,
+    version: String,
+    /// «Что нового» has something to show.
+    notes: bool,
+}
+
+impl UpdateStatus {
+    fn phase(&self) -> &str {
+        match self.phase.as_str() {
+            "" if self.can_install => "ready",
+            "" if self.can_download => "available",
+            phase => phase,
+        }
+    }
+}
+
+fn show_update(window: &DesktopWindow, update: &UpdateStatus) {
+    window.set_update_message(update.message.as_str().into());
+    window.set_update_phase(update.phase().into());
+    window.set_update_version(update.version.as_str().into());
+    window.set_update_notes(update.notes);
 }
 
 impl Reply {
@@ -660,6 +700,10 @@ struct Shell {
     log_shown: RefCell<Option<Vec<String>>>,
     /// The connections the client recorded, newest first.
     traffic: RefCell<Vec<view::TrafficEntry>>,
+    /// The error shown in the system's alert, until it is closed.
+    alerting: RefCell<Option<String>>,
+    /// The system component's message asked about last: asked once per message, as on the Mac.
+    component_asked: RefCell<Option<String>>,
 }
 
 /// A question the window puts to the user through the system's dialog.
@@ -675,6 +719,8 @@ enum Question {
     DeleteVpn(String),
     /// The VPN a direction ran before a new one was added for it, now used nowhere.
     Retire(String),
+    /// «Системный компонент», with a button that fixes it or without one.
+    Component(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -768,8 +814,12 @@ impl Shell {
             log_lines: RefCell::default(),
             log_shown: RefCell::default(),
             traffic: RefCell::default(),
+            alerting: RefCell::default(),
+            component_asked: RefCell::default(),
         });
         window.set_routes(shell.draft.clone().into());
+        window.set_on_windows(cfg!(windows));
+        window.on_trimmed(|text| text.trim().into());
         let weak = window.as_weak();
         let errors = Rc::downgrade(&shell);
         window.on_dismiss_error(move || {
@@ -790,6 +840,45 @@ impl Shell {
     fn dismiss_error(&self, window: &DesktopWindow) {
         self.errors.borrow_mut().dismiss();
         self.show_error(window);
+    }
+
+    /// A failed action as the SwiftUI window shows it: the system's alert «Ошибка», read and
+    /// closed. One at a time, never over a question, and not for a lost service, which stays
+    /// over the page until it is back.
+    fn alert_error(&self, window: &DesktopWindow) -> Next {
+        if self.alerting.borrow().is_some()
+            || self.question.borrow().is_some()
+            || !window.get_error_dismissable()
+        {
+            return Next::Nothing;
+        }
+        let Some(error) = self.errors.borrow().visible().cloned() else {
+            return Next::Nothing;
+        };
+        self.alerting.replace(Some(error.clone()));
+        Next::Send(json!({"op": "alert", "title": "Ошибка", "text": error}))
+    }
+
+    /// «Системный компонент», as MainWindow asks it: once per message, with the fix if there is
+    /// one, else only «OK».
+    fn ask_component(&self, message: &str, fix: &str) -> Next {
+        if message.is_empty()
+            || self.component_asked.borrow().as_deref() == Some(message)
+            || self.question.borrow().is_some()
+            || self.alerting.borrow().is_some()
+        {
+            return Next::Nothing;
+        }
+        self.component_asked.replace(Some(message.into()));
+        let buttons = match fix {
+            "install" => vec!["Установить…", "Позже"],
+            "settings" => vec!["Открыть настройки", "Позже"],
+            _ => vec!["OK"],
+        };
+        self.put(
+            Question::Component(buttons.len() == 2),
+            json!({"op": "ask", "title": "Системный компонент", "text": message, "buttons": buttons}),
+        )
     }
 
     fn put(&self, question: Question, request: Value) -> Next {
@@ -857,7 +946,7 @@ impl Shell {
                 row.name
             ));
             self.show_error(window);
-            return Next::Nothing;
+            return self.alert_error(window);
         }
         if window.get_dirty()
             && let Some(index) = self.draft.iter().position(|row| row.id == id)
@@ -1459,6 +1548,9 @@ impl Shell {
             }
             (Question::DeleteVpn(id), Some(0)) => self.take_out_and_delete(window, &id),
             (Question::Retire(id), Some(0)) => self.delete_vpn(&id),
+            (Question::Component(true), Some(0)) => {
+                Next::Send(json!({"op": "manage", "task": "component"}))
+            }
             _ => Next::Nothing,
         }
     }
@@ -1550,15 +1642,7 @@ impl Shell {
                 SharedString::default()
             }
         );
-        sync!(
-            get_update,
-            set_update,
-            if window.get_update_can_download() || window.get_update_can_install() {
-                window.get_update_message()
-            } else {
-                SharedString::default()
-            }
-        );
+        sync!(get_update, set_update, window.get_update_title());
         sync!(get_directions, set_directions, window.get_live_routes());
         sync!(
             get_can_toggle_directions,
@@ -1600,6 +1684,7 @@ impl Shell {
         let (quit, choice) = (reply.quit, reply.choice);
         let imported = reply.imported.clone();
         let keep_draft = operation == "save_routes" && self.keep_draft.replace(false);
+        let mut component = None;
         if let Some(state) = reply.state {
             let clock = Clock {
                 now: state.now.unwrap_or_else(unix_now),
@@ -1623,9 +1708,17 @@ impl Shell {
             window.set_fallback_required(state.fallback_required);
             window.set_login_supported(state.login_supported);
             window.set_launch_at_login(state.launch_at_login);
-            window.set_management_supported(state.management_supported);
+            window.set_starting(state.phase == Phase::Starting);
+            window.set_version(state.version.into());
+            window.set_uninstall_supported(state.uninstall_supported);
+            window.set_tray_supported(state.tray_visible.is_some());
             window.set_subscription_agent_supported(state.subscription_agent_supported);
             window.set_subscription_agent(state.subscription_agent.into());
+            window.set_default_agent(state.default_user_agent.into());
+            if let Some(update) = &state.update {
+                show_update(window, update);
+            }
+            component = Some((state.component_message, state.component_fix));
             window.set_checks_supported(state.checks_supported);
             window.set_checked_at(state.checked_at.into());
             window.set_foreign_check(state.foreign_check.into());
@@ -1822,15 +1915,19 @@ impl Shell {
             window.set_routes_copied(true);
         }
         if let Some(update) = reply.update {
-            window.set_update_message(update.message.into());
-            window.set_update_can_download(update.can_download);
-            window.set_update_can_install(update.can_install);
+            show_update(window, &update);
         }
         if quit {
             return Next::Quit;
         }
-        match operation {
+        let next = match operation {
             "ask" => self.answer(window, choice),
+            "alert" => {
+                if self.alerting.take().is_some() {
+                    self.dismiss_error(window);
+                }
+                Next::Nothing
+            }
             "save_routes" => match self.after_save.take() {
                 Some(AfterSave::Page(page)) if failure.is_none() => {
                     window.set_page(page);
@@ -1856,6 +1953,17 @@ impl Shell {
                 }
             }
             _ => Next::Nothing,
+        };
+        if !matches!(next, Next::Nothing) {
+            return next;
+        }
+        match component {
+            Some((message, fix)) if !message.is_empty() => match self.ask_component(&message, &fix)
+            {
+                Next::Nothing => self.alert_error(window),
+                asked => asked,
+            },
+            _ => self.alert_error(window),
         }
     }
 }
@@ -1991,6 +2099,7 @@ impl Commands {
         window.set_checking_site(running(Some("checking-site")));
         window.set_loading_log(running(Some("loading-log")));
         window.set_checking_update(running(Some("checking-update")));
+        window.set_switching(in_flight.iter().any(|sent| sent == "set_routing"));
     }
 
     fn poll_sent(&self) {
@@ -2148,7 +2257,7 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
     );
     action!(
         on_set_subscription_agent,
-        |text| json!({"op":"set_subscription_agent","text":text.as_str()})
+        |text| json!({"op":"set_subscription_agent","text":text.trim()})
     );
     action!(
         on_set_traffic,
@@ -2159,8 +2268,25 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         |task| json!({"op":"manage","task":task.as_str()})
     );
     action!(on_update_check, || json!({"op":"update_check"}));
-    action!(on_update_download, || json!({"op":"update_download"}));
-    action!(on_update_install, || json!({"op":"update_install"}));
+    // Downloading and installing say so in the title bar while the client works.
+    for (phase, operation) in [
+        ("downloading", "update_download"),
+        ("installing", "update_install"),
+    ] {
+        let (weak, tx) = (window.as_weak(), tx.clone());
+        let handler = move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_update_phase(phase.into());
+                dispatch(&window, &tx, json!({ "op": operation }));
+            }
+        };
+        if phase == "downloading" {
+            window.on_update_download(handler);
+        } else {
+            window.on_update_install(handler);
+        }
+    }
+    action!(on_release_notes, || json!({"op":"release_notes"}));
     {
         let weak = window.as_weak();
         let tx = tx.clone();
@@ -2376,7 +2502,6 @@ pub fn run(
     check_activation: impl Fn() -> bool + 'static,
 ) -> Result<(), slint::PlatformError> {
     let window = DesktopWindow::new()?;
-    window.set_windows_updates(cfg!(windows));
     window.set_mono_font(MONO_FONT.into());
     // «Как читать» names the system's own services the table shows under their names.
     window.set_traffic_services(
@@ -2739,7 +2864,7 @@ mod tests {
         settings["login_supported"] = json!(true);
         let harness = Harness::new(settings.clone());
         harness.window.set_page(3);
-        let toggle = switch(&harness.window, "Открывать при входе в систему");
+        let toggle = switch(&harness.window, "Открывать при входе в Windows");
 
         toggle.invoke_accessible_default_action();
 
@@ -2759,29 +2884,41 @@ mod tests {
     fn a_refused_command_shows_an_error_until_closed_or_a_later_success() {
         let harness = Harness::new(state(false, json!([])));
         let window = &harness.window;
-        harness.reply(
-            "set_routing",
-            json!({"state": state(false, json!([])), "error": "Отказ"}),
+        let alert = json!({"op": "alert", "title": "Ошибка", "text": "Отказ"});
+        assert_eq!(
+            harness.reply(
+                "set_routing",
+                json!({"state": state(false, json!([])), "error": "Отказ"}),
+            ),
+            Next::Send(alert.clone()),
+            "a failed action is the system's alert «Ошибка», as on the Mac"
         );
         assert_eq!(window.get_error(), "Отказ");
         assert!(window.get_error_dismissable());
+        assert!(
+            !exists(window, "Отказ", AccessibleRole::Text),
+            "not over the page as well"
+        );
 
-        harness.reply("poll", json!({"state": state(false, json!([]))}));
+        assert_eq!(
+            harness.reply("poll", json!({"state": state(false, json!([]))})),
+            Next::Nothing,
+            "one alert at a time"
+        );
         assert_eq!(window.get_error(), "Отказ", "a poll keeps the user's error");
 
-        button(window, "Закрыть ошибку").invoke_accessible_default_action();
-        settle();
-        assert_eq!(window.get_error(), "");
+        harness.reply("alert", json!({}));
+        assert_eq!(window.get_error(), "", "«OK» closes it");
 
-        harness.reply(
-            "set_routing",
-            json!({"state": state(false, json!([])), "error": "Отказ"}),
-        );
         assert_eq!(
-            window.get_error(),
-            "Отказ",
+            harness.reply(
+                "set_routing",
+                json!({"state": state(false, json!([])), "error": "Отказ"}),
+            ),
+            Next::Send(alert),
             "the same failure again shows again"
         );
+        assert_eq!(window.get_error(), "Отказ");
         harness.reply("set_routing", json!({"state": state(true, json!([]))}));
         assert_eq!(window.get_error(), "", "a success clears it");
     }
@@ -3445,6 +3582,307 @@ mod tests {
         assert_eq!(harness.next_request(), json!({"op":"clear_traffic"}));
     }
 
+    fn general_state() -> Value {
+        let mut settings = state(false, json!([]));
+        settings["login_supported"] = json!(true);
+        settings["tray_visible"] = json!(true);
+        settings["subscription_agent_supported"] = json!(true);
+        settings["subscription_agent"] = json!("");
+        settings["default_user_agent"] = json!("VPNRouter/1.2");
+        settings["version"] = json!("1.2.3");
+        settings["uninstall_supported"] = json!(true);
+        settings
+    }
+
+    #[test]
+    fn general_settings_read_and_bind_like_the_mac() {
+        let harness = Harness::new(general_state());
+        let window = &harness.window;
+        // Tall enough for both folds open: rows outside the page's view are not in the tree.
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1100.0, 2400.0));
+        window.set_page(3);
+        settle();
+        for gone in [
+            "Запуск и значок приложения",
+            "Окно можно закрыть и открыть из системного значка.",
+        ] {
+            assert!(!exists(window, gone, AccessibleRole::Text), "{gone}");
+        }
+        assert!(!exists(
+            window,
+            "Системный компонент…",
+            AccessibleRole::Button
+        ));
+        assert!(exists(window, "1.2.3", AccessibleRole::Text), "«Версия»");
+
+        switch(window, "Открывать при входе в Windows").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_login","enabled":true})
+        );
+        harness.reply("set_login", json!({"state": general_state()}));
+        switch(window, "Показывать в области уведомлений").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_tray","enabled":false})
+        );
+        harness.reply("set_tray", json!({"state": general_state()}));
+
+        // One User-Agent for every subscription, applied with the button or Enter.
+        assert!(exists(
+            window,
+            "С ним Коммутатор загружает все подписки; после изменения они сразу обновятся. Пусто — VPNRouter/1.2.",
+            AccessibleRole::Text
+        ));
+        let apply = button(window, "Применить");
+        assert_eq!(apply.accessible_enabled(), Some(false));
+        field(window, "User-Agent").set_accessible_value("  ");
+        settle();
+        assert_eq!(
+            apply.accessible_enabled(),
+            Some(false),
+            "blank is the default already"
+        );
+        field(window, "User-Agent").set_accessible_value(" Happ/1.0 ");
+        settle();
+        apply.invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_subscription_agent","text":"Happ/1.0"})
+        );
+        let mut agent = general_state();
+        agent["subscription_agent"] = json!("Happ/1.0");
+        harness.reply("set_subscription_agent", json!({ "state": agent }));
+        field(window, "User-Agent").set_accessible_value("Happ/2.0");
+        settle();
+        field(window, "User-Agent").mock_single_click(slint::platform::PointerEventButton::Left);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Return.into(),
+        });
+        window.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_subscription_agent","text":"Happ/2.0"})
+        );
+        harness.reply("set_subscription_agent", json!({ "state": agent }));
+
+        // The folds open on their title.
+        assert!(!exists(window, "DNS направления", AccessibleRole::Text));
+        button(window, "Как направления узнают адреса и сети").invoke_accessible_default_action();
+        settle();
+        assert!(exists(window, "DNS направления", AccessibleRole::Text));
+        assert!(exists(
+            window,
+            "Сети и домены от рабочего сервера",
+            AccessibleRole::Text
+        ));
+        assert!(!exists(window, "Общие адреса CDN", AccessibleRole::Text));
+        button(window, "Что обходит правила для сайтов").invoke_accessible_default_action();
+        settle();
+        for title in [
+            "Безопасный DNS в браузере (DoH)",
+            "Адреса, которые приложение уже помнит",
+            "Общие адреса CDN",
+        ] {
+            assert!(exists(window, title, AccessibleRole::Text), "{title}");
+        }
+        assert!(
+            !exists(
+                window,
+                "Частный узел iCloud (Private Relay)",
+                AccessibleRole::Text
+            ),
+            "an Apple service only on the Mac"
+        );
+
+        button(window, "Удалить Коммутатор…").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"manage","task":"uninstall"})
+        );
+        assert!(exists(
+            window,
+            "Удалит приложение, системный компонент, профили и настройки и вернёт сеть в состояние до установки.",
+            AccessibleRole::Text
+        ));
+        harness.reply("manage", json!({"state": state(false, json!([]))}));
+        assert!(
+            !exists(window, "Удалить Коммутатор…", AccessibleRole::Button),
+            "only where the platform removes itself"
+        );
+        assert!(!exists(
+            window,
+            "Показывать в области уведомлений",
+            AccessibleRole::Switch
+        ));
+    }
+
+    #[test]
+    fn an_update_shows_in_the_title_bar_like_update_control() {
+        let mut settings = general_state();
+        settings["update"] = json!({"phase": "available", "version": "2.0", "notes": true});
+        let harness = Harness::new(settings.clone());
+        let window = &harness.window;
+        window.set_page(3);
+        settle();
+        assert!(exists(
+            window,
+            "Доступна версия 2.0",
+            AccessibleRole::Button
+        ));
+        assert!(
+            exists(window, "Доступна версия 2.0", AccessibleRole::Text),
+            "in «Обновления» too"
+        );
+        assert_eq!(harness.tray.get_update(), "Доступна версия 2.0");
+
+        window.invoke_update_download();
+        assert_eq!(harness.next_request(), json!({"op":"update_download"}));
+        assert!(exists(window, "Скачивается 2.0…", AccessibleRole::Text));
+
+        settings["update"] = json!({"phase": "ready", "version": "2.0", "notes": true});
+        harness.reply("update_download", json!({ "state": settings }));
+        let ready = button(window, "Обновление 2.0 скачано");
+        assert_eq!(
+            ready.accessible_description().as_deref(),
+            Some("VPN выключится на время обновления, Коммутатор перезапустится")
+        );
+        window.invoke_release_notes();
+        assert_eq!(harness.next_request(), json!({"op":"release_notes"}));
+        harness.reply("release_notes", json!({}));
+        window.invoke_update_install();
+        assert_eq!(harness.next_request(), json!({"op":"update_install"}));
+        assert!(exists(window, "Устанавливается 2.0…", AccessibleRole::Text));
+
+        // The Windows client says what can be done next instead of a phase.
+        harness.reply(
+            "update_install",
+            json!({"update": {"message": "Установка отменена.", "can_download": false, "can_install": true, "version": "2.0"}}),
+        );
+        assert!(exists(
+            window,
+            "Обновление 2.0 скачано",
+            AccessibleRole::Button
+        ));
+
+        button(window, "Проверить сейчас").invoke_accessible_default_action();
+        assert_eq!(harness.next_request(), json!({"op":"update_check"}));
+        assert!(exists(
+            window,
+            "Проверка обновлений",
+            AccessibleRole::ProgressIndicator
+        ));
+        harness.reply(
+            "update_check",
+            json!({"update": {"message": "Установлена последняя версия", "can_download": false, "can_install": false}}),
+        );
+        assert!(exists(
+            window,
+            "Установлена последняя версия",
+            AccessibleRole::Text
+        ));
+        assert!(!exists(
+            window,
+            "Обновление 2.0 скачано",
+            AccessibleRole::Button
+        ));
+        assert_eq!(harness.tray.get_update(), "");
+    }
+
+    #[test]
+    fn the_sidebar_switch_says_what_it_does_and_ignores_unapplied_routes() {
+        let routes = json!([route("work", "Работа", true, "work.example")]);
+        let harness = Harness::new(state(true, routes.clone()));
+        let window = &harness.window;
+        let vpn = switch(window, "Маршрутизация VPN");
+        assert_eq!(
+            vpn.accessible_description().as_deref(),
+            Some("Выключить VPN")
+        );
+        harness.open_routes(0);
+        field(window, "Правила").set_accessible_value("edited.example");
+        settle();
+        assert!(window.get_dirty());
+        assert_eq!(
+            vpn.accessible_enabled(),
+            Some(true),
+            "routing runs what was applied"
+        );
+        vpn.invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_routing","enabled":false})
+        );
+        assert!(exists(
+            window,
+            "Переключение VPN",
+            AccessibleRole::ProgressIndicator
+        ));
+        harness.reply("set_routing", json!({"state": state(false, routes)}));
+        assert!(!exists(
+            window,
+            "Переключение VPN",
+            AccessibleRole::ProgressIndicator
+        ));
+        assert_eq!(
+            vpn.accessible_description().as_deref(),
+            Some("Включить VPN")
+        );
+        assert!(window.get_dirty(), "the edits wait");
+
+        let mut starting = state(true, json!([]));
+        starting["phase"] = json!("starting");
+        harness.reply("poll", json!({ "state": starting }));
+        assert!(exists(
+            window,
+            "Переключение VPN",
+            AccessibleRole::ProgressIndicator
+        ));
+
+        // «Как записывать» from the menu opens over «Маршруты».
+        window.set_format_help_requested(true);
+        settle();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+        settle();
+        assert!(!window.get_format_help_requested());
+    }
+
+    #[test]
+    fn the_system_component_asks_once_with_its_fix() {
+        let mut settings = state(false, json!([]));
+        settings["component_message"] = json!("Разрешите системный компонент в настройках");
+        settings["component_fix"] = json!("settings");
+        let harness = Harness::new(state(false, json!([])));
+        let asked = harness.reply("poll", json!({ "state": settings.clone() }));
+        assert_eq!(
+            asked,
+            Next::Send(json!({"op": "ask", "title": "Системный компонент",
+                              "text": "Разрешите системный компонент в настройках",
+                              "buttons": ["Открыть настройки", "Позже"]}))
+        );
+        assert_eq!(
+            harness.answer(0),
+            Next::Send(json!({"op": "manage", "task": "component"}))
+        );
+        assert_eq!(
+            harness.reply("poll", json!({ "state": settings.clone() })),
+            Next::Nothing,
+            "asked once per message"
+        );
+        settings["component_message"] = json!("Обновление ждёт перезагрузки");
+        settings["component_fix"] = json!("");
+        assert_eq!(
+            harness.reply("poll", json!({ "state": settings })),
+            Next::Send(json!({"op": "ask", "title": "Системный компонент",
+                              "text": "Обновление ждёт перезагрузки", "buttons": ["OK"]}))
+        );
+        assert_eq!(harness.answer(0), Next::Nothing, "nothing to fix");
+    }
+
     #[test]
     fn the_traffic_page_says_why_it_is_empty() {
         let harness = Harness::new(traffic_state(false, false, json!([])));
@@ -3857,7 +4295,7 @@ mod tests {
 
         harness.reply(
             "update_check",
-            json!({"update": {"message": "Доступна версия 2.0", "can_download": true, "can_install": false}}),
+            json!({"update": {"message": "Доступна версия 2.0.", "can_download": true, "can_install": false, "version": "2.0"}}),
         );
         assert_eq!(tray.get_update(), "Доступна версия 2.0");
         tray.invoke_open_update();
@@ -4069,9 +4507,10 @@ mod tests {
                 "save_routes",
                 json!({"state": state(false, routes.clone()), "error": "Отказ"})
             ),
-            Next::Nothing,
-            "a refused apply keeps the app open with the edits"
+            Next::Send(json!({"op": "alert", "title": "Ошибка", "text": "Отказ"})),
+            "a refused apply keeps the app open with the edits and says why"
         );
+        harness.reply("alert", json!({}));
         assert!(window.get_dirty());
 
         harness.tray.invoke_exit_app();
@@ -4825,14 +5264,17 @@ mod tests {
         let window = &harness.window;
         switch(window, "Работа").invoke_accessible_default_action();
         settle();
-        assert!(
-            harness.sent.try_recv().is_err(),
-            "nothing goes to the service"
+        assert_eq!(
+            harness.next_request(),
+            json!({"op": "alert", "title": "Ошибка",
+                   "text": "Сначала выберите VPN для «Работа» на странице «Маршруты»"}),
+            "nothing goes to the service: the user is told why"
         );
         assert_eq!(
             window.get_error(),
             "Сначала выберите VPN для «Работа» на странице «Маршруты»"
         );
+        harness.reply("alert", json!({}));
         assert_eq!(switch(window, "Работа").accessible_checked(), Some(false));
 
         button(window, "Выбрать VPN…").invoke_accessible_default_action();

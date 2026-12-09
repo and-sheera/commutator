@@ -1712,6 +1712,8 @@ namespace Commutator
             var json = new JavaScriptSerializer();
             var state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"poll\"}"))["state"];
             Equal("True|0", state["traffic_supported"] + "|" + ((System.Collections.ArrayList)state["traffic"]).Count);
+            // «Версия» in «Общие».
+            Equal(typeof(DesktopClient).Assembly.GetName().Version.ToString(3), state["version"].ToString());
             if (sent.Any(line => line.StartsWith("traffic.", StringComparison.Ordinal)))
                 throw new Exception("Traffic was asked while it was not shown.");
             state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(

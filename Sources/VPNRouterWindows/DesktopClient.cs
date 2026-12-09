@@ -924,6 +924,7 @@ namespace Commutator
                 message = status[1],
                 running,
                 can_toggle = canToggle,
+                version = typeof(DesktopClient).Assembly.GetName().Version.ToString(3),
                 login_supported = true,
                 launch_at_login = LaunchAtLogin(),
                 traffic_supported = true,

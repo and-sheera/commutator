@@ -86,7 +86,7 @@ private final class DesktopBridge {
             model.copyDiagnostics(request.lines ?? [])
             return Reply()
         case "manage":
-            await manage(request.task)
+            manage(request.task)
             return stateReply(error: model.errorMessage)
         // The shell's questions, as AppDelegate and AppModel ask them: quitting, deleting a
         // direction, edits left behind. The answer is the button's place; the last one cancels.
@@ -111,6 +111,19 @@ private final class DesktopBridge {
         case "set_tray":
             UserDefaults.standard.set(request.enabled == true, forKey: "showsMenuBarExtra")
             return stateReply()
+        // The update goes through AppModel, which asks and says what it does as UpdateControl does.
+        case "update_check":
+            await model.checkForUpdate()
+            return stateReply()
+        case "update_download":
+            model.downloadUpdate()
+            return stateReply(error: model.errorMessage)
+        case "update_install":
+            model.installUpdate()
+            return stateReply(error: model.errorMessage)
+        case "release_notes":
+            model.showReleaseNotes()
+            return Reply()
         case "poll", "snapshot":
             var reply = stateReply()
             if request.view_log == true, model.desktopServiceReady {
@@ -359,7 +372,25 @@ private final class DesktopBridge {
                             IPAddress(check.host) == nil ? RuleSet.normalizeDomain(check.host) : nil
                         } ?? "",
                         watching_traffic: model.settings.watchTraffic,
-                        traffic: model.traffic.entries.map(TrafficRow.init))
+                        traffic: model.traffic.entries.map(TrafficRow.init),
+                        version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? VPNRouterVersion.current,
+                        default_user_agent: XrayProfileParser.defaultUserAgent,
+                        update: updateStatus(),
+                        component_message: model.systemComponentMessage ?? "",
+                        component_fix: model.componentFix == .install ? "install" : model.componentFix == .approve ? "settings" : "")
+    }
+
+    /// UpdateControl's state for the shared window. «Что нового» is always offered, as on the Mac.
+    private func updateStatus() -> UpdateStatus {
+        let message = model.updateCheckResult ?? ""
+        guard let update = model.update else { return UpdateStatus(message: message) }
+        let phase = switch update {
+        case .available: "available"
+        case .downloading: "downloading"
+        case .ready: "ready"
+        case .installing: "installing"
+        }
+        return UpdateStatus(message: message, phase: phase, version: update.release.version, notes: true)
     }
 
     private func echo(_ result: EchoResult?) -> ConnectionCheck {
@@ -469,29 +500,10 @@ private final class DesktopBridge {
         return PingTarget(key: endpoint, host: host, port: port, udp: server.protocolName == "hysteria")
     }
 
-    private func manage(_ task: String?) async {
+    private func manage(_ task: String?) {
         switch task {
         case "component": model.fixSystemComponent()
         case "uninstall": model.uninstall()
-        case "update":
-            if model.update == nil { await model.checkForUpdate() }
-            let alert = NSAlert()
-            alert.messageText = "Обновление Коммутатора"
-            switch model.update {
-            case .available(let release):
-                alert.informativeText = "Доступна версия \(release.version)"
-                alert.addButton(withTitle: "Скачать")
-                alert.addButton(withTitle: "Позже")
-                if alert.runModal() == .alertFirstButtonReturn { model.downloadUpdate() }
-            case .ready(let release):
-                alert.informativeText = "Версия \(release.version) скачана"
-                alert.addButton(withTitle: "Установить")
-                alert.addButton(withTitle: "Позже")
-                if alert.runModal() == .alertFirstButtonReturn { model.installUpdate() }
-            case .downloading: alert.informativeText = "Обновление скачивается."; alert.runModal()
-            case .installing: alert.informativeText = "Обновление устанавливается."; alert.runModal()
-            case nil: alert.informativeText = model.updateCheckResult ?? "Проверка обновлений…"; alert.runModal()
-            }
         default: break
         }
     }
@@ -601,7 +613,6 @@ private struct Snapshot: Encodable {
     var ping_batch: PingBatch?
     var login_supported = true
     var launch_at_login: Bool
-    var management_supported = true
     var tray_visible: Bool
     var subscription_agent_supported = true
     var subscription_agent: String
@@ -614,6 +625,19 @@ private struct Snapshot: Encodable {
     var traffic_supported = true
     var watching_traffic: Bool
     var traffic: [TrafficRow]
+    var version: String
+    var default_user_agent: String
+    var update: UpdateStatus
+    var uninstall_supported = true
+    var component_message: String
+    var component_fix: String
+}
+
+private struct UpdateStatus: Encodable {
+    var message: String
+    var phase = ""
+    var version = ""
+    var notes = false
 }
 
 /// RouteCheck as the shared window words it.

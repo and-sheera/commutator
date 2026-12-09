@@ -100,12 +100,14 @@ namespace Commutator
             public string message { get; set; }
             public bool can_download { get; set; }
             public bool can_install { get; set; }
+            // The release found, for «Доступна версия» in the window's title bar.
+            public string version { get; set; }
         }
 
         public Status Current(string message)
         {
             return new Status { message = message, can_download = release != null && downloaded == null,
-                can_install = downloaded != null };
+                can_install = downloaded != null, version = release == null ? "" : DisplayVersion };
         }
 
         public string Check()

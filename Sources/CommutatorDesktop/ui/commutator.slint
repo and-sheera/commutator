@@ -143,6 +143,35 @@ component SectionBox inherits Rectangle {
     }
 }
 
+// The title of a DisclosureGroup. Slint has no such widget: the title opens and closes the fold,
+// and screen readers hear a button that expands.
+component DisclosureHeader inherits TouchArea {
+    in property <string> title;
+    in-out property <bool> open;
+
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.open = !root.open; }
+    clicked => { root.open = !root.open; }
+    min-height: 22px;
+    HorizontalLayout {
+        spacing: 6px;
+        Text { text: root.open ? "▾" : "▸"; color: Palette.foreground; vertical-alignment: center; }
+        Text { text: root.title; color: Palette.foreground; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+    }
+}
+
+component Limitation inherits VerticalLayout {
+    in property <string> title;
+    in property <string> text;
+
+    spacing: 3px;
+    Text { text: root.title; color: Palette.foreground; wrap: word-wrap; }
+    Hint { text: root.text; }
+}
+
 component Divider inherits Rectangle {
     height: 1px;
     background: Palette.border;
@@ -649,14 +678,32 @@ export component DesktopWindow inherits Window {
     in property <[Vpn]> vpn-choices;
     in property <bool> login-supported;
     in-out property <bool> launch-at-login;
-    in property <bool> management-supported;
-    in property <bool> windows-updates;
+    // Windows or the Mac: shortcuts, the login switch and what bypasses the rules differ.
+    in property <bool> on-windows;
+    in property <string> version;
+    // An update as UpdateControl shows it: its phase ("" without one, available, downloading,
+    // ready, installing) and version, what the last check said, and whether it has notes.
     in-out property <string> update-message;
-    in property <bool> update-can-download;
-    in property <bool> update-can-install;
+    in-out property <string> update-phase;
+    in property <string> update-version;
+    in property <bool> update-notes;
+    out property <string> update-title: update-phase == "available" ? "Доступна версия " + update-version
+        : update-phase == "downloading" ? "Скачивается " + update-version + "…"
+        : update-phase == "ready" ? "Обновление " + update-version + " скачано"
+        : update-phase == "installing" ? "Устанавливается " + update-version + "…" : "";
+    in property <bool> uninstall-supported;
+    in property <bool> tray-supported;
     in-out property <bool> tray-visible: true;
     in property <bool> subscription-agent-supported;
     in property <string> subscription-agent;
+    in property <string> default-agent;
+    // The VPN switch is on its way: a command sent, or the service still connecting.
+    in property <bool> switching;
+    in property <bool> starting;
+    // «Как записывать» from the «Маршруты» menu, shown once the page is open.
+    in-out property <bool> format-help-requested;
+    in-out property <bool> resolving-open;
+    in-out property <bool> bypasses-open;
     in property <bool> checks-supported;
     in property <string> checked-at;
     in property <ConnectionCheck> foreign-check;
@@ -694,6 +741,11 @@ export component DesktopWindow inherits Window {
     in-out property <int> selected: -1;
     in-out property <int> page;
     private property <[string]> pages: ["Обзор", "Маршруты", "VPN", "Общие", "Диагностика"];
+    // The sidebar's symbols. SF Symbols are not available to Slint, so these line drawings
+    // stand in for kommutator.off, arrow.triangle.branch, key, gearshape and stethoscope.
+    private property <[image]> page-icons: [
+        @image-url("page-overview.svg"), @image-url("page-routes.svg"), @image-url("page-vpn.svg"),
+        @image-url("page-general.svg"), @image-url("page-diagnostics.svg")];
     private property <length> content-inset: 22px;
     private property <bool> waiting-for-data: !online && ((page == 0 && live-routes.length == 0)
         || (page == 1 && routes.length == 0) || (page == 2 && profiles.length == 0));
@@ -769,6 +821,8 @@ export component DesktopWindow inherits Window {
     callback update-check();
     callback update-download();
     callback update-install();
+    callback release-notes();
+    pure callback trimmed(string) -> string;
     callback load-log();
     callback traffic-changed();
     callback clear-traffic();
@@ -834,11 +888,31 @@ export component DesktopWindow inherits Window {
             title: "Коммутатор";
             MenuItem {
                 title: "Проверить подключение";
-                shortcut: root.windows-updates ? @keys(Control + R) : @keys(Meta + R);
+                shortcut: root.on-windows ? @keys(Control + R) : @keys(Meta + R);
                 enabled: root.page == 0 && root.online && root.checks-supported && root.profiles.length > 0 && !root.checking;
                 activated => { root.check-connection(); }
             }
+            MenuItem {
+                title: "Настройки…";
+                shortcut: root.on-windows ? @keys(Control + ",") : @keys(Meta + ",");
+                activated => { root.open-page(3); }
+            }
             MenuItem { title: "О программе"; activated => { root.about(); } }
+        }
+        Menu {
+            title: "Маршруты";
+            MenuItem { title: "Скопировать маршруты"; enabled: root.online && !root.busy; activated => { root.copy-routes(); } }
+            // The pasted lists fill the draft on «Маршруты»: shown there, or not at all.
+            MenuItem {
+                title: "Вставить маршруты";
+                enabled: root.online && !root.busy;
+                activated => { root.open-page(1); if root.page == 1 { root.paste-routes(); } }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Как записывать";
+                activated => { root.open-page(1); if root.page == 1 { root.format-help-requested = true; } }
+            }
         }
     }
 
@@ -863,6 +937,9 @@ export component DesktopWindow inherits Window {
                 for label[index] in root.pages: Button {
                     min-height: 34px;
                     text: label;
+                    icon: root.page-icons[index];
+                    icon-size: 16px;
+                    colorize-icon: true;
                     primary: root.page == index;
                     clicked => { root.open-page(index); }
                 }
@@ -875,11 +952,15 @@ export component DesktopWindow inherits Window {
                         Heading { text: "VPN"; }
                         Hint { text: root.status; }
                     }
+                    if root.switching || root.starting: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Переключение VPN"; }
+                    // Unapplied routes do not hold it: routing runs what was applied, as on the Mac.
                     Switch {
                         accessible-label: "Маршрутизация VPN";
+                        accessible-description: root.running ? "Выключить VPN" : "Включить VPN";
                         checked <=> root.running;
-                        enabled: root.online && root.can-toggle && !root.busy && !root.dirty;
+                        enabled: root.online && root.can-toggle && !root.busy;
                         toggled => { root.toggle-routing(self.checked); }
+                        Tooltip { text: root.running ? @markdown("Выключить VPN") : @markdown("Включить VPN"); }
                     }
                 }
             }
@@ -908,6 +989,24 @@ export component DesktopWindow inherits Window {
                     enabled: !root.busy;
                     clicked => { root.show-adding-vpn(); }
                 }
+                if root.update-phase == "available" || root.update-phase == "ready": update-area := ContextMenuArea {
+                    Menu {
+                        if root.update-phase == "available": MenuItem { title: "Скачать"; activated => { root.update-download(); } }
+                        if root.update-phase == "ready": MenuItem { title: "Обновить и перезапустить…"; activated => { root.update-install(); } }
+                        if root.update-notes: MenuItem { title: "Что нового"; activated => { root.release-notes(); } }
+                    }
+                    Button {
+                        text: root.update-title;
+                        accessible-description: root.update-phase == "ready" ? "VPN выключится на время обновления, Коммутатор перезапустится" : "";
+                        enabled: !root.busy && !root.checking-update;
+                        clicked => { update-area.show({x: 0, y: self.height}); }
+                    }
+                }
+                if root.update-phase == "downloading" || root.update-phase == "installing": HorizontalLayout {
+                    spacing: 6px;
+                    Spinner { indeterminate: true; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
+                    Hint { text: root.update-title; }
+                }
                 if !root.online && !root.waiting-for-data: Button { text: "Повторить"; enabled: !root.busy; clicked => { root.refresh(); } }
             }
             Divider {}
@@ -920,7 +1019,7 @@ export component DesktopWindow inherits Window {
                     Button { text: "Повторить"; enabled: !root.busy; clicked => { root.refresh(); } }
                 }
             }
-            if !root.waiting-for-data && root.error != "": VerticalLayout {
+            if !root.waiting-for-data && root.error != "" && !root.error-dismissable: VerticalLayout {
                 padding-left: root.content-inset;
                 padding-right: root.content-inset;
                 padding-top: 8px;
@@ -1388,6 +1487,11 @@ export component DesktopWindow inherits Window {
                         Button { text: "Применить"; primary: true; enabled: root.can-apply; clicked => { root.save-routes(); } }
                     }
                 }
+                Timer {
+                    interval: 1ms;
+                    running: root.format-help-requested;
+                    triggered => { root.format-help-requested = false; format-help.show(); }
+                }
                 format-help := PopupWindow {
                     x: parent.width - 380px;
                     y: 60px;
@@ -1584,72 +1688,108 @@ export component DesktopWindow inherits Window {
                 }
                 if root.drop-error != "": ErrorText { text: "⛔ " + root.drop-error; }
             }
+            // «Общие» as GeneralPage.
             if root.page == 3: FormPage {
                 side-inset: root.content-inset;
-                Heading { text: "Запуск и значок приложения"; }
-                if root.login-supported: Switch {
-                    text: "Открывать при входе в систему";
-                    checked <=> root.launch-at-login;
-                    enabled: root.online && !root.busy;
-                    toggled => { root.set-login(self.checked); }
+                if root.login-supported || root.tray-supported: SectionBox {
+                    if root.login-supported: VerticalLayout {
+                        spacing: 4px;
+                        Switch {
+                            text: root.on-windows ? "Открывать при входе в Windows" : "Открывать при входе в macOS";
+                            checked <=> root.launch-at-login;
+                            enabled: root.online && !root.busy;
+                            toggled => { root.set-login(self.checked); }
+                        }
+                        if !root.on-windows: Hint { text: "Без этого после перезагрузки Mac VPN выключен, пока вы не откроете приложение"; }
+                    }
+                    if root.tray-supported: Switch {
+                        text: root.on-windows ? "Показывать в области уведомлений" : "Показывать в строке меню";
+                        checked <=> root.tray-visible;
+                        enabled: !root.busy;
+                        toggled => { root.set-tray(self.checked); }
+                    }
                 }
-                if root.management-supported: Switch {
-                    text: "Показывать в строке меню";
-                    checked <=> root.tray-visible;
-                    enabled: !root.busy;
-                    toggled => { root.set-tray(self.checked); }
-                }
-                Hint { text: "Окно можно закрыть и открыть из системного значка."; }
+                if root.subscription-agent-supported: Heading { text: "Подписки"; }
+                // One User-Agent for every subscription: providers tell clients apart by it.
                 if root.subscription-agent-supported: SectionBox {
-                    Heading { text: "Подписки"; }
                     HorizontalLayout {
                         spacing: 8px;
+                        Text { text: "User-Agent"; color: Palette.foreground; vertical-alignment: center; }
                         browser-agent := DraftLineEdit {
                             value: root.subscription-agent;
-                            placeholder-text: "User-Agent";
-                            accessible-label: "User-Agent подписок";
+                            placeholder-text: root.default-agent;
+                            accessible-label: "User-Agent";
                             horizontal-stretch: 1;
+                            accepted => {
+                                if root.online && !root.busy && root.trimmed(self.text) != root.subscription-agent {
+                                    root.set-subscription-agent(self.text);
+                                }
+                            }
                         }
                         Button {
-                            text: "Сохранить";
-                            enabled: root.online && !root.busy && browser-agent.text != root.subscription-agent;
+                            text: "Применить";
+                            enabled: root.online && !root.busy && root.trimmed(browser-agent.text) != root.subscription-agent;
                             clicked => { root.set-subscription-agent(browser-agent.text); }
                         }
                     }
+                    Hint { text: "С ним Коммутатор загружает все подписки; после изменения они сразу обновятся. Пусто — " + root.default-agent + "."; }
                 }
-                if root.management-supported: SectionBox {
-                    Heading { text: "Обновления"; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-                        Button { text: "Проверить сейчас"; enabled: !root.busy && !root.dirty; clicked => { root.manage("update"); } }
-                        Button { text: "Системный компонент…"; enabled: !root.busy; clicked => { root.manage("component"); } }
+                SectionBox {
+                    DisclosureHeader { title: "Как направления узнают адреса и сети"; open <=> root.resolving-open; }
+                    if root.resolving-open: Limitation {
+                        title: "DNS направления";
+                        text: "Имя сайта из направления Коммутатор спрашивает у DNS его VPN через туннель: у OpenVPN — тот, что прислал сервер, у AmneziaWG — «DNS =» из профиля, у Xray — 1.1.1.1 и 8.8.8.8. Если у VPN своего DNS нет, спрашивается DNS текущей сети, иначе направление не работало бы вовсе. Пока VPN не подключён и включено «Блокировать, если VPN отключился», имена его сайтов не узнаются.";
+                    }
+                    if root.resolving-open: Limitation {
+                        title: "Сети и домены от рабочего сервера";
+                        text: "Сервер OpenVPN при подключении сам сообщает свои внутренние сети и домены, а в профиле бывают строки route. Всё это сразу идёт через его направление, вписывать в правила не нужно, — список виден на «Маршрутах» в блоке «От сервера». Если два рабочих VPN называют своими одни и те же сети, их получает то направление, что выше в списке.";
                     }
                 }
-                if root.windows-updates: SectionBox {
-                    Heading { text: "Обновления"; }
-                    if root.update-message != "": Hint { text: root.update-message; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-                        Button {
-                            text: "Проверить сейчас";
-                            enabled: !root.checking-update;
-                            clicked => { root.update-message = "Проверка обновлений…"; root.update-check(); }
-                        }
-                        if root.update-can-download: Button {
-                            text: "Скачать";
-                            enabled: !root.checking-update;
-                            clicked => { root.update-message = "Загрузка и проверка пакета…"; root.update-download(); }
-                        }
-                        if root.update-can-install: Button {
-                            text: "Установить…";
-                            enabled: !root.busy && !root.dirty;
-                            clicked => { root.update-install(); }
-                        }
+                // Folded: it matters once a site goes the wrong way, not every visit.
+                SectionBox {
+                    DisclosureHeader { title: "Что обходит правила для сайтов"; open <=> root.bypasses-open; }
+                    if root.bypasses-open: Hint {
+                        text: "Коммутатор видит, какой адрес DNS вернул для сайта, и направляет трафик на этот адрес. Всё, что узнаёт адрес мимо него, идёт по общему правилу. Правил для IP-адресов и диапазонов это не касается.";
+                    }
+                    if root.bypasses-open: Limitation {
+                        title: "Безопасный DNS в браузере (DoH)";
+                        text: "Браузер спрашивает адреса у своего DNS по шифрованному каналу, мимо Коммутатора: сайт из направления пойдёт туда же, куда остальной трафик. Выключите: Chrome — Настройки → Конфиденциальность и безопасность → Безопасность → «Использовать безопасный DNS»; Edge — Настройки → Конфиденциальность, поиск и службы → Безопасность; Firefox — Настройки → Приватность и защита → «DNS через HTTPS».";
+                    }
+                    // iCloud Private Relay exists only on Apple systems.
+                    if root.bypasses-open && !root.on-windows: Limitation {
+                        title: "Частный узел iCloud (Private Relay)";
+                        text: "Safari и часть трафика системы идут через серверы Apple, правила к ним не применяются. Выключите: Системные настройки → ваше имя → iCloud → Частный узел.";
+                    }
+                    if root.bypasses-open: Limitation {
+                        title: "Адреса, которые приложение уже помнит";
+                        text: "Сайт, открытый до включения VPN или до изменения правил, может до минуты идти прежним путём, а уже открытое соединение — до своего закрытия.";
+                    }
+                    if root.bypasses-open: Limitation {
+                        title: "Общие адреса CDN";
+                        text: "Трафик разводится по адресу, а не по имени сайта. Если сайты из разных направлений получили один адрес (так бывает у Cloudflare и других CDN), оба пойдут через то направление, что выше в списке, — пока открыто соединение и ещё минуту после. «Проверить сайт» на «Обзоре» показывает, какой сайт занял адрес.";
                     }
                 }
-                if root.management-supported: Button { text: "Удалить Коммутатор…"; enabled: !root.busy && !root.dirty; clicked => { root.manage("uninstall"); } }
+                Heading { text: "Обновления"; }
+                SectionBox {
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "Версия"; color: Palette.foreground; horizontal-stretch: 1; }
+                        Text { text: root.version; color: Palette.foreground.with-alpha(0.75); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Hint { text: root.update-phase != "" ? "Доступна версия " + root.update-version : root.update-message; horizontal-stretch: 1; }
+                        if root.checking-update: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Проверка обновлений"; }
+                        Button { text: "Проверить сейчас"; enabled: !root.checking-update; clicked => { root.update-check(); } }
+                    }
+                }
+                if root.uninstall-supported: SectionBox {
+                    HorizontalLayout {
+                        alignment: start;
+                        Button { text: "Удалить Коммутатор…"; enabled: !root.busy; clicked => { root.manage("uninstall"); } }
+                    }
+                    Hint { text: "Удалит приложение, системный компонент, профили и настройки и вернёт сеть в состояние до установки."; }
+                }
             }
             if root.page == 4: VerticalLayout {
                 padding-left: root.content-inset;
