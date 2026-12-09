@@ -3,6 +3,9 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(instance) = windows::Instance::open(&std::env::current_exe()?.canonicalize()?)? {
+        // Slint 1.19.1 can panic when a native menu shortcut has no key in the current layout.
+        // SAFETY: Set this process-local option before starting Slint or any worker threads.
+        unsafe { std::env::set_var("SLINT_NO_MUDA", "1") };
         let bridge = windows::Bridge::new();
         commutator_desktop::run(bridge, move || instance.take_signal())?;
     }
