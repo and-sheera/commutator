@@ -73,6 +73,14 @@ private final class DesktopBridge {
 
     private func handle(_ request: Request) async throws -> Reply {
         switch request.op {
+        // «Скопировать host» from «Трафик».
+        case "copy_text":
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(request.text ?? "", forType: .string)
+            return Reply()
+        case "clear_traffic":
+            model.traffic.clear()
+            return stateReply()
         // The shown lines, copied with the summary and the Mac's details as LogView copies them.
         case "copy_log":
             model.copyDiagnostics(request.lines ?? [])
@@ -351,10 +359,7 @@ private final class DesktopBridge {
                             IPAddress(check.host) == nil ? RuleSet.normalizeDomain(check.host) : nil
                         } ?? "",
                         watching_traffic: model.settings.watchTraffic,
-                        traffic: model.traffic.entries.prefix(200).map { entry in
-                            let time = entry.time.formatted(date: .omitted, time: .standard)
-                            return "\(time) · \(entry.owner.app) · \(entry.name ?? entry.flow.address) · \(entry.via)"
-                        }.joined(separator: "\n"))
+                        traffic: model.traffic.entries.map(TrafficRow.init))
     }
 
     private func echo(_ result: EchoResult?) -> ConnectionCheck {
@@ -523,6 +528,45 @@ private struct Request: Decodable {
     var destructive: Bool?
 }
 
+/// A TrafficEntry as data: the shared window words it as TrafficView does.
+private struct TrafficRow: Encodable {
+    var id: String
+    var time: String
+    var stamp: Double
+    var app: String
+    var process: String
+    var path: String
+    var system: Bool
+    var component: Bool
+    var own_check: Bool
+    var address: String
+    var port: String
+    var proto: String
+    var name: String
+    var name_source: String
+    var via: String
+    var early: String
+
+    init(_ entry: TrafficEntry) {
+        id = entry.id.uuidString
+        time = entry.time.formatted(.dateTime.hour().minute().second())
+        stamp = entry.time.timeIntervalSince1970
+        app = entry.owner.app
+        process = entry.owner.process
+        path = entry.owner.path ?? ""
+        system = entry.owner.isSystem
+        component = entry.owner.process == "VPNRouterDaemon"
+        own_check = entry.owner.pid == ProcessInfo.processInfo.processIdentifier
+        address = entry.flow.address
+        port = entry.flow.port
+        proto = entry.flow.proto
+        name = entry.name ?? ""
+        name_source = entry.nameSource == .reverse ? "reverse" : entry.nameSource == .dns ? "dns" : ""
+        via = entry.via
+        early = entry.early == .beforeTunnel ? "before_tunnel" : entry.early == .beforeRecording ? "before_recording" : ""
+    }
+}
+
 private struct LogData: Encodable {
     var summary: String
     var lines: [String]
@@ -569,7 +613,7 @@ private struct Snapshot: Encodable {
     var site_rule_host: String
     var traffic_supported = true
     var watching_traffic: Bool
-    var traffic: String
+    var traffic: [TrafficRow]
 }
 
 /// RouteCheck as the shared window words it.

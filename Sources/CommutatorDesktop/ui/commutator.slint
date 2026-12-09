@@ -274,6 +274,214 @@ component LoginFields inherits GridLayout {
     }
 }
 
+// One connection in «Трафик», with the words and tooltips view.rs gives it.
+export struct TrafficRow {
+    id: string,
+    time: string,
+    app: string,
+    app-help: string,
+    destination: string,
+    // A PTR name, slanted as on the Mac.
+    reverse: bool,
+    detail: string,
+    destination-help: string,
+    via: string,
+    // 0 a direction's VPN, 1 direct or a closed interface, 2 another program's tunnel.
+    kind: int,
+    tag: string,
+    via-help: string,
+    host: string,
+}
+
+// A column title that sorts, as a Table column on the Mac: a click sorts by it, the next turns
+// the order over.
+component SortHeader inherits Rectangle {
+    in property <string> text;
+    in property <int> column;
+    in-out property <int> current;
+    in-out property <bool> ascending;
+    callback changed();
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.toggle(); }
+    function toggle() {
+        if root.current == root.column {
+            root.ascending = !root.ascending;
+        } else {
+            root.current = root.column;
+            root.ascending = true;
+        }
+        root.changed();
+    }
+    TouchArea { clicked => { root.toggle(); } }
+    Text {
+        width: 100%;
+        text: root.text + (root.current == root.column ? (root.ascending ? " ▲" : " ▼") : "");
+        font-size: 12px;
+        font-weight: FontWeight.semi-bold;
+        color: Palette.foreground.with-alpha(0.75);
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// A cell's text with its tooltip; an empty tooltip is not shown.
+component TrafficCell inherits Rectangle {
+    in property <string> text;
+    in property <string> help;
+    in property <bool> italic;
+    in property <color> text-color;
+    in property <string> font;
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        font-italic: root.italic;
+        font-family: root.font;
+        color: root.text-color;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.help != "": Tooltip { text: @markdown("\{root.help}"); }
+}
+
+// The connections as TrafficView's Table: four sortable columns, a selection and the menu on a
+// row. Slint's StandardTableView has text cells only, so the route's colour dot, the slanted
+// PTR name and the tooltips need rows of their own.
+component TrafficTable inherits VerticalLayout {
+    in property <[TrafficRow]> rows;
+    in property <[Route]> directions;
+    in property <bool> can-add;
+    in-out property <int> sort-column;
+    in-out property <bool> sort-ascending;
+    in-out property <string> selected;
+    callback sort-changed();
+    callback add-rule(string, string);
+    callback copy(string);
+    spacing: 0;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        height: 28px;
+        SortHeader { text: "Время"; column: 0; width: 70px; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+        SortHeader { text: "Приложение"; column: 1; min-width: 90px; preferred-width: 140px; horizontal-stretch: 0; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+        SortHeader { text: "Куда"; column: 2; horizontal-stretch: 1; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+        SortHeader { text: "Через"; column: 3; min-width: 90px; preferred-width: 200px; horizontal-stretch: 0; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+    }
+    Divider {}
+    ListView {
+        vertical-stretch: 1;
+        for row in root.rows: Rectangle {
+            height: 24px;
+            background: row.id == root.selected ? Palette.selection-background : transparent;
+            accessible-role: list-item;
+            accessible-label: row.destination;
+            accessible-item-selected: row.id == root.selected;
+            // A connection that went the wrong way is where the rule starts.
+            ContextMenuArea {
+                Menu {
+                    Menu {
+                        title: "Добавить " + row.host + " в направление";
+                        for target in root.directions: MenuItem {
+                            title: "«" + target.name + "»";
+                            enabled: root.can-add;
+                            activated => { root.add-rule(target.id, row.host); }
+                        }
+                    }
+                    MenuSeparator {}
+                    MenuItem {
+                        title: "Скопировать " + row.host;
+                        activated => { root.copy(row.host); }
+                    }
+                }
+                TouchArea {
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down { root.selected = row.id; }
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+                TrafficCell { width: 70px; text: row.time; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
+                TrafficCell { min-width: 90px; preferred-width: 140px; horizontal-stretch: 0; text: row.app; help: row.app-help; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    TrafficCell { text: row.destination; help: row.destination-help; italic: row.reverse; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
+                    TrafficCell { horizontal-stretch: 0; text: row.detail; text-color: Palette.foreground.with-alpha(0.6); }
+                }
+                HorizontalLayout {
+                    min-width: 90px;
+                    preferred-width: 200px;
+                    horizontal-stretch: 0;
+                    spacing: 5px;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: row.kind == 2 ? #ff9500 : row.kind == 1 ? #8e8e93 : #af52de;
+                        }
+                    }
+                    TrafficCell { text: row.via; help: row.via-help; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
+                    if row.tag != "": TrafficCell { horizontal-stretch: 0; text: row.tag; help: row.via-help; text-color: Palette.foreground.with-alpha(0.6); }
+                }
+            }
+        }
+    }
+}
+
+// «Как читать»: TrafficHelp on the Mac, under its button.
+component TrafficHelpButton inherits HorizontalLayout {
+    in property <string> services;
+    Button { text: "Как читать"; clicked => { help.show(); } }
+    help := PopupWindow {
+        x: root.width - 440px;
+        y: root.height + 4px;
+        width: 440px;
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 6px;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Heading { text: "Как читать «Трафик»"; }
+                for line in [
+                    { color: #af52de, text: "Через VPN направления — его название" },
+                    { color: #8e8e93, text: "Напрямую — по правилам или потому, что открыто раньше VPN; «Закрытый интерфейс» — прежний туннель" },
+                    { color: #ff9500, text: "Чужой туннель — его создала другая программа" },
+                ]: HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 5px;
+                        Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: line.color; }
+                    }
+                    Hint { text: line.text; horizontal-stretch: 1; }
+                }
+                Divider {}
+                GridLayout {
+                    spacing-horizontal: 12px;
+                    spacing-vertical: 8px;
+                    Row { Text { text: "Приложение"; font-weight: FontWeight.medium; } Hint { text: "Программа, которой принадлежит соединение. Если его открыл вспомогательный процесс, показана сама программа. " + root.services; } }
+                    Row { Text { text: "· до VPN"; font-weight: FontWeight.medium; } Hint { text: "Открыто, пока VPN ещё не подключился. Уже открытое соединение остаётся на своём интерфейсе и перейдёт на VPN, когда приложение переподключится."; } }
+                    Row { Text { text: "142.251.1.1"; } Hint { text: "Только адрес: DNS-запрос прошёл мимо Коммутатора — например, до включения VPN или из кэша, — и имя сайта неизвестно."; } }
+                    Row { Text { text: "host.1e100.net"; font-italic: true; } Hint { text: "Обратное имя адреса. Обычный DNS отвечает, какой адрес у сайта, а обратный — как называется сам адрес. Это имя записывает владелец адреса — провайдер или хостинг: оно говорит, чей это сервер, но не какой сайт на нём открыт."; } }
+                    Row { Text { text: "DNS «Работа»"; font-weight: FontWeight.medium; } Hint { text: "Запрос имени от самого Коммутатора. Имя сайта он спрашивает у DNS того направления, которому сайт принадлежит, через его туннель; для направлений без VPN — у DNS вашей сети."; } }
+                }
+                Hint { text: "Подробности — в подсказке при наведении на строку."; font-size: 11px; }
+            }
+        }
+    }
+}
+
 // The log as one selectable text, as LogText on the Mac: with a Text per line, a selection could
 // never span more than one line. It keeps to the newest line while «Прокручивать к новым» is on.
 component LogText inherits ScrollView {
@@ -471,7 +679,15 @@ export component DesktopWindow inherits Window {
     in-out property <bool> log-copied;
     in property <bool> traffic-supported;
     in-out property <bool> watching-traffic;
-    in property <string> traffic;
+    // «Трафик»: the rows shown, how many the client keeps, the search and sorting, the selected
+    // row, and what the help says about the system's own services.
+    in property <[TrafficRow]> traffic-rows;
+    in property <int> traffic-count;
+    in-out property <string> traffic-query;
+    in-out property <int> traffic-sort-column: -1;
+    in-out property <bool> traffic-sort-ascending: true;
+    in-out property <string> traffic-selected;
+    in property <string> traffic-services;
     in-out property <string> log-query;
     in-out property <int> log-size;
     in-out property <bool> dirty;
@@ -554,6 +770,10 @@ export component DesktopWindow inherits Window {
     callback update-download();
     callback update-install();
     callback load-log();
+    callback traffic-changed();
+    callback clear-traffic();
+    callback copy-text(string);
+    callback add-traffic-rule(string, string);
     callback log-filter-changed();
     callback copy-log();
     callback set-traffic(bool);
@@ -1449,6 +1669,13 @@ export component DesktopWindow inherits Window {
                         horizontal-stretch: 1;
                         edited => { root.log-filter-changed(); }
                     }
+                    if root.show-traffic: LineEdit {
+                        text <=> root.traffic-query;
+                        accessible-label: "Сайт, адрес или приложение";
+                        placeholder-text: "Сайт, адрес или приложение";
+                        horizontal-stretch: 1;
+                        edited => { root.traffic-changed(); }
+                    }
                 }
                 if !root.show-traffic: HorizontalLayout {
                     spacing: 8px;
@@ -1487,17 +1714,52 @@ export component DesktopWindow inherits Window {
                         if !self.selected { root.log-filter-changed(); }
                     }
                 }
-                if root.show-traffic: Switch {
-                    text: "Записывать трафик";
-                    checked <=> root.watching-traffic;
-                    enabled: root.online && !root.busy;
-                    toggled => { root.set-traffic(self.checked); }
+                if root.show-traffic: HorizontalLayout {
+                    spacing: 8px;
+                    CheckBox {
+                        text: "Записывать соединения";
+                        checked <=> root.watching-traffic;
+                        enabled: root.online && !root.busy;
+                        toggled => { root.set-traffic(self.checked); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Очистить"; enabled: root.traffic-count > 0; clicked => { root.clear-traffic(); } }
+                    TrafficHelpButton { services: root.traffic-services; }
                 }
-                if root.show-traffic: TextEdit {
-                    text: root.traffic;
-                    read-only: true;
-                    accessible-label: "Трафик";
+                if root.show-traffic && root.traffic-count == 0: VerticalLayout {
                     vertical-stretch: 1;
+                    alignment: center;
+                    spacing: 8px;
+                    Heading {
+                        horizontal-alignment: center;
+                        text: !root.watching-traffic ? "Запись соединений выключена" : root.running ? "Соединений пока нет" : "Маршрутизация выключена";
+                    }
+                    Hint {
+                        horizontal-alignment: center;
+                        text: !root.watching-traffic
+                            ? "Пока запись включена, Коммутатор раз в пару секунд спрашивает у системы список соединений. Включайте её, когда нужно разобраться, каким путём идёт сайт."
+                            : root.running ? "Новые соединения появятся здесь через пару секунд." : "Соединения записываются, пока маршрутизация включена.";
+                    }
+                    if !root.watching-traffic: HorizontalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Включить";
+                            enabled: root.online && !root.busy;
+                            clicked => { root.watching-traffic = true; root.set-traffic(true); }
+                        }
+                    }
+                }
+                if root.show-traffic && root.traffic-count > 0: TrafficTable {
+                    vertical-stretch: 1;
+                    rows: root.traffic-rows;
+                    directions: root.rule-directions;
+                    can-add: root.online && !root.busy;
+                    sort-column <=> root.traffic-sort-column;
+                    sort-ascending <=> root.traffic-sort-ascending;
+                    selected <=> root.traffic-selected;
+                    sort-changed => { root.traffic-changed(); }
+                    add-rule(id, host) => { root.add-traffic-rule(id, host); }
+                    copy(host) => { root.copy-text(host); }
                 }
             }
         }

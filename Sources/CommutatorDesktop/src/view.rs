@@ -4,6 +4,215 @@
 
 use serde::Deserialize;
 
+/// One connection the client saw, as TrafficEntry on the Mac: data only. The words over it,
+/// its tooltips and its colour come from here, copied from the SwiftUI table.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TrafficEntry {
+    pub id: String,
+    /// Local time as the client formats it, and seconds since 1970 for sorting.
+    pub time: String,
+    pub stamp: f64,
+    pub app: String,
+    pub process: String,
+    pub path: String,
+    /// The system's own program: a macOS service, or a Windows one.
+    pub system: bool,
+    /// Commutator's own service.
+    pub component: bool,
+    /// The window's own process: the ping of servers.
+    pub own_check: bool,
+    pub address: String,
+    pub port: String,
+    pub proto: String,
+    /// The name from Commutator's DNS («dns») or the address's PTR («reverse»); empty unknown.
+    pub name: String,
+    pub name_source: String,
+    /// A direction's name, «Напрямую (…)», «Чужой туннель (…)» or «Закрытый интерфейс (…)».
+    pub via: String,
+    /// «before_tunnel» or «before_recording»: why a direct connection need not be a rule's doing.
+    pub early: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViaKind {
+    Vpn,
+    Direct,
+    Foreign,
+}
+
+impl TrafficEntry {
+    /// The service's own lookups: each route's names are asked of its own resolver.
+    fn router_dns(&self) -> Option<(String, &'static str)> {
+        if !self.component || self.port != "53" {
+            return None;
+        }
+        if self.via.starts_with("Напрямую") {
+            return Some((
+                "DNS текущей сети".into(),
+                "Коммутатор спрашивает имя у DNS вашей сети",
+            ));
+        }
+        if self.via.starts_with("Чужой") || self.via.starts_with("Закрытый") {
+            return None;
+        }
+        Some((
+            format!("DNS «{}»", self.via),
+            "Коммутатор спрашивает имя сайта у DNS этого направления через его туннель",
+        ))
+    }
+
+    /// What «Добавить … в направление» and «Скопировать …» take.
+    pub fn host(&self) -> &str {
+        if self.name.is_empty() {
+            &self.address
+        } else {
+            &self.name
+        }
+    }
+
+    pub fn destination(&self) -> String {
+        match self.router_dns() {
+            Some((label, _)) => format!("{label} · {}", self.address),
+            None => self.host().to_string(),
+        }
+    }
+
+    /// A PTR name is shown slanted: it names the address's owner, not the site.
+    pub fn reverse_name(&self) -> bool {
+        self.router_dns().is_none() && self.name_source == "reverse" && !self.name.is_empty()
+    }
+
+    /// «TCP 443» after the destination.
+    pub fn detail(&self) -> String {
+        format!("{} {}", self.proto.to_uppercase(), self.port)
+    }
+
+    // Tooltips stay one phrase: the long story is in «Как читать».
+    pub fn name_help(&self) -> &'static str {
+        if let Some((_, help)) = self.router_dns() {
+            return help;
+        }
+        match (self.name.is_empty(), self.name_source.as_str()) {
+            (false, "reverse") => "Обратное имя адреса: чей сервер, а не какой сайт",
+            (false, _) => "",
+            (true, _) => "Имя неизвестно: DNS-запрос прошёл мимо Коммутатора",
+        }
+    }
+
+    pub fn owner_help(&self) -> String {
+        let path = if self.path.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", self.path)
+        };
+        if self.component {
+            return format!("Системный компонент Коммутатора{path}");
+        }
+        if self.app != self.process {
+            return format!("Открыл вспомогательный процесс «{}»{path}", self.process);
+        }
+        if self.system {
+            let os = if cfg!(windows) { "Windows" } else { "macOS" };
+            return format!("{} — служба {os}{path}", self.process);
+        }
+        format!("{}{path}", self.process)
+    }
+
+    pub fn via_help(&self) -> &'static str {
+        if self.via.starts_with("Чужой") {
+            return if cfg!(windows) {
+                "Интерфейс другой VPN-программы, виртуальной машины или Windows"
+            } else {
+                "Интерфейс другой VPN-программы, виртуальной машины или macOS"
+            };
+        }
+        if self.via.starts_with("Закрытый") {
+            return "Прежний туннель: соединение ещё не закрылось";
+        }
+        match self.early.as_str() {
+            "before_tunnel" => {
+                return "Открыто до VPN, перейдёт на туннель при переподключении приложения";
+            }
+            "before_recording" => return "Было открыто до начала записи",
+            _ => {}
+        }
+        if !self.via.starts_with("Напрямую") {
+            return "";
+        }
+        if self.own_check {
+            "Проверка Коммутатора: пинг серверов идёт мимо туннеля"
+        } else {
+            "Напрямую по правилам, в локальную сеть или к серверу VPN"
+        }
+    }
+
+    /// «· до VPN» or «· было открыто» after the route.
+    pub fn tag(&self) -> &'static str {
+        if self.router_dns().is_some() {
+            return "";
+        }
+        match self.early.as_str() {
+            "before_tunnel" => "· до VPN",
+            "before_recording" => "· было открыто",
+            _ => "",
+        }
+    }
+
+    pub fn via_kind(&self) -> ViaKind {
+        if self.via.starts_with("Чужой") {
+            ViaKind::Foreign
+        } else if self.via.starts_with("Напрямую") || self.via.starts_with("Закрытый")
+        {
+            ViaKind::Direct
+        } else {
+            ViaKind::Vpn
+        }
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        [
+            self.destination(),
+            self.address.clone(),
+            self.app.clone(),
+            self.process.clone(),
+            self.via.clone(),
+        ]
+        .iter()
+        .any(|field| field.to_lowercase().contains(query))
+    }
+}
+
+/// The rows the table shows: those with the search text in a destination, address, app, process
+/// or route, case ignored, sorted by a column (0 time, 1 app, 2 destination, 3 route) or, with
+/// none, in the order they came, newest first.
+pub fn traffic_rows<'a>(
+    entries: &'a [TrafficEntry],
+    query: &str,
+    column: i32,
+    ascending: bool,
+) -> Vec<&'a TrafficEntry> {
+    let query = query.trim().to_lowercase();
+    let mut rows: Vec<&TrafficEntry> = entries
+        .iter()
+        .filter(|entry| query.is_empty() || entry.matches(&query))
+        .collect();
+    let key = |entry: &TrafficEntry| match column {
+        1 => entry.app.to_lowercase(),
+        2 => entry.destination().to_lowercase(),
+        _ => entry.via.to_lowercase(),
+    };
+    match column {
+        0 => rows.sort_by(|a, b| a.stamp.total_cmp(&b.stamp)),
+        1..=3 => rows.sort_by_key(|entry| key(entry)),
+        _ => return rows,
+    }
+    if !ascending {
+        rows.reverse();
+    }
+    rows
+}
+
 /// The lines the log shows: those with the search text in them, case ignored, the last `limit`.
 /// As LogView on the Mac, the search runs over every line kept, not only the shown ones.
 pub fn log_tail(lines: &[String], query: &str, limit: usize) -> Vec<String> {
@@ -639,6 +848,134 @@ pub fn clean_rules(old: &str, new: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn entry(via: &str) -> TrafficEntry {
+        TrafficEntry {
+            app: "Safari".into(),
+            process: "Safari".into(),
+            address: "17.253.144.10".into(),
+            port: "443".into(),
+            proto: "tcp".into(),
+            via: via.into(),
+            ..TrafficEntry::default()
+        }
+    }
+
+    #[test]
+    fn traffic_rows_say_what_the_mac_table_says() {
+        let direct = entry("Напрямую (Ethernet)");
+        assert_eq!(direct.via_kind(), ViaKind::Direct);
+        assert_eq!(
+            direct.via_help(),
+            "Напрямую по правилам, в локальную сеть или к серверу VPN"
+        );
+        assert_eq!(direct.destination(), "17.253.144.10");
+        assert_eq!(
+            direct.name_help(),
+            "Имя неизвестно: DNS-запрос прошёл мимо Коммутатора"
+        );
+        assert_eq!(direct.owner_help(), "Safari");
+
+        let ping = TrafficEntry {
+            own_check: true,
+            ..direct.clone()
+        };
+        assert_eq!(
+            ping.via_help(),
+            "Проверка Коммутатора: пинг серверов идёт мимо туннеля"
+        );
+
+        let early = TrafficEntry {
+            early: "before_tunnel".into(),
+            ..direct.clone()
+        };
+        assert_eq!(early.tag(), "· до VPN");
+        assert_eq!(
+            early.via_help(),
+            "Открыто до VPN, перейдёт на туннель при переподключении приложения"
+        );
+        let open = TrafficEntry {
+            early: "before_recording".into(),
+            ..direct.clone()
+        };
+        assert_eq!(
+            (open.tag(), open.via_help()),
+            ("· было открыто", "Было открыто до начала записи")
+        );
+
+        let vpn = TrafficEntry {
+            name: "apple.com".into(),
+            name_source: "dns".into(),
+            ..entry("Работа")
+        };
+        assert_eq!(
+            (vpn.via_kind(), vpn.via_help(), vpn.name_help()),
+            (ViaKind::Vpn, "", "")
+        );
+        assert_eq!(
+            (vpn.destination(), vpn.host()),
+            ("apple.com".to_string(), "apple.com")
+        );
+
+        let reverse = TrafficEntry {
+            name: "a.1e100.net".into(),
+            name_source: "reverse".into(),
+            ..entry("Работа")
+        };
+        assert!(reverse.reverse_name());
+        assert_eq!(
+            reverse.name_help(),
+            "Обратное имя адреса: чей сервер, а не какой сайт"
+        );
+
+        assert_eq!(entry("Чужой туннель (TAP)").via_kind(), ViaKind::Foreign);
+        let closed = entry("Закрытый интерфейс (10.8.0.6)");
+        assert_eq!(
+            (closed.via_kind(), closed.via_help()),
+            (
+                ViaKind::Direct,
+                "Прежний туннель: соединение ещё не закрылось"
+            )
+        );
+
+        let dns = TrafficEntry {
+            component: true,
+            port: "53".into(),
+            proto: "udp".into(),
+            ..entry("Работа")
+        };
+        assert_eq!(dns.destination(), "DNS «Работа» · 17.253.144.10");
+        assert_eq!(dns.owner_help(), "Системный компонент Коммутатора");
+        let network_dns = TrafficEntry {
+            early: "before_tunnel".into(),
+            ..TrafficEntry {
+                via: "Напрямую (Ethernet)".into(),
+                ..dns.clone()
+            }
+        };
+        assert_eq!(
+            (network_dns.destination().as_str(), network_dns.tag()),
+            ("DNS текущей сети · 17.253.144.10", "")
+        );
+
+        let helper = TrafficEntry {
+            app: "Google Chrome".into(),
+            process: "chrome_helper".into(),
+            path: "C:\\chrome".into(),
+            ..direct.clone()
+        };
+        assert_eq!(
+            helper.owner_help(),
+            "Открыл вспомогательный процесс «chrome_helper»\nC:\\chrome"
+        );
+        let service = TrafficEntry {
+            system: true,
+            app: "svchost".into(),
+            process: "svchost".into(),
+            ..direct
+        };
+        assert!(service.owner_help().starts_with("svchost — служба "));
+    }
+
     #[test]
     fn the_log_markup_keeps_every_line_as_written_and_paints_failures() {
         let lines: Vec<String> = [

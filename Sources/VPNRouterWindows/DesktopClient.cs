@@ -262,6 +262,11 @@ namespace Commutator
                 case "add_site_rule":
                     var added = Send("directions.add-site-rule.v2", request.id, request.text);
                     return new ClientReply { site_rule = new { id = request.id, host = added[0] } };
+                // «Скопировать host» from «Трафик».
+                case "copy_text":
+                    if (!String.IsNullOrEmpty(request.text))
+                        Clipboard.SetText(request.text);
+                    return new ClientReply();
                 case "copy_log":
                     Clipboard.SetText(LogReport(request.text, request.lines));
                     return new ClientReply();

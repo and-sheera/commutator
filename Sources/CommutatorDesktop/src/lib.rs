@@ -395,7 +395,7 @@ struct Snapshot {
     #[serde(default)]
     watching_traffic: bool,
     #[serde(default)]
-    traffic: String,
+    traffic: Vec<view::TrafficEntry>,
 }
 
 #[derive(Default, Deserialize)]
@@ -658,6 +658,8 @@ struct Shell {
     /// Every log line the client sent, and those the page shows and «Скопировать» copies.
     log_lines: RefCell<Vec<String>>,
     log_shown: RefCell<Option<Vec<String>>>,
+    /// The connections the client recorded, newest first.
+    traffic: RefCell<Vec<view::TrafficEntry>>,
 }
 
 /// A question the window puts to the user through the system's dialog.
@@ -765,6 +767,7 @@ impl Shell {
             vpn_errors: RefCell::default(),
             log_lines: RefCell::default(),
             log_shown: RefCell::default(),
+            traffic: RefCell::default(),
         });
         window.set_routes(shell.draft.clone().into());
         let weak = window.as_weak();
@@ -1320,6 +1323,40 @@ impl Shell {
         *self.log_shown.borrow_mut() = Some(shown);
     }
 
+    /// The table «Трафик» with its search and sorting applied, as TrafficView on the Mac.
+    fn show_traffic(&self, window: &DesktopWindow) {
+        let entries = self.traffic.borrow();
+        let rows = view::traffic_rows(
+            &entries,
+            window.get_traffic_query().as_str(),
+            window.get_traffic_sort_column(),
+            window.get_traffic_sort_ascending(),
+        )
+        .into_iter()
+        .map(|entry| TrafficRow {
+            id: entry.id.as_str().into(),
+            time: entry.time.as_str().into(),
+            app: entry.app.as_str().into(),
+            app_help: entry.owner_help().into(),
+            destination: entry.destination().into(),
+            reverse: entry.reverse_name(),
+            detail: entry.detail().into(),
+            destination_help: entry.name_help().into(),
+            via: entry.via.as_str().into(),
+            kind: match entry.via_kind() {
+                view::ViaKind::Vpn => 0,
+                view::ViaKind::Direct => 1,
+                view::ViaKind::Foreign => 2,
+            },
+            tag: entry.tag().into(),
+            via_help: entry.via_help().into(),
+            host: entry.host().into(),
+        })
+        .collect::<Vec<_>>();
+        window.set_traffic_count(entries.len() as i32);
+        window.set_traffic_rows(model(rows));
+    }
+
     /// «Скопировать»: the shown lines with the lines over them; the client adds the system,
     /// the VPN kinds and its checks.
     fn copy_log(&self, window: &DesktopWindow) -> Next {
@@ -1601,7 +1638,10 @@ impl Shell {
             }
             window.set_traffic_supported(state.traffic_supported);
             window.set_watching_traffic(state.watching_traffic);
-            window.set_traffic(state.traffic.into());
+            if *self.traffic.borrow() != state.traffic {
+                *self.traffic.borrow_mut() = state.traffic;
+                self.show_traffic(window);
+            }
             tray.set_state(if state.phase.troubled() {
                 2
             } else {
@@ -2131,6 +2171,23 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         });
     }
     {
+        let (weak, sorting) = (window.as_weak(), shell.clone());
+        window.on_traffic_changed(move || {
+            if let Some(window) = weak.upgrade() {
+                sorting.show_traffic(&window);
+            }
+        });
+    }
+    action!(on_clear_traffic, || json!({"op":"clear_traffic"}));
+    action!(
+        on_copy_text,
+        |text| json!({"op":"copy_text","text":text.as_str()})
+    );
+    action!(
+        on_add_traffic_rule,
+        |id, host| json!({"op":"add_site_rule","id":id.as_str(),"text":host.as_str()})
+    );
+    {
         let (weak, filtering) = (window.as_weak(), shell.clone());
         window.on_log_filter_changed(move || {
             if let Some(window) = weak.upgrade() {
@@ -2321,6 +2378,15 @@ pub fn run(
     let window = DesktopWindow::new()?;
     window.set_windows_updates(cfg!(windows));
     window.set_mono_font(MONO_FONT.into());
+    // «Как читать» names the system's own services the table shows under their names.
+    window.set_traffic_services(
+        if cfg!(windows) {
+            "Службы Windows видны под своим именем: svchost — общий процесс служб, System — ядро."
+        } else {
+            "Службы macOS видны под своим именем: apsd — уведомления Apple, mDNSResponder — DNS."
+        }
+        .into(),
+    );
     {
         use slint::winit_030::EventResult;
         use slint::winit_030::winit::event::WindowEvent as Winit;
@@ -2393,11 +2459,12 @@ pub fn run(
     let poll_commands = tx.clone();
     let poll = Timer::default();
     let ticks = Cell::new(0u32);
-    // The log refreshes every second while it is shown, as LogView does; the rest every three.
+    // The log and the connections refresh every second while they are shown, as LogView does;
+    // the rest every three.
     poll.start(TimerMode::Repeated, Duration::from_secs(1), move || {
         ticks.set(ticks.get().wrapping_add(1));
         if let Some(window) = weak.upgrade()
-            && (ticks.get() % 3 == 0 || (window.get_page() == 4 && !window.get_show_traffic()))
+            && (ticks.get() % 3 == 0 || window.get_page() == 4)
             && !window.get_polling()
             && poll_lane.send(diagnostic_request(&window, "poll")).is_ok()
         {
@@ -3215,6 +3282,203 @@ mod tests {
             {"id":"link","name":"Ссылка","detail":"VLESS","kind":"xray","editable":true}
         ]);
         snapshot
+    }
+
+    fn traffic_entry(id: &str, stamp: f64, app: &str, address: &str, via: &str) -> Value {
+        json!({"id": id, "time": format!("12:00:{:02}", stamp as i64), "stamp": stamp, "app": app,
+               "process": app, "address": address, "port": "443", "proto": "tcp", "via": via})
+    }
+
+    fn traffic_state(watching: bool, running: bool, entries: Value) -> Value {
+        let mut snapshot = state(running, json!([route("work", "Работа", true, "")]));
+        snapshot["traffic_supported"] = json!(true);
+        snapshot["watching_traffic"] = json!(watching);
+        snapshot["traffic"] = entries;
+        snapshot
+    }
+
+    fn traffic_column(
+        window: &DesktopWindow,
+        field: fn(&TrafficRow) -> SharedString,
+    ) -> Vec<String> {
+        window
+            .get_traffic_rows()
+            .iter()
+            .map(|row| field(&row).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_traffic_table_searches_sorts_and_reads_like_the_mac() {
+        let mut entries = vec![
+            traffic_entry("1", 3.0, "Safari", "17.253.144.10", "Работа"),
+            traffic_entry("2", 2.0, "Chrome", "142.250.1.1", "Напрямую (Ethernet)"),
+            traffic_entry(
+                "3",
+                1.0,
+                "Telegram",
+                "149.154.167.50",
+                "Чужой туннель (OpenVPN TAP)",
+            ),
+        ];
+        entries[0]["name"] = json!("apple.com");
+        entries[0]["name_source"] = json!("dns");
+        entries[1]["name"] = json!("lhr25s.1e100.net");
+        entries[1]["name_source"] = json!("reverse");
+        entries[1]["early"] = json!("before_tunnel");
+        let harness = Harness::new(traffic_state(true, true, json!(entries)));
+        let window = &harness.window;
+        window.set_page(4);
+        window.set_show_traffic(true);
+        settle();
+        assert!(exists(
+            window,
+            "Записывать соединения",
+            AccessibleRole::Checkbox
+        ));
+        assert_eq!(
+            traffic_column(window, |row| row.destination.clone()),
+            ["apple.com", "lhr25s.1e100.net", "149.154.167.50"],
+            "newest first, as they came"
+        );
+        let rows: Vec<TrafficRow> = window.get_traffic_rows().iter().collect();
+        assert_eq!((rows[0].kind, rows[1].kind, rows[2].kind), (0, 1, 2));
+        assert!(rows[1].reverse && !rows[0].reverse);
+        assert_eq!(rows[1].tag, "· до VPN");
+        assert_eq!(rows[1].detail, "TCP 443");
+        assert_eq!(
+            rows[2].destination_help,
+            "Имя неизвестно: DNS-запрос прошёл мимо Коммутатора"
+        );
+        assert_eq!(rows[2].host, "149.154.167.50");
+
+        field(window, "Сайт, адрес или приложение").set_accessible_value("CHROME");
+        settle();
+        assert_eq!(traffic_column(window, |row| row.app.clone()), ["Chrome"]);
+        field(window, "Сайт, адрес или приложение").set_accessible_value("чужой");
+        settle();
+        assert_eq!(traffic_column(window, |row| row.app.clone()), ["Telegram"]);
+        field(window, "Сайт, адрес или приложение").set_accessible_value("");
+        settle();
+
+        element(window, "Приложение", AccessibleRole::Button).invoke_accessible_default_action();
+        settle();
+        assert_eq!(
+            traffic_column(window, |row| row.app.clone()),
+            ["Chrome", "Safari", "Telegram"]
+        );
+        element(window, "Приложение", AccessibleRole::Button).invoke_accessible_default_action();
+        settle();
+        assert_eq!(
+            traffic_column(window, |row| row.app.clone()),
+            ["Telegram", "Safari", "Chrome"]
+        );
+        element(window, "Время", AccessibleRole::Button).invoke_accessible_default_action();
+        settle();
+        assert_eq!(
+            traffic_column(window, |row| row.app.clone()),
+            ["Telegram", "Chrome", "Safari"]
+        );
+
+        // New connections keep the search and the order.
+        let mut more = entries.clone();
+        more.insert(0, traffic_entry("4", 4.0, "Mail", "10.0.0.1", "Работа"));
+        harness.reply(
+            "poll",
+            json!({"state": traffic_state(true, true, json!(more))}),
+        );
+        assert_eq!(
+            traffic_column(window, |row| row.app.clone())
+                .last()
+                .unwrap(),
+            "Mail"
+        );
+    }
+
+    #[test]
+    fn a_connection_goes_into_a_direction_or_the_clipboard_and_the_draft_stays() {
+        let entries = json!([traffic_entry(
+            "1",
+            1.0,
+            "Safari",
+            "17.253.144.10",
+            "Напрямую (Ethernet)"
+        )]);
+        let mut snapshot = traffic_state(true, true, entries);
+        snapshot["routes"] = json!([
+            route("work", "Работа", true, "corp.example"),
+            route("home", "Дом", true, "")
+        ]);
+        snapshot["fallback"] = json!("home");
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        window.set_page(4);
+        window.set_show_traffic(true);
+        settle();
+        // An edit waiting in the routes editor.
+        let mut edited = harness.draft()[1].clone();
+        edited.name = "Дом и дача".into();
+        harness.shell.draft.set_row_data(1, edited);
+        window.set_dirty(true);
+
+        window.invoke_add_traffic_rule("work".into(), "apple.com".into());
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"add_site_rule","id":"work","text":"apple.com"})
+        );
+        harness.reply(
+            "add_site_rule",
+            json!({"site_rule": {"id": "work", "host": "apple.com"}}),
+        );
+        let draft = harness.draft();
+        assert_eq!(draft[0].rules, "corp.example\napple.com");
+        assert_eq!(draft[1].name, "Дом и дача", "the waiting edit stays");
+
+        window.invoke_copy_text("17.253.144.10".into());
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"copy_text","text":"17.253.144.10"})
+        );
+        button(window, "Очистить").invoke_accessible_default_action();
+        assert_eq!(harness.next_request(), json!({"op":"clear_traffic"}));
+    }
+
+    #[test]
+    fn the_traffic_page_says_why_it_is_empty() {
+        let harness = Harness::new(traffic_state(false, false, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        window.set_show_traffic(true);
+        settle();
+        assert!(exists(
+            window,
+            "Запись соединений выключена",
+            AccessibleRole::Text
+        ));
+        button(window, "Включить").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_traffic","enabled":true})
+        );
+        harness.reply(
+            "set_traffic",
+            json!({"state": traffic_state(true, false, json!([]))}),
+        );
+        assert!(exists(
+            window,
+            "Маршрутизация выключена",
+            AccessibleRole::Text
+        ));
+        harness.reply(
+            "poll",
+            json!({"state": traffic_state(true, true, json!([]))}),
+        );
+        assert!(exists(window, "Соединений пока нет", AccessibleRole::Text));
+        assert!(
+            !button(window, "Очистить")
+                .accessible_enabled()
+                .unwrap_or(true)
+        );
     }
 
     fn log_shown(window: &DesktopWindow) -> String {
