@@ -59,7 +59,7 @@ namespace Commutator
         {
             if (NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.GetIPProperties().UnicastAddresses
                 .Any(entry => config.Addresses.Contains(entry.Address))))
-                throw new OpenVpnSessionException("IPv4-адрес VPN уже назначен адаптеру Windows. Укажите другой профиль.");
+                throw new OpenVpnSessionException("Адрес VPN уже назначен адаптеру Windows. Укажите другой профиль.");
             stop.ThrowIfCancellationRequested();
             Directory.CreateDirectory(directory);
             File.WriteAllText(ConfigPath(directory), config.RuntimeConfig(endpoint), OpenVpnProfile.Utf8);
@@ -95,9 +95,11 @@ namespace Commutator
                             if (ipv4 != null && config.Addresses.All(address => properties.UnicastAddresses.Any(entry => entry.Address.Equals(address))))
                             {
                                 adapterId = adapter.Id;
-                                Upstream = new DnsUpstream((uint)ipv4.Index) { AdapterDns = config.Dns };
+                                Upstream = new DnsUpstream((uint)ipv4.Index) { AdapterDns = config.Dns, SupportsIPv6 = config.SupportsIPv6 };
                                 if (WindowsIPv4.ReadRoutes().Any(route => route.InterfaceIndex == Index && route.Mask == 0))
                                     throw new OpenVpnSessionException("Движок AmneziaWG установил собственный шлюз IPv4.");
+                                if (WindowsIPv4.HasDefaultRoute6(Index))
+                                    throw new OpenVpnSessionException("Движок AmneziaWG установил собственный шлюз IPv6.");
                                 return;
                             }
                         }

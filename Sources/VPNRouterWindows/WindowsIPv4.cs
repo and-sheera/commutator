@@ -61,6 +61,12 @@ namespace Commutator
             catch (Win32Exception) { return null; }
         }
 
+        /// Whether an engine laid its own IPv6 default route on its adapter, past the service's choice.
+        public static bool HasDefaultRoute6(uint index)
+        {
+            return ReadRoutes6().Any(row => row.InterfaceIndex == index && row.Destination.Length == 0);
+        }
+
         public static bool UsesAdapter(IPAddress address, uint index, int minimumPrefix = 0)
         {
             if (address.AddressFamily == AddressFamily.InterNetworkV6)

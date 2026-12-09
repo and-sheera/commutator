@@ -211,7 +211,7 @@ namespace Commutator
                     if (!upstreams.TryGetValue(profile, out upstream))
                         return DirectionRules.Empty;
                     return new DirectionRules(upstream.ServerRules.Domains, upstream.ServerRules.Networks.Concat(upstream.AdapterDns
-                        .Where(IsUnicast).Select(address => new IPv4Network(IPv4Network.Number(address), 32))),
+                        .Where(IsUnicast4).Select(address => new IPv4Network(IPv4Network.Number(address), 32))),
                         upstream.ServerRules.Networks6);
                 });
                 fallbackIndex = PathIndex(policy.Fallback);
@@ -229,7 +229,7 @@ namespace Commutator
                     if (!upstreams.TryGetValue(direction.Profile, out upstream) || !upstream.Connected)
                         continue;
                     foreach (var server in upstream.AdapterDns)
-                        if (!resolvers.ContainsKey(server) && !endpoints.ContainsKey(server) && IsUnicast(server) &&
+                        if (!resolvers.ContainsKey(server) && !endpoints.ContainsKey(server) && IsUnicast4(server) &&
                             PathIndex(policy.ForAddress(server, Array.Empty<string>())) == upstream.Index)
                             resolvers.Add(server, upstream);
                 }
@@ -416,6 +416,12 @@ namespace Commutator
                 address.Equals(IPAddress.IPv6Any) || address.Equals(IPAddress.IPv6Loopback))
                 return false;
             return !LeakProtection.LinkScope6.Any(scope => scope.Contains(address));
+        }
+
+        // The proxy asks resolvers over IPv4 only.
+        private static bool IsUnicast4(IPAddress address)
+        {
+            return address.AddressFamily == AddressFamily.InterNetwork && IsUnicast(address);
         }
 
         private Binding GetBinding(IPAddress address)

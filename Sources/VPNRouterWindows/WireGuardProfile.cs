@@ -19,9 +19,11 @@ namespace Commutator
         private readonly string[] allowedIps;
         private readonly int port, keepalive;
         private readonly int? mtu;
-        // IPv4 only: the service blocks IPv6 until Windows routes it (windows-parity №31).
         public readonly IPAddress[] Addresses, Dns;
         public readonly string Host, Endpoint, Protocol, Source;
+        /// The peer takes all IPv6 (`::/0`, as the Mac's supportsIPv6) and the tunnel has an IPv6
+        /// address to send it from. Otherwise its IPv6 stays out of the tunnel and is blocked.
+        public readonly bool SupportsIPv6;
 
         private WireGuardProfile(Dictionary<string, object> fields)
         {
@@ -29,10 +31,12 @@ namespace Commutator
             Source = (string)fields["source"];
             device = Pairs(fields["interface"]);
             peer = Pairs(fields["peer"]);
-            Addresses = Strings(fields["addresses"]).Select(item => IPAddress.Parse(item.Substring(0, item.IndexOf('/'))))
-                .Where(address => address.AddressFamily == AddressFamily.InterNetwork).ToArray();
-            Dns = Strings(fields["dns"]).Select(IPAddress.Parse).ToArray();
-            allowedIps = Strings(fields["allowed_ips"]).Where(network => network.IndexOf(':') < 0).ToArray();
+            var addresses = Strings(fields["addresses"]).Select(item => IPAddress.Parse(item.Substring(0, item.IndexOf('/')))).ToArray();
+            SupportsIPv6 = (bool)fields["ipv6"] && addresses.Any(address => address.AddressFamily == AddressFamily.InterNetworkV6);
+            Addresses = addresses.Where(address => SupportsIPv6 || address.AddressFamily == AddressFamily.InterNetwork).ToArray();
+            // The local resolver asks over IPv4.
+            Dns = Strings(fields["dns"]).Select(IPAddress.Parse).Where(address => address.AddressFamily == AddressFamily.InterNetwork).ToArray();
+            allowedIps = Strings(fields["allowed_ips"]).Where(network => SupportsIPv6 || network.IndexOf(':') < 0).ToArray();
             Host = (string)fields["host"];
             port = Convert.ToInt32(fields["port"], CultureInfo.InvariantCulture);
             Endpoint = (string)fields["endpoint"];
@@ -67,7 +71,7 @@ namespace Commutator
         {
             // Host addresses avoid connected subnet routes that would outrank the direction policy.
             var result = new StringBuilder("[Interface]\nTable = off\nAddress = ");
-            result.Append(string.Join(", ", Addresses.Select(address => address + "/32"))).Append('\n');
+            result.Append(string.Join(", ", Addresses.Select(address => address + "/" + IPPrefix.HostPrefix(address)))).Append('\n');
             if (mtu.HasValue)
                 result.Append("MTU = ").Append(mtu.Value.ToString(CultureInfo.InvariantCulture)).Append('\n');
             foreach (var setting in device)

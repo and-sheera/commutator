@@ -1535,6 +1535,10 @@ namespace Commutator
             Equal("7 via fe80::1", system.Route("2001:db8:2::/48"));
             Equal("7 via fe80::1", system.Route("2001:db9:beef::/48"));
             Equal("", system.Route("2001:db9:dead::/48") + system.Route("2001:db8::/32"));
+            // A VPN without IPv6 gets no IPv6 route at all, and nothing lets its IPv6 out elsewhere.
+            if (system.Routes.Any(route => route.IsIPv6 && route.Index == 12) ||
+                system.Policy.Networks.Any(pair => pair.Key.IsIPv6 && pair.Key.Contains(IPAddress.Parse("2001:db8:3::1")) && pair.Value != 0))
+                throw new InvalidOperationException("IPv6 of a VPN without IPv6 must neither enter it nor leave around it.");
 
             // AAAA answers bind like A ones: a direct site gets its host route, a site of «Дом» is
             // blocked yet answered, so the client falls back to IPv4 at once.
@@ -1994,12 +1998,23 @@ namespace Commutator
                 var saved = new VpnProfiles(catalog).ReadWireGuard(awg);
                 Equal("1.1.1.1,1.0.0.1", string.Join(",", saved.Dns.Select(address => address.ToString())));
                 string runtime = saved.RuntimeConfig(IPAddress.Parse("192.0.2.6"));
-                foreach (string line in new[] { "Table = off", "Address = 10.1.1.2/32", "MTU = 1380", "Jc = 4",
-                    "Endpoint = 192.0.2.6:51820", "PersistentKeepalive = 25" })
+                // The peer takes all IPv6 and the tunnel has an IPv6 address: IPv6 goes in, as on the Mac.
+                Equal("True", saved.SupportsIPv6.ToString());
+                foreach (string line in new[] { "Table = off", "Address = 10.1.1.2/32, fd00::2/128", "MTU = 1380", "Jc = 4",
+                    "AllowedIPs = 0.0.0.0/0, ::/0", "Endpoint = 192.0.2.6:51820", "PersistentKeepalive = 25" })
                     if (!runtime.Split('\n').Contains(line))
                         throw new Exception("The runtime config did not preserve the expected VPN settings.");
-                if (runtime.IndexOf("DNS", StringComparison.OrdinalIgnoreCase) >= 0 || runtime.Contains("::") || runtime.Contains("Table = auto"))
+                if (runtime.IndexOf("DNS", StringComparison.OrdinalIgnoreCase) >= 0 || runtime.Contains("Table = auto"))
                     throw new Exception("The tunnel engine must leave DNS and routes to the Commutator service.");
+                // Without ::/0, or without an IPv6 address to send from, the tunnel carries no IPv6:
+                // none of it reaches the engine, and the service blocks the direction's IPv6.
+                foreach (string partial in new[] { wireGuard.Replace(", ::/0", ", 2001:db8::/32"), wireGuard.Replace(", fd00::2/128", "") })
+                {
+                    var profile = WireGuardProfile.Parse(partial);
+                    string text6 = profile.RuntimeConfig(IPAddress.Parse("192.0.2.6"));
+                    if (profile.SupportsIPv6 || text6.Contains("::") || text6.Contains("2001:db8"))
+                        throw new Exception("A WireGuard profile without full IPv6 must keep IPv6 out of its tunnel.");
+                }
                 if (service.Dispatch(new[] { "profiles" }).Contains(awg))
                     throw new Exception("The legacy OpenVPN-only interface must list only OpenVPN profiles.");
                 Reject(() => service.Dispatch(new[] { "profile.delete", awg }));
