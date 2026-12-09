@@ -77,6 +77,18 @@ function Start-Setup([string]$Path, [string[]]$Arguments) {
     finally { $process.Dispose() }
 }
 
+function Stop-Tree([int]$Id) {
+    foreach ($child in Get-CimInstance Win32_Process -Filter "ParentProcessId = $Id") { Stop-Tree $child.ProcessId }
+    Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
+}
+
+# Inno Setup 7 draws its Windows 11 buttons itself: UI Automation reports them as panes without Invoke.
+function Press-WizardButton($Element) {
+    $pattern = $null
+    if ($Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
+    else { $null = [CommutatorTests.Wizard]::PostMessage([IntPtr]$Element.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) }
+}
+
 function Update-FromApplication([string]$Path, [version]$Version) {
     Copy-Item -LiteralPath $Path -Destination $download -Force
     $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -ApplyUpdate -UpdatePath "{1}" -UpdateVersion {2} -DesktopProcess {3} -ClientProcess {3}' -f
@@ -85,7 +97,11 @@ function Update-FromApplication([string]$Path, [version]$Version) {
     try {
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         while (-not $process.WaitForExit(250)) {
-            if ($deadline.Elapsed.TotalMinutes -gt 6) { throw 'The verified update did not finish.' }
+            if ($deadline.Elapsed.TotalMinutes -gt 6) {
+                # A wizard left open would hold the setup mutex and fail the cleanup uninstall too.
+                Stop-Tree $process.Id
+                throw 'The verified update did not finish.'
+            }
             $loader = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($process.Id) AND Name = '$packageName'" |
                 Where-Object ExecutablePath -Like "$env:ProgramFiles\Commutator-Update-*\$packageName"
             if (-not $loader) { continue }
@@ -93,13 +109,18 @@ function Update-FromApplication([string]$Path, [version]$Version) {
             if (-not $wizard) { continue }
             $processId = [Windows.Automation.PropertyCondition]::new(
                 [Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$wizard.ProcessId)
-            $buttonType = [Windows.Automation.PropertyCondition]::new(
-                [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+            $buttonType = [Windows.Automation.OrCondition]::new(
+                [Windows.Automation.PropertyCondition]::new(
+                    [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button),
+                [Windows.Automation.PropertyCondition]::new(
+                    [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Pane))
             foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $processId)) {
                 foreach ($button in $window.FindAll('Descendants', $buttonType)) {
                     if ($button.Current.IsEnabled -and -not $button.Current.IsOffscreen -and
                         $button.Current.Name -match '^(Далее\s*>?|Установить|Завершить|OK|ОК)$') {
-                        $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                        Press-WizardButton $button
+                        # One press per page: the next poll sees the page it led to.
+                        Start-Sleep -Milliseconds 750
                         break
                     }
                 }
@@ -122,6 +143,10 @@ function Get-ProfileHashes {
 $vendor = Get-VendorProducts
 Assert-Removed
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -Namespace CommutatorTests -Name Wizard -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool PostMessage(System.IntPtr window, int message, System.IntPtr wParam, System.IntPtr lParam);
+'@
 $signedVersion = Get-Version $baselinePath
 $updateVersion = Get-Version $updatePath
 $brokenVersion = Get-Version $brokenPath

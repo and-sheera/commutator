@@ -31,7 +31,7 @@ Inno Setup отвечает за страницы мастера, распако
 .\Tests\VPNRouterWindowsTests\InstallerUpdateTests.ps1 -Package .\Build\Windows\Commutator-Setup-x64.exe
 ```
 
-Для сквозной проверки добавьте `-AcceptanceFixtures` к команде сборки. В `local/windows-parity/installer-25/fixtures-*` появятся базовый пакет, повышение версии и пакет с намеренно повреждённой службой. Подпишите все три одним доверенным тестовым сертификатом на одноразовой ВМ. Запустите проверку из повышенного Windows PowerShell в интерактивном сеансе оператора, на изолированной сети с IPv4-маршрутом по умолчанию.
+Для сквозной проверки добавьте `-AcceptanceFixtures` к команде сборки. В `local/windows-parity/installer-25/fixtures-*` появятся базовый пакет, повышение версии и пакет с намеренно повреждённой службой. Подпишите все три одним доверенным тестовым сертификатом на одноразовой ВМ. Запустите проверку из повышенного Windows PowerShell в интерактивном сеансе оператора, на изолированной сети с IPv4-маршрутом по умолчанию. Отключите в госте сон и гашение экрана: в заблокированном сеансе сценарий не нажмёт кнопки мастера обновления.
 
 ```powershell
 .\Tests\VPNRouterWindowsTests\Test-InstallerLifecycle.ps1 -Baseline .\baseline.exe -Update .\update.exe -BrokenUpdate .\broken.exe -OperatorSid $operatorSid
