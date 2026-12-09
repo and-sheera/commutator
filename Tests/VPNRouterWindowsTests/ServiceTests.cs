@@ -70,6 +70,8 @@ namespace Commutator
                 Console.WriteLine("OK: OpenVPN profiles can be imported, edited, selected and deleted.");
                 ChangesProfilesWhileRoutingRuns(catalog);
                 Console.WriteLine("OK: VPNs change while routing runs and only the tunnels of a changed profile restart.");
+                ReplacesProfilesKeepingLoginAndDirections(catalog);
+                Console.WriteLine("OK: a replaced profile is checked as an import and keeps its name, login and server.");
                 SavesWireGuardProfilesAcrossServiceRestarts(catalog);
                 Console.WriteLine("OK: WireGuard and Amnezia share the saved profile and direction workflow.");
                 SavesXrayProfilesAcrossServiceRestarts(catalog);
@@ -207,6 +209,7 @@ namespace Commutator
                     case "subscription.import": return new[] { "saved", sub };
                     case "profile.update":
                     case "profile.delete":
+                    case "profile.replace":
                         return new[] { "saved", fields[1] };
                     default: throw new Exception("Unexpected command: " + fields[0]);
                 }
@@ -261,6 +264,13 @@ namespace Commutator
             refused = reply("{\"op\":\"open_url\",\"text\":\"http://provider.example\"}");
             if (!((string)refused["error"]).Contains("https://"))
                 throw new Exception("Only https pages may open.");
+            var replaced = reply("{\"op\":\"replace_profile\",\"id\":\"" + ovpn + "\",\"text\":\"client\\ndev tun\\n\"}");
+            Equal("True", replaced["replaced"].ToString());
+            Equal("profile.replace|" + ovpn + "|client\ndev tun\n", sent.Last(line => line.StartsWith("profile.replace", StringComparison.Ordinal)));
+            refused = reply("{\"op\":\"replace_profile\",\"id\":\"" + ovpn + "\",\"text\":\" \"}");
+            Equal("Вставьте текст профиля или выберите файл.", (string)refused["error"]);
+            refused = reply("{\"op\":\"replace_path\",\"id\":\"" + ovpn + "\",\"text\":\"C:\\\\profile.txt\"}");
+            Equal("Подходят файлы .ovpn и .conf", (string)refused["error"]);
             reply("{\"op\":\"delete_profile\",\"id\":\"" + wg + "\"}");
             Equal("profile.delete|" + wg, sent.Last(line => line.StartsWith("profile.delete", StringComparison.Ordinal)));
         }
@@ -1200,6 +1210,10 @@ namespace Commutator
                 WaitUntil(() => Volatile.Read(ref applied) == 4);
                 Equal("2", Volatile.Read(ref stopped).ToString());
 
+                service.Dispatch(new[] { "profile.replace", home, config.Replace("first.example", "third.example") });
+                WaitUntil(() => Volatile.Read(ref applied) == 5);
+                Equal("3", Volatile.Read(ref stopped).ToString());
+
                 service.Dispatch(new[] { "profile.delete", spare });
                 spare = null;
                 Reject(() => service.Dispatch(new[] { "profile.delete", work }));
@@ -1208,10 +1222,10 @@ namespace Commutator
                     new RoutingDirection("work", "Работа", false, "", "work.test"),
                     new RoutingDirection("home", "Личный", true, home, "")
                 }).Fields("directions.apply.v2"));
-                WaitUntil(() => Volatile.Read(ref applied) == 5);
+                WaitUntil(() => Volatile.Read(ref applied) == 6);
                 service.Dispatch(new[] { "profile.delete", work });
                 work = null;
-                Equal("3", Volatile.Read(ref stopped).ToString());
+                Equal("4", Volatile.Read(ref stopped).ToString());
                 Equal("active", service.Dispatch(new[] { "directions.status" })[0]);
             }
             finally
@@ -1221,6 +1235,52 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 foreach (string id in new[] { work, home, spare }.Where(id => id != null))
                     new RoutingController(catalog, run).Dispatch(new[] { "profile.delete", id });
+            }
+        }
+
+        private static void ReplacesProfilesKeepingLoginAndDirections(string catalog)
+        {
+            const string config = "client\ndev tun\nremote first.example 1194\nremote second.example 443 tcp\nauth-user-pass\n";
+            string key = Convert.ToBase64String(Enumerable.Repeat((byte)42, 32).ToArray());
+            string publicKey = Convert.ToBase64String(Enumerable.Repeat((byte)31, 32).ToArray());
+            Func<string, string> wireGuard = host => "[Interface]\nPrivateKey = " + key + "\nAddress = 10.1.1.2/32\n" +
+                "[Peer]\nPublicKey = " + publicKey + "\nAllowedIPs = 0.0.0.0/0\nEndpoint = " + host + ":51820\n";
+            var service = new RoutingController(catalog, (updates, stop, status) => Task.FromResult(0));
+            string work = service.Dispatch(new[] { "profile.import", "Работа", config, "1", "user", "secret", "" })[1];
+            string home = service.Dispatch(new[] { "profile.import", "Дом", wireGuard("wg.example"), "0", "", "", "" })[1];
+            try
+            {
+                // Checked as an import: another kind or a forbidden option leaves the saved profile as it was.
+                Reject(() => service.Dispatch(new[] { "profile.replace", work, wireGuard("wg.example") }));
+                Reject(() => service.Dispatch(new[] { "profile.replace", work, config + "plugin unsafe.dll\n" }));
+                Reject(() => service.Dispatch(new[] { "profile.replace", work, "vless://00000000-0000-4000-8000-000000000001@x.example:443" }));
+                Reject(() => service.Dispatch(new[] { "profile.replace", home, config }));
+                Equal("first.example 1194", service.Dispatch(new[] { "profile.details", work })[4]);
+
+                service.Dispatch(new[] { "profile.replace", work,
+                    "client\ndev tun\nremote new.example 1194\nremote spare.example 443 tcp\nremote last.example 1195\nauth-user-pass\n" });
+                var details = service.Dispatch(new[] { "profile.details", work });
+                Equal("Работа", details[3]);
+                Equal("new.example 1194", details[4]);
+                Equal("1", details[details.Length - 1]);
+                Equal("login|1|1|0", string.Join("|", service.Dispatch(new[] { "profile.login", work })));
+
+                // The server tried first is gone: the first of the new profile is tried.
+                service.Dispatch(new[] { "profile.replace", work, "client\ndev tun\nremote only.example 1194\nauth-user-pass\n" });
+                details = service.Dispatch(new[] { "profile.details", work });
+                Equal("0", details[details.Length - 1]);
+                Equal("login|1|1|0", string.Join("|", service.Dispatch(new[] { "profile.login", work })));
+
+                service.Dispatch(new[] { "profile.replace", home, wireGuard("other.example") });
+                details = service.Dispatch(new[] { "profile.details", home });
+                Equal("Дом", details[3]);
+                Equal("other.example:51820", details[5]);
+                Reject(() => service.Dispatch(new[] { "profile.replace", "managed-" + new string('9', 32) + ".ovpn", config }));
+            }
+            finally
+            {
+                service.Dispatch(new[] { "profile.delete", work });
+                service.Dispatch(new[] { "profile.delete", home });
             }
         }
 

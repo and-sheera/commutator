@@ -144,6 +144,33 @@ namespace Commutator
         }
 
         /// <summary>
+        /// «Заменить профиль…»: a new text for the same VPN, checked as an import. The name, the
+        /// login and the directions stay; so does the server tried first while the new profile has it.
+        /// </summary>
+        public void Replace(string id, string source)
+        {
+            if (IsSubscription(id) || IsXray(id))
+                throw new OpenVpnSessionException("Xray меняется только новой ссылкой: добавьте её как новый VPN.");
+            source = source ?? "";
+            bool wireGuard = WireGuardProfile.Recognizes(source);
+            if (XrayProfile.Recognizes(source) || wireGuard != IsWireGuard(id))
+                throw new OpenVpnSessionException(IsWireGuard(id)
+                    ? "Вставьте профиль AmneziaWG или WireGuard: файл .conf или ссылку vpn://."
+                    : "Вставьте профиль OpenVPN: файл .ovpn.");
+            var saved = Read(id);
+            int server = 0;
+            if (!wireGuard)
+            {
+                var profile = OpenVpnProfile.Parse(source);
+                if (saved.Server < profile.Servers.Length)
+                    server = saved.Server;
+            }
+            saved.Source = source;
+            // Empty credentials keep the stored ones, as «Сохранить» on the page does.
+            Save(id, saved, saved.Name, server.ToString(CultureInfo.InvariantCulture), "", "", "", replacing: true);
+        }
+
+        /// <summary>
         /// What a running tunnel of a saved profile was started with: its server, login and
         /// configuration, not its name. A changed fingerprint means the tunnel must restart.
         /// Trusted files and subscription servers have none here.

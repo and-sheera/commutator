@@ -159,6 +159,34 @@ private final class DesktopBridge {
             let source = (request.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             error = await model.addLink(source, adoptAutomatically: false)
             if error == nil { imported = model.lastAdded }
+        // «Заменить профиль…» of the shared window: the same check and storage as ProfileEditor's
+        // «Сохранить и применить», from typed text or a file.
+        case "replace_profile", "replace_file", "replace_path":
+            let item = try connection(request.id)
+            guard item.kind != .xray else { throw invalid("Xray меняется только новой ссылкой: добавьте её как новый VPN.") }
+            let kind: VPNKind = item.kind == .openVPN ? .openVPN : .amneziaWG
+            let source: String
+            switch request.op {
+            case "replace_profile":
+                source = request.text ?? ""
+            case "replace_file":
+                guard let url = model.chooseProfileFile(kind) else { return stateReply() }
+                source = try String(contentsOf: url, encoding: .utf8)
+            default:
+                let url = URL(fileURLWithPath: request.text ?? "")
+                guard AppModel.kind(of: url) != nil else { throw invalid("Подходят файлы .ovpn и .conf") }
+                source = try String(contentsOf: url, encoding: .utf8)
+            }
+            guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw invalid("Вставьте текст профиля или выберите файл.")
+            }
+            if let failure = await model.saveProfile(source, as: kind, connection: item.id) {
+                return stateReply(error: failure)
+            }
+            await model.waitForDesktopAction()
+            var reply = stateReply()
+            reply.replaced = true
+            return reply
         case "delete_profile":
             // Asked and taken out of its directions by the window already.
             error = await model.deleteDesktopConnection(try connection(request.id).id)
@@ -505,6 +533,7 @@ private struct Reply: Encodable {
     var diagnostics: String?
     var draft: Draft?
     var imported: Imported?
+    var replaced = false
     var site_rule: SiteRule?
     var unavailable = false
     var choice: Int?

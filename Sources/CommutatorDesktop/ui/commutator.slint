@@ -473,6 +473,10 @@ export component DesktopWindow inherits Window {
     in property <string> login-id;
     in property <bool> login-needs-login;
     in property <bool> login-needs-key;
+    // «Заменить профиль…»: the VPN whose profile is replaced and the sheet's title.
+    in-out property <string> replace-id;
+    in-out property <string> replace-title;
+    in-out property <string> replace-text;
     // A file dragged over the window, and why the last dropped one was refused.
     in property <bool> drop-targeted;
     in-out property <string> drop-error;
@@ -501,6 +505,8 @@ export component DesktopWindow inherits Window {
     pure callback ping-of(string, int) -> PingView;
     callback drop-file(string);
     callback open-url(string);
+    callback replace-profile(string, string);
+    callback replace-file(string);
     callback set-login(bool);
     callback set-tray(bool);
     callback set-subscription-agent(string);
@@ -1293,6 +1299,20 @@ export component DesktopWindow inherits Window {
                         // In sight, not behind a menu, as «Забыть эту сеть…» in System Settings.
                         HorizontalLayout {
                             alignment: end;
+                            spacing: 8px;
+                            // The service never gives the saved text back, so the profile is replaced, not edited.
+                            if profile.kind == "openvpn" || profile.kind == "amneziawg": Button {
+                                text: "Заменить профиль…";
+                                accessible-label: "Заменить профиль «" + profile.name + "»";
+                                enabled: root.online && !root.busy && !profile.busy;
+                                clicked => {
+                                    root.replace-id = profile.id;
+                                    root.replace-text = "";
+                                    root.replace-title = profile.kind == "openvpn" ? "Профиль OpenVPN" : "Профиль AmneziaWG";
+                                    root.sheet-error = "";
+                                    root.sheet = "replace";
+                                }
+                            }
                             Button {
                                 text: "Удалить VPN…";
                                 accessible-label: "Удалить VPN «" + profile.name + "»";
@@ -1426,10 +1446,14 @@ export component DesktopWindow inherits Window {
         TouchArea {}
         sheet-keys := FocusScope {
             init => { self.focus(); }
-            key-pressed(event) => {
+            capture-key-pressed(event) => {
                 if event.text == Key.Escape {
-                    if root.sheet == "add" && !root.busy { root.sheet = ""; }
-                    if root.sheet == "login" && !root.busy { root.sheet = ""; }
+                    if !root.busy { root.sheet = ""; }
+                    return accept;
+                }
+                // «Сохранить и применить» from the keyboard, as ⌘S in ProfileEditor.
+                if root.sheet == "replace" && (event.modifiers.control || event.modifiers.meta) && (event.text == "s" || event.text == "S") {
+                    if root.online && !root.busy && root.replace-text != "" { root.sheet-error = ""; root.replace-profile(root.replace-id, root.replace-text); }
                     return accept;
                 }
                 reject
@@ -1488,6 +1512,34 @@ export component DesktopWindow inherits Window {
                                 primary: true;
                                 enabled: root.online && !root.busy && link.text != "";
                                 clicked => { root.sheet-error = ""; root.import-link(link.text, root.sheet-direction); }
+                            }
+                        }
+                    }
+                    if root.sheet == "replace": VerticalLayout {
+                        spacing: 12px;
+                        Heading { text: root.replace-title; }
+                        TextEdit {
+                            text <=> root.replace-text;
+                            font-family: root.mono-font;
+                            min-height: 260px;
+                            wrap: no-wrap;
+                            enabled: !root.busy;
+                            placeholder-text: "client\ndev tun\nremote vpn.example.com 1194\n…";
+                            accessible-label: "Текст профиля";
+                        }
+                        Hint { text: "Сохранённый текст профиля служба не показывает. Вставьте новый профиль целиком, выберите или перетащите файл — название, логин, пароль и направления сохранятся."; }
+                        if root.sheet-error != "": ErrorText { text: "⛔ " + root.sheet-error; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button { text: "Выбрать файл…"; enabled: root.online && !root.busy; clicked => { root.sheet-error = ""; root.replace-file(root.replace-id); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.busy: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Сохранение"; }
+                            Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = ""; } }
+                            Button {
+                                text: "Сохранить и применить";
+                                primary: true;
+                                enabled: root.online && !root.busy && root.replace-text != "";
+                                clicked => { root.sheet-error = ""; root.replace-profile(root.replace-id, root.replace-text); }
                             }
                         }
                     }

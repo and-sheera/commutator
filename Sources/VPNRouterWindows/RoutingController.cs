@@ -244,6 +244,13 @@ namespace Commutator
                     ReapplyDirections();
                     return new[] { "saved", request[1] };
                 }
+                if (request.Length == 3 && request[0] == "profile.replace")
+                {
+                    RequireDirectionsEditable();
+                    savedProfiles.Replace(request[1], request[2]);
+                    ReapplyDirections();
+                    return new[] { "saved", request[1] };
+                }
                 if (request.Length == 2 && request[0] == "profile.delete")
                 {
                     RequireDirectionsEditable();

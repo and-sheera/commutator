@@ -487,6 +487,9 @@ pub struct Reply {
     site_rule: Option<SiteRule>,
     draft: Option<Draft>,
     imported: Option<Imported>,
+    /// «Заменить профиль…» saved the new profile.
+    #[serde(default)]
+    replaced: bool,
     update: Option<UpdateStatus>,
     #[serde(default)]
     quit: bool,
@@ -1255,6 +1258,12 @@ impl Shell {
     /// A file dropped on the window: into the sheet when it is open, else onto the «VPN» page.
     fn drop_file(&self, window: &DesktopWindow, path: &str) -> Next {
         let sheet = window.get_sheet();
+        if sheet == "replace" {
+            window.set_sheet_error("".into());
+            return Next::Send(
+                json!({"op": "replace_path", "id": window.get_replace_id().as_str(), "text": path}),
+            );
+        }
         if sheet == "login" || (sheet.is_empty() && window.get_page() != 2) {
             return Next::Nothing;
         }
@@ -1618,6 +1627,19 @@ impl Shell {
         // A failed import or action on a VPN is said where it was asked for: in the sheet, under
         // the dropped files or in the VPN's own section.
         let importing = matches!(operation, "import_file" | "import_path" | "import_link");
+        // The profile editor says its own error and closes once the new profile is saved.
+        if matches!(
+            operation,
+            "replace_profile" | "replace_file" | "replace_path"
+        ) && !reply.unavailable
+            && window.get_sheet() == "replace"
+        {
+            match &reply.error {
+                Some(error) => window.set_sheet_error(error.as_str().into()),
+                None if reply.replaced => window.set_sheet("".into()),
+                None => {}
+            }
+        }
         let acting = self
             .vpn_action
             .borrow()
@@ -1627,6 +1649,9 @@ impl Shell {
             .then(|| self.vpn_action.take().map(|(_, id)| id))
             .flatten();
         let mut reply_error = reply.error.clone();
+        if operation.starts_with("replace_") && window.get_sheet() == "replace" {
+            reply_error = None;
+        }
         if !reply.unavailable && (importing || acted_on.is_some()) {
             let sheet = window.get_sheet();
             match reply_error.take() {
@@ -1996,6 +2021,14 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
     action!(
         on_open_url,
         |url| json!({"op":"open_url","text":url.as_str()})
+    );
+    action!(
+        on_replace_profile,
+        |id, text| json!({"op":"replace_profile","id":id.as_str(),"text":text.as_str()})
+    );
+    action!(
+        on_replace_file,
+        |id| json!({"op":"replace_file","id":id.as_str()})
     );
     action!(
         on_set_login,
@@ -3096,6 +3129,94 @@ mod tests {
             "Выполняется",
             AccessibleRole::ProgressIndicator
         ));
+    }
+
+    fn with_profiles_to_replace() -> Value {
+        let mut snapshot = state(false, json!([]));
+        snapshot["profiles"] = json!([
+            {"id":"office","name":"Офис","detail":"OpenVPN","kind":"openvpn","editable":true},
+            {"id":"link","name":"Ссылка","detail":"VLESS","kind":"xray","editable":true}
+        ]);
+        snapshot
+    }
+
+    #[test]
+    fn a_profile_is_replaced_by_a_new_text_and_the_sheet_closes_once_saved() {
+        let harness = Harness::new(with_profiles_to_replace());
+        let window = &harness.window;
+        window.set_page(2);
+        settle();
+        assert!(
+            !exists(window, "Заменить профиль «Ссылка»", AccessibleRole::Button),
+            "Xray changes only by a new link"
+        );
+        button(window, "Заменить профиль «Офис»").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_sheet(), "replace");
+        assert!(exists(window, "Профиль OpenVPN", AccessibleRole::Text));
+        button(window, "Сохранить и применить").invoke_accessible_default_action();
+        assert!(harness.sent.try_recv().is_err(), "nothing to save yet");
+
+        field(window, "Текст профиля").set_accessible_value("client\ndev tun\n");
+        settle();
+        button(window, "Сохранить и применить").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"replace_profile","id":"office","text":"client\ndev tun\n"})
+        );
+        harness.reply(
+            "replace_profile",
+            json!({"error": "Вставьте профиль OpenVPN: файл .ovpn."}),
+        );
+        assert_eq!(
+            window.get_sheet(),
+            "replace",
+            "a refused profile stays to be fixed"
+        );
+        assert!(exists(
+            window,
+            "⛔ Вставьте профиль OpenVPN: файл .ovpn.",
+            AccessibleRole::Text
+        ));
+        assert_eq!(
+            window.get_error(),
+            "",
+            "said in the sheet, not over the page"
+        );
+
+        button(window, "Сохранить и применить").invoke_accessible_default_action();
+        harness.next_request();
+        harness.reply("replace_profile", json!({"replaced": true}));
+        assert_eq!(window.get_sheet(), "");
+    }
+
+    #[test]
+    fn a_replacing_profile_may_come_from_a_picked_or_dropped_file() {
+        let harness = Harness::new(with_profiles_to_replace());
+        let window = &harness.window;
+        window.set_page(2);
+        settle();
+        button(window, "Заменить профиль «Офис»").invoke_accessible_default_action();
+        settle();
+        button(window, "Выбрать файл…").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"replace_file","id":"office"})
+        );
+        harness.reply("replace_file", json!({}));
+        assert_eq!(
+            window.get_sheet(),
+            "replace",
+            "a closed picker keeps the sheet"
+        );
+
+        window.invoke_drop_file("C:\\office.ovpn".into());
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"replace_path","id":"office","text":"C:\\office.ovpn"})
+        );
+        harness.reply("replace_path", json!({"replaced": true}));
+        assert_eq!(window.get_sheet(), "");
     }
 
     #[test]

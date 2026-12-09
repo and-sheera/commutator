@@ -217,6 +217,23 @@ namespace Commutator
                 case "import_link":
                     imported = ImportLink(request.source);
                     break;
+                // «Заменить профиль…»: the service never gives the saved text back, so a new one
+                // comes typed, picked or dropped.
+                case "replace_profile":
+                    ReplaceProfile(request.id, request.text);
+                    return new ClientReply { state = Snapshot(), replaced = true };
+                case "replace_file":
+                    using (var picker = ProfilePicker("Заменить профиль VPN"))
+                    {
+                        // A closed picker leaves the sheet open with nothing changed.
+                        if (picker.ShowDialog(owner) != DialogResult.OK)
+                            return new ClientReply { state = Snapshot() };
+                        ReplaceProfile(request.id, ReadProfileFile(picker.FileName));
+                    }
+                    return new ClientReply { state = Snapshot(), replaced = true };
+                case "replace_path":
+                    ReplaceProfile(request.id, ReadDroppedFile(request.text));
+                    return new ClientReply { state = Snapshot(), replaced = true };
                 // An empty field keeps what the service has: it never gives a login back.
                 case "save_credentials":
                     UpdateProfile(request.id, null, request.username ?? "", request.password ?? "", request.key_password ?? "");
@@ -509,34 +526,49 @@ namespace Commutator
             }
         }
 
+        private static OpenFileDialog ProfilePicker(string title)
+        {
+            return new OpenFileDialog { Filter = "Профили VPN (*.ovpn;*.conf)|*.ovpn;*.conf", Title = title, RestoreDirectory = true };
+        }
+
         private object ImportFile(IWin32Window owner)
         {
-            using (var picker = new OpenFileDialog { Filter = "Профили VPN (*.ovpn;*.conf)|*.ovpn;*.conf",
-                Title = "Импортировать профиль VPN", RestoreDirectory = true })
+            using (var picker = ProfilePicker("Импортировать профиль VPN"))
             {
                 if (picker.ShowDialog(owner) != DialogResult.OK)
                     return null;
-                string source;
-                try { source = OpenVpnProfile.ReadSource(picker.FileName); }
-                catch (DecoderFallbackException) { throw new OpenVpnSessionException("Сохраните файл профиля в кодировке UTF-8."); }
-                catch (IOException) { throw new OpenVpnSessionException("Не удалось прочитать файл профиля."); }
-                catch (UnauthorizedAccessException) { throw new OpenVpnSessionException("Нет доступа к файлу профиля."); }
-                return ImportSource(source, Path.GetFileNameWithoutExtension(picker.FileName));
+                return ImportSource(ReadProfileFile(picker.FileName), Path.GetFileNameWithoutExtension(picker.FileName));
             }
         }
 
         // A file dropped on the window, read here in the user's session like a picked one.
         private object ImportPath(string path)
         {
+            return ImportSource(ReadDroppedFile(path), Path.GetFileNameWithoutExtension(path));
+        }
+
+        private static string ReadDroppedFile(string path)
+        {
             string extension = Path.GetExtension(path ?? "").ToLowerInvariant();
             if (extension != ".ovpn" && extension != ".conf")
                 throw new OpenVpnSessionException("Подходят файлы .ovpn и .conf");
-            string source;
-            try { source = OpenVpnProfile.ReadSource(path); }
+            return ReadProfileFile(path);
+        }
+
+        private static string ReadProfileFile(string path)
+        {
+            try { return OpenVpnProfile.ReadSource(path); }
             catch (DecoderFallbackException) { throw new OpenVpnSessionException("Сохраните файл профиля в кодировке UTF-8."); }
             catch (IOException) { throw new OpenVpnSessionException("Не удалось прочитать файл профиля."); }
             catch (UnauthorizedAccessException) { throw new OpenVpnSessionException("Нет доступа к файлу профиля."); }
-            return ImportSource(source, Path.GetFileNameWithoutExtension(path));
+        }
+
+        private void ReplaceProfile(string id, string source)
+        {
+            if (string.IsNullOrWhiteSpace(source))
+                throw new OpenVpnSessionException("Вставьте текст профиля или выберите файл.");
+            Send("profile.replace", id, source);
+            ForgetDetails();
         }
 
         // A subscription is an https address; anything else is a profile or a share link the
@@ -860,6 +892,8 @@ namespace Commutator
             public object state { get; set; }
             public object draft { get; set; }
             public object imported { get; set; }
+            // «Заменить профиль…» saved the new text: the sheet closes.
+            public bool replaced { get; set; }
             public bool unavailable { get; set; }
             public string error { get; set; }
             public string diagnostics { get; set; }
