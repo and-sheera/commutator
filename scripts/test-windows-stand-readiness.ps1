@@ -1,6 +1,6 @@
 param(
     [string]$StandRoot = (Join-Path $PSScriptRoot '..\local\windows-stand'),
-    [ValidateSet('Windows-retry', 'Windows-directions-11')][string]$WindowsGuestFolder = 'Windows-retry',
+    [ValidateSet('Windows-directions-11')][string]$WindowsGuestFolder = 'Windows-directions-11',
     [string]$Vmrun = 'C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe',
     [switch]$CheckWindow
 )

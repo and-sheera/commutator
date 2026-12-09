@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{10}$')][string]$RunId,
-    [ValidateSet('Windows-retry', 'Windows-directions-11')][string]$WindowsGuestFolder = 'Windows-directions-11',
+    [ValidateSet('Windows-directions-11')][string]$WindowsGuestFolder = 'Windows-directions-11',
     [switch]$Recover,
     [string]$StandRoot = (Join-Path $PSScriptRoot '..\..\..\local\windows-stand'),
     [string]$Vmrun = 'C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe'

@@ -3,7 +3,7 @@
 В начале задачи, требующей прогона DNS, IPv4 или WFP, проверьте готовность стенда. Проверка должна подтвердить доступ к обеим ВМ, активную лицензию и интерактивный сеанс обычного оператора.
 
 ```powershell
-.\scripts\test-windows-stand-readiness.ps1 -WindowsGuestFolder Windows-directions-11 -CheckWindow
+.\scripts\test-windows-stand-readiness.ps1 -CheckWindow
 ```
 
 | Компонент | Значение |
@@ -37,7 +37,7 @@ powershell.exe -NoProfile -File .\scripts\windows-stand\directions\check.ps1
 
 ### Восстановление прерванного прогона
 
-Запустите обе ВМ в частном сегменте и дождитесь VMware Tools. Повторно используйте идентификатор прерванного прогона и тот же `-WindowsGuestFolder`, если задавали его явно. Интерактивный вход оператора для восстановления не нужен.
+Запустите обе ВМ в частном сегменте и дождитесь VMware Tools. Повторно используйте идентификатор прерванного прогона. Интерактивный вход оператора для восстановления не нужен.
 
 ```powershell
 .\scripts\windows-stand\directions\run.ps1 -RunId 0123456789 -Recover
