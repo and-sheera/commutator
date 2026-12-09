@@ -390,10 +390,15 @@ namespace Commutator
             Equal("", (string)reply["site_rule_host"]);
             Equal("192.0.2.1", asked[2]);
 
+            // An IPv6 address is checked the same way, as on the Mac.
             reply = json.Deserialize<Dictionary<string, object>>(
-                client.Reply("{\"op\":\"check_site\",\"text\":\"2001:db8::1\"}"));
-            if (reply.ContainsKey("site") && reply["site"] != null || !((string)reply["error"]).Contains("IPv4"))
-                throw new Exception("An IPv6 address must be refused: " + json.Serialize(reply));
+                client.Reply("{\"op\":\"check_site\",\"text\":\"[2001:db8::1]\"}"));
+            site = (Dictionary<string, object>)reply["site"];
+            Equal("2001:db8::1", (string)site["host"]);
+            Equal("2001:db8::1", (string)site["address"]);
+            Equal("False", site["connected"].ToString());
+            Equal("через «Работа»", (string)site["via"]);
+            Equal("2001:db8::1", asked[2]);
         }
 
         private static void DescribesSavedVpnsAndTheirActions()
@@ -1535,6 +1540,16 @@ namespace Commutator
             Equal("7 via fe80::1", system.Route("2001:db8:2::/48"));
             Equal("7 via fe80::1", system.Route("2001:db9:beef::/48"));
             Equal("", system.Route("2001:db9:dead::/48") + system.Route("2001:db8::/32"));
+            // The window explains an IPv6 address by the same rules: direct, blocked by an outage,
+            // and blocked for a VPN without IPv6 even when the rest goes through it.
+            Equal("напрямую|7", string.Join("|", session.DescribeSite("", "2001:db8:2::5").Take(2)));
+            Equal("через «Работа»|11", string.Join("|", session.DescribeSite("", "2001:db8:1::5").Take(2)));
+            Equal("заблокировано: VPN «Дом» не передаёт IPv6|", string.Join("|", session.DescribeSite("", "2001:db8:3::1").Take(2)));
+            Equal("заблокировано: VPN «Офис» недоступен|", string.Join("|", session.DescribeSite("", "2001:db9:dead::1").Take(2)));
+            Equal("напрямую: VPN «Мягкий» недоступен|7", string.Join("|", session.DescribeSite("", "2001:db9:beef::1").Take(2)));
+            Equal("заблокировано: VPN «Остальное» не передаёт IPv6|", string.Join("|", session.DescribeSite("", "2001:db7::1").Take(2)));
+            Equal("через «Остальное»|12", string.Join("|", session.DescribeSite("", "198.51.100.1").Take(2)));
+            Equal("напрямую: локальный или служебный адрес|", string.Join("|", session.DescribeSite("", "fe80::1").Take(2)));
             // A VPN without IPv6 gets no IPv6 route at all, and nothing lets its IPv6 out elsewhere.
             if (system.Routes.Any(route => route.IsIPv6 && route.Index == 12) ||
                 system.Policy.Networks.Any(pair => pair.Key.IsIPv6 && pair.Key.Contains(IPAddress.Parse("2001:db8:3::1")) && pair.Value != 0))
@@ -1586,6 +1601,7 @@ namespace Commutator
             Equal("11 11", system.Policy.Fallback + " " + system.Policy.Fallback6);
             Equal("11 via ::", system.Route("::/1"));
             Equal("11 via ::", system.Route("8000::/1"));
+            Equal("через «Остальное»|11", string.Join("|", session.DescribeSite("", "2001:db7::1").Take(2)));
             // «Офис» comes up: without IPv6 support its network stays blocked rather than going around.
             office.Connected = true;
             session.Configure(withWork, tunnels);

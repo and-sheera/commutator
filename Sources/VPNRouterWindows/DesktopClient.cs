@@ -527,7 +527,12 @@ namespace Commutator
                 lookup.ContinueWith(task => GC.KeepAlive(task.Exception), TaskContinuationOptions.OnlyOnFaulted);
                 return Array.Empty<IPAddress>();
             }
-            try { return lookup.GetAwaiter().GetResult().Where(address => address.AddressFamily == AddressFamily.InterNetwork).ToArray(); }
+            // Both families in the system's order, as the Mac's HostResolver gives them.
+            try
+            {
+                return lookup.GetAwaiter().GetResult().Where(address => address.AddressFamily == AddressFamily.InterNetwork ||
+                    address.AddressFamily == AddressFamily.InterNetworkV6).ToArray();
+            }
             catch (SocketException) { return Array.Empty<IPAddress>(); }
         }
 
@@ -538,28 +543,28 @@ namespace Commutator
             if (host.Contains("://") && Uri.TryCreate(host, UriKind.Absolute, out url))
                 host = url.IdnHost;
             IPAddress literal;
-            if (IPAddress.TryParse(host, out literal))
-            {
-                if (literal.AddressFamily != AddressFamily.InterNetwork)
-                    throw new OpenVpnSessionException("Укажите IPv4-адрес. Проверка маршрутизации IPv6 недоступна.");
+            if (host.StartsWith("[", StringComparison.Ordinal) && host.EndsWith("]", StringComparison.Ordinal))
+                host = host.Substring(1, host.Length - 2);
+            if (IPAddress.TryParse(host, out literal) &&
+                (literal.AddressFamily == AddressFamily.InterNetwork || literal.AddressFamily == AddressFamily.InterNetworkV6))
                 host = "";
-            }
             else
             {
+                literal = null;
                 host = DomainRules.Normalize(host);
                 if (host.Length == 0 || !host.Contains("."))
-                    throw new OpenVpnSessionException("Укажите полное имя сайта или IPv4-адрес.");
+                    throw new OpenVpnSessionException("Укажите полное имя сайта или IP-адрес.");
             }
             var addresses = literal == null ? ResolveSite(host) : new[] { literal };
             string label = literal == null ? host : literal.ToString();
             if (addresses.Length == 0)
-                throw new OpenVpnSessionException("DNS не вернул адрес IPv4 для " + label + ".");
+                throw new OpenVpnSessionException("DNS не вернул адрес для " + label + ".");
 
             IPAddress tested = addresses[0], source = null;
             long? milliseconds = null;
             foreach (var address in addresses.Distinct().Take(3))
             {
-                using (var connection = new TcpClient(AddressFamily.InterNetwork))
+                using (var connection = new TcpClient(address.AddressFamily))
                 {
                     try
                     {
@@ -596,8 +601,7 @@ namespace Commutator
         // took, or both when they differ. Without a connection, the rules alone say it.
         private string DescribeSiteRoute(string host, IPAddress address, IPAddress source, out bool shared)
         {
-            var decision = Send("directions.site-route", host,
-                address.AddressFamily == AddressFamily.InterNetwork ? address.ToString() : "");
+            var decision = Send("directions.site-route", host, address.ToString());
             shared = decision.Length > 2 && decision[2] == "shared";
             if (source == null)
                 return decision[0];
@@ -606,10 +610,19 @@ namespace Commutator
             uint expected;
             if (adapter == null)
                 return "локальный адрес " + source + ", по правилам — " + decision[0];
-            if (UInt32.TryParse(decision[1], out expected) && adapter.Supports(NetworkInterfaceComponent.IPv4) &&
-                adapter.GetIPProperties().GetIPv4Properties().Index == expected)
+            if (UInt32.TryParse(decision[1], out expected) && AdapterIndex(adapter) == expected)
                 return decision[0] + " (" + adapter.Name + ")";
             return "интерфейс «" + adapter.Name + "», по правилам — " + decision[0];
+        }
+
+        // IPv4 and IPv6 share an adapter's interface index.
+        private static long AdapterIndex(NetworkInterface adapter)
+        {
+            if (adapter.Supports(NetworkInterfaceComponent.IPv4))
+                return adapter.GetIPProperties().GetIPv4Properties().Index;
+            if (adapter.Supports(NetworkInterfaceComponent.IPv6))
+                return adapter.GetIPProperties().GetIPv6Properties().Index;
+            return -1;
         }
 
         private static RoutingDirections Draft(Request request)

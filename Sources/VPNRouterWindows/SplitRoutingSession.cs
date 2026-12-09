@@ -344,11 +344,13 @@ namespace Commutator
         public string[] DescribeSite(string host, string ip)
         {
             IPAddress address = null;
-            if (ip.Length > 0 && (!IPAddress.TryParse(ip, out address) || address.AddressFamily != AddressFamily.InterNetwork))
-                throw new OpenVpnSessionException("Укажите IPv4-адрес.");
+            if (ip.Length > 0 && (!IPAddress.TryParse(ip, out address) ||
+                (address.AddressFamily != AddressFamily.InterNetwork && address.AddressFamily != AddressFamily.InterNetworkV6)))
+                throw new OpenVpnSessionException("Укажите IP-адрес.");
             host = DomainRules.Normalize(host);
             if (host.Length == 0 && address == null)
-                throw new OpenVpnSessionException("Укажите сайт или IPv4-адрес.");
+                throw new OpenVpnSessionException("Укажите сайт или IP-адрес.");
+            bool ipv6 = address != null && address.AddressFamily == AddressFamily.InterNetworkV6;
             lock (gate)
             {
                 if (!policyReady)
@@ -374,14 +376,17 @@ namespace Commutator
                 // Worded as the macOS window's «через «Работа»» and «напрямую».
                 string path = RoutingPolicy.TrafficProfile(direction, connected.Contains);
                 string name = direction == null ? "" : "«" + direction.Name + "»";
-                string description = path == null ? "заблокировано: VPN " + name + " недоступен" :
+                uint index = PathIndex(direction, ipv6);
+                // The tunnel is up but carries no IPv6: the site opens over IPv4 instead.
+                string description = path != null && path != RoutingDirections.Direct && index == 0
+                    ? "заблокировано: VPN " + name + " не передаёт IPv6" :
+                    path == null ? "заблокировано: VPN " + name + " недоступен" :
                     path != RoutingDirections.Direct ? "через " + name :
                     direction != null && direction.Profile != RoutingDirections.Direct
                         ? "напрямую: VPN " + name + " недоступен" : "напрямую";
                 // Another site's name on this address stays out: the window says only that it
                 // is shared.
                 bool shared = host.Length != 0 && named && binding.Dns.HasOtherLiveName(host);
-                uint index = PathIndex(direction);
                 return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture),
                     shared ? "shared" : "" };
             }
