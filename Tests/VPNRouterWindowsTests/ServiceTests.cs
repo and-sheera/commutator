@@ -35,6 +35,8 @@ namespace Commutator
             Console.WriteLine("OK: the window gets what the OpenVPN server sent and the answers to its questions.");
             if (args.SequenceEqual(new[] { "--overview" }))
                 return 0;
+            WaitsForAScannerBeforeReplacingAFile();
+            Console.WriteLine("OK: a saved file waits for an antivirus scan to finish and stays intact if it does not.");
             string catalog = Path.Combine(Path.GetTempPath(), "commutator-test-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(catalog);
             try
@@ -95,6 +97,45 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, "third.ovpn"));
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
+            }
+        }
+
+        private static void WaitsForAScannerBeforeReplacingAFile()
+        {
+            string directory = Path.Combine(Path.GetTempPath(), "commutator-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            string target = Path.Combine(directory, "settings"), temporary = target + ".tmp";
+            try
+            {
+                File.WriteAllText(target, "old");
+                File.WriteAllText(temporary, "new");
+                // The antivirus race behind 1175 cannot be reproduced on demand; a reader without delete sharing
+                // gives the same retryable failure (32) for as long as it holds the file.
+                var scan = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                var release = Task.Delay(300).ContinueWith(_ => scan.Dispose());
+                AtomicFile.Commit(temporary, target, true);
+                release.GetAwaiter().GetResult();
+                Equal("new", File.ReadAllText(target));
+                Equal("False", File.Exists(temporary).ToString());
+
+                File.WriteAllText(temporary, "newer");
+                using (new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    try
+                    {
+                        AtomicFile.Commit(temporary, target, true, TimeSpan.FromMilliseconds(200));
+                        throw new Exception("A file held past the limit must not be reported as saved.");
+                    }
+                    catch (IOException) { }
+                }
+                Equal("new", File.ReadAllText(target));
+                Equal("newer", File.ReadAllText(temporary));
+            }
+            finally
+            {
+                File.Delete(temporary);
+                File.Delete(target);
+                Directory.Delete(directory);
             }
         }
 

@@ -155,10 +155,8 @@ namespace Commutator
                     if (file.Length != release.Length || !String.Equals(digest, release.Sha256, StringComparison.OrdinalIgnoreCase))
                         throw new OpenVpnSessionException("Загруженный пакет повреждён. Скачайте его заново.");
                 }
-                if (File.Exists(final))
-                    File.Replace(temporary, final, null);
-                else
-                    File.Move(temporary, final);
+                // Antivirus scans a new executable longer than a small settings file; the user already waits for the download.
+                AtomicFile.Commit(temporary, final, File.Exists(final), TimeSpan.FromSeconds(10));
                 // UAC can run the installer as a different administrator.
                 var access = File.GetAccessControl(final);
                 access.AddAccessRule(new FileSystemAccessRule(
