@@ -166,7 +166,7 @@ final class AppModel: ObservableObject {
         let work = UUID(), subscription = UUID()
         settings = RouterSettings(directions: [
             .init(id: LegacyIDs.work, name: "Работа", path: .vpn(work), rules: [.init(kind: .domain, value: "corp.example.com"), .init(kind: .cidr, value: "10.0.0.0/8")]),
-            .init(id: LegacyIDs.direct, name: "Напрямую", path: .direct, rules: RouterSettings.zoneRules(ru: true, su: true, rf: true)),
+            .init(id: LegacyIDs.direct, name: "Напрямую", path: .direct, rules: [".ru", ".su", ".рф"].map { .init(kind: .domain, value: $0) }),
             .init(id: LegacyIDs.personal, name: "Личный", path: .vpn(subscription), server: .init(name: "Германия", host: "de.example", port: 443, protocolName: "vless")),
         ], defaultDirection: LegacyIDs.personal)
         routing = freshDraft()
@@ -743,19 +743,19 @@ final class AppModel: ObservableObject {
     }
 
     func exportRules() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(routing.exported, forType: .string)
+        do {
+            let text = try routing.exported()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        } catch { errorMessage = error.localizedDescription }
     }
 
     /// Fills the page rather than applying: the lists stay to be looked over,
     /// and «Отменить» still brings the old ones back.
     func importRules() {
         let text = NSPasteboard.general.string(forType: .string) ?? ""
-        guard let imported = routing.importing(text) else {
-            errorMessage = "В буфере обмена нет маршрутов Коммутатора: сначала скопируйте их кнопкой «Скопировать маршруты»"
-            return
-        }
-        routing = imported
+        do { routing = try routing.importing(text) }
+        catch { errorMessage = error.localizedDescription }
     }
 
     /// «Добавить новый VPN…» of a route: the VPN then goes to that route.

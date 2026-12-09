@@ -26,27 +26,17 @@ public struct RuleSet: Sendable {
         var domains: [(String, Int)] = []
         var networks: [(CIDR, Int)] = []
         for (rank, list) in lists.enumerated() {
-            for rule in list.1 where rule.enabled {
-                switch rule.kind {
-                case .domain:
-                    guard let domain = Self.normalizeDomain(rule.value) else {
-                        throw RouterErrorInfo(.invalidConfiguration, "Некорректный домен: \(rule.value)")
-                    }
-                    domains.append((domain, rank))
-                case .ip:
-                    guard let address = IPAddress(rule.value.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                        throw RouterErrorInfo(.invalidConfiguration, "Некорректный IP: \(rule.value)")
-                    }
-                    networks.append((CIDR(address: address, prefixLength: address.family == .v4 ? 32 : 128), rank))
-                case .cidr:
-                    guard let cidr = CIDR(rule.value.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                        throw RouterErrorInfo(.invalidConfiguration, "Некорректная сеть: \(rule.value)")
-                    }
-                    guard !cidr.coversDefault else {
-                        throw RouterErrorInfo(.invalidConfiguration, "Сеть \(rule.value) охватывает весь интернет: вместо неё отметьте у направления «Для остального трафика»")
-                    }
-                    networks.append((cidr, rank))
+            // The core reads every rule, as for the window and for Windows: a site becomes its
+            // ASCII form, an address or a network `address/prefix`.
+            for rule in try RoutingDraft.parsed(list.1.filter(\.enabled).map(\.value).joined(separator: "\n")) {
+                guard rule.kind != .domain else {
+                    domains.append((rule.normalized, rank))
+                    continue
                 }
+                guard let cidr = CIDR(rule.normalized) else {
+                    throw RouterErrorInfo(.invalidConfiguration, "Некорректная сеть: \(rule.value)")
+                }
+                networks.append((cidr, rank))
             }
         }
         self.suffixes = Set(domains.map(\.0))
@@ -78,25 +68,9 @@ public struct RuleSet: Sendable {
 
     public var explicitNetworks: [(CIDR, UUID)] { networks.map { ($0.cidr, order[$0.rank]) } }
 
+    /// The lowercase ASCII form of a site name, as the core gives it; nil if it is not one.
     public static func normalizeDomain(_ raw: String) -> String? {
-        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if value.hasPrefix("*.") { value.removeFirst(2) }
-        while value.hasPrefix(".") { value.removeFirst() }
-        while value.hasSuffix(".") { value.removeLast() }
-        guard !value.isEmpty, value.count <= 253, !value.contains("/") else { return nil }
-
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = value
-        guard let encodedURL = components.string,
-              let hostStart = encodedURL.range(of: "://")?.upperBound
-        else { return nil }
-        let encoded = String(encodedURL[hostStart...]).split(separator: "/").first.map(String.init) ?? value
-        let labels = encoded.split(separator: ".", omittingEmptySubsequences: false)
-        guard labels.allSatisfy({ !$0.isEmpty && $0.count <= 63 && $0.first != "-" && $0.last != "-" }) else { return nil }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-.")
-        guard encoded.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
-        return encoded
+        try? CoreCall.run("normalize_domain", CoreCall.Text(text: raw), as: String.self)
     }
 }
 
@@ -123,33 +97,12 @@ public struct RoutingDraft: Equatable, Sendable {
         if let id = settings.defaultDirection { texts[id] = parked[id] ?? "" }
     }
 
-    /// `settings` with these routes, or an error naming the first line that is
-    /// not a site, an address or a range — in which case nothing changes.
+    /// `settings` with these routes, as the core applies them, or an error naming
+    /// the first problem — in which case nothing changes. The rest's route takes
+    /// no rules: they would only reorder what it gets anyway, and the page does
+    /// not show them.
     public func applied(to settings: RouterSettings) throws -> RouterSettings {
-        var updated = settings
-        var names = Set<String>()
-        updated.directions = try directions.map { direction in
-            var direction = direction
-            let name = direction.name.trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { throw RouterErrorInfo(.invalidConfiguration, "У направления должно быть название") }
-            // An export tells routes apart by name alone, case aside, as does the import.
-            guard names.insert(name.lowercased()).inserted else {
-                throw RouterErrorInfo(.invalidConfiguration, "Названия направлений должны различаться: «\(name)» повторяется")
-            }
-            direction.name = name
-            // The rest's route takes no rules: they would only reorder what it
-            // gets anyway, and the page does not show them.
-            guard direction.id != defaultDirection else {
-                direction.rules = []
-                return direction
-            }
-            do { direction.rules = try Self.rules(texts[direction.id] ?? "") }
-            catch let error as RouterErrorInfo { throw RouterErrorInfo(error.code, "«\(name)»: \(error.message)") }
-            return direction
-        }
-        updated.defaultDirection = directions.contains { $0.id == defaultDirection } ? defaultDirection : nil
-        _ = try RuleSet(lists: updated.directions.map { ($0.id, $0.rules) })
-        return updated
+        try RouterSettings(core: CoreCall.run("apply_draft", core(settings), as: CoreSettings.self))
     }
 
     /// A link copied from the browser stands for its site:
@@ -159,62 +112,24 @@ public struct RoutingDraft: Equatable, Sendable {
         return host
     }
 
-    static func rules(_ text: String) throws -> [RoutingRule] {
-        try text.components(separatedBy: .newlines).compactMap { raw in
-            let value = site(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-            guard !value.isEmpty else { return nil }
-            if value.contains("/"), CIDR(value) != nil { return .init(kind: .cidr, value: value) }
-            if IPAddress(value) != nil { return .init(kind: .ip, value: value) }
-            guard RuleSet.normalizeDomain(value) != nil else {
-                throw RouterErrorInfo(.invalidConfiguration, "Не понимаю строку «\(value)»: нужен сайт (site.org), IP-адрес (192.168.1.10) или диапазон (10.0.0.0/8)")
-            }
-            return .init(kind: .domain, value: value)
-        }
+    /// Names and rules only: which VPN a route uses means nothing on another
+    /// computer. The core refuses a line the import would misread.
+    public func exported() throws -> String {
+        try CoreCall.run("export_routes", core(RouterSettings(directions: [], defaultDirection: nil)), as: String.self)
     }
 
-    /// Names and rules only: which VPN a route uses means nothing on another Mac.
-    public var exported: String {
-        (["# Коммутатор: маршруты. Импорт — в разделе «Маршруты»."] + directions.flatMap { direction in
-            ["[\(direction.name)]"] + Self.entries(texts[direction.id] ?? "")
-        }).joined(separator: "\n") + "\n"
+    private struct Import: Encodable {
+        let settings: CoreSettings
+        let text: String
     }
 
-    /// This draft with an export's lists put in, by route name. A route this
-    /// Mac lacks is added off and without a VPN, until one is picked for it:
-    /// run as "direct" it would send work sites out to the internet.
-    /// nil unless the text is an export: pasting whatever happens to be on the
-    /// clipboard must not wipe the lists.
-    public func importing(_ text: String) -> RoutingDraft? {
-        var sections: [(name: String, lines: [String])] = []
-        for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            if line.hasPrefix("["), line.hasSuffix("]"), line.count > 2 {
-                let name = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-                // Exports from before routes named their two lists this way.
-                sections.append((["openvpn": "Работа", "direct": "Напрямую"][name.lowercased()] ?? name, []))
-            } else if sections.isEmpty {
-                return nil
-            } else {
-                sections[sections.count - 1].lines.append(line)
-            }
-        }
-        guard !sections.isEmpty else { return nil }
-        var result = self
-        for section in sections {
-            let body = section.lines.joined(separator: "\n")
-            if let existing = result.directions.first(where: { $0.name.compare(section.name, options: .caseInsensitive) == .orderedSame }) {
-                result.texts[existing.id] = body
-            } else {
-                let added = Direction(name: section.name, path: .unset, enabled: false)
-                result.directions.append(added)
-                result.texts[added.id] = body
-            }
-        }
-        return result
-    }
-
-    private static func entries(_ text: String) -> [String] {
-        text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    /// This draft with an export's lists put in, by route name, as the core
+    /// imports them. A route this Mac lacks is added off and without a VPN,
+    /// until one is picked for it: run as "direct" it would send work sites out
+    /// to the internet. Text that is not an export, or a list with a line that
+    /// is not a rule, changes nothing and is the error.
+    public func importing(_ text: String) throws -> RoutingDraft {
+        let request = Import(settings: core(RouterSettings(directions: [], defaultDirection: nil)), text: text)
+        return try RoutingDraft(core: CoreCall.run("import_routes", request, as: CoreSettings.self))
     }
 }

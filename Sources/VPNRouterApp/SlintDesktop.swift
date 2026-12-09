@@ -156,14 +156,16 @@ private final class DesktopBridge {
             reply.site_rule = SiteRule(id: id, host: host)
             return reply
         case "copy_routes":
+            let text = try draft(for: request).exported()
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(try draft(for: request).exported, forType: .string)
+            NSPasteboard.general.setString(text, forType: .string)
             return Reply()
         case "paste_routes":
             let draft = try draft(for: request)
-            guard let text = NSPasteboard.general.string(forType: .string), let imported = draft.importing(text) else {
+            guard let text = NSPasteboard.general.string(forType: .string) else {
                 throw invalid("В буфере обмена нет маршрутов Коммутатора.")
             }
+            let imported = try draft.importing(text)
             return Reply(draft: Draft(routes: imported.directions.map { direction in
                 route(direction, in: imported)
             }, fallback: imported.defaultDirection?.uuidString ?? ""))

@@ -22,6 +22,9 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
     #expect(rules.classify(domain: "xn--e1afmkfd.xn--p1ai") == .direction(direct))
     #expect(rules.classify(domain: "example.com") == nil)
     #expect(RuleSet.normalizeDomain(".РФ.") == "xn--p1ai")
+    // The core's reading, as on Windows: digits and dots alone are a mistyped address.
+    #expect(RuleSet.normalizeDomain("1.2.3") == nil)
+    #expect(throws: RouterErrorInfo.self) { try RuleSet(lists: [(work, domains("1.2.3"))]) }
 }
 
 @Test func pastedProfilePicksItsEngine() {
@@ -57,23 +60,33 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
     let draft = RoutingDraft(settings: settings)
     let expectedExport = "# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n"
         + "[Работа]\ncorp.example.com\n10.0.0.0/8\n[Напрямую]\n.ru\nexample.com\n"
-    #expect(draft.exported == expectedExport)
+    #expect(try draft.exported() == expectedExport)
     // Onto the same routes, by name: everything comes back as it was.
-    #expect(draft.importing(expectedExport) == draft)
-    #expect(draft.importing("просто текст из буфера") == nil)
+    #expect(try draft.importing(expectedExport) == draft)
+    #expect(throws: RouterErrorInfo.self) { try draft.importing("просто текст из буфера") }
+    // The import checks the lists at once and changes nothing if one has a line that is not a rule.
+    #expect(throws: RouterErrorInfo.self) { try draft.importing(expectedExport + "[Новое]\nnot a site!\n") }
+    // The export refuses a line the import would read as a comment or a new route.
+    var commented = draft
+    commented.texts[work] = "# заметка"
+    #expect(throws: RouterErrorInfo.self) { try commented.exported() }
 
     // On a Mac without these routes they arrive off and with no VPN: run as
     // direct, work sites would leave through the network.
-    let elsewhere = RoutingDraft(settings: .init(directions: [], defaultDirection: nil)).importing(draft.exported)
-    #expect(elsewhere?.directions.map(\.name) == ["Работа", "Напрямую"])
-    #expect(elsewhere?.directions.allSatisfy { !$0.enabled && $0.path == .unset } == true)
-    #expect(elsewhere.flatMap { $0.texts[$0.directions[0].id] } == "corp.example.com\n10.0.0.0/8")
+    let elsewhere = try RoutingDraft(settings: .init(directions: [], defaultDirection: nil)).importing(draft.exported())
+    #expect(elsewhere.directions.map(\.name) == ["Работа", "Напрямую"])
+    #expect(elsewhere.directions.allSatisfy { !$0.enabled && $0.path == .unset })
+    #expect(elsewhere.texts[elsewhere.directions[0].id] == "corp.example.com\n10.0.0.0/8")
 
     // An export from before routes lands in the routes its lists became.
-    let old = draft.importing("[openvpn]\nnew.corp.example\n[direct]\n.ru\n.рф\n")
-    #expect(old?.directions.count == 2)
-    #expect(old?.texts[work] == "new.corp.example")
-    #expect(old?.texts[direct] == ".ru\n.рф")
+    let old = try draft.importing("[openvpn]\nnew.corp.example\n[direct]\n.ru\n.рф\n")
+    #expect(old.directions.count == 2)
+    #expect(old.texts[work] == "new.corp.example")
+    #expect(old.texts[direct] == ".ru\n.рф")
+    // Unless a route is named so: then the names are its own.
+    var named = draft
+    named.directions[1].name = "direct"
+    #expect(try named.importing("[direct]\n.рф\n").texts[direct] == ".рф")
 
     var edited = draft
     edited.texts[work] = "https://site.org/path?q=1"
@@ -517,7 +530,7 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     #expect(settings.directions.map(\.name) == ["Работа", "Напрямую", "Личный"])
     let (work, direct, personal) = (settings.directions[0], settings.directions[1], settings.directions[2])
     #expect(work.path == .vpn(LegacyIDs.openVPN) && !work.enabled && work.blockWhenDown)
-    #expect(work.rules.map(\.value) == ["corp.example"] && work.rules.allSatisfy { $0.target == nil })
+    #expect(work.rules.map(\.value) == ["corp.example"])
     #expect(direct.path == .direct && direct.rules.map(\.value) == [".ru", ".рф", "bank.example"])
     #expect(personal.path == .vpn(LegacyIDs.xray) && personal.enabled && !personal.blockWhenDown)
     #expect(settings.defaultDirection == LegacyIDs.personal)
@@ -1217,6 +1230,9 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     #expect(VPNRouterVersion.isNewer("v1.0.10", than: "1.0.9"))
     #expect(!VPNRouterVersion.isNewer("v1.0.6", than: "1.0.6"))
     #expect(!VPNRouterVersion.isNewer("1.0.5", than: "1.0.6"))
+    // The core's comparison, as on Windows: a preview tag is never offered, a missing part is zero.
+    #expect(!VPNRouterVersion.isNewer("v1.0.7-beta", than: "1.0.6"))
+    #expect(!VPNRouterVersion.isNewer("2.2.0.0", than: "v2.2.0"))
     func latest(_ tag: String, asset: String = "Commutator.pkg") -> Data {
         Data("""
         {"tag_name": "\(tag)", "body": "Что нового", "assets": [
