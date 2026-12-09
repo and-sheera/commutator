@@ -45,10 +45,16 @@ namespace Commutator
             }
         }
 
+        // The core picks the resolver as the Mac does: a tunnel's own, or the network's.
         public static string ResolverProfile(string trafficProfile, Func<string, bool> hasOwnDns)
         {
-            return trafficProfile == null || trafficProfile == RoutingDirections.Direct || hasOwnDns(trafficProfile)
-                ? trafficProfile : RoutingDirections.Direct;
+            string traffic = trafficProfile == null ? "blocked" : trafficProfile == RoutingDirections.Direct ? "direct" : "tunnel";
+            switch ((string)RoutingCore.Call("dns_upstream", new { traffic = traffic, own_dns = traffic == "tunnel" && hasOwnDns(trafficProfile) }))
+            {
+                case "tunnel": return trafficProfile;
+                case "network": return RoutingDirections.Direct;
+                default: return null;
+            }
         }
 
         public RoutingDirection ForAddress(uint address, IEnumerable<string> names)

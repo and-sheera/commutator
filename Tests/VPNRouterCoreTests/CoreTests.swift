@@ -427,14 +427,31 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     #expect(throws: RouterErrorInfo.self) { try DNSMessage.parse(Data(packet)) }
 }
 
-@Test func dnsAcceptsDuplicateQuestionsWithoutCrashing() throws {
+@Test func dnsRefusesDuplicateQuestionsWithoutCrashing() throws {
     let packet = Data([
         0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0,
         1, 97, 0, 0, 1, 0, 1,
         1, 97, 0, 0, 1, 0, 1,
     ])
-    let message = try DNSMessage.parse(packet)
-    #expect(message.questions.count == 2)
+    // A standard query has one question; the shared core refuses the rest.
+    #expect(throws: RouterErrorInfo.self) { try DNSMessage.parse(packet) }
+}
+
+@Test func dnsReplyMustAnswerTheQueryAndItsLabelsKeepTheirDots() throws {
+    let query = Data([
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x09, 0x65, 0x76, 0x69, 0x6c, 0x2e, 0x63, 0x6f, 0x72, 0x70, 0x02, 0x72, 0x75, 0x00, 0x00, 0x01, 0x00, 0x01,
+    ])
+    // One label "evil.corp" under ru is not a name under corp.ru.
+    #expect(try DNSMessage.question(of: query).name == "evil\\046corp.ru")
+    var reply = query
+    reply[2] = 0x81
+    reply[3] = 0x80
+    #expect(try DNSMessage.parse(reply, answering: query).questions.first?.name == "evil\\046corp.ru")
+    reply[1] = 0x35
+    #expect(throws: RouterErrorInfo.self) { try DNSMessage.parse(reply, answering: query) }
+    #expect(DNSMessage.upstream(traffic: "tunnel", ownDNS: false) == "network")
+    #expect(DNSMessage.upstream(traffic: "blocked", ownDNS: true) == "none")
 }
 
 @Test func firewallRejectsUntrustedTableValues() {

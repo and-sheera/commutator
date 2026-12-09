@@ -285,17 +285,7 @@ namespace Commutator
 
         private static byte[] AddressQuery(string name)
         {
-            var query = new List<byte>(Guid.NewGuid().ToByteArray().Take(2));
-            query.AddRange(new byte[] { 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
-            foreach (string label in name.TrimEnd('.').Split('.'))
-            {
-                if (label.Length == 0 || label.Length > 63)
-                    throw new OpenVpnSessionException("Некорректное имя сервера VPN.");
-                query.Add((byte)label.Length);
-                query.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
-            }
-            query.AddRange(new byte[] { 0, 0, 1, 0, 1 });
-            return query.ToArray();
+            return DnsQuestion.AddressQuery(name);
         }
 
         private static IPAddress[] QueryAddresses(DnsServer server, DnsQuestion question, byte[] request, CancellationToken stop)

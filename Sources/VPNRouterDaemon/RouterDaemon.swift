@@ -1035,17 +1035,24 @@ actor RouterCoordinator {
     private func upstreamPlan() -> UpstreamTable.Plan {
         let network = Self.failover(snapshot?.dnsServers ?? [])
         func servers(_ direction: Direction) -> [String] {
+            var own: [String] = []
+            let traffic: String
             switch direction.path {
-            case .direct: return network
-            case .unset: return []
+            case .direct: traffic = "direct"
+            case .unset: traffic = "blocked"
             case .vpn:
-                let plan = plan(for: direction)
-                guard let plan, tunnelStatus[plan.id]?.phase == .connected else {
-                    return RoutingPathState.tunnelDown.traffic(blockWhenDown: direction.blockWhenDown) == .direct ? network : []
+                if let plan = plan(for: direction), tunnelStatus[plan.id]?.phase == .connected {
+                    traffic = "tunnel"
+                    own = plan.isOpenVPN ? pushed[plan.id]?.dns ?? [] : plan.dnsServers
+                } else {
+                    traffic = RoutingPathState.tunnelDown.traffic(blockWhenDown: direction.blockWhenDown) == .direct ? "direct" : "blocked"
                 }
-                let own = plan.isOpenVPN ? pushed[plan.id]?.dns ?? [] : plan.dnsServers
-                // No resolver of its own: the network's, or the route would not work at all.
-                return own.isEmpty ? network : Self.failover(own)
+            }
+            // The core's rule, as on Windows: no resolver of its own means the network's.
+            switch DNSMessage.upstream(traffic: traffic, ownDNS: !own.isEmpty) {
+            case "tunnel": return Self.failover(own)
+            case "network": return network
+            default: return []
             }
         }
         return .init(

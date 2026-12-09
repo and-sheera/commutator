@@ -404,7 +404,8 @@ namespace Commutator
 
         // «Скопировать», as AppModel.copyDiagnostics: the lines over the log, the system and the
         // kinds of VPN set up (no names: those can be servers), each direction's DNS check, then
-        // the shown lines.
+        // the shown lines. The core then hides public addresses, mail, certificate fields and keys,
+        // as the Mac's log does.
         internal string LogReport(string summary, string[] lines)
         {
             var checks = Send("directions.dns-check");
@@ -418,7 +419,9 @@ namespace Commutator
             string system = WindowsVersion() + " · VPN: " + (kinds.Count == 0 ? "нет" : String.Join(", ", kinds)) +
                 " · скопировано " + DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
             var head = (summary ?? "").Split('\n').Concat(new[] { system }).Concat(checks.Skip(1));
-            return String.Join(Environment.NewLine, head.Concat(new[] { "" }).Concat(lines ?? new string[0]));
+            var report = head.Concat(new[] { "" }).Concat(lines ?? new string[0]).ToArray();
+            var redacted = (Dictionary<string, object>)RoutingCore.Call("redact_log", new { lines = report });
+            return String.Join(Environment.NewLine, ((object[])redacted["lines"]).Cast<string>());
         }
 
         // Environment.OSVersion stops at Windows 8 for an application without a compatibility manifest.

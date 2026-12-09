@@ -3,11 +3,13 @@ use std::net::IpAddr;
 mod call;
 // The C ABI for Swift and C#. The Slint shell links the crate directly and leaves it out, so its
 // library does not export a second copy of these symbols next to the app's own.
+pub mod dns;
 #[cfg(feature = "ffi")]
 mod ffi;
 pub mod legacy;
 pub mod network;
 pub mod openvpn;
+pub mod redact;
 pub mod rules;
 pub mod settings;
 pub mod transfer;

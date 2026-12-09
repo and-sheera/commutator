@@ -147,7 +147,7 @@ final class DNSProxy: @unchecked Sendable {
     }
 
     private func forwardUDP(_ query: Data, to client: NWConnection) {
-        guard let name = try? DNSMessage.parse(query).questions.first?.name else {
+        guard let name = try? DNSMessage.question(of: query).name else {
             failUDP(query, to: client)
             return
         }
@@ -173,7 +173,9 @@ final class DNSProxy: @unchecked Sendable {
                 connection.send(content: query, completion: .contentProcessed { error in
                     guard error == nil else { next(); return }
                     connection.receiveMessage { response, _, _, _ in
-                        guard let response, once.claim() else { next(); return }
+                        // Only a reply to this very query: another may be forged.
+                        guard let response, (try? DNSMessage.parse(response, answering: query)) != nil, once.claim()
+                        else { next(); return }
                         let deliver = {
                             client.send(content: response, completion: .contentProcessed { _ in })
                             connection.cancel()
@@ -228,7 +230,7 @@ final class DNSProxy: @unchecked Sendable {
     }
 
     private func forwardTCP(_ query: Data, to client: NWConnection) {
-        guard let name = try? DNSMessage.parse(query).questions.first?.name else {
+        guard let name = try? DNSMessage.question(of: query).name else {
             failTCP(query, to: client)
             return
         }
@@ -259,7 +261,8 @@ final class DNSProxy: @unchecked Sendable {
                     let size = Int(header[header.startIndex]) << 8 | Int(header[header.index(after: header.startIndex)])
                     guard size > 0 else { next(); return }
                     self.receiveExactly(size, from: upstream) { response in
-                        guard let response, once.claim() else { next(); return }
+                        guard let response, (try? DNSMessage.parse(response, answering: query)) != nil, once.claim()
+                        else { next(); return }
                         let deliver = {
                             client.send(content: Self.framed(response), completion: .contentProcessed { _ in
                                 upstream.cancel()

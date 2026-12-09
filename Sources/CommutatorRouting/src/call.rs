@@ -3,12 +3,14 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::network::{Network, layout};
 use crate::settings::Settings;
-use crate::{legacy, openvpn, rules, settings, transfer, version, wireguard, xray};
+use crate::{dns, legacy, openvpn, redact, rules, settings, transfer, version, wireguard, xray};
 
 #[derive(Deserialize)]
 struct Text {
@@ -33,6 +35,32 @@ struct Fetched {
     body: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+}
+
+/// DNS messages travel as base64: JSON has no bytes.
+#[derive(Deserialize)]
+struct Message {
+    message: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    limit: u32,
+}
+
+#[derive(Deserialize)]
+struct Query {
+    name: String,
+    id: u16,
+}
+
+#[derive(Deserialize)]
+struct Upstream {
+    traffic: String,
+    own_dns: bool,
+}
+
+fn bytes(text: &str) -> Result<Vec<u8>, String> {
+    STANDARD.decode(text).map_err(|_| MALFORMED.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -94,6 +122,28 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
             json!(xray::subscription(&fetched.body, &fetched.headers)?)
         }
         "match_xray_servers" => json!(xray::match_servers(&input(value)?)),
+        "dns_question" => json!(dns::question(&bytes(&input::<Message>(value)?.message)?)?),
+        "dns_reply" => {
+            let request: Message = input(value)?;
+            let query = request.query.as_deref().map(bytes).transpose()?;
+            json!(dns::reply(&bytes(&request.message)?, query.as_deref())?)
+        }
+        "dns_cap_ttl" => {
+            let request: Message = input(value)?;
+            json!(STANDARD.encode(dns::cap_ttl(&bytes(&request.message)?, request.limit)))
+        }
+        "dns_failure" => {
+            json!(STANDARD.encode(dns::failure(&bytes(&input::<Message>(value)?.message)?)))
+        }
+        "dns_query" => {
+            let request: Query = input(value)?;
+            json!(STANDARD.encode(dns::query(&request.name, request.id)?))
+        }
+        "dns_upstream" => {
+            let request: Upstream = input(value)?;
+            json!(dns::upstream(&request.traffic, request.own_dns)?)
+        }
+        "redact_log" => json!(redact::redact(input(value)?)),
         _ => return Err(MALFORMED.into()),
     })
 }
