@@ -362,8 +362,6 @@ struct Snapshot {
     utc_offset: i64,
     routes: Vec<RouteData>,
     fallback: String,
-    #[serde(default)]
-    fallback_required: bool,
     profiles: Vec<ProfileData>,
     choices: Vec<ProfileData>,
     #[serde(flatten)]
@@ -1480,19 +1478,11 @@ impl Shell {
             return Next::Nothing;
         };
         draft.remove(index);
-        let required = window.get_fallback_required();
-        // The service needs somewhere for the rest when it requires one.
-        let next_fallback = |fallback: SharedString, rows: &[Route]| {
-            if fallback != id {
-                fallback
-            } else if required {
-                rows.last().map(|row| row.id.clone()).unwrap_or_default()
-            } else {
-                SharedString::default()
-            }
-        };
+        // Without the rest's direction the rest goes straight out, as on the Mac.
+        if window.get_fallback() == id {
+            window.set_fallback(SharedString::default());
+        }
         let rows = draft.iter().collect::<Vec<_>>();
-        window.set_fallback(next_fallback(window.get_fallback(), &rows));
         window.set_selected(if rows.is_empty() { -1 } else { 0 });
         let live = window.get_live_routes();
         if !live.iter().any(|row| row.id == id) {
@@ -1503,7 +1493,9 @@ impl Shell {
             return Next::Nothing;
         }
         let saved = live.iter().filter(|row| row.id != id).collect::<Vec<_>>();
-        let saved_fallback = next_fallback(self.saved_fallback.borrow().clone(), &saved);
+        let saved_fallback = Some(self.saved_fallback.borrow().clone())
+            .filter(|fallback| fallback != id)
+            .unwrap_or_default();
         self.keep_draft.set(
             !same_routes(draft.iter(), saved.iter().cloned())
                 || window.get_fallback() != saved_fallback,
@@ -1599,9 +1591,6 @@ impl Shell {
             },
         );
         let id = uuid::Uuid::new_v4().to_string();
-        if draft.row_count() == 0 && window.get_fallback_required() {
-            window.set_fallback(id.as_str().into());
-        }
         draft.push(Route {
             id: id.into(),
             name: name.into(),
@@ -1705,7 +1694,6 @@ impl Shell {
             window.set_summary(summary.into());
             window.set_running(state.running);
             window.set_can_toggle(state.can_toggle);
-            window.set_fallback_required(state.fallback_required);
             window.set_login_supported(state.login_supported);
             window.set_launch_at_login(state.launch_at_login);
             window.set_starting(state.phase == Phase::Starting);
@@ -4795,6 +4783,39 @@ mod tests {
         assert_eq!(harness.answer(0), Next::Nothing);
         assert_eq!(harness.draft().len(), 1);
         assert!(!window.get_dirty());
+    }
+
+    #[test]
+    fn the_rest_may_have_no_direction_like_the_mac() {
+        let mut snapshot = state(
+            false,
+            json!([
+                route("work", "Работа", true, "work.example"),
+                route("home", "Личный", true, "")
+            ]),
+        );
+        snapshot["fallback"] = json!("home");
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        harness.open_routes(1);
+        let rest = switch(window, "Для остального трафика");
+        assert_eq!(rest.accessible_checked(), Some(true));
+        assert_eq!(rest.accessible_enabled(), Some(true), "it may be unchecked");
+        rest.invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_fallback(), "");
+
+        // Deleting the rest's direction leaves the rest to go straight out.
+        button(window, "Отменить").invoke_accessible_default_action();
+        settle();
+        harness.open_routes(1);
+        button(window, "Удалить направление").invoke_accessible_default_action();
+        harness.next_request();
+        let Next::Send(save) = harness.answer(0) else {
+            panic!("a deleted direction is applied at once")
+        };
+        assert_eq!(save["fallback"], "");
+        assert_eq!(window.get_fallback(), "");
     }
 
     #[test]

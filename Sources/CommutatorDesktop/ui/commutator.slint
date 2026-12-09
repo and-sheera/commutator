@@ -672,7 +672,6 @@ export component DesktopWindow inherits Window {
     in property <[Route]> live-routes;
     in-out property <[Route]> routes;
     in-out property <string> fallback;
-    in property <bool> fallback-required;
     in property <[Vpn]> profiles;
     in property <[Vpn]> choices;
     in property <[Vpn]> vpn-choices;
@@ -1401,7 +1400,7 @@ export component DesktopWindow inherits Window {
                                         label: "Для остального трафика";
                                         detail: "Сюда пойдёт всё, чего нет в правилах других направлений, поэтому своих правил ему не нужно";
                                         checked: root.current.id == root.fallback;
-                                        enabled: root.can-edit && (!self.checked || !root.fallback-required);
+                                        enabled: root.can-edit;
                                         toggled(checked) => { root.fallback = checked ? root.current.id : ""; root.dirty = true; }
                                     }
                                     if root.current.vpn != "direct": VerticalLayout {

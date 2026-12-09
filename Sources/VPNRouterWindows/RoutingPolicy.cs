@@ -35,7 +35,9 @@ namespace Commutator
         public static string TrafficProfile(RoutingDirection direction, Func<string, bool> connected)
         {
             bool direct = direction == null || direction.Profile == RoutingDirections.Direct;
-            switch (RoutingCore.Evaluate(direct, !direct && connected(direction.Profile), !direct && direction.BlockWhenDown))
+            bool assigned = direct || direction.Profile.Length != 0;
+            switch (RoutingCore.Evaluate(direct, assigned, !direct && assigned && connected(direction.Profile),
+                !direct && direction.BlockWhenDown))
             {
                 case RoutingCore.Traffic.Direct: return RoutingDirections.Direct;
                 case RoutingCore.Traffic.Tunnel: return direction.Profile;

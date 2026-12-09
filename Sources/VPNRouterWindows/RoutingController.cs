@@ -221,6 +221,10 @@ namespace Commutator
         private Task<bool> StartDirections(RoutingDirections settings)
         {
             RequireOff();
+            var unassigned = settings.Unassigned;
+            if (unassigned != null)
+                throw new OpenVpnSessionException("Направлению «" + unassigned.Name +
+                    "» не выбран VPN: выберите его на странице «Маршруты» или выключите направление");
             phase = Active;
             failed = false;
             message = "Включение маршрутизации…";
@@ -343,6 +347,9 @@ namespace Commutator
                     if (index < 0)
                         throw new OpenVpnSessionException("Направление больше недоступно.");
                     var item = settings.Items[index];
+                    // As AppModel.setDirection: the switch waits for a VPN to run.
+                    if (request[2] == "1" && item.Profile.Length == 0)
+                        throw new OpenVpnSessionException("Сначала выберите VPN для «" + item.Name + "» на странице «Маршруты»");
                     settings.Items[index] = new RoutingDirection(item.Id, item.Name, request[2] == "1",
                         item.Profile, item.RuleText, item.BlockWhenDown);
                     return SaveDirections(settings.Fields("directions.apply.v2")).Fields("directions.v2");

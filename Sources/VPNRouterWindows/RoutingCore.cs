@@ -97,7 +97,7 @@ namespace Commutator
             return bytes;
         }
 
-        private enum Path : uint { Direct = 0, TunnelUp = 1, TunnelDown = 2 }
+        private enum Path : uint { Direct = 0, TunnelUp = 1, TunnelDown = 2, Unavailable = 3 }
         internal enum Traffic : uint { Blocked = 0, Direct = 1, Tunnel = 2 }
 
         internal static RoutingCore Create(int count, int fallback)
@@ -138,9 +138,11 @@ namespace Commutator
             return commutator_policy_select(this, matched);
         }
 
-        internal static Traffic Evaluate(bool direct, bool connected, bool blockWhenDown)
+        // Without a VPN at all a direction is unavailable, as RoutingPathState on the Mac: it never
+        // goes direct, whatever its outage setting says, or its work sites would leave openly.
+        internal static Traffic Evaluate(bool direct, bool assigned, bool connected, bool blockWhenDown)
         {
-            Path path = direct ? Path.Direct : connected ? Path.TunnelUp : Path.TunnelDown;
+            Path path = direct ? Path.Direct : !assigned ? Path.Unavailable : connected ? Path.TunnelUp : Path.TunnelDown;
             return commutator_policy_traffic(path, blockWhenDown ? 1u : 0u);
         }
     }

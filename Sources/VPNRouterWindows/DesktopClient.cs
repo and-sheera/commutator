@@ -995,7 +995,6 @@ namespace Commutator
                 pinging = pings.Running(),
                 ping_batch = pings.Batch(),
                 fallback = saved.Fallback,
-                fallback_required = true,
                 profiles = catalog,
                 choices,
                 routes = saved.Items.Select(route =>

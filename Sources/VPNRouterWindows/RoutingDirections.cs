@@ -59,7 +59,7 @@ namespace Commutator
                 string id = fields[i], name = fields[i + 1].Trim(), enabled = fields[i + 2], profile = fields[i + 3];
                 if (id.Length == 0 || id.Length > 64 || !id.All(c => c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') ||
                     !ids.Add(id) || name.Length == 0 || name.Length > 128 || name.Any(char.IsControl) ||
-                    (enabled != "1" && enabled != "0") || (enabled == "1" && profile.Length == 0))
+                    (enabled != "1" && enabled != "0"))
                     throw Invalid();
                 if (profile.Length != 0 && profile != Direct)
                     profile = resolveProfile(profile);
@@ -159,7 +159,15 @@ namespace Commutator
         public RoutingDirections Resolve(Func<string, string> resolveProfile)
         {
             return new RoutingDirections(Fallback, Items.Select(item => new RoutingDirection(item.Id, item.Name, item.Enabled,
-                item.Enabled && item.Profile != Direct ? resolveProfile(item.Profile) : item.Profile, item.RuleText, item.BlockWhenDown)).ToArray());
+                item.Enabled && item.Profile != Direct && item.Profile.Length != 0 ? resolveProfile(item.Profile) : item.Profile,
+                item.RuleText, item.BlockWhenDown)).ToArray());
+        }
+
+        /// A direction that is on without a VPN, as AppModel.brokenDirections: the Mac saves it, but
+        /// does not start with it, and blocks its sites if it turns up while running.
+        public RoutingDirection Unassigned
+        {
+            get { return Items.FirstOrDefault(item => item.Enabled && item.Profile.Length == 0); }
         }
 
         public string FallbackProfile
@@ -173,7 +181,11 @@ namespace Commutator
 
         public IEnumerable<string> TunnelProfiles
         {
-            get { return Items.Where(item => item.Enabled && item.Profile != Direct).Select(item => item.Profile).Distinct(StringComparer.OrdinalIgnoreCase); }
+            get
+            {
+                return Items.Where(item => item.Enabled && item.Profile != Direct && item.Profile.Length != 0)
+                    .Select(item => item.Profile).Distinct(StringComparer.OrdinalIgnoreCase);
+            }
         }
 
         public string Classify(string name)

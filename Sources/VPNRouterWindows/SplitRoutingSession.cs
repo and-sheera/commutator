@@ -300,7 +300,8 @@ namespace Commutator
             lock (gate)
             {
                 var tunnels = new Dictionary<uint, string>();
-                foreach (var group in directions.Where(direction => direction.Enabled && direction.Profile != RoutingDirections.Direct)
+                foreach (var group in directions.Where(direction => direction.Enabled && direction.Profile != RoutingDirections.Direct &&
+                    direction.Profile.Length != 0)
                     .GroupBy(direction => direction.Profile, StringComparer.OrdinalIgnoreCase))
                 {
                     DnsUpstream upstream;

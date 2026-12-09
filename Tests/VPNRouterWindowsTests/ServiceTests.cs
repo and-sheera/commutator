@@ -54,6 +54,8 @@ namespace Commutator
                 Console.WriteLine("OK: directions keep existing tunnels, share profiles, preserve priority and persist the fallback.");
                 PersistsRoutingRulesAndOutagePolicy(catalog);
                 ChoosesDirectionsByPriority(catalog);
+                FollowsTheMacPolicyReference(catalog);
+                Console.WriteLine("OK: directions follow the Mac policy for nested networks, the rest, no direction for the rest and a direction without a VPN.");
                 ReadsOpenVpnRulesAcrossReconnects(catalog);
                 ImportsCompatibleOpenVpnClientOptions();
                 Console.WriteLine("OK: OpenVPN passes compatible client options and rejects service policy overrides.");
@@ -1023,6 +1025,87 @@ namespace Commutator
             service.Dispatch(new[] { "directions.apply.v2", "office",
                 "office", "Работа", "1", "work.ovpn", "1", "0.0.0.0/1" });
             File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+        }
+
+        // RouterDaemon.policy on the Mac: each destination goes the way the highest direction
+        // claiming it says (NetworkClaims), a direction without a VPN never goes direct, the rest's
+        // direction keeps the server's routes but not the user's rules, and with no direction for
+        // the rest it goes straight out.
+        private static void FollowsTheMacPolicyReference(string catalog)
+        {
+            Func<RoutingDirection[], string, RoutingPolicy> make = (items, fallback) => new RoutingPolicy(
+                new RoutingDirections(fallback, items), profile => profile == "rest.ovpn"
+                    ? DirectionRules.Parse("pushed.test\n198.51.100.0/24") : DirectionRules.Empty);
+            Func<RoutingPolicy, uint, string> owner = (policy, address) =>
+            {
+                var direction = policy.ForAddress(address, Array.Empty<string>());
+                return direction == null ? "" : direction.Id;
+            };
+            Func<RoutingPolicy, uint, string> laid = (policy, address) =>
+                string.Join(",", policy.Networks(Array.Empty<IPv4Network>()).Where(pair => pair.Key.Contains(address))
+                    .Select(pair => pair.Value.Id));
+
+            // A higher, narrower network wins inside a lower, wider one; a lower network inside a
+            // higher one adds nothing. The laid-out filters agree with the choice per address.
+            var nested = make(new[]
+            {
+                new RoutingDirection("narrow", "Узкое", true, "a.ovpn", "10.1.0.0/16"),
+                new RoutingDirection("wide", "Широкое", true, "b.ovpn", "10.0.0.0/8\n10.1.2.0/24\nnamed.test"),
+                new RoutingDirection("off", "Выключено", false, "c.ovpn", "10.2.0.0/16")
+            }, "");
+            foreach (var pair in new[] { Tuple.Create(0x0a010203u, "narrow"), Tuple.Create(0x0a020304u, "wide"),
+                Tuple.Create(0x0b000001u, "") })
+            {
+                Equal(pair.Item2, owner(nested, pair.Item1));
+                Equal(pair.Item2, laid(nested, pair.Item1));
+            }
+
+            // A site's name of a lower direction does not take an address from a higher network.
+            Equal("narrow", nested.ForAddress(0x0a010203, new[] { "named.test" }).Id);
+
+            // No direction for the rest: what no rule claims goes straight out.
+            if (nested.Fallback != null) throw new Exception("No direction was chosen for the rest.");
+            Equal("direct", RoutingPolicy.TrafficProfile(nested.ForName("unclaimed.test"), profile => false));
+
+            // The rest's direction: its own list waits, what its server pushed applies.
+            var rest = make(new[]
+            {
+                new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
+                new RoutingDirection("rest", "Остальное", true, "rest.ovpn", "kept.test\n203.0.113.0/24")
+            }, "rest");
+            Equal("rest", rest.ForName("kept.test").Id);
+            Equal("rest", rest.ForName("x.pushed.test").Id);
+            Equal("rest", laid(rest, 0xc6336401));
+            Equal("", laid(rest, 0xcb007101));
+
+            // A direction on without a VPN is unavailable: blocked even when it may go direct.
+            foreach (bool block in new[] { true, false })
+            {
+                var unset = make(new[] { new RoutingDirection("work", "Работа", true, "", "work.test", block) }, "");
+                Equal(null, RoutingPolicy.TrafficProfile(unset.ForName("work.test"), profile => true));
+            }
+            var waiting = make(new[] { new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test", false) }, "");
+            Equal("direct", RoutingPolicy.TrafficProfile(waiting.ForName("work.test"), profile => false));
+
+            // The service saves such a direction, as the Mac does, but routing does not start with it.
+            RunDirections run = (updates, stop, status) => Task.Delay(Timeout.Infinite, stop);
+            var service = new RoutingController(catalog, run);
+            try
+            {
+                service.Dispatch(new[] { "directions.apply.v2", "",
+                    "work", "Работа", "1", "", "1", "work.test",
+                    "home", "Личный", "0", "", "1", "" });
+                var error = Refusal(() => service.Dispatch(new[] { "directions.start" }));
+                Equal("Направлению «Работа» не выбран VPN: выберите его на странице «Маршруты» или выключите направление", error);
+                Equal("off", service.Dispatch(new[] { "directions.status" })[0]);
+                Equal("Сначала выберите VPN для «Личный» на странице «Маршруты»",
+                    Refusal(() => service.Dispatch(new[] { "directions.set-enabled.v2", "home", "1" })));
+            }
+            finally
+            {
+                service.BeginShutdown().GetAwaiter().GetResult();
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+            }
         }
 
         private static void ChoosesDirectionsByPriority(string catalog)
@@ -2092,6 +2175,13 @@ namespace Commutator
                 "home", "Дом", "1", "personal.ovpn", "" }));
             Reject(() => service.Dispatch(new[] { "route", "delete", "0.0.0.0" }));
             Equal("off", service.Dispatch(new[] { "status" })[0]);
+        }
+
+        private static string Refusal(Action action)
+        {
+            try { action(); }
+            catch (OpenVpnSessionException error) { return error.Message; }
+            throw new InvalidOperationException("The service accepted an invalid command.");
         }
 
         private static void Reject(Action action)

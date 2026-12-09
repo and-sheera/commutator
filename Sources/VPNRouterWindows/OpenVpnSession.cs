@@ -319,17 +319,23 @@ namespace Commutator
                     updates.Health = applied.Items.Where(item => item.Enabled).ToDictionary(item => item.Id, item =>
                         ready.Contains(item.Profile) ? DirectionHealth.Ready :
                         item.Profile == RoutingDirections.Direct || connected.Contains(item.Profile) ? DirectionHealth.DnsUnavailable :
-                        item.BlockWhenDown ? DirectionHealth.Blocked : DirectionHealth.DirectFallback, StringComparer.Ordinal);
+                        item.BlockWhenDown || item.Profile.Length == 0 ? DirectionHealth.Blocked : DirectionHealth.DirectFallback,
+                        StringComparer.Ordinal);
                     updates.Degraded = applicationError != null || !available;
                     showStatus(applicationError ?? (available ? "Маршрутизация IPv4 включена" :
                         required.Any(ready.Contains) ? "Маршрутизация работает частично." : "Подключения недоступны."),
                         applied.Items.Where(item => item.Enabled).SelectMany(item =>
                         {
                             string state;
-                            if (!states.TryGetValue(item.Profile, out state))
-                                state = "Нет подключения";
-                            if (item.Profile != RoutingDirections.Direct && !connected.Contains(item.Profile))
-                                state += item.BlockWhenDown ? " · Трафик заблокирован" : " · Прямой выход";
+                            if (item.Profile.Length == 0)
+                                state = "VPN не выбран · Трафик заблокирован";
+                            else
+                            {
+                                if (!states.TryGetValue(item.Profile, out state))
+                                    state = "Нет подключения";
+                                if (item.Profile != RoutingDirections.Direct && !connected.Contains(item.Profile))
+                                    state += item.BlockWhenDown ? " · Трафик заблокирован" : " · Прямой выход";
+                            }
                             return new[] { item.Id, state };
                         }).ToArray());
                     // Outage policy can be in effect even when a VPN has not connected.
