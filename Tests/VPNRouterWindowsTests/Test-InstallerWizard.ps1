@@ -28,8 +28,14 @@ public static class InstallerTestWindow
 try {
     Set-Content -LiteralPath (Join-Path $payload 'packet.txt') -Encoding Ascii -Value 'offline-fixture'
     Set-Content -LiteralPath (Join-Path $payload 'windows-package.ps1') -Encoding UTF8 -Value @'
-param([switch]$Install, [string]$PublisherSource, [version]$UpdateVersion)
+param([switch]$Install, [switch]$Uninstall, [switch]$Quiet, [string]$PublisherSource, [version]$UpdateVersion)
 $ErrorActionPreference = 'Stop'
+if ($Uninstall -and $Quiet) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    [Console]::WriteLine('Проверка удаления')
+    [IO.File]::WriteAllText($env:COMMUTATOR_WIZARD_TEST_EVIDENCE, 'uninstall')
+    exit ([int]$env:COMMUTATOR_WIZARD_TEST_RESULT)
+}
 if (-not $Install -or -not (Test-Path -LiteralPath $PublisherSource -PathType Leaf) -or
     (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'packet.txt')) -ne 'offline-fixture') {
     exit 97
@@ -41,7 +47,8 @@ $result = [int]$env:COMMUTATOR_WIZARD_TEST_RESULT
 if ($result -eq 1) { [Console]::Error.WriteLine('Подставная ошибка установки') }
 exit $result
 '@
-    & $compiler /Q "/O$stage" "/DWizardTest=$caseId" /DPackageVersion=1.2.3.4 "/DPayloadDir=$payload" $installer | Out-Host
+    Copy-Item -LiteralPath (Join-Path $payload 'windows-package.ps1') -Destination $stage
+    & $compiler /Q "/O$stage" "/DWizardTest=$caseId" "/DWizardTestDirectory=$stage" /DPackageVersion=1.2.3.4 "/DPayloadDir=$payload" $installer | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Failed to build the wizard fixture.' }
     $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $resultFile
     foreach ($scenario in @(@(0, 0), @(3010, 3010), @(1, 3))) {
@@ -65,6 +72,35 @@ exit $result
         if (-not (Select-String -LiteralPath $log -Encoding UTF8 -SimpleMatch $expectedText -Quiet)) {
             Get-Content -LiteralPath $log -Tail 35 | Out-Host
             throw 'The wizard did not report the backend progress or error.'
+        }
+        if ($result -in 0, 3010) {
+            $uninstaller = Join-Path $stage 'Uninstall\unins000.exe'
+            if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+                throw 'Successful installation did not write the native uninstaller.'
+            }
+            foreach ($uninstallResult in 1, 0) {
+                $env:COMMUTATOR_WIZARD_TEST_RESULT = "$uninstallResult"
+                $removeLog = Join-Path $stage 'uninstall.log'
+                [IO.File]::Delete($removeLog)
+                $remove = Start-Process -FilePath $uninstaller -PassThru -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES',
+                    '/NORESTART', ('/LOG="{0}"' -f $removeLog))
+                try {
+                    if (-not $remove.WaitForExit(20000)) { throw 'The uninstaller launcher did not exit.' }
+                    # The loader can return before the temporary uninstaller removes its own files and closes the log.
+                    $deadline = [Diagnostics.Stopwatch]::StartNew()
+                    while ($deadline.Elapsed.TotalSeconds -lt 5 -and
+                        -not (Select-String -LiteralPath $removeLog -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)) {
+                        Start-Sleep -Milliseconds 50
+                    }
+                    if (($remove.ExitCode -eq 0) -ne ($uninstallResult -eq 0) -or
+                        [IO.File]::ReadAllText($resultFile) -ne 'uninstall' -or
+                        (Test-Path -LiteralPath $uninstaller) -ne ($uninstallResult -ne 0)) {
+                        if (Test-Path -LiteralPath $removeLog) { Get-Content -LiteralPath $removeLog -Tail 30 | Out-Host }
+                        throw "Unexpected uninstaller result for stub $uninstallResult (exit $($remove.ExitCode), entry point exists: $(Test-Path -LiteralPath $uninstaller))."
+                    }
+                }
+                finally { $remove.Dispose() }
+            }
         }
     }
 
@@ -91,13 +127,18 @@ exit $result
         if ($wizard) { $wizard.Dispose() }
         $cancel.Dispose()
     }
-    'OK: the Inno wizard extracts embedded files, reports progress, error and reboot, and cancels before installation.'
+    'OK: Inno installation, progress, reboot, error, cancel and retryable native uninstallation.'
 }
 finally {
     $env:COMMUTATOR_WIZARD_TEST_RESULT = $priorResult
     $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $priorEvidence
     foreach ($file in [IO.Directory]::EnumerateFiles($payload)) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($payload)
+    $uninstallDirectory = Join-Path $stage 'Uninstall'
+    if (Test-Path -LiteralPath $uninstallDirectory) {
+        foreach ($file in [IO.Directory]::EnumerateFiles($uninstallDirectory)) { [IO.File]::Delete($file) }
+        [IO.Directory]::Delete($uninstallDirectory)
+    }
     foreach ($file in [IO.Directory]::EnumerateFiles($stage)) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($stage)
 }

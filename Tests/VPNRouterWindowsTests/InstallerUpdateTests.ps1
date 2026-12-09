@@ -15,7 +15,7 @@ $status = 'Valid'
 
 # Substitute the installed record and OS trust results, then invoke the same verifier the window starts.
 function Get-ItemProperty([string]$LiteralPath) {
-    if ($LiteralPath -notlike '*\Uninstall\Commutator') { throw 'Unexpected registry access.' }
+    if ($LiteralPath -ne 'HKLM:\SOFTWARE\Commutator') { throw 'Unexpected registry access.' }
     @{
         DisplayVersion = $installedVersion.ToString(4)
         InstallLocation = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Commutator'

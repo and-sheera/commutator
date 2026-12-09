@@ -13,7 +13,9 @@ $profiles = Join-Path $app 'Profiles'
 $maintenance = Join-Path $env:ProgramFiles 'Commutator Maintenance\windows-package.ps1'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Коммутатор.lnk'
 $uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
-$key = Join-Path $uninstall 'Commutator'
+$key = Join-Path $uninstall 'Commutator_is1'
+$packageKey = 'HKLM:\SOFTWARE\Commutator'
+$uninstallDirectory = Join-Path $env:ProgramFiles 'Commutator Uninstall'
 $group = 'Commutator Operators'
 $powershell = Join-Path $PSHOME 'powershell.exe'
 $baselinePath, $updatePath, $brokenPath = @(@($Baseline, $Update, $BrokenUpdate) | ForEach-Object {
@@ -39,7 +41,9 @@ function Get-VendorProducts {
 }
 
 function Assert-Removed {
-    if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $shortcut) -or
+    if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $packageKey) -or (Test-Path -LiteralPath $app) -or
+        (Test-Path -LiteralPath $shortcut) -or
+        (Test-Path -LiteralPath $uninstallDirectory) -or
         (Test-Path -LiteralPath (Split-Path -Parent $maintenance)) -or (Get-Service CommutatorRouting -ErrorAction SilentlyContinue) -or
         (Get-LocalGroup $group -ErrorAction SilentlyContinue) -or (Get-NetAdapter -Name 'Commutator TAP*' -ErrorAction SilentlyContinue) -or
         (Get-VendorProducts) -ne $vendor) {
@@ -52,23 +56,25 @@ function Assert-Installed([version]$Version) {
     $display = [version]$record.DisplayVersion
     $actual = [version]::new($display.Major, $display.Minor, [Math]::Max(0, $display.Build), [Math]::Max(0, $display.Revision))
     $entries = @(Get-ChildItem -LiteralPath $uninstall | Where-Object {
-        (Get-ItemProperty -LiteralPath $_.PSPath).InstallLocation -eq $app
+        ([string](Get-ItemProperty -LiteralPath $_.PSPath).InstallLocation).TrimEnd('\') -eq $app
     })
     if ($actual -ne $Version -or (Get-Service CommutatorRouting).Status -ne 'Running' -or $entries.Count -ne 1 -or
-        $record.UninstallString -notmatch '-Uninstall$' -or -not (Test-Path -LiteralPath $shortcut -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Get-Uninstaller $record) -PathType Leaf) -or -not (Test-Path -LiteralPath $shortcut -PathType Leaf) -or
         $OperatorSid -notin (Get-LocalGroupMember -Group $group).SID) {
         throw 'Unexpected installation, service, supported operator, shortcut or uninstall registration.'
     }
+}
+
+function Get-Uninstaller($Record) {
+    $expected = '^"' + [regex]::Escape($uninstallDirectory) + '\\unins[0-9]{3}\.exe"$'
+    if ($Record.UninstallString -notmatch $expected) { throw 'Installed Apps does not point to the native uninstaller.' }
+    $Record.UninstallString.Trim('"')
 }
 
 function Start-Setup([string]$Path, [string[]]$Arguments) {
     $process = Start-Process -FilePath $Path -ArgumentList $Arguments -Wait -PassThru
     try { $process.ExitCode }
     finally { $process.Dispose() }
-}
-
-function Invoke-Maintenance([string]$Arguments) {
-    Start-Setup $powershell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $maintenance), $Arguments)
 }
 
 function Update-FromApplication([string]$Path, [version]$Version) {
@@ -165,7 +171,8 @@ try {
 finally {
     try {
         if (Test-Path -LiteralPath $maintenance) {
-            if ((Invoke-Maintenance '-Uninstall -Quiet') -notin 0, 3010) { throw 'Uninstall failed.' }
+            $uninstaller = Get-Uninstaller (Get-ItemProperty -LiteralPath $key)
+            if ((Start-Setup $uninstaller $silent) -ne 0) { throw 'Uninstall failed.' }
         }
     }
     finally {

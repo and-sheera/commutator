@@ -31,7 +31,8 @@ $serviceName = 'CommutatorRouting'
 $profilesDirectory = Join-Path $appDirectory 'Profiles'
 $routingUpdate = Join-Path $profilesDirectory 'routing-update.v1'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Коммутатор.lnk'
-$uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator'
+$packageKey = 'HKLM:\SOFTWARE\Commutator'
+$uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator_is1'
 $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
@@ -110,7 +111,7 @@ function Assert-UpdateVersion($Record, [version]$Version) {
 }
 
 function Assert-UpdatePackage([string]$Path) {
-    $record = Get-ItemProperty -LiteralPath $uninstallKey
+    $record = Get-ItemProperty -LiteralPath $packageKey
     Assert-UpdateVersion $record $UpdateVersion
     if (-not $record.UpdatePublisher -or (Get-PackagePublisher $Path) -cne $record.UpdatePublisher) {
         throw 'Подпись пакета не совпадает с подписью установленного издателя.'
@@ -175,7 +176,7 @@ if ($ApplyUpdate) {
 
 function Remove-Package {
     Assert-InstalledDirectory $maintenance
-    $record = Get-ItemProperty -LiteralPath $uninstallKey
+    $record = Get-ItemProperty -LiteralPath $packageKey
     $packageId = [guid]::ParseExact($record.PackageId, 'D')
     if (Test-Path -LiteralPath (Join-Path $appDirectory "package-$packageId")) {
         Assert-DesktopClosed
@@ -196,7 +197,7 @@ function Remove-Package {
         [IO.File]::Delete((Join-Path $maintenance $file))
     }
     [IO.Directory]::Delete($maintenance)
-    Remove-Item -LiteralPath $uninstallKey
+    Remove-Item -LiteralPath $packageKey
 }
 
 function Assert-SameEngineFiles([string]$Archive, [string[]]$Names, [string]$Directory) {
@@ -262,6 +263,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     Assert-InstalledDirectory $appDirectory
     Assert-InstalledDirectory $profilesDirectory
     $packageId = [guid]::ParseExact($Record.PackageId, 'D')
+    $uninstallRecord = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
     $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
     if ($Record.InstallLocation -ne $appDirectory -or
         -not (Test-Path -LiteralPath (Join-Path $appDirectory "package-$packageId") -PathType Leaf) -or
@@ -339,9 +341,11 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             [IO.File]::Copy((Join-Path $PSScriptRoot $name), $updates[$name], $true)
         }
         Start-InstalledService $handle $resume
-        Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Version
-        Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayIcon -Value $desktopExe
-        Set-ItemProperty -LiteralPath $uninstallKey -Name UpdatePublisher -Value $Publisher
+        Set-ItemProperty -LiteralPath $packageKey -Name DisplayVersion -Value $Version
+        Set-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher -Value $Publisher
+        if ($uninstallRecord) {
+            Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Version
+        }
     }
     catch {
         $failure = $_
@@ -353,14 +357,16 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
                     if (Test-Path -LiteralPath $backup) { [IO.File]::Copy($backup, $updates[$name], $true) }
                     else { [IO.File]::Delete($updates[$name]) }
                 }
-                Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Record.DisplayVersion
-                Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayIcon -Value $Record.DisplayIcon
+                Set-ItemProperty -LiteralPath $packageKey -Name DisplayVersion -Value $Record.DisplayVersion
+                if ($uninstallRecord) {
+                    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $uninstallRecord.DisplayVersion
+                }
                 if ($null -eq $Record.UpdatePublisher) {
-                    if ($null -ne (Get-ItemProperty -LiteralPath $uninstallKey).UpdatePublisher) {
-                        Remove-ItemProperty -LiteralPath $uninstallKey -Name UpdatePublisher
+                    if ($null -ne (Get-ItemProperty -LiteralPath $packageKey).UpdatePublisher) {
+                        Remove-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher
                     }
                 }
-                else { Set-ItemProperty -LiteralPath $uninstallKey -Name UpdatePublisher -Value $Record.UpdatePublisher }
+                else { Set-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher -Value $Record.UpdatePublisher }
             }
             $handle.Refresh()
             if ($restartOld -and $handle.Status -eq 'Stopped') { Start-InstalledService $handle $resume }
@@ -423,10 +429,10 @@ function Install-Package {
     if ((Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $dependencies.Xray.File) -Algorithm SHA256).Hash -ne $dependencies.Xray.Sha256) {
         throw 'Архив Xray повреждён. Получите установщик заново.'
     }
-    if (Test-Path -LiteralPath $uninstallKey) {
+    if (Test-Path -LiteralPath $packageKey) {
         # Inno always deletes its temporary directory, including on an unsuccessful rollback.
         $rollback = New-PrivatePackageDirectory 'Rollback'
-        try { Update-Package (Get-ItemProperty -LiteralPath $uninstallKey) $version $dependencies $publisher $rollback }
+        try { Update-Package (Get-ItemProperty -LiteralPath $packageKey) $version $dependencies $publisher $rollback }
         finally {
             if (-not (Test-Path -LiteralPath (Join-Path $rollback 'KeepRollback'))) {
                 foreach ($file in [IO.Directory]::EnumerateFiles($rollback)) { [IO.File]::Delete($file) }
@@ -451,23 +457,15 @@ function Install-Package {
         foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $maintenance
         }
-        $null = New-Item -Path $uninstallKey
+        $null = New-Item -Path $packageKey
         $properties = @{
-            DisplayName = 'Коммутатор'
             DisplayVersion = $version
             UpdatePublisher = $publisher
-            DisplayIcon = $desktopExe
             InstallLocation = $appDirectory
             PackageId = $packageId
-            Desktop = $true
         }
-        $properties.UninstallString = '"{0}" -WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File "{1}" -Uninstall' -f $powershell, $maintenanceScript
-        $properties.QuietUninstallString = $properties.UninstallString + ' -Quiet'
         foreach ($property in $properties.GetEnumerator()) {
-            $null = New-ItemProperty -LiteralPath $uninstallKey -Name $property.Key -Value $property.Value -PropertyType String
-        }
-        foreach ($property in 'NoModify', 'NoRepair') {
-            $null = New-ItemProperty -LiteralPath $uninstallKey -Name $property -Value 1 -PropertyType DWord
+            $null = New-ItemProperty -LiteralPath $packageKey -Name $property.Key -Value $property.Value -PropertyType String
         }
         Write-Step 'Установка движков, драйвера и службы…'
         $registration = @{
@@ -484,14 +482,14 @@ function Install-Package {
     catch {
         $failure = $_
         try {
-            if ((Get-ItemProperty -LiteralPath $uninstallKey -Name PackageId -ErrorAction SilentlyContinue).PackageId -eq $packageId) {
+            if ((Get-ItemProperty -LiteralPath $packageKey -Name PackageId -ErrorAction SilentlyContinue).PackageId -eq $packageId) {
                 Remove-Package
             }
             else {
                 foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
                     [IO.File]::Delete((Join-Path $maintenance $file))
                 }
-                if (Test-Path -LiteralPath $uninstallKey) { Remove-Item -LiteralPath $uninstallKey }
+                if (Test-Path -LiteralPath $packageKey) { Remove-Item -LiteralPath $packageKey }
                 [IO.Directory]::Delete($maintenance)
             }
         }

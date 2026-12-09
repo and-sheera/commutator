@@ -90,7 +90,7 @@ namespace Commutator
     // Updates run in the interactive client. Only the installed maintenance script runs elevated.
     internal sealed class WindowsUpdater
     {
-        private const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator";
+        private const string PackageKey = @"SOFTWARE\Commutator";
         private readonly Version installed = Assembly.GetExecutingAssembly().GetName().Version;
         private WindowsRelease release;
         private string downloaded;
@@ -112,7 +112,7 @@ namespace Commutator
         {
             release = null;
             downloaded = null;
-            using (var record = Registry.LocalMachine.OpenSubKey(UninstallKey))
+            using (var record = Registry.LocalMachine.OpenSubKey(PackageKey))
             {
                 Version version;
                 if (record == null ||
