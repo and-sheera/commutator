@@ -21,7 +21,7 @@ make app требует полный Xcode: actool собирает Config/Symbo
 # Conventions
 - Имя в интерфейсе и текстах — «Коммутатор» (склоняется), его задаёт Config/ru.lproj/InfoPlist.strings. Латиницей — Commutator: файл .app, pkg, репозиторий. CFBundleDisplayName в AppInfo.plist совпадает с именем файла, иначе Finder не подставит русское имя.
 - Не переименовывать, иначе сломается обновление установленных копий: com.vpnrouter.*, VPNRouter*, VPNROUTER_*, PF-anchor com.apple/vpn-router, /var/log/vpn-router.log, /var/run/vpn-router-pf.conf.
-- Specs, планы, todo, разборы кладём в local/ (в .gitignore).
+- Спецификации, планы, задачи и разборы храните в `local/` (в `.gitignore`). При постановке и закрытии задач применяйте [правила приёмки трекера](docs/agents/issue-tracker.md#приёмка).
 - CommutatorRouting и VPNRouterCore вычисляют политику без системных вызовов. На macOS маршруты, PF и DNS меняет только VPNRouterDaemon (root) и только через CommandRunner. VPNRouterApp — UI и XPC-клиент без root.
 - Тексты для пользователя — по-русски, комментарии в коде — по-английски и объясняют «почему».
 - При изменении оболочки Slint сверяйте интерфейс и пользовательские сценарии с прежним окном macOS в `Sources/VPNRouterApp/VPNRouterApp.swift`. На Windows сохраняйте состав, порядок и раскладку разделов, названия действий и результат сценариев. Системные диалоги, рамка окна и значок оформляются средствами соответствующей ОС. Расхождения фиксируйте в локальном трекере до приёмки.
