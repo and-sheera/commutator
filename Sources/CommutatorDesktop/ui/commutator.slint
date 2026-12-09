@@ -1,4 +1,4 @@
-import { AboutSlint, Button, ComboBox, LineEdit, Palette, ListView, ScrollView, Switch, TextEdit } from "std-widgets.slint";
+import { AboutSlint, Button, ComboBox, LineEdit, Palette, ListView, ScrollView, Spinner, Switch, TextEdit } from "std-widgets.slint";
 
 export struct Route {
     id: string,
@@ -8,7 +8,8 @@ export struct Route {
     block: bool,
     rules: string,
     detail: string,
-    server-check-supported: bool,
+    // The tunnel's phase for the dot before the subtitle; empty without one.
+    dot: string,
     fix-profile: bool,
     show-log: bool,
     // A subscription about to run out, said under the row.
@@ -39,6 +40,9 @@ export struct Vpn {
 
 export struct ConnectionCheck {
     status: string,
+    // An answer came; otherwise `answer` says why there is none.
+    ok: bool,
+    answer: string,
     address: string,
     location: string,
     provider: string,
@@ -160,6 +164,17 @@ component CheckField inherits HorizontalLayout {
     Hint { text: root.value; color: Palette.foreground; horizontal-stretch: 1; }
 }
 
+// The check mark or the warning sign of a check, as the SwiftUI window draws them.
+component StatusMark inherits Text {
+    in property <bool> ok;
+
+    text: root.ok ? "✔" : "⚠";
+    color: root.ok ? #34c759 : #ff9500;
+    vertical-alignment: center;
+    accessible-role: image;
+    accessible-label: root.ok ? "Ответ получен" : "Ответа нет";
+}
+
 component CheckResult inherits VerticalLayout {
     in property <string> label;
     in property <string> request;
@@ -167,10 +182,12 @@ component CheckResult inherits VerticalLayout {
 
     spacing: 4px;
     HorizontalLayout {
-        Heading { text: root.label; horizontal-stretch: 1; }
-        Hint { text: root.result.status; }
+        spacing: 10px;
+        Text { text: root.label; color: Palette.foreground; horizontal-stretch: 1; vertical-alignment: center; }
+        StatusMark { ok: root.result.ok; }
     }
     CheckField { label: "Запрос"; value: root.request; }
+    if !root.result.ok: CheckField { label: "Ответ"; value: root.result.answer; }
     if root.result.address != "": CheckField { label: "Видят адрес"; value: root.result.address; }
     if root.result.location != "": CheckField { label: "Откуда"; value: root.result.location; }
     if root.result.provider != "": CheckField { label: "Провайдер"; value: root.result.provider; }
@@ -270,7 +287,6 @@ export component DesktopWindow inherits Window {
     in property <bool> busy;
     // Checks and the log change nothing, so each holds up only its own buttons.
     in property <bool> checking;
-    in property <bool> checking-direction;
     in property <bool> checking-site;
     in property <bool> loading-log;
     in property <bool> checking-update;
@@ -299,18 +315,17 @@ export component DesktopWindow inherits Window {
     in property <bool> subscription-agent-supported;
     in property <string> subscription-agent;
     in property <bool> checks-supported;
-    in property <bool> direction-checks-supported;
     in property <bool> profile-name-supported;
     in property <string> checked-at;
     in property <ConnectionCheck> foreign-check;
     in property <ConnectionCheck> domestic-check;
-    in property <string> site-check;
-    in-out property <string> site-result;
+    // «Проверить сайт»: the line under the field, whether the site answered, and why its route
+    // may be another site's.
+    in-out property <string> site-line;
+    in property <bool> site-ok;
+    in-out property <string> site-note;
     in-out property <string> site-rule-host;
-    in-out property <string> site-rule-notice;
     in property <[Route]> rule-directions;
-    in property <[string]> rule-direction-names;
-    in-out property <string> direction-check;
     in property <string> diagnostics;
     in property <bool> traffic-supported;
     in-out property <bool> watching-traffic;
@@ -325,7 +340,7 @@ export component DesktopWindow inherits Window {
     private property <bool> waiting-for-data: !online && ((page == 0 && live-routes.length == 0)
         || (page == 1 && routes.length == 0) || (page == 2 && profiles.length == 0));
     private property <bool> has-route: selected >= 0 && selected < routes.length;
-    private property <Route> current: has-route ? routes[selected] : { id: "", name: "", vpn: "", enabled: false, block: true, rules: "", detail: "", server-check-supported: false };
+    private property <Route> current: has-route ? routes[selected] : { id: "", name: "", vpn: "", enabled: false, block: true, rules: "", detail: "", dot: "" };
     private property <bool> shows-custom-rules: current.id != fallback;
     private property <int> target-index: root.choice-index(root.choices, current.vpn);
     private property <string> parent-id: target-index >= 0 && root.choices[target-index].parent != "" ? root.choices[target-index].parent : current.vpn;
@@ -375,8 +390,6 @@ export component DesktopWindow inherits Window {
     callback copy-diagnostics(string);
     callback set-traffic(bool);
     callback check-connection();
-    callback check-direction(string);
-    callback check-server(string);
     callback check-site(string);
     callback add-site-rule(string);
     callback open-route(string);
@@ -537,119 +550,139 @@ export component DesktopWindow inherits Window {
                     Button { text: "Добавить VPN…"; clicked => { root.page = 2; root.adding-vpn = true; root.import-direction = ""; } }
                 }
             }
-            if root.page == 0 && !root.waiting-for-data && (!root.online || root.profiles.length != 0): FormPage {
-                side-inset: root.content-inset;
-                if root.online || root.live-routes.length > 0: HorizontalLayout {
-                    Heading { text: "Направления"; horizontal-stretch: 1; }
-                }
-                if root.live-routes.length > 0: SectionBox {
-                    for row[index] in root.live-routes: VerticalLayout {
-                        spacing: 5px;
-                        HorizontalLayout {
-                            spacing: 10px;
-                            VerticalLayout {
-                                spacing: 3px;
-                                alignment: center;
-                                horizontal-stretch: 1;
-                                Text { text: row.name; color: Palette.foreground; wrap: word-wrap; }
-                                Hint { text: row.detail; }
-                                if row.enabled && row.warning != "": Text {
-                                    text: row.warning;
-                                    font-size: 12px;
-                                    color: #ff9500;
-                                    wrap: word-wrap;
-                                }
-                            }
-                            if root.direction-checks-supported && row.enabled && !row.fix-profile: Button {
-                                text: "Проверить";
-                                accessible-label: "Проверить подключение · " + row.name;
-                                enabled: root.online && root.running && !root.checking-direction && !root.dirty;
-                                clicked => { root.direction-check = ""; root.check-direction(row.id); }
-                            }
-                            if root.direction-checks-supported && row.enabled && row.server-check-supported && !row.fix-profile: Button {
-                                text: "Проверить сервер";
-                                accessible-label: "Проверить сервер VPN · " + row.name;
-                                enabled: root.online && root.running && !root.checking-direction && !root.dirty;
-                                clicked => { root.direction-check = ""; root.check-server(row.id); }
-                            }
-                            if row.show-log: Button {
-                                text: "Журнал";
-                                clicked => {
-                                    root.page = 4;
-                                    root.show-traffic = false;
-                                    if root.online { root.load-diagnostics(); }
-                                }
-                            }
-                            if row.fix-profile: Button {
-                                text: "Выбрать VPN…";
-                                clicked => { root.open-route(row.id); }
-                            }
-                            Switch {
-                                checked <=> row.enabled;
-                                enabled: root.online && !root.busy && !root.dirty && row.vpn != "";
-                                accessible-label: row.name;
-                                toggled => { root.toggle-direction(row.id, self.checked); }
-                            }
-                        }
-                        if index < root.live-routes.length - 1: Divider {}
+            if root.page == 0 && !root.waiting-for-data && (!root.online || root.profiles.length != 0): overview-keys := FocusScope {
+                vertical-stretch: 1;
+                // «Проверить» from the keyboard, as ⌘R in the SwiftUI window.
+                capture-key-pressed(event) => {
+                    if (event.modifiers.control || event.modifiers.meta) && (event.text == "r" || event.text == "R") {
+                        if root.checks-supported && root.online && !root.checking { root.check-connection(); }
+                        return accept;
                     }
+                    reject
                 }
-                if root.direction-checks-supported && root.direction-check != "": Hint { text: root.direction-check; }
-                if root.summary != "": Hint { text: root.summary; }
-                if root.checks-supported || root.direction-checks-supported: HorizontalLayout {
-                    padding-top: 5px;
-                    spacing: 10px;
-                    Heading { text: "Проверка подключения"; }
-                    Hint { text: root.checked-at == "" ? "" : "· проверено в " + root.checked-at; horizontal-stretch: 1; }
-                    if root.checks-supported: Button { text: "Проверить"; enabled: root.online && !root.checking; clicked => { root.check-connection(); } }
-                }
-                if root.checks-supported || root.direction-checks-supported: SectionBox {
-                    if root.checks-supported: VerticalLayout {
-                        spacing: 8px;
+                FormPage {
+                    side-inset: root.content-inset;
+                    // No big status block: the state is already by the switch in the sidebar, and what
+                    // it means for traffic fits under the directions.
+                    if root.online || root.live-routes.length > 0: Heading { text: "Направления"; }
+                    if root.live-routes.length > 0: SectionBox {
+                        for row[index] in root.live-routes: VerticalLayout {
+                            spacing: 5px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: row.name; color: Palette.foreground; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        if row.dot != "": Text {
+                                            text: "●";
+                                            font-size: 10px;
+                                            vertical-alignment: center;
+                                            accessible-label: "Фаза: " + row.dot;
+                                            color: row.dot == "connected" ? #34c759 : row.dot == "connecting" ? #007aff
+                                                : row.dot == "reconnecting" ? #ff9500 : row.dot == "error" ? #ff3b30 : #8e8e93;
+                                        }
+                                        Hint { text: row.detail; horizontal-stretch: 1; }
+                                    }
+                                    if row.enabled && row.warning != "": Text {
+                                        text: row.warning;
+                                        font-size: 12px;
+                                        color: #ff9500;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if row.show-log: Button {
+                                    text: "Журнал";
+                                    clicked => {
+                                        root.open-page(4);
+                                        root.show-traffic = false;
+                                        if root.online { root.load-diagnostics(); }
+                                    }
+                                }
+                                if row.fix-profile: Button {
+                                    text: "Выбрать VPN…";
+                                    clicked => { root.open-route(row.id); }
+                                }
+                                Switch {
+                                    checked <=> row.enabled;
+                                    enabled: root.online && !root.busy;
+                                    accessible-label: row.name;
+                                    accessible-description: row.enabled ? "Выключить направление: его сайты пойдут туда же, куда остальной трафик"
+                                        : "Включить направление";
+                                    toggled => { root.toggle-direction(row.id, self.checked); }
+                                }
+                            }
+                            if index < root.live-routes.length - 1: Divider {}
+                        }
+                    }
+                    if root.summary != "": Hint { text: root.summary; }
+                    if root.checks-supported: HorizontalLayout {
+                        padding-top: 5px;
+                        spacing: 10px;
+                        Heading { text: "Проверка подключения"; }
+                        Hint { text: root.checked-at == "" || root.checking ? "" : "· проверено в " + root.checked-at; horizontal-stretch: 1; }
+                        if root.checking: Spinner { indeterminate: true; width: 18px; height: 18px; accessible-label: "Проверка подключения"; }
+                        Button { text: "Проверить"; enabled: root.online && !root.checking; clicked => { root.check-connection(); } }
+                    }
+                    if root.checks-supported: SectionBox {
                         CheckResult { label: "Зарубежные сайты"; request: "cloudflare.com/cdn-cgi/trace"; result: root.foreign-check; }
                         Divider {}
                         CheckResult { label: "Российские сайты"; request: "yandex.ru/internet/api/v0/ip"; result: root.domestic-check; }
                         Divider {}
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        site := LineEdit {
-                            placeholder-text: root.direction-checks-supported ? "Сайт или IPv4-адрес" : "Сайт или IP";
-                            accessible-label: self.placeholder-text;
-                            horizontal-stretch: 1;
-                            accepted => {
-                                if site-button.enabled { site-button.clicked(); }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            site := LineEdit {
+                                placeholder-text: "site.org";
+                                accessible-label: "Сайт или IP";
+                                horizontal-stretch: 1;
+                                accepted => {
+                                    if site-button.enabled { site-button.clicked(); }
+                                }
+                            }
+                            site-button := Button {
+                                text: "Проверить сайт";
+                                enabled: root.online && !root.checking-site && site.text != "";
+                                clicked => {
+                                    root.site-line = "";
+                                    root.site-note = "";
+                                    root.site-rule-host = "";
+                                    root.check-site(site.text);
+                                }
+                            }
+                            if root.checking-site: Spinner { indeterminate: true; width: 18px; height: 18px; accessible-label: "Проверка сайта"; }
+                        }
+                        if root.site-line != "": HorizontalLayout {
+                            spacing: 6px;
+                            StatusMark { ok: root.site-ok; }
+                            Text { text: root.site-line; color: Palette.foreground; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                        if root.site-note != "": Hint { text: root.site-note; }
+                        // Not the rest's direction: applying drops its rules, so the site would not be kept.
+                        if root.site-line != "" && root.site-rule-host != "" && root.rule-directions.length > 0: HorizontalLayout {
+                            alignment: end;
+                            rule-menu := ContextMenuArea {
+                                Menu {
+                                    for target in root.rule-directions: MenuItem {
+                                        title: "«" + target.name + "»";
+                                        enabled: root.online && !root.busy;
+                                        activated => { root.add-site-rule(target.id); }
+                                    }
+                                }
+                                Button {
+                                    text: "Добавить в направление";
+                                    accessible-description: "Сайт попадёт в правила направления, и они сразу применятся";
+                                    enabled: root.online && !root.busy;
+                                    clicked => { rule-menu.show({ x: 0, y: self.height }); }
+                                }
                             }
                         }
-                        site-button := Button {
-                            text: "Проверить сайт";
-                            enabled: root.online && !root.checking-site && site.text != "";
-                            clicked => {
-                                root.site-rule-host = "";
-                                root.site-rule-notice = "";
-                                root.site-result = "";
-                                root.check-site(site.text);
-                            }
-                        }
                     }
-                    if root.direction-checks-supported && root.site-result != "": Hint { text: root.site-result; }
-                    if root.checks-supported && root.site-check != "": Hint { text: root.site-check; }
-                    if root.site-rule-host != "" && root.rule-directions.length > 0: HorizontalLayout {
-                        alignment: end;
-                        spacing: 8px;
-                        target := ComboBox {
-                            model: root.rule-direction-names;
-                            accessible-label: "Направление для сайта " + root.site-rule-host;
-                            horizontal-stretch: 1;
-                        }
-                        Button {
-                            text: "Добавить в направление";
-                            enabled: root.online && !root.busy && target.current-index >= 0
-                                && target.current-index < root.rule-directions.length;
-                            clicked => { root.add-site-rule(root.rule-directions[target.current-index].id); }
-                        }
+                    if root.checks-supported: Hint {
+                        text: "cloudflare.com и yandex.ru отвечают, с каким адресом вас видят, — так же, как их видит браузер, с VPN и без. Страна, город и провайдер определяются по этому адресу через ipinfo.io. «Проверить сайт» открывает настоящее соединение и показывает, через что оно прошло, по применённым правилам. Какие соединения идут через что прямо сейчас — в «Диагностике», вкладка «Трафик».";
                     }
-                    if root.site-rule-notice != "": Hint { text: root.site-rule-notice; }
                 }
             }
             if root.page == 1 && !root.waiting-for-data: routes-keys := FocusScope {

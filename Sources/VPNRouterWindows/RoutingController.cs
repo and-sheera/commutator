@@ -739,9 +739,9 @@ namespace Commutator
         private string[] DescribeSite(string host, string ip)
         {
             if (phase == Off)
-                return new[] { "Маршрутизация выключена, используется обычная сеть.", "" };
+                return new[] { "напрямую: VPN выключен", "" };
             var session = phase == Active ? directionUpdates.Session : null;
-            return session == null ? new[] { "Маршрутизация сейчас меняется.", "" } : session.DescribeSite(host, ip);
+            return session == null ? new[] { "маршрутизация сейчас меняется", "" } : session.DescribeSite(host, ip);
         }
 
         private void RecordState()

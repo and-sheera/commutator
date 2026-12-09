@@ -234,6 +234,23 @@ impl Row<'_> {
         self.vpn == "direct"
     }
 
+    /// A tunnel meant to be up right now, so its phase is worth a coloured dot before the
+    /// subtitle: the phase, as the window names its colour.
+    pub fn dot(&self, routing_on: bool) -> &'static str {
+        match self.tunnel {
+            Some(tunnel) if routing_on && self.enabled && !self.broken && !self.direct() => {
+                match tunnel.phase {
+                    TunnelPhase::Connected => "connected",
+                    TunnelPhase::Connecting => "connecting",
+                    TunnelPhase::Reconnecting => "reconnecting",
+                    TunnelPhase::Error => "error",
+                    TunnelPhase::Disconnected => "disconnected",
+                }
+            }
+            _ => "",
+        }
+    }
+
     /// Where the traffic goes, then its state, then whether it takes the rest. The switch
     /// already says on or off.
     pub fn subtitle(&self, vpn_title: &str, routing_on: bool, clock: Clock) -> String {
@@ -383,6 +400,61 @@ impl Errors {
     }
 }
 
+/// «Проверить сайт»: a real connection to the site's port 443 and the way it went.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SiteCheck {
+    pub host: String,
+    pub address: String,
+    /// false: nothing answered, and `via` is the routing table's account instead of the
+    /// connection's.
+    pub connected: bool,
+    pub via: String,
+    pub milliseconds: Option<i64>,
+    /// Another site last resolved to this address: on a shared CDN address the route is that
+    /// site's.
+    pub shared: bool,
+    /// That site's name, where the system may say it.
+    pub shared_with: String,
+}
+
+impl SiteCheck {
+    /// The line under the field, as RouteCheckRow words it.
+    pub fn line(&self) -> String {
+        if !self.connected {
+            return format!(
+                "{} → {}: соединение не установилось. По таблице маршрутов — {}.",
+                self.host,
+                self.address,
+                self.via.trim_end_matches('.')
+            );
+        }
+        let time = self
+            .milliseconds
+            .map(|ms| format!(" · {ms} мс"))
+            .unwrap_or_default();
+        format!("{} → {} · {}{time}", self.host, self.address, self.via)
+    }
+
+    /// Why the route may be another site's.
+    pub fn note(&self) -> String {
+        if !self.connected || !(self.shared || !self.shared_with.is_empty()) {
+            return String::new();
+        }
+        if self.shared_with.is_empty() {
+            "Этот адрес последним получил другой сайт: у сайтов общий адрес, и путь выбрал тот, \
+             чьё правило выше в списке направлений."
+                .into()
+        } else {
+            format!(
+                "Этот адрес последним получил сайт {}: у сайтов общий адрес, и путь выбрал тот, \
+                 чьё правило выше в списке направлений.",
+                self.shared_with
+            )
+        }
+    }
+}
+
 /// Under a direction's rules: how to write them, how many there are and, with more than one
 /// direction, which wins.
 pub fn rules_note(rules: &str, directions: usize) -> String {
@@ -417,6 +489,46 @@ pub fn clean_rules(old: &str, new: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_site_check_reads_like_the_mac() {
+        let mut check = SiteCheck {
+            host: "site.org".into(),
+            address: "203.0.113.7".into(),
+            connected: true,
+            via: "через «Работа»".into(),
+            milliseconds: Some(42),
+            ..SiteCheck::default()
+        };
+        assert_eq!(
+            check.line(),
+            "site.org → 203.0.113.7 · через «Работа» · 42 мс"
+        );
+        assert_eq!(check.note(), "");
+        check.shared_with = "cdn.example".into();
+        assert!(
+            check
+                .note()
+                .starts_with("Этот адрес последним получил сайт cdn.example:")
+        );
+        check.shared_with.clear();
+        check.shared = true;
+        assert!(
+            check
+                .note()
+                .starts_with("Этот адрес последним получил другой сайт:")
+        );
+        check.connected = false;
+        assert_eq!(
+            check.line(),
+            "site.org → 203.0.113.7: соединение не установилось. По таблице маршрутов — через «Работа»."
+        );
+        assert_eq!(
+            check.note(),
+            "",
+            "a site that did not answer shares nothing"
+        );
+    }
+
     #[test]
     fn the_rules_note_counts_entries_and_names_the_order_with_several_directions() {
         assert_eq!(

@@ -305,11 +305,11 @@ namespace Commutator
             lock (gate)
             {
                 if (!policyReady)
-                    return new[] { "Маршрутизация сейчас меняется.", "" };
+                    return new[] { "маршрутизация сейчас меняется", "" };
                 if (address != null && !IsUnicast(address))
-                    return new[] { "Локальный или служебный IPv4-адрес.", "" };
+                    return new[] { "напрямую: локальный или служебный адрес", "" };
                 if ((host.Length > 0 && IsEndpoint(host)) || (address != null && endpoints.ContainsKey(address)))
-                    return new[] { "Служебный адрес VPN.", "" };
+                    return new[] { "напрямую: адрес сервера VPN", "" };
                 RoutingDirection direction;
                 Binding binding = null;
                 bool named = false;
@@ -318,23 +318,25 @@ namespace Commutator
                 else if (bindings.TryGetValue(address, out binding))
                 {
                     if (binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
-                        return new[] { "Адрес зарезервирован для DNS.", "" };
+                        return new[] { "адрес зарезервирован для DNS", "" };
                     direction = binding.Dns.DirectionFor(IPv4Network.Number(address), policy, connected.Contains, out named);
                 }
                 else
                     direction = policy.ForAddress(IPv4Network.Number(address), Array.Empty<string>());
 
+                // Worded as the macOS window's «через «Работа»» and «напрямую».
                 string path = RoutingPolicy.TrafficProfile(direction, connected.Contains);
-                string description = path == null ? "Трафик заблокирован: VPN недоступен." :
-                    path != RoutingDirections.Direct ? "Через VPN." :
+                string name = direction == null ? "" : "«" + direction.Name + "»";
+                string description = path == null ? "заблокировано: VPN " + name + " недоступен" :
+                    path != RoutingDirections.Direct ? "через " + name :
                     direction != null && direction.Profile != RoutingDirections.Direct
-                        ? "Прямой выход при обрыве VPN." : "Прямой выход.";
-                if (direction != null)
-                    description = direction.Name + " · " + description;
-                if (host.Length != 0 && named && binding.Dns.HasOtherLiveName(host))
-                    description += " Общий IPv4 уже используется другим доменом.";
+                        ? "напрямую: VPN " + name + " недоступен" : "напрямую";
+                // Another site's name on this address stays out: the window says only that it
+                // is shared.
+                bool shared = host.Length != 0 && named && binding.Dns.HasOtherLiveName(host);
                 uint index = PathIndex(direction);
-                return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture) };
+                return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture),
+                    shared ? "shared" : "" };
             }
         }
 

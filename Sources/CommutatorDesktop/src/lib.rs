@@ -21,7 +21,7 @@ mod macos;
 mod view;
 
 pub use link::Link;
-use view::{Clock, Errors, Phase, Quota, Row, Tunnel};
+use view::{Clock, Errors, Phase, Quota, Row, SiteCheck, Tunnel};
 
 // Replies come from separately built clients; a missing field takes its default instead of
 // failing the whole reply, which the window would otherwise treat as a lost connection.
@@ -35,8 +35,6 @@ struct RouteData {
     block: bool,
     rules: String,
     // State the service reports; the draft sent back carries only what the user edits.
-    #[serde(skip_serializing)]
-    server_check_supported: bool,
     /// Present while routing runs this direction's VPN.
     #[serde(skip_serializing)]
     tunnel: Option<Tunnel>,
@@ -54,7 +52,6 @@ impl From<RouteData> for Route {
             enabled: row.enabled,
             block: row.block,
             rules: row.rules.into(),
-            server_check_supported: row.server_check_supported,
             ..Self::default()
         }
     }
@@ -303,8 +300,6 @@ struct Snapshot {
     #[serde(default)]
     checks_supported: bool,
     #[serde(default)]
-    direction_checks_supported: bool,
-    #[serde(default)]
     profile_name_supported: bool,
     #[serde(default)]
     checked_at: String,
@@ -312,8 +307,8 @@ struct Snapshot {
     foreign_check: ConnectionCheckData,
     #[serde(default)]
     domestic_check: ConnectionCheckData,
-    #[serde(default)]
-    site_check: String,
+    /// The last «Проверить сайт», where the client keeps it in its state.
+    site: Option<SiteCheck>,
     site_rule_host: Option<String>,
     #[serde(default)]
     traffic_supported: bool,
@@ -335,8 +330,20 @@ struct ConnectionCheckData {
 }
 
 impl From<ConnectionCheckData> for ConnectionCheck {
+    /// The clients say how a check went in a word; the window words a missing answer as the
+    /// SwiftUI window does.
     fn from(check: ConnectionCheckData) -> Self {
+        let ok = check.status == "Проверено";
+        let answer = match check.status.as_str() {
+            "Проверено" => "",
+            "Проверка…" => "проверка…",
+            "Нет ответа" => "не пришёл за 8 секунд",
+            "Адрес не получен" => "адрес не получен",
+            _ => "ещё не проверялось",
+        };
         Self {
+            ok,
+            answer: answer.into(),
             status: check.status.into(),
             address: check.address.into(),
             location: check.location.into(),
@@ -394,8 +401,7 @@ pub struct Reply {
     state: Option<Snapshot>,
     error: Option<String>,
     diagnostics: Option<String>,
-    direction_check: Option<String>,
-    site_result: Option<String>,
+    site: Option<SiteCheck>,
     site_rule_host: Option<String>,
     site_rule: Option<SiteRule>,
     draft: Option<Draft>,
@@ -501,6 +507,7 @@ fn present(state: &Snapshot, clock: Clock) -> (Vec<Route>, String) {
                     clock,
                 )
                 .into(),
+            dot: row.dot(state.running).into(),
             fix_profile: row.broken,
             show_log: row.shows_log(),
             warning: data
@@ -603,6 +610,13 @@ fn follow(next: Next, window: &DesktopWindow, commands: &Commands) {
 }
 
 /// How sites see you, as the SwiftUI menu puts it in a word: the country, or that nobody answered.
+/// «Проверить сайт»'s answer under the field.
+fn show_site(window: &DesktopWindow, site: &SiteCheck) {
+    window.set_site_line(site.line().into());
+    window.set_site_ok(site.connected);
+    window.set_site_note(site.note().into());
+}
+
 fn seen_as(check: &ConnectionCheck, checking: bool) -> SharedString {
     if checking {
         return "…".into();
@@ -700,6 +714,34 @@ impl Shell {
         }
         window.set_page(page);
         Next::Nothing
+    }
+
+    /// A direction's switch, as AppModel.setDirection: one without a VPN waits for one, and edits
+    /// waiting for «Применить» stay, with this switch in them too.
+    fn toggle_direction(&self, window: &DesktopWindow, id: &str, enabled: bool) -> Next {
+        let live = window.get_live_routes();
+        let Some((index, mut row)) = live.iter().enumerate().find(|(_, row)| row.id == id) else {
+            return Next::Nothing;
+        };
+        if enabled && row.fix_profile {
+            // The switch has moved already: it goes back until there is a VPN to run.
+            row.enabled = false;
+            live.set_row_data(index, row.clone());
+            self.errors.borrow_mut().failed(format!(
+                "Сначала выберите VPN для «{}» на странице «Маршруты»",
+                row.name
+            ));
+            self.show_error(window);
+            return Next::Nothing;
+        }
+        if window.get_dirty()
+            && let Some(index) = self.draft.iter().position(|row| row.id == id)
+            && let Some(mut row) = self.draft.row_data(index)
+        {
+            row.enabled = enabled;
+            self.draft.set_row_data(index, row);
+        }
+        Next::Send(json!({"op": "set_direction", "id": id, "enabled": enabled}))
     }
 
     /// «Удалить направление…»: confirmed first, as on the Mac.
@@ -961,12 +1003,13 @@ impl Shell {
             window.set_subscription_agent_supported(state.subscription_agent_supported);
             window.set_subscription_agent(state.subscription_agent.into());
             window.set_checks_supported(state.checks_supported);
-            window.set_direction_checks_supported(state.direction_checks_supported);
             window.set_profile_name_supported(state.profile_name_supported);
             window.set_checked_at(state.checked_at.into());
             window.set_foreign_check(state.foreign_check.into());
             window.set_domestic_check(state.domestic_check.into());
-            window.set_site_check(state.site_check.into());
+            if let Some(site) = &state.site {
+                show_site(window, site);
+            }
             if let Some(host) = state.site_rule_host {
                 window.set_site_rule_host(host.into());
             }
@@ -998,9 +1041,6 @@ impl Shell {
                 .iter()
                 .eq(rule_directions.iter().cloned())
             {
-                window.set_rule_direction_names(model(
-                    rule_directions.iter().map(|row| row.name.clone()),
-                ));
                 window.set_rule_directions(model(rule_directions));
             }
             self.saved_fallback.replace(state.fallback.into());
@@ -1090,11 +1130,8 @@ impl Shell {
             );
             window.set_diagnostics(diagnostics.into());
         }
-        if let Some(result) = reply.direction_check {
-            window.set_direction_check(result.into());
-        }
-        if let Some(result) = reply.site_result {
-            window.set_site_result(result.into());
+        if let Some(site) = &reply.site {
+            show_site(window, site);
         }
         if let Some(host) = reply.site_rule_host {
             window.set_site_rule_host(host.into());
@@ -1102,7 +1139,6 @@ impl Shell {
         if let Some(rule) = reply.site_rule {
             rule.merge_into(&window.get_live_routes());
             rule.merge_into(draft);
-            window.set_site_rule_notice("Правило добавлено.".into());
         }
         if operation == "copy_routes" && failure.is_none() {
             window.set_routes_copied(true);
@@ -1158,13 +1194,13 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
             );
         }
     });
-    let (weak, commands) = (window.as_weak(), tx.clone());
+    let (weak, toggling, commands) = (window.as_weak(), shell.clone(), tx.clone());
     tray.on_toggle_direction(move |id, enabled| {
         if let Some(window) = weak.upgrade() {
-            dispatch(
+            follow(
+                toggling.toggle_direction(&window, &id, enabled),
                 &window,
                 &commands,
-                json!({"op": "set_direction", "id": id.as_str(), "enabled": enabled}),
             );
         }
     });
@@ -1207,7 +1243,6 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
 fn lane(operation: &str) -> Option<&'static str> {
     match operation {
         "check_connection" => Some("checking"),
-        "check_direction" | "check_server" => Some("checking-direction"),
         "check_site" => Some("checking-site"),
         "diagnostics" => Some("loading-log"),
         "update_check" | "update_download" => Some("checking-update"),
@@ -1266,7 +1301,6 @@ impl Commands {
         let running = |name| in_flight.iter().any(|sent| lane(sent) == name);
         window.set_busy(running(None));
         window.set_checking(running(Some("checking")));
-        window.set_checking_direction(running(Some("checking-direction")));
         window.set_checking_site(running(Some("checking-site")));
         window.set_loading_log(running(Some("loading-log")));
         window.set_checking_update(running(Some("checking-update")));
@@ -1292,7 +1326,6 @@ fn bind_site_rule(window: &DesktopWindow, tx: Commands) {
         if let Some(window) = weak.upgrade() {
             let host = window.get_site_rule_host();
             if !host.is_empty() {
-                window.set_site_rule_notice("".into());
                 dispatch(
                     &window,
                     &tx,
@@ -1400,10 +1433,6 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         |enabled| json!({"op":"set_routing","enabled":enabled})
     );
     action!(
-        on_toggle_direction,
-        |id, enabled| json!({"op":"set_direction","id":id.as_str(),"enabled":enabled})
-    );
-    action!(
         on_import_file,
         |direction| json!({"op":"import_file","direction":direction.as_str()})
     );
@@ -1463,14 +1492,6 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         |text| json!({"op":"copy","text":text.as_str()})
     );
     action!(on_check_connection, || json!({"op":"check_connection"}));
-    action!(
-        on_check_direction,
-        |id| json!({"op":"check_direction","id":id.as_str()})
-    );
-    action!(
-        on_check_server,
-        |id| json!({"op":"check_server","id":id.as_str()})
-    );
     action!(
         on_check_site,
         |site| json!({"op":"check_site","text":site.as_str()})
@@ -1536,6 +1557,18 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         window.on_request_delete(move |id| {
             if let Some(window) = weak.upgrade() {
                 follow(deleting.request_delete(&window, &id), &window, &commands);
+            }
+        });
+    }
+    {
+        let (weak, toggling, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_toggle_direction(move |id, enabled| {
+            if let Some(window) = weak.upgrade() {
+                follow(
+                    toggling.toggle_direction(&window, &id, enabled),
+                    &window,
+                    &commands,
+                );
             }
         });
     }
@@ -1984,6 +2017,11 @@ mod tests {
             "«Личный»: заблокировано, «Остальное»: напрямую — пока VPN не подключится"
         );
         assert_eq!(harness.overview(0).detail, "Профиль · подключён с 13:00");
+        assert_eq!(
+            [0, 1, 2].map(|index| harness.overview(index).dot.to_string()),
+            ["connected", "reconnecting", "error"],
+            "each live tunnel has its phase's dot"
+        );
         assert_eq!(harness.overview(1).detail, "Профиль · переподключение");
         assert!(!harness.overview(1).show_log);
         let failed = harness.overview(2);
@@ -3127,6 +3165,322 @@ mod tests {
         );
         commands.poll_sent();
         assert!(commands.poll_is_current());
+    }
+
+    #[test]
+    fn without_a_vpn_the_overview_offers_to_add_one() {
+        let mut snapshot = state(false, json!([route("work", "Работа", false, "")]));
+        snapshot["profiles"] = json!([]);
+        snapshot["choices"] = json!([]);
+        snapshot["checks_supported"] = json!(true);
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        assert!(exists(window, "Сначала добавьте VPN", AccessibleRole::Text));
+        assert!(!exists(window, "Работа", AccessibleRole::Switch));
+        assert!(!exists(window, "Проверить сайт", AccessibleRole::Button));
+
+        button(window, "Добавить VPN…").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_page(), 2);
+        assert!(
+            exists(window, "Закрыть форму добавления", AccessibleRole::Button),
+            "the page opens with the form to add one"
+        );
+    }
+
+    #[test]
+    fn with_vpn_off_a_direction_waits_for_it_and_connected_ones_show_since_when() {
+        // 9 December 2026, 14:00 at UTC+3.
+        let now = 1_796_814_000;
+        let mut snapshot = state(
+            false,
+            json!([
+                route("work", "Работа", true, ""),
+                route("home", "Личный", false, ""),
+                {"id":"ru","name":"Россия","vpn":"direct","enabled":true,"block":true,"rules":""}
+            ]),
+        );
+        snapshot["now"] = json!(now);
+        snapshot["utc_offset"] = json!(3 * 3600);
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        assert_eq!(window.get_summary(), "Трафик идёт без VPN");
+        assert_eq!(harness.overview(0).detail, "Профиль · включится с VPN");
+        assert_eq!(harness.overview(1).detail, "Профиль");
+        assert_eq!(harness.overview(2).detail, "Без VPN");
+        assert!((0..3).all(|index| harness.overview(index).dot.is_empty()));
+        assert!(switch(window, "Работа").accessible_enabled().unwrap());
+        assert!(
+            switch(window, "Личный").accessible_enabled().unwrap(),
+            "a switch works with VPN off, as on the Mac"
+        );
+        for name in ["Работа", "Личный", "Россия"] {
+            assert!(
+                !exists(
+                    window,
+                    &format!("Проверить подключение · {name}"),
+                    AccessibleRole::Button
+                ) && !exists(
+                    window,
+                    &format!("Проверить сервер VPN · {name}"),
+                    AccessibleRole::Button
+                ),
+                "no checks of a direction's own: the report and the ping rows have them"
+            );
+        }
+
+        snapshot["phase"] = json!("protected");
+        snapshot["running"] = json!(true);
+        snapshot["routes"][0]["tunnel"] = json!({"phase":"connected","since": now - 7200});
+        harness.reply("poll", json!({ "state": snapshot }));
+        assert_eq!(harness.overview(0).detail, "Профиль · подключён с 12:00");
+        assert_eq!(harness.overview(0).dot, "connected");
+        assert_eq!(
+            harness.overview(1).dot,
+            "",
+            "a direction that is off has no dot"
+        );
+        assert_eq!(harness.overview(2).dot, "", "nor has one without a VPN");
+        assert!(!exists(window, "Журнал", AccessibleRole::Button));
+    }
+
+    #[test]
+    fn a_direction_without_its_vpn_turns_on_only_once_it_has_one() {
+        let harness = Harness::new(state(
+            true,
+            json!([{"id":"work","name":"Работа","vpn":"","enabled":false,"block":true,"rules":""}]),
+        ));
+        let window = &harness.window;
+        switch(window, "Работа").invoke_accessible_default_action();
+        settle();
+        assert!(
+            harness.sent.try_recv().is_err(),
+            "nothing goes to the service"
+        );
+        assert_eq!(
+            window.get_error(),
+            "Сначала выберите VPN для «Работа» на странице «Маршруты»"
+        );
+        assert_eq!(switch(window, "Работа").accessible_checked(), Some(false));
+
+        button(window, "Выбрать VPN…").invoke_accessible_default_action();
+        settle();
+        assert_eq!((window.get_page(), window.get_selected()), (1, 0));
+    }
+
+    #[test]
+    fn a_direction_switch_keeps_edits_waiting_to_be_applied() {
+        let routes = json!([
+            route("work", "Работа", true, "work.example"),
+            route("home", "Личный", true, "")
+        ]);
+        let harness = Harness::new(state(true, routes.clone()));
+        let window = &harness.window;
+        harness.open_routes(0);
+        field(window, "Правила").set_accessible_value("edited.example");
+        settle();
+        assert!(window.get_dirty());
+
+        window.set_page(0);
+        settle();
+        switch(window, "Личный").invoke_accessible_default_action();
+        let request = harness.next_request();
+        assert_eq!(
+            request,
+            json!({"op":"set_direction","id":"home","enabled":false})
+        );
+        let mut saved = state(true, routes);
+        saved["routes"][1]["enabled"] = json!(false);
+        harness.reply("set_direction", json!({ "state": saved }));
+        let draft = harness.draft();
+        assert_eq!(draft[0].rules, "edited.example", "the edit stays");
+        assert!(!draft[1].enabled, "and the switch is in the draft too");
+        assert!(window.get_dirty());
+    }
+
+    #[test]
+    fn connection_checks_read_like_the_mac() {
+        let mut snapshot = state(true, json!([route("work", "Работа", true, "")]));
+        snapshot["checks_supported"] = json!(true);
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        assert_eq!(window.get_foreign_check().answer, "ещё не проверялось");
+        assert!(!window.get_foreign_check().ok);
+        assert!(!exists(window, "Ответ получен", AccessibleRole::Image));
+
+        snapshot["checked_at"] = json!("14:05");
+        snapshot["foreign_check"] = json!({
+            "status": "Проверено", "address": "203.0.113.1", "location": "DE",
+            "route": "через «Работа»", "duration": "120 мс"
+        });
+        snapshot["domestic_check"] = json!({"status": "Нет ответа"});
+        harness.reply("poll", json!({ "state": snapshot.clone() }));
+        let foreign = window.get_foreign_check();
+        assert!(foreign.ok);
+        assert_eq!(foreign.address, "203.0.113.1");
+        assert_eq!(foreign.route, "через «Работа»");
+        assert!(exists(window, "Ответ получен", AccessibleRole::Image));
+        assert!(exists(window, "Ответа нет", AccessibleRole::Image));
+        assert_eq!(window.get_domestic_check().answer, "не пришёл за 8 секунд");
+        assert!(exists(window, "· проверено в 14:05", AccessibleRole::Text));
+        assert!(exists(window, "203.0.113.1", AccessibleRole::Text));
+
+        snapshot["foreign_check"]["address"] = json!("203.0.113.2");
+        snapshot["domestic_check"] = json!({"status": "Проверка…"});
+        harness.reply("poll", json!({ "state": snapshot }));
+        assert!(
+            exists(window, "203.0.113.2", AccessibleRole::Text),
+            "a new answer replaces the old one"
+        );
+        assert_eq!(window.get_domestic_check().answer, "проверка…");
+    }
+
+    #[test]
+    fn control_r_checks_the_connection() {
+        let mut snapshot = state(true, json!([route("work", "Работа", true, "")]));
+        snapshot["checks_supported"] = json!(true);
+        snapshot["checked_at"] = json!("14:05");
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        assert!(exists(window, "· проверено в 14:05", AccessibleRole::Text));
+        field(window, "Сайт или IP").mock_single_click(slint::platform::PointerEventButton::Left);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Control.into(),
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: "r".into() });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: "r".into() });
+        window.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Control.into(),
+        });
+        assert_eq!(harness.next_request()["op"], "check_connection");
+        assert_eq!(field(window, "Сайт или IP").accessible_value().unwrap(), "");
+        assert!(
+            !exists(window, "· проверено в 14:05", AccessibleRole::Text),
+            "no time while the check runs"
+        );
+    }
+
+    #[test]
+    fn a_checked_site_shows_its_way_and_offers_the_other_directions() {
+        let mut snapshot = state(
+            true,
+            json!([
+                route("work", "Работа", true, ""),
+                route("home", "Личный", true, ""),
+                route("rest", "Остальное", true, "")
+            ]),
+        );
+        snapshot["checks_supported"] = json!(true);
+        snapshot["fallback"] = json!("rest");
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1100.0, 1400.0));
+        field(window, "Сайт или IP").set_accessible_value("https://site.org/page");
+        settle();
+        button(window, "Проверить сайт").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"check_site","text":"https://site.org/page"})
+        );
+        settle();
+        assert!(window.get_checking_site());
+        assert!(
+            !button(window, "Проверить сайт")
+                .accessible_enabled()
+                .unwrap()
+        );
+
+        harness.reply(
+            "check_site",
+            json!({
+                "site": {"host":"site.org","address":"203.0.113.7","connected":true,
+                         "via":"через «Работа» (Работа)","milliseconds":42,"shared":true},
+                "site_rule_host": "site.org"
+            }),
+        );
+        assert_eq!(
+            window.get_site_line(),
+            "site.org → 203.0.113.7 · через «Работа» (Работа) · 42 мс"
+        );
+        assert!(window.get_site_ok());
+        assert!(
+            window
+                .get_site_note()
+                .starts_with("Этот адрес последним получил другой сайт")
+        );
+        assert!(
+            button(window, "Добавить в направление")
+                .accessible_enabled()
+                .unwrap()
+        );
+        assert_eq!(
+            window
+                .get_rule_directions()
+                .iter()
+                .map(|row| row.name.to_string())
+                .collect::<Vec<_>>(),
+            ["Работа", "Личный"],
+            "not the rest's direction: applying drops its rules"
+        );
+
+        harness.reply(
+            "check_site",
+            json!({
+                "site": {"host":"203.0.113.9","address":"203.0.113.9","connected":false,
+                         "via":"через «Личный»"},
+                "site_rule_host": ""
+            }),
+        );
+        assert_eq!(
+            window.get_site_line(),
+            "203.0.113.9 → 203.0.113.9: соединение не установилось. По таблице маршрутов — через «Личный»."
+        );
+        assert!(!window.get_site_ok());
+        assert_eq!(window.get_site_note(), "");
+        assert!(
+            !exists(window, "Добавить в направление", AccessibleRole::Button),
+            "an address is no site to add"
+        );
+    }
+
+    #[test]
+    fn a_site_added_to_a_direction_says_nothing_more() {
+        let routes = json!([
+            route("work", "Работа", true, ""),
+            route("rest", "Остальное", true, "")
+        ]);
+        let mut snapshot = state(true, routes);
+        snapshot["checks_supported"] = json!(true);
+        snapshot["fallback"] = json!("rest");
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        harness.reply(
+            "check_site",
+            json!({"site": {"host":"site.org","address":"203.0.113.7","connected":true,"via":"напрямую"},
+                   "site_rule_host": "site.org"}),
+        );
+        window.invoke_add_site_rule("work".into());
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"add_site_rule","id":"work","text":"site.org"})
+        );
+        snapshot["routes"][0]["rules"] = json!("site.org");
+        harness.reply(
+            "add_site_rule",
+            json!({"state": snapshot, "site_rule": {"id":"work","host":"site.org"}}),
+        );
+        assert_eq!(harness.overview(0).rules, "site.org");
+        assert_eq!(window.get_error(), "");
+        assert!(
+            !window.get_dirty(),
+            "the rule is applied, not left as an edit"
+        );
     }
 
     #[test]

@@ -265,11 +265,11 @@ private final class DesktopBridge {
                         subscription_agent: model.settings.subscriptionUserAgent ?? "",
                         checked_at: model.checking ? "" : model.report?.checkedAt.formatted(date: .omitted, time: .shortened) ?? "",
                         foreign_check: echo(model.report?.cloudflare), domestic_check: echo(model.report?.yandex),
-                        site_check: model.checkingRoute ? "Проверка…" : model.routeCheck.map { check in
-                            "\(check.host) · \(check.address) · \(model.via(check.interface)) · "
-                                + (check.milliseconds.map { "\($0) мс" } ?? "Нет ответа")
-                                + (check.sharedWith.map { " · Общий адрес с \($0)" } ?? "")
-                        } ?? "",
+                        site: model.routeCheck.map { check in
+                            SiteCheck(host: check.host, address: check.address, connected: check.connected,
+                                      via: model.via(check.interface), milliseconds: check.milliseconds,
+                                      shared: check.sharedWith != nil, shared_with: check.sharedWith ?? "")
+                        },
                         site_rule_host: model.routeCheck.flatMap { check in
                             IPAddress(check.host) == nil ? RuleSet.normalizeDomain(check.host) : nil
                         } ?? "",
@@ -453,11 +453,22 @@ private struct Snapshot: Encodable {
     var checked_at: String
     var foreign_check: ConnectionCheck
     var domestic_check: ConnectionCheck
-    var site_check: String
+    var site: SiteCheck?
     var site_rule_host: String
     var traffic_supported = true
     var watching_traffic: Bool
     var traffic: String
+}
+
+/// RouteCheck as the shared window words it.
+private struct SiteCheck: Encodable {
+    var host: String
+    var address: String
+    var connected: Bool
+    var via: String
+    var milliseconds: Int?
+    var shared: Bool
+    var shared_with: String
 }
 
 private struct ConnectionCheck: Encodable {

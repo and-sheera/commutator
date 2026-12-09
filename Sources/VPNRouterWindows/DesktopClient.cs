@@ -224,10 +224,6 @@ namespace Commutator
                     break;
                 case "diagnostics":
                     return new ClientReply { diagnostics = Diagnostics(request) };
-                case "check_direction":
-                    return new ClientReply { direction_check = Send("directions.check-connection", request.id)[0] };
-                case "check_server":
-                    return new ClientReply { direction_check = Send("directions.check-server", request.id)[0] };
                 case "check_connection":
                     return new ClientReply { state = Snapshot(true) };
                 case "check_site":
@@ -394,15 +390,17 @@ namespace Commutator
             var addresses = literal == null ? ResolveSite(host) : new[] { literal };
             string label = literal == null ? host : literal.ToString();
             if (addresses.Length == 0)
-                return SiteResult(host, label, null, Send("directions.site-route", host, "")[0], "DNS не вернул адрес IPv4.");
+                throw new OpenVpnSessionException("DNS не вернул адрес IPv4 для " + label + ".");
 
             IPAddress tested = addresses[0], source = null;
+            long? milliseconds = null;
             foreach (var address in addresses.Distinct().Take(3))
             {
                 using (var connection = new TcpClient(AddressFamily.InterNetwork))
                 {
                     try
                     {
+                        var watch = Stopwatch.StartNew();
                         var pending = connection.BeginConnect(address, 443, null, null);
                         using (var ready = pending.AsyncWaitHandle)
                         {
@@ -410,6 +408,7 @@ namespace Commutator
                                 continue;
                             connection.EndConnect(pending);
                         }
+                        milliseconds = watch.ElapsedMilliseconds;
                         tested = address;
                         source = ((IPEndPoint)connection.Client.LocalEndPoint).Address;
                         break;
@@ -417,31 +416,37 @@ namespace Commutator
                     catch (SocketException) { }
                 }
             }
-            return SiteResult(host, label, tested, DescribeSiteRoute(host, tested, source),
-                source == null ? "TCP-порт 443 не ответил." : "TCP-порт 443 ответил.");
+            bool shared;
+            string via = DescribeSiteRoute(host, tested, source, out shared);
+            // The macOS window's RouteCheck: the line under the field is worded by the window.
+            return new ClientReply { site_rule_host = host, site = new { host = label, address = tested.ToString(),
+                connected = source != null, via, milliseconds, shared } };
         }
 
         private string DescribeSiteRoute(string host, IPAddress address, IPAddress source)
         {
+            bool shared;
+            return DescribeSiteRoute(host, address, source, out shared);
+        }
+
+        // The way as the macOS window names it: the rules' way and the adapter the connection
+        // took, or both when they differ. Without a connection, the rules alone say it.
+        private string DescribeSiteRoute(string host, IPAddress address, IPAddress source, out bool shared)
+        {
             var decision = Send("directions.site-route", host,
                 address.AddressFamily == AddressFamily.InterNetwork ? address.ToString() : "");
+            shared = decision.Length > 2 && decision[2] == "shared";
             if (source == null)
-                return "По правилам: " + decision[0];
+                return decision[0];
             var adapter = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(candidate =>
                 candidate.GetIPProperties().UnicastAddresses.Any(entry => entry.Address.Equals(source)));
             uint expected;
-            if (UInt32.TryParse(decision[1], out expected) && adapter != null &&
-                adapter.Supports(NetworkInterfaceComponent.IPv4) &&
+            if (adapter == null)
+                return "локальный адрес " + source + ", по правилам — " + decision[0];
+            if (UInt32.TryParse(decision[1], out expected) && adapter.Supports(NetworkInterfaceComponent.IPv4) &&
                 adapter.GetIPProperties().GetIPv4Properties().Index == expected)
-                return decision[0];
-            string actual = adapter == null ? "Локальный адрес " + source : "Интерфейс «" + adapter.Name + "»";
-            return actual + ". По правилам: " + decision[0];
-        }
-
-        private static ClientReply SiteResult(string host, string label, IPAddress address, string route, string availability)
-        {
-            string destination = address == null || address.ToString() == label ? label : label + " · " + address;
-            return new ClientReply { site_rule_host = host, site_result = destination + " · " + route + " " + availability };
+                return decision[0] + " (" + adapter.Name + ")";
+            return "интерфейс «" + adapter.Name + "», по правилам — " + decision[0];
         }
 
         private static RoutingDirections Draft(Request request)
@@ -454,7 +459,6 @@ namespace Commutator
         {
             return new { id = route.Id, name = route.Name, vpn = route.Profile, enabled = route.Enabled,
                 block = route.BlockWhenDown, rules = route.RuleText,
-                server_check_supported = VpnProfiles.IsXray(route.Profile) || VpnProfiles.IsSubscription(route.Profile),
                 tunnel };
         }
 
@@ -585,7 +589,6 @@ namespace Commutator
                 can_toggle = canToggle,
                 login_supported = true,
                 launch_at_login = LaunchAtLogin(),
-                direction_checks_supported = true,
                 checks_supported = true,
                 checked_at = checks.Time,
                 foreign_check = checks.Foreign,
@@ -644,13 +647,12 @@ namespace Commutator
             public bool unavailable { get; set; }
             public string error { get; set; }
             public string diagnostics { get; set; }
-            public string site_result { get; set; }
+            public object site { get; set; }
             public string site_rule_host { get; set; }
             public object site_rule { get; set; }
             public WindowsUpdater.Status update { get; set; }
             public bool quit { get; set; }
             public int? choice { get; set; }
-            public string direction_check { get; set; }
         }
 
         public sealed class Request

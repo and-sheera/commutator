@@ -20,6 +20,8 @@ namespace Commutator
             RefreshesDesktopOverviewChecks();
             AddsOnlyTheCheckedDomainThroughTheDesktopClient();
             Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
+            ReportsACheckedSiteToTheWindow();
+            Console.WriteLine("OK: a checked site comes to the window as its address, answer, way and shared address.");
             AnswersPollsWhileAnotherRequestWaits();
             Console.WriteLine("OK: the desktop client answers polls during a dialog or a site check and numbers its replies.");
             SendsOpenVpnServerRulesWhileRoutingRuns();
@@ -128,6 +130,43 @@ namespace Commutator
             Equal("2", DesktopClient.Answer(System.Windows.Forms.DialogResult.Cancel, 3).ToString());
         }
 
+        private static void ReportsACheckedSiteToTheWindow()
+        {
+            string[] asked = null;
+            var client = new DesktopClient(fields =>
+            {
+                switch (fields[0])
+                {
+                    case "directions.desktop-status": return new[] { "active", "VPN включён", "Connected", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles" };
+                    case "directions.site-route":
+                        asked = fields;
+                        return new[] { "через «Работа»", "", "shared" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => { throw new IOException("offline"); });
+            var json = new JavaScriptSerializer();
+            // A documentation address: nothing answers on it, so the way is the rules' alone.
+            var reply = json.Deserialize<Dictionary<string, object>>(
+                client.Reply("{\"op\":\"check_site\",\"text\":\" 192.0.2.1 \"}"));
+            var site = (Dictionary<string, object>)reply["site"];
+            Equal("192.0.2.1", (string)site["host"]);
+            Equal("192.0.2.1", (string)site["address"]);
+            Equal("False", site["connected"].ToString());
+            Equal("через «Работа»", (string)site["via"]);
+            Equal("True", site["shared"].ToString());
+            if (site["milliseconds"] != null)
+                throw new Exception("A site that did not answer has no time.");
+            Equal("", (string)reply["site_rule_host"]);
+            Equal("192.0.2.1", asked[2]);
+
+            reply = json.Deserialize<Dictionary<string, object>>(
+                client.Reply("{\"op\":\"check_site\",\"text\":\"2001:db8::1\"}"));
+            if (reply.ContainsKey("site") && reply["site"] != null || !((string)reply["error"]).Contains("IPv4"))
+                throw new Exception("An IPv6 address must be refused: " + json.Serialize(reply));
+        }
+
         private static void RefreshesDesktopOverviewChecks()
         {
             bool running = false;
@@ -141,7 +180,7 @@ namespace Commutator
                             new[] { "off", "VPN выключен", "Offline", "0" };
                     case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
                     case "profiles.list": return new[] { "profiles" };
-                    case "directions.site-route": return new[] { "Работа · Через VPN.", "" };
+                    case "directions.site-route": return new[] { "через «Работа»", "" };
                     default: throw new Exception("Unexpected command: " + fields[0]);
                 }
             }, uri =>
@@ -179,7 +218,7 @@ namespace Commutator
             Equal("198.51.100.8", (string)domestic["address"]);
             Equal("RU, Москва", (string)domestic["location"]);
             Equal("Example Network", (string)domestic["provider"]);
-            if (!((string)domestic["route"]).Contains("Работа · Через VPN."))
+            if (!((string)domestic["route"]).Contains("по правилам — через «Работа»"))
                 throw new Exception("The route for the HTTPS connection was missing.");
             if (!((string)domestic["duration"]).EndsWith(" мс") || String.IsNullOrEmpty((string)first["checked_at"]))
                 throw new Exception("The displayed probe time was missing.");
