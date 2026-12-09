@@ -181,11 +181,10 @@ namespace Commutator
                 "Обновление Коммутатора", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return false;
-            using (var identity = WindowsIdentity.GetCurrent())
             using (var current = Process.GetCurrentProcess())
             {
                 string arguments = "-ApplyUpdate" + PackageArguments(downloaded) +
-                    " -UpdateOperatorSid " + identity.User.Value + " -DesktopProcess " + parentId +
+                    " -DesktopProcess " + parentId +
                     " -ClientProcess " + current.Id;
                 var start = Maintenance(arguments);
                 start.UseShellExecute = true;

@@ -1,7 +1,6 @@
 ﻿[CmdletBinding(DefaultParameterSetName = 'Install')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Install')][switch]$Install,
-    [Parameter(Mandatory, ParameterSetName = 'Install')][string]$OperatorSid,
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$PublisherSource,
     [Parameter(ParameterSetName = 'Install')]
     [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')]
@@ -11,7 +10,6 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][switch]$ApplyUpdate,
     [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')]
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][string]$UpdatePath,
-    [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][string]$UpdateOperatorSid,
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][int]$DesktopProcess,
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][int]$ClientProcess,
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall,
@@ -86,6 +84,14 @@ function Get-NormalizedVersion([version]$Version) {
     [version]::new($Version.Major, $Version.Minor, [Math]::Max(0, $Version.Build), [Math]::Max(0, $Version.Revision))
 }
 
+function New-PrivatePackageDirectory([string]$Purpose) {
+    $directory = Join-Path $programFiles ("Commutator-$Purpose-" + [guid]::NewGuid().ToString('N'))
+    $permissions = [Security.AccessControl.DirectorySecurity]::new()
+    $permissions.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    $null = [IO.Directory]::CreateDirectory($directory, $permissions)
+    $directory
+}
+
 function Get-PackagePublisher([string]$Path) {
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -eq 'NotSigned') { return '' }
@@ -109,21 +115,20 @@ function Assert-UpdatePackage([string]$Path) {
     if (-not $record.UpdatePublisher -or (Get-PackagePublisher $Path) -cne $record.UpdatePublisher) {
         throw 'Подпись пакета не совпадает с подписью установленного издателя.'
     }
-    if ([Reflection.AssemblyName]::GetAssemblyName($Path).Version -ne $UpdateVersion) {
+    $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    $version = [version]::new($metadata.FileMajorPart, $metadata.FileMinorPart, $metadata.FileBuildPart, $metadata.FilePrivatePart)
+    if (-not $metadata.OriginalFilename -or $metadata.OriginalFilename.TrimEnd() -cne 'Commutator-Setup-x64.exe' -or
+        $version -ne $UpdateVersion) {
         throw 'Версия скачанного пакета не совпадает с версией выпуска.'
     }
 }
 
 function Invoke-VerifiedUpdate {
     Assert-InstalledDirectory $maintenance
-    $sid = [Security.Principal.SecurityIdentifier]::new($UpdateOperatorSid)
     if ($UpdatePath -notmatch '\A[A-Za-z]:\\[^:]+\\Commutator-Setup-x64\.exe\z') {
         throw 'Не удалось найти скачанный установщик.'
     }
-    $stage = Join-Path $programFiles ('Commutator-Update-' + [guid]::NewGuid().ToString('N'))
-    $permissions = [Security.AccessControl.DirectorySecurity]::new()
-    $permissions.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
-    $null = [IO.Directory]::CreateDirectory($stage, $permissions)
+    $stage = New-PrivatePackageDirectory 'Update'
     $package = Join-Path $stage 'Commutator-Setup-x64.exe'
     try {
         # Validate the protected copy that will run. The downloaded file belongs to the operator.
@@ -144,8 +149,9 @@ function Invoke-VerifiedUpdate {
             }
         }
         $process = Start-Process -FilePath $package -WorkingDirectory $stage -ArgumentList @(
-            '--update', $sid.Value, $UpdateVersion.ToString(4)) -Wait -PassThru
-        $process.Dispose()
+            "/UPDATEVERSION=$($UpdateVersion.ToString(4))", '/NORESTART', '/RESTARTEXITCODE=3010') -Wait -PassThru
+        try { return $process.ExitCode }
+        finally { $process.Dispose() }
     }
     finally {
         [IO.File]::Delete($package)
@@ -158,14 +164,13 @@ if ($VerifyUpdate) {
     catch { exit 1 }
 }
 if ($ApplyUpdate) {
-    try { Invoke-VerifiedUpdate }
+    try { exit (Invoke-VerifiedUpdate) }
     catch {
         Add-Type -AssemblyName System.Windows.Forms
         $null = [Windows.Forms.MessageBox]::Show(
             "$($_.Exception.Message) Откройте «Коммутатор» из меню «Пуск».", 'Обновление Коммутатора', 'OK', 'Error')
         exit 1
     }
-    exit
 }
 
 function Remove-Package {
@@ -252,7 +257,7 @@ function Stop-InstalledService($Handle) {
     $Handle.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
 }
 
-function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publisher) {
+function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publisher, [string]$Rollback) {
     Assert-InstalledDirectory $maintenance
     Assert-InstalledDirectory $appDirectory
     Assert-InstalledDirectory $profilesDirectory
@@ -306,7 +311,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 throw "Неожиданный тип файла $name."
             }
-            [IO.File]::Copy($path, (Join-Path $PSScriptRoot ("previous-" + $name)))
+            [IO.File]::Copy($path, (Join-Path $Rollback $name))
         }
     }
 
@@ -344,7 +349,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             if ($changed.Count) {
                 Stop-InstalledService $handle
                 foreach ($name in $changed) {
-                    $backup = Join-Path $PSScriptRoot ("previous-" + $name)
+                    $backup = Join-Path $Rollback $name
                     if (Test-Path -LiteralPath $backup) { [IO.File]::Copy($backup, $updates[$name], $true) }
                     else { [IO.File]::Delete($updates[$name]) }
                 }
@@ -361,8 +366,8 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             if ($restartOld -and $handle.Status -eq 'Stopped') { Start-InstalledService $handle $resume }
         }
         catch {
-            [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'KeepRollback'), '')
-            throw "$failure Откат обновления не завершился: $_. Резервные копии сохранены в $PSScriptRoot."
+            [IO.File]::WriteAllText((Join-Path $Rollback 'KeepRollback'), '')
+            throw "$failure Откат обновления не завершился: $_. Резервные копии сохранены в $Rollback."
         }
         throw "$failure Прежняя версия сохранена."
     }
@@ -370,6 +375,38 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         $handle.Dispose()
         if ($captureRouting) { Remove-Item -LiteralPath $routingUpdate -Force -ErrorAction SilentlyContinue }
     }
+}
+
+function Get-OperatorAccount {
+    # UAC can start the wizard as a different administrator in the operator's session.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CommutatorSession
+{
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool WTSQuerySessionInformation(IntPtr server, int session, int field,
+        out IntPtr buffer, out int bytes);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr buffer);
+
+    public static string Query(int field)
+    {
+        IntPtr buffer;
+        int bytes;
+        if (!WTSQuerySessionInformation(IntPtr.Zero, -1, field, out buffer, out bytes))
+            return "";
+        try { return Marshal.PtrToStringUni(buffer); }
+        finally { WTSFreeMemory(buffer); }
+    }
+}
+'@
+    $user = [CommutatorSession]::Query(5) # WTSUserName
+    $domain = [CommutatorSession]::Query(7) # WTSDomainName
+    if (-not $user -or -not $domain) { throw 'Запустите установщик из сеанса пользователя Коммутатора.' }
+    return "$domain\$user"
 }
 
 function Install-Package {
@@ -387,7 +424,15 @@ function Install-Package {
         throw 'Архив Xray повреждён. Получите установщик заново.'
     }
     if (Test-Path -LiteralPath $uninstallKey) {
-        Update-Package (Get-ItemProperty -LiteralPath $uninstallKey) $version $dependencies $publisher
+        # Inno always deletes its temporary directory, including on an unsuccessful rollback.
+        $rollback = New-PrivatePackageDirectory 'Rollback'
+        try { Update-Package (Get-ItemProperty -LiteralPath $uninstallKey) $version $dependencies $publisher $rollback }
+        finally {
+            if (-not (Test-Path -LiteralPath (Join-Path $rollback 'KeepRollback'))) {
+                foreach ($file in [IO.Directory]::EnumerateFiles($rollback)) { [IO.File]::Delete($file) }
+                [IO.Directory]::Delete($rollback)
+            }
+        }
         return
     }
     if ($UpdateVersion) { throw 'Прежняя установка Коммутатора не найдена. Запустите установщик вручную.' }
@@ -396,7 +441,7 @@ function Install-Package {
         (Get-LocalGroup 'Commutator Operators' -ErrorAction SilentlyContinue)) {
         throw 'Найдена ручная установка Коммутатора. Удалите её штатным способом перед установкой пакета.'
     }
-    $operatorAccount = [Security.Principal.SecurityIdentifier]::new($OperatorSid).Translate([Security.Principal.NTAccount]).Value
+    $operatorAccount = Get-OperatorAccount
 
     $packageId = [guid]::NewGuid().ToString()
     $permissions = [Security.AccessControl.DirectorySecurity]::new()

@@ -1,0 +1,103 @@
+﻿param([Parameter(Mandatory)][string]$InnoCompiler)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$compiler = (Resolve-Path -LiteralPath $InnoCompiler).ProviderPath
+$installer = Join-Path $root 'Sources\VPNRouterWindowsInstaller\Commutator.iss'
+$caseId = 'CommutatorWizardTest' + [guid]::NewGuid().ToString('N')
+$stage = Join-Path $root "local\windows-parity\installer-25\$caseId"
+$payload = Join-Path $stage 'payload'
+$null = [IO.Directory]::CreateDirectory($payload)
+$package = Join-Path $stage 'Commutator-Setup-x64.exe'
+$resultFile = Join-Path $stage 'result.txt'
+$log = Join-Path $stage 'wizard.log'
+$priorResult = $env:COMMUTATOR_WIZARD_TEST_RESULT
+$priorEvidence = $env:COMMUTATOR_WIZARD_TEST_EVIDENCE
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class InstallerTestWindow
+{
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    public static bool Close(IntPtr wizard) { return PostMessage(wizard, 0x0010, IntPtr.Zero, IntPtr.Zero); }
+}
+'@
+
+try {
+    Set-Content -LiteralPath (Join-Path $payload 'packet.txt') -Encoding Ascii -Value 'offline-fixture'
+    Set-Content -LiteralPath (Join-Path $payload 'windows-package.ps1') -Encoding UTF8 -Value @'
+param([switch]$Install, [string]$PublisherSource, [version]$UpdateVersion)
+$ErrorActionPreference = 'Stop'
+if (-not $Install -or -not (Test-Path -LiteralPath $PublisherSource -PathType Leaf) -or
+    (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'packet.txt')) -ne 'offline-fixture') {
+    exit 97
+}
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::WriteLine('Проверка этапа установки')
+[IO.File]::WriteAllText($env:COMMUTATOR_WIZARD_TEST_EVIDENCE, "$UpdateVersion")
+$result = [int]$env:COMMUTATOR_WIZARD_TEST_RESULT
+if ($result -eq 1) { [Console]::Error.WriteLine('Подставная ошибка установки') }
+exit $result
+'@
+    & $compiler /Q "/O$stage" "/DWizardTest=$caseId" /DPackageVersion=1.2.3.4 "/DPayloadDir=$payload" $installer | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build the wizard fixture.' }
+    $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $resultFile
+    foreach ($scenario in @(@(0, 0), @(3010, 3010), @(1, 3))) {
+        $result, $expectedExit = $scenario
+        $env:COMMUTATOR_WIZARD_TEST_RESULT = "$result"
+        [IO.File]::Delete($log)
+        [IO.File]::Delete($resultFile)
+        $process = Start-Process -FilePath $package -PassThru -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES',
+            '/NORESTART', '/RESTARTEXITCODE=3010', '/UPDATEVERSION=1.2.3.4', ('/LOG="{0}"' -f $log))
+        try {
+            if (-not $process.WaitForExit(20000) -or $process.ExitCode -ne $expectedExit) {
+                if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 35 | Out-Host }
+                throw "Unexpected wizard exit $($process.ExitCode) for backend result $result."
+            }
+        }
+        finally { $process.Dispose() }
+        if ([IO.File]::ReadAllText($resultFile) -ne '1.2.3.4') {
+            throw 'The wizard did not invoke the embedded script with the update version.'
+        }
+        $expectedText = if ($result -eq 1) { 'Подставная ошибка установки' } else { 'Проверка этапа установки' }
+        if (-not (Select-String -LiteralPath $log -Encoding UTF8 -SimpleMatch $expectedText -Quiet)) {
+            Get-Content -LiteralPath $log -Tail 35 | Out-Host
+            throw 'The wizard did not report the backend progress or error.'
+        }
+    }
+
+    [IO.File]::Delete($resultFile)
+    $cancel = Start-Process -FilePath $package -PassThru -ArgumentList '/NORESTART'
+    try {
+        $timeout = [Diagnostics.Stopwatch]::StartNew()
+        $wizard = $null
+        while (-not $wizard -and -not $cancel.HasExited -and $timeout.Elapsed.TotalSeconds -lt 10) {
+            $wizard = Get-Process | Where-Object MainWindowTitle -Like "*$caseId*" | Select-Object -First 1
+            if (-not $wizard) { Start-Sleep -Milliseconds 50 }
+        }
+        if (-not $wizard -or -not [InstallerTestWindow]::Close($wizard.MainWindowHandle)) {
+            throw 'The wizard did not show the welcome page.'
+        }
+        if (-not $cancel.WaitForExit(5000) -or $cancel.ExitCode -ne 2 -or (Test-Path -LiteralPath $resultFile)) {
+            $actual = if ($cancel.HasExited) { $cancel.ExitCode } else { 'still running' }
+            throw "Cancelling the welcome page should exit without invoking the transaction. Installer: $actual."
+        }
+    }
+    finally {
+        if ($wizard -and -not $wizard.HasExited) { $wizard.Kill(); $wizard.WaitForExit() }
+        if (-not $cancel.HasExited) { $cancel.Kill(); $cancel.WaitForExit() }
+        if ($wizard) { $wizard.Dispose() }
+        $cancel.Dispose()
+    }
+    'OK: the Inno wizard extracts embedded files, reports progress, error and reboot, and cancels before installation.'
+}
+finally {
+    $env:COMMUTATOR_WIZARD_TEST_RESULT = $priorResult
+    $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $priorEvidence
+    foreach ($file in [IO.Directory]::EnumerateFiles($payload)) { [IO.File]::Delete($file) }
+    [IO.Directory]::Delete($payload)
+    foreach ($file in [IO.Directory]::EnumerateFiles($stage)) { [IO.File]::Delete($file) }
+    [IO.Directory]::Delete($stage)
+}

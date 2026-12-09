@@ -3,6 +3,9 @@
     [Parameter(Mandatory)][string]$AmneziaWgMsi,
     [Parameter(Mandatory)][string]$XrayArchive,
     [Parameter(Mandatory)][string]$TapArchive,
+    [Parameter(Mandatory)][string]$InnoCompiler,
+    [switch]$Test,
+    [switch]$AcceptanceFixtures,
     [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
     [string]$DesktopTarget = 'x86_64-pc-windows-msvc'
 )
@@ -12,6 +15,12 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProce
     throw 'Запустите сборку в 64-разрядном Windows PowerShell.'
 }
 $project = Split-Path -Parent $PSScriptRoot
+$compiler = (Resolve-Path -LiteralPath $InnoCompiler).ProviderPath
+$compilerVersion = & $compiler --version
+$toolVersion = $null
+if ($LASTEXITCODE -ne 0 -or -not [version]::TryParse($compilerVersion, [ref]$toolVersion) -or $toolVersion -lt [version]'7.1.1') {
+    throw 'Для сборки требуется ISCC.exe из Inno Setup 7.1.1 или новее.'
+}
 $manifest = Join-Path $PSScriptRoot 'windows-package-dependencies.psd1'
 $dependencies = Import-PowerShellDataFile -LiteralPath $manifest
 $inputs = @{ OpenVPN = $OpenVpnMsi; AmneziaWG = $AmneziaWgMsi; Xray = $XrayArchive; TAP = $TapArchive }
@@ -33,14 +42,17 @@ foreach ($key in 'OpenVPN', 'AmneziaWG', 'Xray', 'TAP') {
 $application = & (Join-Path $PSScriptRoot 'build-windows.ps1') -Target $DesktopTarget
 $desktop = & (Join-Path $PSScriptRoot 'build-desktop-windows.ps1') -Target $DesktopTarget
 $build = Split-Path -Parent $application
-$output = Join-Path $build 'Commutator-Setup-x64.exe'
-$compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+$packageName = 'Commutator-Setup-x64.exe'
+$output = Join-Path $build $packageName
 $stage = Join-Path $build ('installer-input-' + [guid]::NewGuid().ToString('N'))
+$payloadDirectory = Join-Path $stage 'payload'
 $openVpn = Join-Path $stage 'OpenVPN'
 $amnezia = Join-Path $stage 'AmneziaWG'
 $tap = Join-Path $stage 'TapDriver'
-$payload = Join-Path $stage 'EngineFiles.zip'
+$payload = Join-Path $payloadDirectory 'EngineFiles.zip'
 $msiexec = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
+$installer = Join-Path $project 'Sources\VPNRouterWindowsInstaller\Commutator.iss'
+$version = [Reflection.AssemblyName]::GetAssemblyName($application).Version.ToString(4)
 
 function Copy-EngineFiles([string]$Msi, [string]$Image, [string]$Destination, [string[]]$Names) {
     # Administrative extraction only writes files to the build directory.
@@ -54,26 +66,21 @@ function Copy-EngineFiles([string]$Msi, [string]$Image, [string]$Destination, [s
         Copy-Item -LiteralPath $files[0].FullName -Destination $Destination
     }
 }
-$resources = @(
-    "/resource:$payload,EngineFiles.zip"
-    "/resource:$($inputs.Xray),Xray.zip"
-    "/resource:$application,Commutator.exe"
-    "/resource:$build\commutator_routing.dll,commutator_routing.dll"
-    "/resource:$desktop,CommutatorDesktop.exe"
-    "/resource:$manifest,windows-package-dependencies.psd1"
-    "/resource:$PSScriptRoot\setup-windows.ps1,setup-windows.ps1"
-    "/resource:$PSScriptRoot\windows-package.ps1,windows-package.ps1"
-    "/resource:$project\Config\AppInfo.plist,AppInfo.plist"
-    "/resource:$project\LICENSE,LICENSE"
-    "/resource:$project\THIRD_PARTY_NOTICES.md,THIRD_PARTY_NOTICES.md"
-    "/resource:$project\Sources\CommutatorDesktop\LICENSE-Slint.md,LICENSE-Slint.md"
-)
-$source = Join-Path $project 'Sources\VPNRouterWindowsInstaller\Program.cs'
-$appManifest = Join-Path $project 'Sources\VPNRouterWindowsInstaller\App.manifest'
-$arguments = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+', '/codepage:65001',
-    '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', "/win32manifest:$appManifest", "/out:$output")
+$files = @{
+    'Xray.zip' = $inputs.Xray
+    'Commutator.exe' = $application
+    'commutator_routing.dll' = Join-Path $build 'commutator_routing.dll'
+    'CommutatorDesktop.exe' = $desktop
+    'windows-package-dependencies.psd1' = $manifest
+    'setup-windows.ps1' = Join-Path $PSScriptRoot 'setup-windows.ps1'
+    'windows-package.ps1' = Join-Path $PSScriptRoot 'windows-package.ps1'
+    'AppInfo.plist' = Join-Path $project 'Config\AppInfo.plist'
+    'LICENSE' = Join-Path $project 'LICENSE'
+    'THIRD_PARTY_NOTICES.md' = Join-Path $project 'THIRD_PARTY_NOTICES.md'
+    'LICENSE-Slint.md' = Join-Path $project 'Sources\CommutatorDesktop\LICENSE-Slint.md'
+}
 try {
-    foreach ($directory in $openVpn, $amnezia, $tap) { $null = [IO.Directory]::CreateDirectory($directory) }
+    foreach ($directory in $payloadDirectory, $openVpn, $amnezia, $tap) { $null = [IO.Directory]::CreateDirectory($directory) }
     Copy-EngineFiles $inputs.OpenVPN (Join-Path $stage 'OpenVPNImage') $openVpn @(
         'openvpn.exe', 'tapctl.exe', 'libcrypto-3-x64.dll', 'libssl-3-x64.dll', 'libpkcs11-helper-1.dll',
         'vcruntime140.dll', 'legacy.dll', 'license.txt')
@@ -93,8 +100,23 @@ try {
         throw 'Не удалось подтвердить подпись TAP-Windows6.'
     }
     Compress-Archive -LiteralPath @($openVpn, $amnezia, $tap) -DestinationPath $payload
-    & $compiler @arguments @resources (Join-Path $build 'Version.cs') $source
+    foreach ($name in $files.Keys) {
+        Copy-Item -LiteralPath $files[$name] -Destination (Join-Path $payloadDirectory $name)
+    }
+    & $compiler /Qp "/O$stage" "/DPackageVersion=$version" "/DPayloadDir=$payloadDirectory" $installer | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать установщик Коммутатора.' }
+    $package = Join-Path $stage $packageName
+    $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
+    Set-Content -LiteralPath "$package.sha256" -Encoding ASCII -Value "$hash  $packageName"
+    if ($Test) {
+        & (Join-Path $project 'Tests\VPNRouterWindowsTests\InstallerPackageTests.ps1') -Package $package -PayloadDirectory $payloadDirectory | Out-Host
+    }
+    if ($AcceptanceFixtures) {
+        & (Join-Path $project 'Tests\VPNRouterWindowsTests\New-InstallerLifecycleFixtures.ps1') -InnoCompiler $compiler `
+            -Installer $installer -Baseline $package -PayloadDirectory $payloadDirectory -Version $version | Out-Host
+    }
+    Copy-Item -LiteralPath $package -Destination $output -Force
+    Copy-Item -LiteralPath "$package.sha256" -Destination "$output.sha256" -Force
 }
 finally {
     if (Test-Path -LiteralPath $stage) {
@@ -105,6 +127,4 @@ finally {
         [IO.Directory]::Delete($directory.FullName, $true)
     }
 }
-$hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
-Set-Content -LiteralPath "$output.sha256" -Encoding ASCII -Value "$hash  Commutator-Setup-x64.exe"
 Write-Output $output, "$output.sha256"

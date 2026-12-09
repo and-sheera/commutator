@@ -1,0 +1,65 @@
+param(
+    [Parameter(Mandatory)][string]$Package,
+    [Parameter(Mandatory)][string]$PayloadDirectory
+)
+
+$ErrorActionPreference = 'Stop'
+$packageFile = Get-Item -LiteralPath $Package
+if ($packageFile.Name -cne 'Commutator-Setup-x64.exe' -or $packageFile.Length -gt 256MB) {
+    throw 'The package must fit the installed updater contract.'
+}
+$hash = (Get-FileHash -LiteralPath $packageFile.FullName -Algorithm SHA256).Hash
+if ((Get-Content -LiteralPath "$($packageFile.FullName).sha256" -Raw).Trim() -cne "$hash  $($packageFile.Name)") {
+    throw 'The SHA-256 sidecar does not match the package.'
+}
+
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$versionNode = "/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]"
+$appInfo = [xml][IO.File]::ReadAllText((Join-Path $root 'Config\AppInfo.plist'))
+$version = [version]$appInfo.SelectSingleNode($versionNode).InnerText
+$expected = [version]::new($version.Major, $version.Minor, [Math]::Max(0, $version.Build), [Math]::Max(0, $version.Revision))
+$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($packageFile.FullName)
+$actual = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+if ($actual -ne $expected -or $info.OriginalFilename.TrimEnd() -cne $packageFile.Name) {
+    throw 'The installation package must expose the application version and name in Windows file metadata.'
+}
+
+$payloadFiles = @(
+    'EngineFiles.zip', 'Xray.zip', 'Commutator.exe', 'commutator_routing.dll', 'CommutatorDesktop.exe',
+    'windows-package-dependencies.psd1', 'setup-windows.ps1', 'windows-package.ps1', 'AppInfo.plist', 'LICENSE',
+    'THIRD_PARTY_NOTICES.md', 'LICENSE-Slint.md'
+)
+$staged = @(Get-ChildItem -LiteralPath $PayloadDirectory -File | Where-Object Length -gt 0)
+if (Compare-Object -ReferenceObject $payloadFiles -DifferenceObject $staged.Name -CaseSensitive) {
+    throw 'The inputs to the offline EXE do not contain the expected payload.'
+}
+$embedded = [xml][IO.File]::ReadAllText((Join-Path $PayloadDirectory 'AppInfo.plist'))
+if ([version]$embedded.SelectSingleNode($versionNode).InnerText -ne $version) {
+    throw 'The installation payload carries a different version.'
+}
+
+Add-Type -AssemblyName System.IO.Compression
+$payloads = @{
+    'EngineFiles.zip' = @(
+        'OpenVPN/openvpn.exe', 'OpenVPN/tapctl.exe', 'OpenVPN/libcrypto-3-x64.dll', 'OpenVPN/libssl-3-x64.dll',
+        'OpenVPN/libpkcs11-helper-1.dll', 'OpenVPN/vcruntime140.dll', 'OpenVPN/legacy.dll', 'OpenVPN/license.txt',
+        'AmneziaWG/amneziawg.exe', 'AmneziaWG/awg.exe', 'AmneziaWG/wintun.dll',
+        'TapDriver/OemVista.inf', 'TapDriver/tap0901.cat', 'TapDriver/tap0901.sys'
+    )
+    'Xray.zip' = @('xray.exe', 'wintun.dll')
+}
+foreach ($name in $payloads.Keys) {
+    $stream = [IO.File]::OpenRead((Join-Path $PayloadDirectory $name))
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
+        try {
+            $files = @($archive.Entries | Where-Object Length -gt 0 | ForEach-Object { $_.FullName.Replace('\', '/') })
+            foreach ($file in $payloads[$name]) {
+                if ($file -cnotin $files) { throw "The offline package is missing $file in $name." }
+            }
+        }
+        finally { $archive.Dispose() }
+    }
+    finally { $stream.Dispose() }
+}
+"OK: $($packageFile.Name), application version $expected, SHA-256 $hash, embedded service, desktop, engines and drivers."
