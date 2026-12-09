@@ -1,0 +1,468 @@
+//! What the window says about the service's data. The service sends phases, states and times;
+//! the words come from here, copied from the SwiftUI window (VPNRouterApp.swift, AppModel.swift),
+//! so both platforms describe the same state the same way.
+
+use serde::Deserialize;
+
+/// Routing as a whole. The first five are the macOS ProtectionState; Windows adds the two steps
+/// its service takes on the way down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    #[default]
+    Off,
+    Starting,
+    Protected,
+    Degraded,
+    Error,
+    Stopping,
+    Cleanup,
+}
+
+impl Phase {
+    /// Short: it shares a line with the main switch.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Off => "Выключен",
+            Self::Starting => "Подключается",
+            Self::Protected => "Работает",
+            Self::Degraded => "Работает частично",
+            Self::Error => "Ошибка",
+            Self::Stopping => "Выключается",
+            Self::Cleanup => "Нужно восстановление",
+        }
+    }
+
+    /// The tray icon turns to its warning look for these.
+    pub fn troubled(self) -> bool {
+        matches!(self, Self::Degraded | Self::Error | Self::Cleanup)
+    }
+}
+
+/// One direction's tunnel, as macOS TunnelPhase.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelPhase {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Error,
+}
+
+impl TunnelPhase {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Disconnected => "Не подключён",
+            Self::Connecting => "Подключение",
+            Self::Connected => "Подключён",
+            Self::Reconnecting => "Переподключение",
+            Self::Error => "Ошибка",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Tunnel {
+    pub phase: TunnelPhase,
+    /// Why it failed, in the service's words.
+    pub message: Option<String>,
+    /// Unix seconds of the last phase change.
+    pub since: Option<i64>,
+}
+
+/// What a subscription's provider reports about its limits.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Quota {
+    /// Unix seconds.
+    pub expires_at: Option<i64>,
+    pub used: Option<u64>,
+    pub total: Option<u64>,
+}
+
+impl Quota {
+    /// What the provider is about to cut off, if anything.
+    pub fn warning(&self, clock: Clock) -> Option<String> {
+        if let Some(expires) = self.expires_at {
+            if expires < clock.now {
+                return Some("Подписка закончилась".into());
+            }
+            if expires - clock.now < 3 * 86_400 {
+                return Some(format!(
+                    "Подписка заканчивается {}",
+                    relative(expires - clock.now)
+                ));
+            }
+        }
+        if let (Some(used), Some(total)) = (self.used, self.total)
+            && total > 0
+            && used.saturating_mul(10) >= total.saturating_mul(9)
+        {
+            return Some(format!(
+                "Трафика подписки осталось {}",
+                bytes(total.saturating_sub(used))
+            ));
+        }
+        None
+    }
+}
+
+/// The time the service saw when it answered, in its own time zone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clock {
+    pub now: i64,
+    /// Seconds east of UTC.
+    pub offset: i64,
+}
+
+impl Clock {
+    fn local(self, time: i64) -> (i64, u32, u32, u32, u32) {
+        let local = time + self.offset;
+        let (year, month, day) = civil(local.div_euclid(86_400));
+        let seconds = local.rem_euclid(86_400) as u32;
+        (year, month, day, seconds / 3600, seconds / 60 % 60)
+    }
+
+    /// «14:05» today, «9 дек., 14:05» before.
+    fn time(self, time: i64) -> String {
+        let (year, month, day, hour, minute) = self.local(time);
+        let today = self.local(self.now);
+        if (year, month, day) == (today.0, today.1, today.2) {
+            format!("{hour}:{minute:02}")
+        } else {
+            const MONTHS: [&str; 12] = [
+                "янв.",
+                "февр.",
+                "мар.",
+                "апр.",
+                "мая",
+                "июн.",
+                "июл.",
+                "авг.",
+                "сент.",
+                "окт.",
+                "нояб.",
+                "дек.",
+            ];
+            format!("{day} {}, {hour}:{minute:02}", MONTHS[month as usize - 1])
+        }
+    }
+}
+
+/// Year, month and day of a day count from 1970-01-01 (Howard Hinnant's algorithm).
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// «минуту», «минуты», «минут» for 1, 2 and 5.
+fn plural(count: i64, forms: [&str; 3]) -> String {
+    let form = match (count % 10, count % 100) {
+        (_, 11..=14) => forms[2],
+        (1, _) => forms[0],
+        (2..=4, _) => forms[1],
+        _ => forms[2],
+    };
+    format!("{count} {form}")
+}
+
+/// A time ahead as the SwiftUI window names it, for the three days a warning covers.
+fn relative(seconds: i64) -> String {
+    match seconds {
+        ..60 => format!(
+            "через {}",
+            plural(seconds, ["секунду", "секунды", "секунд"])
+        ),
+        ..3600 => format!(
+            "через {}",
+            plural(seconds / 60, ["минуту", "минуты", "минут"])
+        ),
+        ..86_400 => format!("через {}", plural(seconds / 3600, ["час", "часа", "часов"])),
+        ..172_800 => "завтра".into(),
+        _ => "послезавтра".into(),
+    }
+}
+
+/// A file size in decimal units, as the macOS byte formatter writes it.
+fn bytes(count: u64) -> String {
+    if count < 1000 {
+        return plural(count as i64, ["байт", "байта", "байт"]);
+    }
+    let units = [("КБ", 0), ("МБ", 1), ("ГБ", 2), ("ТБ", 2)];
+    let mut value = count as f64;
+    let mut unit = units[0];
+    for candidate in units {
+        value /= 1000.0;
+        unit = candidate;
+        if value < 1000.0 {
+            break;
+        }
+    }
+    let text = format!("{value:.*}", unit.1);
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &text
+    };
+    format!("{} {}", text.replace('.', ","), unit.0)
+}
+
+/// A direction as the overview row needs it.
+pub struct Row<'a> {
+    pub name: &'a str,
+    pub vpn: &'a str,
+    pub enabled: bool,
+    pub block: bool,
+    pub broken: bool,
+    pub fallback: bool,
+    pub tunnel: Option<&'a Tunnel>,
+}
+
+impl Row<'_> {
+    fn direct(&self) -> bool {
+        self.vpn == "direct"
+    }
+
+    /// Where the traffic goes, then its state, then whether it takes the rest. The switch
+    /// already says on or off.
+    pub fn subtitle(&self, vpn_title: &str, routing_on: bool, clock: Clock) -> String {
+        [Some(vpn_title.to_owned()), self.state(routing_on, clock)]
+            .into_iter()
+            .chain([self.fallback.then(|| "остальной трафик".to_owned())])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    fn state(&self, routing_on: bool, clock: Clock) -> Option<String> {
+        if !self.enabled || self.broken || self.direct() {
+            return None;
+        }
+        if !routing_on {
+            return Some("включится с VPN".into());
+        }
+        let tunnel = self.tunnel?;
+        // The service says why; «Ошибка» alone sent people to the log for it.
+        if tunnel.phase == TunnelPhase::Error
+            && let Some(message) = &tunnel.message
+        {
+            return Some(message.clone());
+        }
+        if tunnel.phase != TunnelPhase::Connected {
+            return Some(tunnel.phase.title().to_lowercase());
+        }
+        Some(match tunnel.since {
+            Some(since) => format!("подключён с {}", clock.time(since)),
+            None => tunnel.phase.title().to_lowercase(),
+        })
+    }
+
+    /// A tunnel that failed: the row offers the log.
+    pub fn shows_log(&self) -> bool {
+        self.enabled
+            && !self.broken
+            && self
+                .tunnel
+                .is_some_and(|tunnel| tunnel.phase == TunnelPhase::Error)
+    }
+}
+
+/// What the state means for traffic, under the directions.
+pub fn summary(phase: Phase, running: bool, rows: &[Row], message: &str) -> String {
+    match phase {
+        Phase::Off => "Трафик идёт без VPN".into(),
+        Phase::Starting => "Подключение VPN…".into(),
+        Phase::Protected => match rows
+            .iter()
+            .find(|row| row.fallback && row.enabled && !row.direct())
+        {
+            Some(rest) => format!(
+                "Сайты из направлений — по своим VPN, остальной трафик — через «{}»",
+                rest.name
+            ),
+            None => "Сайты из направлений — по своим VPN, остальной трафик — напрямую".into(),
+        },
+        Phase::Degraded => {
+            let down = rows
+                .iter()
+                .filter(|row| {
+                    row.enabled
+                        && row
+                            .tunnel
+                            .is_some_and(|tunnel| tunnel.phase != TunnelPhase::Connected)
+                })
+                .map(|row| {
+                    format!(
+                        "«{}»: {}",
+                        row.name,
+                        if row.block {
+                            "заблокировано"
+                        } else {
+                            "напрямую"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>();
+            if down.is_empty() {
+                "VPN подключены не полностью".into()
+            } else {
+                format!("{} — пока VPN не подключится", down.join(", "))
+            }
+        }
+        Phase::Error if running => "Не удалось применить правила".into(),
+        Phase::Error => "Маршрутизация выключена из-за ошибки".into(),
+        // Steps of the Windows service with no macOS counterpart: its own words.
+        Phase::Stopping | Phase::Cleanup => message.into(),
+    }
+}
+
+/// An error the user should see. A failed action is theirs to read and close; a lost service
+/// stays until it is back.
+#[derive(Default)]
+pub struct Errors {
+    action: Option<String>,
+    routing: Option<String>,
+    dismissed: Option<String>,
+}
+
+impl Errors {
+    /// A failed action shows even when it reads like one closed before: remembered by text
+    /// alone, a second try that failed the same way said nothing.
+    pub fn failed(&mut self, message: String) {
+        self.action = Some(message);
+        self.dismissed = None;
+    }
+
+    /// Each action clears its own error when it next succeeds; polls never clear it.
+    pub fn succeeded(&mut self) {
+        self.action = None;
+    }
+
+    /// The service keeps reporting its error until its next successful run, so closing is
+    /// remembered by text: closing one does not close the next.
+    pub fn routing(&mut self, message: Option<String>) {
+        self.routing = message;
+    }
+
+    fn current(&self) -> Option<&String> {
+        self.action.as_ref().or(self.routing.as_ref())
+    }
+
+    pub fn dismiss(&mut self) {
+        self.dismissed = self.current().cloned();
+    }
+
+    pub fn visible(&self) -> Option<&String> {
+        self.current()
+            .filter(|error| Some(*error) != self.dismissed.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_765_288_800; // 2025-12-09 14:00:00 UTC
+
+    #[test]
+    fn connection_time_reads_like_the_mac() {
+        let clock = Clock {
+            now: NOW,
+            offset: 3 * 3600,
+        };
+        assert_eq!(clock.time(NOW - 3600), "16:00");
+        assert_eq!(clock.time(NOW - 2 * 86_400 + 300), "7 дек., 17:05");
+    }
+
+    #[test]
+    fn subscription_warnings_count_down() {
+        let clock = Clock {
+            now: NOW,
+            offset: 0,
+        };
+        let quota = |expires_at, used, total| Quota {
+            expires_at,
+            used,
+            total,
+        };
+        assert_eq!(
+            quota(Some(NOW - 1), None, None).warning(clock).unwrap(),
+            "Подписка закончилась"
+        );
+        assert_eq!(
+            quota(Some(NOW + 5 * 3600), None, None)
+                .warning(clock)
+                .unwrap(),
+            "Подписка заканчивается через 5 часов"
+        );
+        assert_eq!(
+            quota(Some(NOW + 30 * 3600), None, None)
+                .warning(clock)
+                .unwrap(),
+            "Подписка заканчивается завтра"
+        );
+        assert_eq!(
+            quota(Some(NOW + 4 * 86_400), None, None).warning(clock),
+            None
+        );
+        assert_eq!(
+            quota(None, Some(9_500_000_000), Some(10_000_000_000))
+                .warning(clock)
+                .unwrap(),
+            "Трафика подписки осталось 500 МБ"
+        );
+        assert_eq!(
+            quota(None, Some(1), Some(10_000_000_000)).warning(clock),
+            None
+        );
+    }
+
+    #[test]
+    fn sizes_and_counts_take_russian_forms() {
+        assert_eq!(bytes(1), "1 байт");
+        assert_eq!(bytes(3), "3 байта");
+        assert_eq!(bytes(1_250_000_000), "1,25 ГБ");
+        assert_eq!(bytes(2_000_000), "2 МБ");
+        assert_eq!(relative(21 * 3600), "через 21 час");
+        assert_eq!(relative(12 * 60), "через 12 минут");
+    }
+
+    #[test]
+    fn a_closed_error_stays_closed_until_another_failure() {
+        let mut errors = Errors::default();
+        errors.routing(Some("Сбой".into()));
+        errors.dismiss();
+        assert_eq!(errors.visible(), None);
+        errors.routing(Some("Сбой".into()));
+        assert_eq!(
+            errors.visible(),
+            None,
+            "the service repeats the closed error"
+        );
+        errors.failed("Сбой".into());
+        assert_eq!(
+            errors.visible().unwrap(),
+            "Сбой",
+            "a new failure of the user's own"
+        );
+        errors.succeeded();
+        assert_eq!(
+            errors.visible().unwrap(),
+            "Сбой",
+            "the service still reports it"
+        );
+        errors.routing(None);
+        assert_eq!(errors.visible(), None);
+    }
+}

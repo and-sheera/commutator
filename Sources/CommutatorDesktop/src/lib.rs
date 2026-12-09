@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
+use commutator_routing::settings::{self, Direction, Exit, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
-    ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, Timer, TimerMode, VecModel,
+    ComponentHandle, Model, ModelExt, ModelRc, SharedString, StandardListViewItem, Timer,
+    TimerMode, VecModel,
 };
 
 slint::include_modules!();
@@ -17,8 +19,10 @@ slint::include_modules!();
 mod link;
 #[cfg(target_os = "macos")]
 mod macos;
+mod view;
 
 pub use link::Link;
+use view::{Clock, Errors, Phase, Quota, Row, Tunnel};
 
 // Replies come from separately built clients; a missing field takes its default instead of
 // failing the whole reply, which the window would otherwise treat as a lost connection.
@@ -31,17 +35,18 @@ struct RouteData {
     enabled: bool,
     block: bool,
     rules: String,
-    #[serde(default, skip_serializing)]
-    detail: String,
-    #[serde(default, skip_serializing)]
+    // State the service reports; the draft sent back carries only what the user edits.
+    #[serde(skip_serializing)]
     server_check_supported: bool,
-    #[serde(default, skip_serializing)]
-    fix_profile: bool,
-    #[serde(default, skip_serializing)]
-    show_log: bool,
+    /// Present while routing runs this direction's VPN.
+    #[serde(skip_serializing)]
+    tunnel: Option<Tunnel>,
+    #[serde(skip_serializing)]
+    quota: Option<Quota>,
 }
 
 impl From<RouteData> for Route {
+    /// A draft row: what the user edits, without the overview's state.
     fn from(row: RouteData) -> Self {
         Self {
             id: row.id.into(),
@@ -50,10 +55,8 @@ impl From<RouteData> for Route {
             enabled: row.enabled,
             block: row.block,
             rules: row.rules.into(),
-            detail: row.detail.into(),
             server_check_supported: row.server_check_supported,
-            fix_profile: row.fix_profile,
-            show_log: row.show_log,
+            ..Self::default()
         }
     }
 }
@@ -67,12 +70,43 @@ impl From<Route> for RouteData {
             enabled: row.enabled,
             block: row.block,
             rules: row.rules.into(),
-            detail: String::new(),
-            server_check_supported: false,
-            fix_profile: false,
-            show_log: false,
+            ..Self::default()
         }
     }
+}
+
+impl From<&Route> for Direction {
+    fn from(row: &Route) -> Self {
+        Self {
+            id: row.id.to_string(),
+            name: row.name.to_string(),
+            exit: match row.vpn.as_str() {
+                "" => Exit::Unset,
+                "direct" => Exit::Direct,
+                id => Exit::Vpn(id.into()),
+            },
+            enabled: row.enabled,
+            block_when_down: row.block,
+            rules: row.rules.to_string(),
+            server: None,
+        }
+    }
+}
+
+/// Why «Применить» would fail, worked out by the same core the service applies the draft with.
+fn rules_error(routes: &ModelRc<Route>, fallback: &str) -> String {
+    // Tracked, so the window's binding recomputes as the draft is edited.
+    routes.model_tracker().track_row_count_changes();
+    let directions = (0..routes.row_count())
+        .filter_map(|row| routes.row_data_tracked(row))
+        .map(|row| Direction::from(&row))
+        .collect();
+    let draft = Settings {
+        directions,
+        fallback: (!fallback.is_empty()).then(|| fallback.into()),
+        ..Settings::default()
+    };
+    settings::apply(&draft).err().unwrap_or_default()
 }
 
 #[derive(Default, Deserialize)]
@@ -92,13 +126,50 @@ struct ProfileData {
     parent: String,
     #[serde(default)]
     default_target: String,
+    /// A subscription server the provider no longer offers.
+    #[serde(default)]
+    unavailable: bool,
+}
+
+impl ProfileData {
+    /// What a direction runs, as its row names it: the VPN and, for a subscription, the server.
+    fn title(choices: &[ProfileData], id: &str) -> String {
+        match id {
+            "direct" => "Без VPN".into(),
+            "" => "VPN не выбран".into(),
+            id => match choices.iter().find(|vpn| vpn.id == id) {
+                None => "VPN удалён".into(),
+                Some(vpn) if vpn.parent.is_empty() => vpn.name.clone(),
+                Some(vpn) => match choices.iter().find(|parent| parent.id == vpn.parent) {
+                    Some(parent) => format!("{} · {}", parent.name, vpn.name),
+                    None => vpn.name.clone(),
+                },
+            },
+        }
+    }
+
+    /// A direction that is on yet cannot run: no VPN picked, or its VPN gone.
+    fn broken(choices: &[ProfileData], id: &str) -> bool {
+        match id {
+            "direct" => false,
+            "" => true,
+            id => choices
+                .iter()
+                .find(|vpn| vpn.id == id)
+                .is_none_or(|vpn| vpn.unavailable),
+        }
+    }
 }
 
 impl From<ProfileData> for Vpn {
     fn from(vpn: ProfileData) -> Self {
         Self {
             id: vpn.id.into(),
-            name: vpn.name.into(),
+            name: if vpn.unavailable {
+                format!("{} · Недоступен", vpn.name).into()
+            } else {
+                vpn.name.into()
+            },
             detail: vpn.detail.into(),
             editable: vpn.editable,
             subscription: vpn.subscription,
@@ -112,13 +183,15 @@ impl From<ProfileData> for Vpn {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Snapshot {
-    status: String,
-    #[serde(default)]
-    summary: String,
+    phase: Phase,
+    /// The service's own words: the error in Phase::Error, the step in its Windows-only phases.
+    message: String,
+    /// Routing is switched on, whether or not it runs yet.
     running: bool,
     can_toggle: bool,
-    #[serde(default)]
-    degraded: bool,
+    /// The service's clock and time zone, for the connection times it reports.
+    now: Option<i64>,
+    utc_offset: i64,
     routes: Vec<RouteData>,
     fallback: String,
     #[serde(default)]
@@ -318,189 +391,308 @@ fn restore_draft(window: &DesktopWindow, routes: &VecModel<Route>, fallback: Sha
     window.set_dirty(false);
 }
 
-fn apply_reply(
-    window: &DesktopWindow,
-    tray: &Tray,
-    draft: &VecModel<Route>,
-    saved_fallback: &std::cell::RefCell<SharedString>,
-    tray_shown: &Cell<bool>,
-    operation: &str,
-    reply: Reply,
-) {
-    let was_online = window.get_online();
-    if let Some(state) = reply.state {
-        window.set_online(true);
-        window.set_status(state.status.into());
-        window.set_summary(state.summary.into());
-        window.set_running(state.running);
-        window.set_can_toggle(state.can_toggle);
-        window.set_fallback_required(state.fallback_required);
-        window.set_can_edit_profiles(state.can_edit_profiles);
-        window.set_login_supported(state.login_supported);
-        window.set_launch_at_login(state.launch_at_login);
-        window.set_management_supported(state.management_supported);
-        window.set_subscription_agent_supported(state.subscription_agent_supported);
-        window.set_subscription_agent(state.subscription_agent.into());
-        window.set_checks_supported(state.checks_supported);
-        window.set_direction_checks_supported(state.direction_checks_supported);
-        window.set_profile_name_supported(state.profile_name_supported);
-        window.set_checked_at(state.checked_at.into());
-        window.set_foreign_check(state.foreign_check.into());
-        window.set_domestic_check(state.domestic_check.into());
-        window.set_site_check(state.site_check.into());
-        if let Some(host) = state.site_rule_host {
-            window.set_site_rule_host(host.into());
-        }
-        window.set_traffic_supported(state.traffic_supported);
-        window.set_watching_traffic(state.watching_traffic);
-        window.set_traffic(state.traffic.into());
-        tray.set_state(if state.degraded {
-            2
-        } else {
-            i32::from(state.running)
+/// The overview's rows and the words under them, from the service's data.
+fn present(state: &Snapshot, clock: Clock) -> (Vec<Route>, String) {
+    let rows = state
+        .routes
+        .iter()
+        .map(|row| Row {
+            name: &row.name,
+            vpn: &row.vpn,
+            enabled: row.enabled,
+            block: row.block,
+            broken: ProfileData::broken(&state.choices, &row.vpn),
+            fallback: row.id == state.fallback,
+            tunnel: row.tunnel.as_ref(),
+        })
+        .collect::<Vec<_>>();
+    let routes = state
+        .routes
+        .iter()
+        .zip(&rows)
+        .map(|(data, row)| Route {
+            detail: row
+                .subtitle(
+                    &ProfileData::title(&state.choices, &data.vpn),
+                    state.running,
+                    clock,
+                )
+                .into(),
+            fix_profile: row.broken,
+            show_log: row.shows_log(),
+            warning: data
+                .quota
+                .as_ref()
+                .filter(|_| data.enabled)
+                .and_then(|quota| quota.warning(clock))
+                .unwrap_or_default()
+                .into(),
+            ..Route::from(data.clone())
+        })
+        .collect();
+    (
+        routes,
+        view::summary(state.phase, state.running, &rows, &state.message),
+    )
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs() as i64)
+}
+
+/// What the window keeps between replies: the draft being edited, what it was based on, and the
+/// errors the user has seen.
+struct Shell {
+    draft: Rc<VecModel<Route>>,
+    saved_fallback: RefCell<SharedString>,
+    /// The settings switch writes tray-visible itself, so the icon's actual state is kept here.
+    tray_shown: Cell<bool>,
+    errors: RefCell<Errors>,
+}
+
+impl Shell {
+    fn new(window: &DesktopWindow, tray_shown: bool) -> Rc<Self> {
+        let shell = Rc::new(Self {
+            draft: Rc::default(),
+            saved_fallback: RefCell::default(),
+            tray_shown: Cell::new(tray_shown),
+            errors: RefCell::default(),
         });
-        tray.set_status(window.get_status());
-        // The settings switch writes tray-visible itself, so the icon's actual state is kept here.
-        if let Some(visible) = state.tray_visible {
-            window.set_tray_visible(visible);
-            if tray_shown.replace(visible) != visible {
-                let _ = if visible { tray.show() } else { tray.hide() };
+        window.set_routes(shell.draft.clone().into());
+        let weak = window.as_weak();
+        let errors = Rc::downgrade(&shell);
+        window.on_dismiss_error(move || {
+            if let (Some(window), Some(shell)) = (weak.upgrade(), errors.upgrade()) {
+                shell.errors.borrow_mut().dismiss();
+                shell.show_error(&window);
+            }
+        });
+        window.on_check_rules(|routes, fallback| rules_error(&routes, &fallback).into());
+        shell
+    }
+
+    fn show_error(&self, window: &DesktopWindow) {
+        let errors = self.errors.borrow();
+        window.set_error(errors.visible().cloned().unwrap_or_default().into());
+        window.set_error_dismissable(true);
+    }
+
+    /// The user's own action could not go ahead.
+    fn fail(&self, window: &DesktopWindow, message: &str) {
+        self.errors.borrow_mut().failed(message.into());
+        self.show_error(window);
+    }
+
+    fn restore_draft(&self, window: &DesktopWindow) {
+        restore_draft(window, &self.draft, self.saved_fallback.borrow().clone());
+    }
+
+    fn apply(&self, window: &DesktopWindow, tray: &Tray, operation: &str, reply: Reply) {
+        let draft = &*self.draft;
+        if let Some(state) = reply.state {
+            let clock = Clock {
+                now: state.now.unwrap_or_else(unix_now),
+                offset: state.utc_offset,
+            };
+            let (routes, summary) = present(&state, clock);
+            self.errors.borrow_mut().routing(
+                (state.phase == Phase::Error && !state.message.is_empty())
+                    .then(|| state.message.clone()),
+            );
+            window.set_online(true);
+            window.set_status(state.phase.title().into());
+            window.set_summary(summary.into());
+            window.set_running(state.running);
+            window.set_can_toggle(state.can_toggle);
+            window.set_fallback_required(state.fallback_required);
+            window.set_can_edit_profiles(state.can_edit_profiles);
+            window.set_login_supported(state.login_supported);
+            window.set_launch_at_login(state.launch_at_login);
+            window.set_management_supported(state.management_supported);
+            window.set_subscription_agent_supported(state.subscription_agent_supported);
+            window.set_subscription_agent(state.subscription_agent.into());
+            window.set_checks_supported(state.checks_supported);
+            window.set_direction_checks_supported(state.direction_checks_supported);
+            window.set_profile_name_supported(state.profile_name_supported);
+            window.set_checked_at(state.checked_at.into());
+            window.set_foreign_check(state.foreign_check.into());
+            window.set_domestic_check(state.domestic_check.into());
+            window.set_site_check(state.site_check.into());
+            if let Some(host) = state.site_rule_host {
+                window.set_site_rule_host(host.into());
+            }
+            window.set_traffic_supported(state.traffic_supported);
+            window.set_watching_traffic(state.watching_traffic);
+            window.set_traffic(state.traffic.into());
+            tray.set_state(if state.phase.troubled() {
+                2
+            } else {
+                i32::from(state.running)
+            });
+            tray.set_status(window.get_status());
+            if let Some(visible) = state.tray_visible {
+                window.set_tray_visible(visible);
+                if self.tray_shown.replace(visible) != visible {
+                    let _ = if visible { tray.show() } else { tray.hide() };
+                }
+            }
+            if !window.get_live_routes().iter().eq(routes.iter().cloned()) {
+                window.set_live_routes(model(routes));
+            }
+            let rule_directions = window
+                .get_live_routes()
+                .iter()
+                .filter(|row| row.id != state.fallback)
+                .collect::<Vec<_>>();
+            if !window
+                .get_rule_directions()
+                .iter()
+                .eq(rule_directions.iter().cloned())
+            {
+                window.set_rule_direction_names(model(
+                    rule_directions.iter().map(|row| row.name.clone()),
+                ));
+                window.set_rule_directions(model(rule_directions));
+            }
+            self.saved_fallback.replace(state.fallback.into());
+            if (operation == "save_routes" && reply.error.is_none())
+                || (!window.get_dirty()
+                    && (!draft.iter().eq(window.get_live_routes().iter())
+                        || window.get_fallback() != *self.saved_fallback.borrow()))
+            {
+                self.restore_draft(window);
+            }
+
+            let profiles: Vec<Vpn> = state.profiles.into_iter().map(Vpn::from).collect();
+            if !window.get_profiles().iter().eq(profiles.iter().cloned()) {
+                window.set_profiles(model(profiles));
+            }
+            let choices = [
+                Vpn {
+                    name: "VPN не выбран".into(),
+                    ..Vpn::default()
+                },
+                Vpn {
+                    id: "direct".into(),
+                    name: "Без VPN".into(),
+                    ..Vpn::default()
+                },
+            ]
+            .into_iter()
+            .chain(state.choices.into_iter().map(Vpn::from))
+            .collect::<Vec<_>>();
+            if !window.get_choices().iter().eq(choices.iter().cloned()) {
+                window.set_vpn_choices(model(
+                    choices.iter().filter(|vpn| vpn.parent.is_empty()).cloned(),
+                ));
+                window.set_choices(model(choices));
             }
         }
-        let routes: Vec<Route> = state.routes.into_iter().map(Route::from).collect();
-        if !window.get_live_routes().iter().eq(routes.iter().cloned()) {
-            window.set_live_routes(model(routes));
+        if let Some(incoming) = reply.draft {
+            let selected = draft
+                .row_data(window.get_selected() as usize)
+                .map(|row| row.id);
+            draft.set_vec(
+                incoming
+                    .routes
+                    .into_iter()
+                    .map(Route::from)
+                    .collect::<Vec<_>>(),
+            );
+            window.set_fallback(incoming.fallback.into());
+            window.set_selected(
+                selected
+                    .and_then(|id| draft.iter().position(|row| row.id == id))
+                    .unwrap_or(0) as i32,
+            );
+            window.set_dirty(true);
         }
-        let rule_directions = window
-            .get_live_routes()
-            .iter()
-            .filter(|row| row.id != state.fallback)
-            .collect::<Vec<_>>();
-        if !window
-            .get_rule_directions()
-            .iter()
-            .eq(rule_directions.iter().cloned())
+        if let Some(assignment) = reply.assignment
+            && let Some(index) = draft
+                .iter()
+                .position(|row| row.id == assignment.direction.as_str())
+            && let Some(mut row) = draft.row_data(index)
         {
-            window.set_rule_direction_names(model(
-                rule_directions.iter().map(|row| row.name.clone()),
-            ));
-            window.set_rule_directions(model(rule_directions));
+            row.vpn = assignment.vpn.into();
+            row.enabled = true;
+            draft.set_row_data(index, row);
+            window.set_selected(index as i32);
+            window.set_dirty(true);
+            window.set_page(1);
         }
-        saved_fallback.replace(state.fallback.into());
-        if (operation == "save_routes" && reply.error.is_none())
-            || (!window.get_dirty()
-                && (!draft.iter().eq(window.get_live_routes().iter())
-                    || window.get_fallback() != *saved_fallback.borrow()))
-        {
-            restore_draft(window, draft, saved_fallback.borrow().clone());
+        if reply.unavailable {
+            window.set_online(false);
+            window.set_status("Служба недоступна".into());
+            tray.set_status(window.get_status());
+            tray.set_state(2);
+            // Not the user's to close: it says why nothing works, and goes once the service is back.
+            window.set_error(reply.error.unwrap_or_default().into());
+            window.set_error_dismissable(false);
+        } else {
+            // Polls run unasked, so they never clear an error the user has yet to read.
+            if operation != "poll" {
+                match reply.error {
+                    Some(error) => self.errors.borrow_mut().failed(error),
+                    None => self.errors.borrow_mut().succeeded(),
+                }
+            }
+            self.show_error(window);
         }
+        if let Some(diagnostics) = reply.diagnostics {
+            #[cfg(windows)]
+            let diagnostics = format!(
+                "Версия оболочки Slint: {}\n{diagnostics}",
+                env!("CARGO_PKG_VERSION")
+            );
+            window.set_diagnostics(diagnostics.into());
+        }
+        if let Some(result) = reply.direction_check {
+            window.set_direction_check(result.into());
+        }
+        if let Some(result) = reply.site_result {
+            window.set_site_result(result.into());
+        }
+        if let Some(host) = reply.site_rule_host {
+            window.set_site_rule_host(host.into());
+        }
+        if let Some(rule) = reply.site_rule {
+            rule.merge_into(&window.get_live_routes());
+            rule.merge_into(draft);
+            window.set_site_rule_notice("Правило добавлено.".into());
+        }
+        if let Some(update) = reply.update {
+            window.set_update_message(update.message.into());
+            window.set_update_can_download(update.can_download);
+            window.set_update_can_install(update.can_install);
+        }
+        if reply.quit {
+            let _ = slint::quit_event_loop();
+        }
+    }
+}
 
-        let profiles: Vec<Vpn> = state.profiles.into_iter().map(Vpn::from).collect();
-        if !window.get_profiles().iter().eq(profiles.iter().cloned()) {
-            window.set_profiles(model(profiles));
-        }
-        let choices = [
-            Vpn {
-                name: "VPN не выбран".into(),
-                ..Vpn::default()
-            },
-            Vpn {
-                id: "direct".into(),
-                name: "Без VPN".into(),
-                ..Vpn::default()
-            },
-        ]
-        .into_iter()
-        .chain(state.choices.into_iter().map(Vpn::from))
-        .collect::<Vec<_>>();
-        if !window.get_choices().iter().eq(choices.iter().cloned()) {
-            window.set_vpn_choices(model(
-                choices.iter().filter(|vpn| vpn.parent.is_empty()).cloned(),
-            ));
-            window.set_choices(model(choices));
-        }
-    }
-    if let Some(incoming) = reply.draft {
-        let selected = draft
-            .row_data(window.get_selected() as usize)
-            .map(|row| row.id);
-        draft.set_vec(
-            incoming
-                .routes
-                .into_iter()
-                .map(Route::from)
-                .collect::<Vec<_>>(),
-        );
-        window.set_fallback(incoming.fallback.into());
-        window.set_selected(
-            selected
-                .and_then(|id| draft.iter().position(|row| row.id == id))
-                .unwrap_or(0) as i32,
-        );
-        window.set_dirty(true);
-    }
-    if let Some(assignment) = reply.assignment
-        && let Some(index) = draft
-            .iter()
-            .position(|row| row.id == assignment.direction.as_str())
-        && let Some(mut row) = draft.row_data(index)
-    {
-        row.vpn = assignment.vpn.into();
-        row.enabled = true;
-        draft.set_row_data(index, row);
-        window.set_selected(index as i32);
-        window.set_dirty(true);
-        window.set_page(1);
-    }
-    if reply.unavailable {
-        window.set_online(false);
-        window.set_status("Служба недоступна".into());
-        tray.set_status(window.get_status());
-        tray.set_state(2);
-    }
-    if let Some(error) = reply.error {
-        window.set_error(error.into());
-    } else if operation != "poll" || (!was_online && window.get_online()) {
-        window.set_error("".into());
-    }
-    if let Some(diagnostics) = reply.diagnostics {
-        #[cfg(windows)]
-        let diagnostics = format!(
-            "Версия оболочки Slint: {}\n{diagnostics}",
-            env!("CARGO_PKG_VERSION")
-        );
-        window.set_diagnostics(diagnostics.into());
-    }
-    if let Some(result) = reply.direction_check {
-        window.set_direction_check(result.into());
-    }
-    if let Some(result) = reply.site_result {
-        window.set_site_result(result.into());
-    }
-    if let Some(host) = reply.site_rule_host {
-        window.set_site_rule_host(host.into());
-    }
-    if let Some(rule) = reply.site_rule {
-        rule.merge_into(&window.get_live_routes());
-        rule.merge_into(draft);
-        window.set_site_rule_notice("Правило добавлено.".into());
-    }
-    if let Some(update) = reply.update {
-        window.set_update_message(update.message.into());
-        window.set_update_can_download(update.can_download);
-        window.set_update_can_install(update.can_install);
-    }
-    if reply.quit {
-        let _ = slint::quit_event_loop();
+/// What an operation holds up while it runs. Checks and reading the log change nothing, so they
+/// leave the other controls usable, and each disables only its own buttons.
+fn lane(operation: &str) -> Option<&'static str> {
+    match operation {
+        "check_connection" => Some("checking"),
+        "check_direction" | "check_server" => Some("checking-direction"),
+        "check_site" => Some("checking-site"),
+        "diagnostics" => Some("loading-log"),
+        "update_check" | "update_download" => Some("checking-update"),
+        _ => None,
     }
 }
 
 /// Commands run one at a time on their own worker. A command sent while another runs waits in
-/// that queue instead of being dropped, and the window stays busy until both finish.
+/// that queue instead of being dropped.
 #[derive(Clone)]
 struct Commands {
     tx: Sender<Value>,
-    in_flight: Rc<Cell<usize>>,
+    /// Operations sent and not yet answered, in order.
+    in_flight: Rc<RefCell<Vec<String>>>,
     /// Advances whenever a command starts or ends.
     epoch: Rc<Cell<u64>>,
     poll_epoch: Rc<Cell<u64>>,
@@ -517,21 +709,38 @@ impl Commands {
     }
 
     fn send(&self, window: &DesktopWindow, mut request: Value) {
+        let operation = request["op"].as_str().unwrap_or("").to_owned();
         request["owner"] = json!(native_window_id(window));
         if self.tx.send(request).is_ok() {
-            self.in_flight.set(self.in_flight.get() + 1);
+            self.in_flight.borrow_mut().push(operation);
             self.epoch.set(self.epoch.get() + 1);
-            window.set_busy(true);
+            self.show(window);
         } else {
             window.set_online(false);
             window.set_error("Не удалось связаться с клиентом службы.".into());
+            window.set_error_dismissable(false);
         }
     }
 
-    fn finished(&self, window: &DesktopWindow) {
-        self.in_flight.set(self.in_flight.get().saturating_sub(1));
+    fn finished(&self, window: &DesktopWindow, operation: &str) {
+        let mut in_flight = self.in_flight.borrow_mut();
+        if let Some(index) = in_flight.iter().position(|sent| sent == operation) {
+            in_flight.remove(index);
+        }
+        drop(in_flight);
         self.epoch.set(self.epoch.get() + 1);
-        window.set_busy(self.in_flight.get() > 0);
+        self.show(window);
+    }
+
+    fn show(&self, window: &DesktopWindow) {
+        let in_flight = self.in_flight.borrow();
+        let running = |name| in_flight.iter().any(|sent| lane(sent) == name);
+        window.set_busy(running(None));
+        window.set_checking(running(Some("checking")));
+        window.set_checking_direction(running(Some("checking-direction")));
+        window.set_checking_site(running(Some("checking-site")));
+        window.set_loading_log(running(Some("loading-log")));
+        window.set_checking_update(running(Some("checking-update")));
     }
 
     fn poll_sent(&self) {
@@ -544,7 +753,6 @@ impl Commands {
         self.poll_epoch.get() == self.epoch.get()
     }
 }
-
 fn dispatch(window: &DesktopWindow, commands: &Commands, request: Value) {
     commands.send(window, request);
 }
@@ -597,17 +805,9 @@ fn show_window(window: &DesktopWindow) {
     }
 }
 
-pub fn run(
-    backend: impl Backend,
-    check_activation: impl Fn() -> bool + 'static,
-) -> Result<(), slint::PlatformError> {
-    let window = DesktopWindow::new()?;
-    window.set_windows_updates(cfg!(windows));
-    let tray = Tray::new()?;
-    let about = AboutWindow::new()?;
-    let draft = Rc::new(VecModel::<Route>::default());
-    let saved_fallback = Rc::new(std::cell::RefCell::new(SharedString::default()));
-    window.set_routes(draft.clone().into());
+/// Connects the window's controls to the draft and to the commands they send.
+fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
+    let draft = shell.draft.clone();
     window.on_route_items(|routes, fallback, choices| {
         Rc::new(slint::MapModel::new(routes, move |row: Route| {
             let detail = if row.id == fallback {
@@ -640,13 +840,6 @@ pub fn run(
         )
     });
     window.on_choice_names(|choices| model(choices.iter().map(|vpn| vpn.name)));
-
-    // The GUI never waits for the service or for an open file dialog, and polls never wait
-    // behind a command.
-    let backend = Arc::new(backend);
-    let (reply_tx, reply_rx) = mpsc::channel();
-    let tx = Commands::new(worker(backend.clone(), reply_tx.clone()));
-    let poll_lane = worker(backend.clone(), reply_tx);
 
     macro_rules! action {
         ($handler:ident, || $request:expr) => { action!($handler, | | $request) };
@@ -745,7 +938,7 @@ pub fn run(
         on_check_site,
         |site| json!({"op":"check_site","text":site.as_str()})
     );
-    bind_site_rule(&window, tx.clone());
+    bind_site_rule(window, tx.clone());
     {
         let weak = window.as_weak();
         let draft = draft.clone();
@@ -782,11 +975,10 @@ pub fn run(
     window.on_paste_routes(send_draft("paste_routes"));
     {
         let weak = window.as_weak();
-        let draft = draft.clone();
-        let saved_fallback = saved_fallback.clone();
+        let shell = shell.clone();
         window.on_discard_routes(move || {
             if let Some(window) = weak.upgrade() {
-                restore_draft(&window, &draft, saved_fallback.borrow().clone());
+                shell.restore_draft(&window);
             }
         });
     }
@@ -831,6 +1023,26 @@ pub fn run(
             }
         });
     }
+}
+
+pub fn run(
+    backend: impl Backend,
+    check_activation: impl Fn() -> bool + 'static,
+) -> Result<(), slint::PlatformError> {
+    let window = DesktopWindow::new()?;
+    window.set_windows_updates(cfg!(windows));
+    let tray = Tray::new()?;
+    let about = AboutWindow::new()?;
+    // Windows keeps its own tray icon in the client, so the Slint icon starts hidden there.
+    let shell = Shell::new(&window, !cfg!(windows));
+    // The GUI never waits for the service or for an open file dialog, and polls never wait
+    // behind a command.
+    let backend = Arc::new(backend);
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let tx = Commands::new(worker(backend.clone(), reply_tx.clone()));
+    let poll_lane = worker(backend.clone(), reply_tx);
+
+    bind(&window, &shell, &tx);
     {
         let weak = window.as_weak();
         tray.on_open_window(move || {
@@ -851,12 +1063,13 @@ pub fn run(
             }
         });
         let weak = window.as_weak();
+        let exiting = shell.clone();
         tray.on_exit_app(move || {
             if let Some(window) = weak.upgrade() {
                 if window.get_busy() || window.get_dirty() {
                     if window.get_dirty() {
                         window.set_page(1);
-                        window.set_error("Примените или отмените правки перед выходом.".into());
+                        exiting.fail(&window, "Примените или отмените правки перед выходом.");
                     }
                     show_window(&window);
                 } else {
@@ -870,8 +1083,6 @@ pub fn run(
     let weak_tray = tray.as_weak();
     let action_tx = tx.clone();
     let tray_actions = RefCell::new(VecDeque::new());
-    // Windows keeps its own tray icon in the client, so the Slint icon starts hidden there.
-    let tray_shown = Cell::new(!cfg!(windows));
     let updates = Timer::default();
     updates.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         if let (Some(window), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
@@ -893,17 +1104,9 @@ pub fn run(
                         continue;
                     }
                 }
-                apply_reply(
-                    &window,
-                    &tray,
-                    &draft,
-                    &saved_fallback,
-                    &tray_shown,
-                    &operation,
-                    reply,
-                );
+                shell.apply(&window, &tray, &operation, reply);
                 if operation != "poll" {
-                    action_tx.finished(&window);
+                    action_tx.finished(&window, &operation);
                 }
             }
             if !window.get_busy()
@@ -914,7 +1117,7 @@ pub fn run(
                     "exit" => tray.invoke_exit_app(),
                     "set_routing" | "set_direction" if window.get_dirty() => {
                         window.set_page(1);
-                        window.set_error("Примените или отмените правки маршрутов.".into());
+                        shell.fail(&window, "Примените или отмените правки маршрутов.");
                         show_window(&window);
                     }
                     "set_routing" | "set_direction"
@@ -1012,65 +1215,82 @@ mod tests {
 
     fn state(running: bool, routes: Value) -> Value {
         json!({
-            "status": if running { "VPN включён" } else { "VPN выключен" },
+            "phase": if running { "protected" } else { "off" },
             "running": running, "can_toggle": true, "routes": routes, "fallback": "",
             "profiles": [{"id":"profile","name":"Профиль"}],
             "choices": [{"id":"profile","name":"Профиль"}], "can_edit_profiles": true,
         })
     }
 
+    fn button(window: &DesktopWindow, label: &str) -> ElementHandle {
+        element(window, label, AccessibleRole::Button)
+    }
+
+    /// The window with its controls bound as in `run`, the service replaced by a channel.
     struct Harness {
         window: DesktopWindow,
         tray: Tray,
-        draft: Rc<VecModel<Route>>,
-        saved_fallback: RefCell<SharedString>,
-        tray_shown: Cell<bool>,
+        shell: Rc<Shell>,
+        commands: Commands,
+        sent: mpsc::Receiver<Value>,
     }
 
     impl Harness {
         fn new(initial: Value) -> Self {
             init();
+            let window = DesktopWindow::new().unwrap();
+            let shell = Shell::new(&window, false);
+            let (sender, sent) = mpsc::channel();
+            let commands = Commands::new(sender);
+            bind(&window, &shell, &commands);
             let harness = Self {
-                window: DesktopWindow::new().unwrap(),
+                window,
                 tray: Tray::new().unwrap(),
-                draft: Rc::new(VecModel::default()),
-                saved_fallback: RefCell::default(),
-                tray_shown: Cell::new(false),
+                shell,
+                commands,
+                sent,
             };
-            harness.window.set_routes(harness.draft.clone().into());
-            harness.reply("snapshot", json!({"state": initial}));
+            harness.reply("poll", json!({"state": initial}));
             harness
         }
 
+        /// The service's answer to an operation, shown as the event loop would show it.
         fn reply(&self, operation: &str, reply: Value) {
             let reply: Reply = serde_json::from_value(reply).unwrap();
-            apply_reply(
-                &self.window,
-                &self.tray,
-                &self.draft,
-                &self.saved_fallback,
-                &self.tray_shown,
-                operation,
-                reply,
-            );
+            self.shell.apply(&self.window, &self.tray, operation, reply);
+            if operation != "poll" {
+                self.commands.finished(&self.window, operation);
+            }
             settle();
+        }
+
+        fn next_request(&self) -> Value {
+            settle();
+            self.sent.try_recv().expect("a request was sent")
+        }
+
+        fn draft(&self) -> Vec<Route> {
+            self.shell.draft.iter().collect()
+        }
+
+        fn overview(&self, index: usize) -> Route {
+            self.window.get_live_routes().row_data(index).unwrap()
         }
     }
 
     #[test]
     fn routing_switch_follows_the_service_after_a_refused_toggle() {
         let harness = Harness::new(state(false, json!([])));
-        let requested = Rc::new(Cell::new(None));
-        let sink = requested.clone();
-        harness
-            .window
-            .on_toggle_routing(move |enabled| sink.set(Some(enabled)));
         let toggle = switch(&harness.window, "Маршрутизация VPN");
 
         toggle.invoke_accessible_default_action();
 
-        settle();
-        assert_eq!(requested.get(), Some(true));
+        let request = harness.next_request();
+        assert_eq!(
+            (&request["op"], &request["enabled"]),
+            (&json!("set_routing"), &json!(true))
+        );
+        assert!(harness.window.get_busy());
         harness.reply(
             "set_routing",
             json!({"state": state(false, json!([])), "error": "Отказ"}),
@@ -1080,6 +1300,7 @@ mod tests {
             Some(false),
             "a refused toggle stays visible"
         );
+        assert!(!harness.window.get_busy());
 
         harness.reply("poll", json!({"state": state(true, json!([]))}));
         assert_eq!(
@@ -1090,20 +1311,46 @@ mod tests {
     }
 
     #[test]
+    fn routing_turns_on_and_off_and_says_what_it_means() {
+        let harness = Harness::new(state(false, json!([])));
+        let window = &harness.window;
+        assert_eq!(window.get_status(), "Выключен");
+        assert_eq!(window.get_summary(), "Трафик идёт без VPN");
+
+        switch(window, "Маршрутизация VPN").invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["enabled"], true);
+        let mut starting = state(true, json!([]));
+        starting["phase"] = json!("starting");
+        harness.reply("set_routing", json!({ "state": starting }));
+        assert_eq!(window.get_status(), "Подключается");
+        assert_eq!(window.get_summary(), "Подключение VPN…");
+        harness.reply("poll", json!({"state": state(true, json!([]))}));
+        assert_eq!(window.get_status(), "Работает");
+        assert_eq!(
+            window.get_summary(),
+            "Сайты из направлений — по своим VPN, остальной трафик — напрямую"
+        );
+
+        switch(window, "Маршрутизация VPN").invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["enabled"], false);
+        harness.reply("set_routing", json!({"state": state(false, json!([]))}));
+        assert_eq!(window.get_status(), "Выключен");
+        assert!(!window.get_running());
+    }
+
+    #[test]
     fn direction_switch_follows_the_service_after_a_refused_toggle() {
         let routes = json!([route("work", "Работа", false, "")]);
         let harness = Harness::new(state(true, routes.clone()));
-        let requested = Rc::new(RefCell::new(None));
-        let sink = requested.clone();
-        harness
-            .window
-            .on_toggle_direction(move |id, enabled| *sink.borrow_mut() = Some((id, enabled)));
         let toggle = switch(&harness.window, "Работа");
 
         toggle.invoke_accessible_default_action();
 
-        settle();
-        assert_eq!(*requested.borrow(), Some(("work".into(), true)));
+        let request = harness.next_request();
+        assert_eq!(
+            (&request["op"], &request["id"], &request["enabled"]),
+            (&json!("set_direction"), &json!("work"), &json!(true))
+        );
         harness.reply(
             "set_direction",
             json!({"state": state(true, routes), "error": "Отказ"}),
@@ -1134,7 +1381,7 @@ mod tests {
 
         toggle.invoke_accessible_default_action();
 
-        settle();
+        assert_eq!(harness.next_request()["op"], "set_login");
         harness.reply(
             "set_login",
             json!({"state": settings.clone(), "error": "Отказ"}),
@@ -1142,8 +1389,318 @@ mod tests {
         assert_eq!(toggle.accessible_checked(), Some(false));
 
         settings["launch_at_login"] = json!(true);
-        harness.reply("poll", json!({"state": settings}));
+        harness.reply("poll", json!({ "state": settings }));
         assert_eq!(toggle.accessible_checked(), Some(true));
+    }
+
+    #[test]
+    fn a_refused_command_shows_an_error_until_closed_or_a_later_success() {
+        let harness = Harness::new(state(false, json!([])));
+        let window = &harness.window;
+        harness.reply(
+            "set_routing",
+            json!({"state": state(false, json!([])), "error": "Отказ"}),
+        );
+        assert_eq!(window.get_error(), "Отказ");
+        assert!(window.get_error_dismissable());
+
+        harness.reply("poll", json!({"state": state(false, json!([]))}));
+        assert_eq!(window.get_error(), "Отказ", "a poll keeps the user's error");
+
+        button(window, "Закрыть ошибку").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_error(), "");
+
+        harness.reply(
+            "set_routing",
+            json!({"state": state(false, json!([])), "error": "Отказ"}),
+        );
+        assert_eq!(
+            window.get_error(),
+            "Отказ",
+            "the same failure again shows again"
+        );
+        harness.reply("set_routing", json!({"state": state(true, json!([]))}));
+        assert_eq!(window.get_error(), "", "a success clears it");
+    }
+
+    #[test]
+    fn an_unavailable_service_shows_why_and_recovers() {
+        let harness = Harness::new(state(true, json!([route("work", "Работа", true, "")])));
+        let window = &harness.window;
+
+        harness.reply(
+            "poll",
+            json!({"unavailable": true, "error": "Служба Коммутатора не отвечает."}),
+        );
+        assert!(!window.get_online());
+        assert_eq!(window.get_status(), "Служба недоступна");
+        assert_eq!(window.get_error(), "Служба Коммутатора не отвечает.");
+        assert!(!window.get_error_dismissable(), "not the user's to close");
+        assert!(!switch(window, "Работа").accessible_enabled().unwrap());
+
+        harness.reply(
+            "poll",
+            json!({"state": state(true, json!([route("work", "Работа", true, "")]))}),
+        );
+        assert!(window.get_online());
+        assert_eq!(window.get_status(), "Работает");
+        assert_eq!(window.get_error(), "");
+        assert!(switch(window, "Работа").accessible_enabled().unwrap());
+    }
+
+    #[test]
+    fn partial_work_a_drop_and_recovery_read_like_the_mac() {
+        // 9 December 2026, 14:00 at UTC+3.
+        let now = 1_796_814_000;
+        let mut snapshot = state(
+            true,
+            json!([
+                route("work", "Работа", true, ""),
+                route("home", "Личный", true, ""),
+                {"id":"rest","name":"Остальное","vpn":"profile","enabled":true,"block":false,"rules":""}
+            ]),
+        );
+        snapshot["now"] = json!(now);
+        snapshot["utc_offset"] = json!(3 * 3600);
+        snapshot["fallback"] = json!("rest");
+        snapshot["phase"] = json!("degraded");
+        snapshot["routes"][0]["tunnel"] = json!({"phase":"connected","since": now - 3600});
+        snapshot["routes"][1]["tunnel"] = json!({"phase":"reconnecting"});
+        snapshot["routes"][2]["tunnel"] = json!({"phase":"error","message":"Сервер не отвечает"});
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+
+        assert_eq!(window.get_status(), "Работает частично");
+        assert_eq!(
+            window.get_summary(),
+            "«Личный»: заблокировано, «Остальное»: напрямую — пока VPN не подключится"
+        );
+        assert_eq!(harness.overview(0).detail, "Профиль · подключён с 13:00");
+        assert_eq!(harness.overview(1).detail, "Профиль · переподключение");
+        assert!(!harness.overview(1).show_log);
+        let failed = harness.overview(2);
+        assert_eq!(
+            failed.detail,
+            "Профиль · Сервер не отвечает · остальной трафик"
+        );
+        assert!(failed.show_log);
+        assert!(
+            window.get_error().is_empty(),
+            "a tunnel's failure stays in its row"
+        );
+
+        snapshot["phase"] = json!("protected");
+        for index in 0..3 {
+            snapshot["routes"][index]["tunnel"] = json!({"phase":"connected","since": now - 60});
+        }
+        harness.reply("poll", json!({ "state": snapshot.clone() }));
+        assert_eq!(window.get_status(), "Работает");
+        assert_eq!(
+            window.get_summary(),
+            "Сайты из направлений — по своим VPN, остальной трафик — через «Остальное»"
+        );
+        assert_eq!(harness.overview(1).detail, "Профиль · подключён с 13:59");
+
+        snapshot["phase"] = json!("error");
+        snapshot["message"] = json!("Не удалось настроить DNS");
+        harness.reply("poll", json!({ "state": snapshot }));
+        assert_eq!(window.get_status(), "Ошибка");
+        assert_eq!(window.get_summary(), "Не удалось применить правила");
+        assert_eq!(window.get_error(), "Не удалось настроить DNS");
+    }
+
+    #[test]
+    fn a_direction_without_its_vpn_offers_to_pick_one() {
+        let mut snapshot = state(
+            true,
+            json!([
+                {"id":"work","name":"Работа","vpn":"","enabled":true,"block":true,"rules":""},
+                {"id":"gone","name":"Старый","vpn":"deleted","enabled":true,"block":true,"rules":""},
+                {"id":"ru","name":"Напрямую","vpn":"direct","enabled":true,"block":true,"rules":""},
+                {"id":"off","name":"Выкл","vpn":"profile","enabled":false,"block":true,"rules":""}
+            ]),
+        );
+        snapshot["routes"][3]["quota"] = json!({"expires_at": 1});
+        let harness = Harness::new(snapshot);
+        assert_eq!(harness.overview(0).detail, "VPN не выбран");
+        assert!(harness.overview(0).fix_profile);
+        assert_eq!(harness.overview(1).detail, "VPN удалён");
+        assert!(harness.overview(1).fix_profile);
+        assert_eq!(harness.overview(2).detail, "Без VPN");
+        assert!(!harness.overview(2).fix_profile);
+        assert_eq!(harness.overview(3).detail, "Профиль");
+        assert_eq!(
+            harness.overview(3).warning,
+            "",
+            "a direction that is off warns of nothing"
+        );
+    }
+
+    #[test]
+    fn importing_a_profile_for_a_direction_assigns_it_in_the_draft() {
+        let harness = Harness::new(state(
+            false,
+            json!([{"id":"work","name":"Работа","vpn":"","enabled":false,"block":true,"rules":""}]),
+        ));
+        let window = &harness.window;
+        window.set_page(1);
+        window.set_selected(0);
+        settle();
+
+        button(window, "Добавить новый VPN…").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_page(), 2);
+        button(window, "Импортировать файл…").invoke_accessible_default_action();
+        let request = harness.next_request();
+        assert_eq!(
+            (&request["op"], &request["direction"]),
+            (&json!("import_file"), &json!("work"))
+        );
+
+        let mut imported = state(
+            false,
+            json!([{"id":"work","name":"Работа","vpn":"","enabled":false,"block":true,"rules":""}]),
+        );
+        imported["profiles"] = json!([{"id":"new","name":"Новый"}]);
+        imported["choices"] = json!([{"id":"new","name":"Новый"}]);
+        harness.reply(
+            "import_file",
+            json!({"state": imported, "assignment": {"direction":"work","vpn":"new"}}),
+        );
+        let work = &harness.draft()[0];
+        assert_eq!((work.vpn.as_str(), work.enabled), ("new", true));
+        assert_eq!(window.get_page(), 1, "back to the direction to apply it");
+        assert!(window.get_dirty());
+        assert!(!window.get_busy());
+    }
+
+    #[test]
+    fn moving_a_direction_up_saves_the_new_order_with_only_edited_fields() {
+        let harness = Harness::new(state(
+            false,
+            json!([
+                route("work", "Работа", true, "work.example"),
+                route("home", "Личный", true, "home.example")
+            ]),
+        ));
+        let window = &harness.window;
+        window.set_page(1);
+        window.set_selected(1);
+        settle();
+
+        button(window, "↑ Выше").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_selected(), 0);
+        button(window, "Применить").invoke_accessible_default_action();
+        let request = harness.next_request();
+        assert_eq!(request["op"], "save_routes");
+        let order: Vec<_> = request["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(order, ["home", "work"]);
+        let mut fields: Vec<_> = request["routes"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            ["block", "enabled", "id", "name", "rules", "vpn"],
+            "the service gets the draft, not what the window shows about it"
+        );
+
+        harness.reply(
+            "save_routes",
+            json!({"state": state(false, json!([
+                route("home", "Личный", true, "home.example"),
+                route("work", "Работа", true, "work.example")
+            ]))}),
+        );
+        assert!(!window.get_dirty());
+        assert_eq!(harness.draft()[0].id, "home");
+    }
+
+    #[test]
+    fn saving_rules_sends_the_text_and_a_refusal_keeps_the_edit() {
+        let routes = json!([route("work", "Работа", true, "work.example")]);
+        let harness = Harness::new(state(false, routes.clone()));
+        let window = &harness.window;
+        window.set_page(1);
+        window.set_selected(0);
+        settle();
+
+        field(window, "Правила").set_accessible_value("work.example\nnew.example");
+        settle();
+        assert!(window.get_dirty());
+        assert_eq!(window.get_rules_error(), "");
+        button(window, "Применить").invoke_accessible_default_action();
+        let request = harness.next_request();
+        assert_eq!(request["routes"][0]["rules"], "work.example\nnew.example");
+
+        harness.reply(
+            "save_routes",
+            json!({"state": state(false, routes), "error": "Отказ"}),
+        );
+        assert!(window.get_dirty(), "the edit waits for another try");
+        assert_eq!(harness.draft()[0].rules, "work.example\nnew.example");
+        assert_eq!(window.get_error(), "Отказ");
+
+        button(window, "Применить").invoke_accessible_default_action();
+        harness.next_request();
+        harness.reply(
+            "save_routes",
+            json!({"state": state(false, json!([route("work", "Работа", true, "work.example\nnew.example")]))}),
+        );
+        assert!(!window.get_dirty());
+        assert_eq!(window.get_error(), "");
+    }
+
+    #[test]
+    fn a_rules_error_is_named_and_blocks_applying() {
+        let harness = Harness::new(state(
+            false,
+            json!([route("work", "Работа", true, "work.example")]),
+        ));
+        let window = &harness.window;
+        window.set_page(1);
+        window.set_selected(0);
+        settle();
+
+        field(window, "Правила").set_accessible_value("это не сайт");
+        settle();
+        let error = window.get_rules_error();
+        assert!(error.starts_with("«Работа»: "), "{error}");
+        element(window, "Ошибка в правилах", AccessibleRole::Text);
+        assert!(!button(window, "Применить").accessible_enabled().unwrap());
+
+        field(window, "Правила").set_accessible_value("site.example");
+        settle();
+        assert_eq!(window.get_rules_error(), "");
+        assert!(button(window, "Применить").accessible_enabled().unwrap());
+    }
+
+    #[test]
+    fn a_check_holds_up_only_its_own_button() {
+        let mut snapshot = state(true, json!([route("work", "Работа", true, "")]));
+        snapshot["checks_supported"] = json!(true);
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+
+        button(window, "Проверить").invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["op"], "check_connection");
+        settle();
+        assert!(window.get_checking());
+        assert!(!window.get_busy());
+        assert!(!button(window, "Проверить").accessible_enabled().unwrap());
+        assert!(switch(window, "Работа").accessible_enabled().unwrap());
+        harness.reply("check_connection", json!({}));
+        assert!(!window.get_checking());
     }
 
     #[test]
@@ -1164,7 +1721,7 @@ mod tests {
         settle();
         switch(window, "Направление включено").invoke_accessible_default_action();
         settle();
-        let edited = harness.draft.row_data(0).unwrap();
+        let edited = harness.draft()[0].clone();
         assert_eq!(
             (edited.name.as_str(), edited.rules.as_str(), edited.enabled),
             ("Работа 2", "edited.example", false)
@@ -1196,11 +1753,7 @@ mod tests {
                 .unwrap(),
             "Работа 2"
         );
-        restore_draft(
-            window,
-            &harness.draft,
-            harness.saved_fallback.borrow().clone(),
-        );
+        harness.shell.restore_draft(window);
         settle();
         assert_eq!(
             field(window, "Название направления")
@@ -1221,25 +1774,10 @@ mod tests {
     #[test]
     fn a_reply_without_optional_fields_keeps_the_service_online() {
         let harness = Harness::new(state(false, json!([])));
-        let reply: Reply = serde_json::from_value(
-            json!({"state": {"status": "VPN выключен", "routes": [{"id": "work"}]}}),
-        )
-        .unwrap();
-        apply_reply(
-            &harness.window,
-            &harness.tray,
-            &harness.draft,
-            &harness.saved_fallback,
-            &harness.tray_shown,
-            "poll",
-            reply,
-        );
+        harness.reply("poll", json!({"state": {"routes": [{"id": "work"}]}}));
         assert!(harness.window.get_online());
-        assert_eq!(harness.window.get_status(), "VPN выключен");
-        assert_eq!(
-            harness.window.get_live_routes().row_data(0).unwrap().id,
-            "work"
-        );
+        assert_eq!(harness.window.get_status(), "Выключен");
+        assert_eq!(harness.overview(0).id, "work");
     }
 
     #[test]
@@ -1257,9 +1795,9 @@ mod tests {
             .collect();
         assert_eq!(sent, ["import_file", "set_routing"]);
         assert!(window.get_busy());
-        commands.finished(&window);
+        commands.finished(&window, "import_file");
         assert!(window.get_busy(), "the second command still runs");
-        commands.finished(&window);
+        commands.finished(&window, "set_routing");
         assert!(!window.get_busy());
     }
 
@@ -1278,7 +1816,7 @@ mod tests {
             "sent before the command started"
         );
         commands.poll_sent();
-        commands.finished(&window);
+        commands.finished(&window, "set_routing");
         assert!(
             !commands.poll_is_current(),
             "answered after the command finished"

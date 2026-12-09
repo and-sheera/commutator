@@ -218,7 +218,7 @@ namespace Commutator
                 case "paste_routes":
                     var pasted = Draft(request).ImportRoutes(Clipboard.GetText());
                     return new ClientReply { draft = new { fallback = pasted.Fallback,
-                        routes = pasted.Items.Select(route => RouteFields(route, "")).ToArray() } };
+                        routes = pasted.Items.Select(route => RouteFields(route, null)).ToArray() } };
                 case "import_file":
                     imported = ImportFile(owner);
                     break;
@@ -435,12 +435,44 @@ namespace Commutator
                 new RoutingDirection(route.id, route.name, route.enabled, route.vpn, route.rules, route.block)).ToArray());
         }
 
-        private static object RouteFields(RoutingDirection route, string detail, bool fixProfile = false, bool showLog = false)
+        private static object RouteFields(RoutingDirection route, object tunnel)
         {
             return new { id = route.Id, name = route.Name, vpn = route.Profile, enabled = route.Enabled,
-                block = route.BlockWhenDown, rules = route.RuleText, detail,
+                block = route.BlockWhenDown, rules = route.RuleText,
                 server_check_supported = VpnProfiles.IsXray(route.Profile) || VpnProfiles.IsSubscription(route.Profile),
-                fix_profile = fixProfile, show_log = showLog };
+                tunnel };
+        }
+
+        // The window words these phases itself, the way the macOS window does.
+        private static string Phase(RoutingHealth health)
+        {
+            switch (health)
+            {
+                case RoutingHealth.Starting: return "starting";
+                case RoutingHealth.Connected: return "protected";
+                case RoutingHealth.Partial:
+                case RoutingHealth.Disconnected: return "degraded";
+                case RoutingHealth.Stopping: return "stopping";
+                case RoutingHealth.Cleanup: return "cleanup";
+                case RoutingHealth.Failed: return "error";
+                default: return "off";
+            }
+        }
+
+        // A direction's tunnel while routing runs it, as the macOS tunnel phases describe one. A
+        // direction cut off or sent direct while its VPN is down is still being reconnected.
+        private static object Tunnel(TrayDirection state)
+        {
+            switch (state.Health)
+            {
+                case "Connecting": return new { phase = "connecting" };
+                case "Ready": return new { phase = "connected" };
+                case "Blocked":
+                case "DirectFallback": return new { phase = "reconnecting" };
+                case "DnsUnavailable": return new { phase = "error", message = "DNS недоступен" };
+                case "Failed": return new { phase = "error", message = state.Detail };
+                default: return null;
+            }
         }
 
         private string ImportFile(IWin32Window owner)
@@ -518,7 +550,7 @@ namespace Commutator
                     var servers = Choices(id);
                     if (servers.Length > 0)
                     {
-                        profile.default_target = (servers.FirstOrDefault(server => !server.Unavailable) ?? servers[0]).id;
+                        profile.default_target = (servers.FirstOrDefault(server => !server.unavailable) ?? servers[0]).id;
                         choices.Add(profile);
                         choices.AddRange(servers);
                     }
@@ -526,8 +558,6 @@ namespace Commutator
                 else
                     choices.Add(profile);
             }
-            var titles = choices.ToDictionary(choice => choice.id, choice => choice.parent == "" ? choice.name :
-                catalog.First(profile => profile.id == choice.parent).name + " · " + choice.name, StringComparer.OrdinalIgnoreCase);
             bool running = status[0] != RoutingController.Off, canToggle = status[0] != RoutingController.Stopping;
             var directions = saved.Items.Select(route =>
             {
@@ -547,12 +577,10 @@ namespace Commutator
             var checks = overview.Observe(String.Join("\0", status.Where((value, index) => index != 3)), refreshChecks);
             return new
             {
-                status = status[1],
-                summary = status[0] == RoutingController.Off ? "Трафик идёт без VPN" : "",
+                phase = Phase(health),
+                message = status[1],
                 running,
                 can_toggle = canToggle,
-                degraded = health == RoutingHealth.Partial || health == RoutingHealth.Disconnected ||
-                    health == RoutingHealth.Cleanup || health == RoutingHealth.Failed,
                 login_supported = true,
                 launch_at_login = LaunchAtLogin(),
                 direction_checks_supported = true,
@@ -566,20 +594,7 @@ namespace Commutator
                 profiles = catalog,
                 choices,
                 profile_name_supported = true,
-                routes = saved.Items.Select((route, index) =>
-                {
-                    string title;
-                    bool direct = route.Profile == RoutingDirections.Direct;
-                    bool known = titles.TryGetValue(route.Profile, out title);
-                    bool fixProfile = !direct && (!known || choices.Any(choice => choice.id == route.Profile && choice.Unavailable));
-                    if (!known)
-                        title = direct ? "Без VPN" : route.Profile == "" ? "VPN не выбран" : "Профиль недоступен";
-                    string state = directions[index].Health;
-                    bool showLog = !fixProfile && route.Enabled && (state == "Failed" || state == "Blocked" ||
-                        state == "DnsUnavailable" || state == "DirectFallback");
-                    return RouteFields(route, title + " · " + directions[index].Detail +
-                        (route.Id == saved.Fallback ? " · Остальной трафик" : ""), fixProfile, showLog);
-                }).ToArray()
+                routes = saved.Items.Select((route, index) => RouteFields(route, Tunnel(directions[index]))).ToArray()
             };
         }
 
@@ -594,9 +609,9 @@ namespace Commutator
             result = Enumerable.Range(0, (reply.Length - 1) / 3).Select(i => new Choice
             {
                 id = reply[1 + i * 3],
-                name = reply[2 + i * 3] + (reply[3 + i * 3] == "1" ? " · Недоступен" : ""),
+                name = reply[2 + i * 3],
                 parent = id,
-                Unavailable = reply[3 + i * 3] == "1"
+                unavailable = reply[3 + i * 3] == "1"
             }).ToArray();
             subscriptionChoices[id] = result;
             return result;
@@ -665,7 +680,7 @@ namespace Commutator
             public bool credentials { get; set; }
             public string parent { get; set; }
             public string default_target { get; set; }
-            internal bool Unavailable { get; set; }
+            public bool unavailable { get; set; }
         }
     }
 }

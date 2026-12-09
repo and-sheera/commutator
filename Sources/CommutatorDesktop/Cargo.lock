@@ -755,12 +755,22 @@ dependencies = [
 name = "commutator-desktop"
 version = "0.1.0"
 dependencies = [
+ "commutator-routing",
  "i-slint-backend-testing",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "uuid",
+]
+
+[[package]]
+name = "commutator-routing"
+version = "0.1.0"
+dependencies = [
+ "idna",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

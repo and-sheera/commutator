@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 
+[features]
+default = ["ffi"]
+ffi = []
+
 # Agreed in local/rust-desktop-shell/issues/04: serde, serde_json, idna, base64 and miniz_oxide.
 [dependencies]
 idna = "1.1"

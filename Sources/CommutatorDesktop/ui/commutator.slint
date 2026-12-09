@@ -11,6 +11,8 @@ export struct Route {
     server-check-supported: bool,
     fix-profile: bool,
     show-log: bool,
+    // A subscription about to run out, said under the row.
+    warning: string,
 }
 
 export struct Vpn {
@@ -192,11 +194,20 @@ export component DesktopWindow inherits Window {
     in property <bool> online;
     in-out property <bool> running;
     in property <bool> can-toggle;
+    // A command that changes state runs; edits wait for it.
     in property <bool> busy;
+    // Checks and the log change nothing, so each holds up only its own buttons.
+    in property <bool> checking;
+    in property <bool> checking-direction;
+    in property <bool> checking-site;
+    in property <bool> loading-log;
+    in property <bool> checking-update;
     in property <bool> polling;
     in property <string> status: "Подключение к службе…";
     in property <string> summary;
     in property <string> error;
+    // A failed action the user may close; a lost service is not theirs to close.
+    in property <bool> error-dismissable;
     in property <[Route]> live-routes;
     in-out property <[Route]> routes;
     in-out property <string> fallback;
@@ -290,6 +301,10 @@ export component DesktopWindow inherits Window {
     pure callback servers-for([Vpn], string) -> [Vpn];
     pure callback choice-names([Vpn]) -> [string];
     pure callback route-items([Route], string, [Vpn]) -> [StandardListViewItem];
+    pure callback check-rules([Route], string) -> string;
+    callback dismiss-error();
+    // Why «Применить» would fail, said while the lists are still being typed.
+    out property <string> rules-error: dirty ? check-rules(routes, fallback) : "";
 
     function move-route(target: int) {
         let row = routes[selected];
@@ -316,7 +331,7 @@ export component DesktopWindow inherits Window {
             MenuItem {
                 title: "Проверить подключение";
                 shortcut: root.windows-updates ? @keys(Control + R) : @keys(Meta + R);
-                enabled: root.page == 0 && root.online && root.checks-supported && root.profiles.length > 0 && !root.busy;
+                enabled: root.page == 0 && root.online && root.checks-supported && root.profiles.length > 0 && !root.checking;
                 activated => { root.check-connection(); }
             }
             MenuItem { title: "О программе"; activated => { root.about(); } }
@@ -398,7 +413,15 @@ export component DesktopWindow inherits Window {
                 padding-left: root.content-inset;
                 padding-right: root.content-inset;
                 padding-top: 8px;
-                Hint { text: root.error; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Hint { text: root.error; horizontal-stretch: 1; }
+                    if root.error-dismissable: Button {
+                        text: "OK";
+                        accessible-label: "Закрыть ошибку";
+                        clicked => { root.dismiss-error(); }
+                    }
+                }
             }
             if root.page == 0 && root.online && root.profiles.length == 0: VerticalLayout {
                 alignment: center;
@@ -426,17 +449,23 @@ export component DesktopWindow inherits Window {
                                 horizontal-stretch: 1;
                                 Text { text: row.name; color: Palette.foreground; wrap: word-wrap; }
                                 Hint { text: row.detail; }
+                                if row.enabled && row.warning != "": Text {
+                                    text: row.warning;
+                                    font-size: 12px;
+                                    color: #ff9500;
+                                    wrap: word-wrap;
+                                }
                             }
                             if root.direction-checks-supported && row.enabled && !row.fix-profile: Button {
                                 text: "Проверить";
                                 accessible-label: "Проверить подключение · " + row.name;
-                                enabled: root.online && root.running && !root.busy && !root.dirty;
+                                enabled: root.online && root.running && !root.checking-direction && !root.dirty;
                                 clicked => { root.direction-check = ""; root.check-direction(row.id); }
                             }
                             if root.direction-checks-supported && row.enabled && row.server-check-supported && !row.fix-profile: Button {
                                 text: "Проверить сервер";
                                 accessible-label: "Проверить сервер VPN · " + row.name;
-                                enabled: root.online && root.running && !root.busy && !root.dirty;
+                                enabled: root.online && root.running && !root.checking-direction && !root.dirty;
                                 clicked => { root.direction-check = ""; root.check-server(row.id); }
                             }
                             if row.show-log: Button {
@@ -468,7 +497,7 @@ export component DesktopWindow inherits Window {
                     spacing: 10px;
                     Heading { text: "Проверка подключения"; }
                     Hint { text: root.checked-at == "" ? "" : "· проверено в " + root.checked-at; horizontal-stretch: 1; }
-                    if root.checks-supported: Button { text: "Проверить"; enabled: root.online && !root.busy; clicked => { root.check-connection(); } }
+                    if root.checks-supported: Button { text: "Проверить"; enabled: root.online && !root.checking; clicked => { root.check-connection(); } }
                 }
                 if root.checks-supported || root.direction-checks-supported: SectionBox {
                     if root.checks-supported: VerticalLayout {
@@ -490,7 +519,7 @@ export component DesktopWindow inherits Window {
                         }
                         site-button := Button {
                             text: "Проверить сайт";
-                            enabled: root.online && !root.busy && site.text != "";
+                            enabled: root.online && !root.checking-site && site.text != "";
                             clicked => {
                                 root.site-rule-host = "";
                                 root.site-rule-notice = "";
@@ -560,6 +589,12 @@ export component DesktopWindow inherits Window {
                             padding-top: 16px;
                             padding-bottom: 18px;
                             spacing: 10px;
+                            if root.rules-error != "": Text {
+                                text: root.rules-error;
+                                accessible-label: "Ошибка в правилах: " + root.rules-error;
+                                color: #ff3b30;
+                                wrap: word-wrap;
+                            }
                             HorizontalLayout {
                                 Heading { text: root.current.name == "" ? "Направление" : root.current.name; wrap: word-wrap; horizontal-stretch: 1; }
                                 DraftSwitch {
@@ -675,9 +710,15 @@ export component DesktopWindow inherits Window {
                 HorizontalLayout {
                     padding: 12px;
                     spacing: 8px;
-                    Hint { text: root.dirty ? "Есть неприменённые изменения" : root.online ? "Маршруты применены" : root.status; horizontal-stretch: 1; }
+                    if root.rules-error != "": Text {
+                        text: "Ошибка в правилах";
+                        color: #ff3b30;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.rules-error == "": Hint { text: root.dirty ? "Есть неприменённые изменения" : root.online ? "Маршруты применены" : root.status; horizontal-stretch: 1; }
                     Button { text: "Отменить"; enabled: root.dirty && !root.busy; clicked => { root.discard-routes(); } }
-                    Button { text: "Применить"; primary: true; enabled: root.online && root.dirty && !root.busy; clicked => { root.save-routes(); } }
+                    Button { text: "Применить"; primary: true; enabled: root.online && root.dirty && !root.busy && root.rules-error == ""; clicked => { root.save-routes(); } }
                 }
             }
             if root.page == 2 && !root.waiting-for-data: FormPage {
@@ -784,12 +825,12 @@ export component DesktopWindow inherits Window {
                         alignment: start;
                         Button {
                             text: "Проверить сейчас";
-                            enabled: !root.busy;
+                            enabled: !root.checking-update;
                             clicked => { root.update-message = "Проверка обновлений…"; root.update-check(); }
                         }
                         if root.update-can-download: Button {
                             text: "Скачать";
-                            enabled: !root.busy;
+                            enabled: !root.checking-update;
                             clicked => { root.update-message = "Загрузка и проверка пакета…"; root.update-download(); }
                         }
                         if root.update-can-install: Button {
@@ -827,8 +868,8 @@ export component DesktopWindow inherits Window {
                         accessible-label: "Число строк журнала";
                         selected => { root.load-diagnostics(); }
                     }
-                    Button { text: "Загрузить диагностику"; enabled: root.online && !root.busy; clicked => { root.load-diagnostics(); } }
-                    Button { text: "Скопировать"; enabled: root.diagnostics != "" && !root.busy; clicked => { root.copy-diagnostics(root.diagnostics); } }
+                    Button { text: "Загрузить диагностику"; enabled: root.online && !root.loading-log; clicked => { root.load-diagnostics(); } }
+                    Button { text: "Скопировать"; enabled: root.diagnostics != "" && !root.loading-log; clicked => { root.copy-diagnostics(root.diagnostics); } }
                 }
                 if root.show-traffic: Switch {
                     text: "Записывать трафик";

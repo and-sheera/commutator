@@ -78,7 +78,7 @@ private final class DesktopBridge {
             return Reply()
         case "manage":
             await manage(request.task)
-            return stateReply(error: model.visibleError)
+            return stateReply(error: model.errorMessage)
         case "set_tray":
             UserDefaults.standard.set(request.enabled == true, forKey: "showsMenuBarExtra")
             return stateReply()
@@ -177,7 +177,7 @@ private final class DesktopBridge {
         }
         await model.waitForDesktopAction()
         let id = request.id.flatMap { UUID(uuidString: $0) }
-        var reply = stateReply(error: error ?? model.visibleError ?? id.flatMap { model.connectionErrors[$0] })
+        var reply = stateReply(error: error ?? model.errorMessage ?? id.flatMap { model.connectionErrors[$0] })
         if target != nil, let direction = request.direction, let imported {
             reply.assignment = Assignment(direction: direction, vpn: imported.uuidString)
         }
@@ -207,7 +207,7 @@ private final class DesktopBridge {
             return Reply(state: snapshot(), error: error ?? model.systemComponentMessage ?? "Системный компонент Коммутатора недоступен.",
                          unavailable: true)
         }
-        return Reply(state: snapshot(), error: error ?? model.status.lastError?.message)
+        return Reply(state: snapshot(), error: error)
     }
 
     private func snapshot() -> Snapshot {
@@ -237,8 +237,9 @@ private final class DesktopBridge {
             }
             return row
         }
-        return Snapshot(status: status.protection.russianTitle, summary: status.summary(model.settings), running: status.desiredEnabled,
-                        can_toggle: model.pendingEnabled == nil, degraded: status.protection == .error || status.protection == .degraded,
+        return Snapshot(phase: status.protection.rawValue, message: status.lastError?.message ?? "",
+                        running: model.displayedEnabled, can_toggle: model.pendingEnabled == nil,
+                        now: Int(Date().timeIntervalSince1970), utc_offset: TimeZone.current.secondsFromGMT(),
                         routes: routes, fallback: model.routing.defaultDirection?.uuidString ?? "", profiles: profiles, choices: choices,
                         launch_at_login: model.settings.launchAtLogin,
                         tray_visible: UserDefaults.standard.object(forKey: "showsMenuBarExtra") as? Bool ?? true,
@@ -271,10 +272,12 @@ private final class DesktopBridge {
     }
 
     private func route(_ direction: Direction, in draft: RoutingDraft) -> Route {
-        let status = model.status
-        let state = status.tunnels[direction.id]?.phase.russianTitle
-            ?? (direction.enabled ? status.protection.russianTitle : "Выключено")
-        let remainder = direction.id == draft.defaultDirection ? " · Остальной трафик" : ""
+        let tunnel = model.status.tunnels[direction.id].map { status in
+            Tunnel(phase: status.phase.rawValue, message: status.message, since: Int(status.changedAt.timeIntervalSince1970))
+        }
+        let quota = model.connection(direction.connection)?.xray.map { xray in
+            Quota(expires_at: xray.expiresAt.map { Int($0.timeIntervalSince1970) }, used: xray.usedBytes, total: xray.totalBytes)
+        }
         let vpn: String
         switch direction.path {
         case .direct: vpn = "direct"
@@ -283,9 +286,7 @@ private final class DesktopBridge {
         }
         return Route(id: direction.id.uuidString, name: direction.name, vpn: vpn, enabled: direction.enabled,
                      block: direction.blockWhenDown, rules: draft.texts[direction.id] ?? "",
-                     detail: "\(model.vpnTitle(direction)) · \(state)\(remainder)",
-                     fix_profile: model.isBroken(direction),
-                     show_log: direction.enabled && !model.isBroken(direction) && status.tunnels[direction.id]?.phase == .error)
+                     tunnel: tunnel, quota: quota)
     }
 
     private func vpnID(_ id: UUID, server: ServerChoice?) -> String {
@@ -407,11 +408,13 @@ private struct Reply: Encodable {
 }
 
 private struct Snapshot: Encodable {
-    var status: String
-    var summary: String
+    /// ProtectionState's raw value; the shell words it as the SwiftUI window does.
+    var phase: String
+    var message: String
     var running: Bool
     var can_toggle: Bool
-    var degraded: Bool
+    var now: Int
+    var utc_offset: Int
     var routes: [Route]
     var fallback: String
     var profiles: [Choice]
@@ -465,9 +468,21 @@ private struct Route: Codable {
     var enabled: Bool
     var block: Bool
     var rules: String
-    var detail: String?
-    var fix_profile: Bool?
-    var show_log: Bool?
+    // State for the overview, never sent back in a draft.
+    var tunnel: Tunnel?
+    var quota: Quota?
+}
+
+private struct Tunnel: Codable {
+    var phase: String
+    var message: String?
+    var since: Int
+}
+
+private struct Quota: Codable {
+    var expires_at: Int?
+    var used: Int64?
+    var total: Int64?
 }
 
 private struct Choice: Encodable {
