@@ -129,8 +129,10 @@ struct ProfileData {
     /// The networks the OpenVPN profile routes by itself.
     profile_networks: Vec<String>,
     /// openvpn, amneziawg or xray; a subscription is xray too.
+    #[serde(deserialize_with = "null_or_default")]
     kind: String,
     /// OpenVPN's servers in the profile's order, titled, and the one tried first.
+    #[serde(deserialize_with = "null_or_default")]
     remotes: Vec<String>,
     remote: i32,
     needs_login: bool,
@@ -144,17 +146,31 @@ struct ProfileData {
     /// Where the VPN's own «Ping» row pings: its first server, or the subscription server.
     ping: Option<PingTarget>,
     /// Xray's servers: one for a link, the list of a subscription.
+    #[serde(deserialize_with = "null_or_default")]
     servers: Vec<ServerData>,
     /// A subscription refreshing, or the VPN busy with an action of the client's own.
     busy: bool,
+    #[serde(deserialize_with = "null_or_default")]
     error: String,
     /// The provider's announcement; its first line may carry the subscription's status.
+    #[serde(deserialize_with = "null_or_default")]
     announce: String,
     #[serde(flatten)]
     quota: Quota,
+    #[serde(deserialize_with = "null_or_default")]
     support_url: String,
+    #[serde(deserialize_with = "null_or_default")]
     web_url: String,
     updated_at: Option<i64>,
+}
+
+// Windows serializes unset choice fields as null; other clients can omit them.
+fn null_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// What a ping goes to: ICMP to a host, or a TCP connect to a server's port.

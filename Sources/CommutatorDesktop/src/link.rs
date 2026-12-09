@@ -81,6 +81,42 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn windows_import_reply_can_include_null_profile_details() {
+        let (_client_reads, window_writes) = std::io::pipe().unwrap();
+        let (window_reads, mut client_writes) = std::io::pipe().unwrap();
+        let mut link = Link::new(window_writes, BufReader::new(window_reads));
+        let waiting = link.send(1, json!({"op":"import_path"})).unwrap();
+
+        // The Windows client serializes unset choice fields as null.
+        let profile = json!({
+            "id": "test-vpn", "name": "Test VPN", "kind": "openvpn",
+            "remotes": ["vpn.example:1194 · UDP"], "needs_login": true,
+            "servers": null, "error": null, "announce": null,
+            "support_url": null, "web_url": null
+        });
+        let subscription_server = json!({
+            "id": "test-server", "name": "Test server", "parent": "test-subscription",
+            "kind": null, "remotes": null, "servers": null,
+            "error": null, "announce": null, "support_url": null, "web_url": null
+        });
+        let response = json!({
+            "seq": 1,
+            "imported": {"id": "test-vpn", "kind": "openvpn"},
+            "state": {"profiles": [profile], "choices": [profile, subscription_server]}
+        });
+        writeln!(client_writes, "{response}").unwrap();
+
+        let reply = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.error, None);
+        assert_eq!(reply.imported.unwrap().id, "test-vpn");
+        let state = reply.state.unwrap();
+        assert_eq!(state.profiles[0].remotes, ["vpn.example:1194 · UDP"]);
+        assert!(state.profiles[0].needs_login);
+        assert!(state.profiles[0].servers.is_empty());
+        assert_eq!(state.choices[1].parent, "test-subscription");
+    }
+
+    #[test]
     fn replies_reach_their_requests_in_any_order() {
         let (client_reads, window_writes) = std::io::pipe().unwrap();
         let (window_reads, mut client_writes) = std::io::pipe().unwrap();
