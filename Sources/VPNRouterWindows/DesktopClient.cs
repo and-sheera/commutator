@@ -19,7 +19,10 @@ namespace Commutator
     // before sending commands or profile text. No privileged endpoint is added.
     internal sealed class DesktopClient
     {
-        private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+        // Requests run concurrently. The service pipe serves one connection at a time and a waiting
+        // client gives up after 1.5 s, so calls to it stay sequential within this client.
+        private readonly object pipeGate = new object();
+        private readonly object snapshotGate = new object();
         private readonly Dictionary<string, Choice[]> subscriptionChoices = new Dictionary<string, Choice[]>();
         private readonly WindowsTray tray;
         private readonly Control trayDispatcher;
@@ -75,6 +78,18 @@ namespace Commutator
             {
                 var client = new DesktopClient(tray, ui, parentId);
                 var handle = ui.Handle;
+                Action<string> write = message =>
+                {
+                    lock (output)
+                        output.WriteLine(message);
+                };
+                // A tray command reaches the window at once instead of waiting for the next reply.
+                tray.Command += command =>
+                {
+                    try { write(TrayEvent(command)); }
+                    catch (IOException) { }
+                    catch (ObjectDisposedException) { }
+                };
                 // A modal dialog can keep the bridge from reading EOF when Slint exits.
                 owner.SynchronizingObject = ui;
                 owner.Exited += (sender, args) => context.ExitThread();
@@ -83,12 +98,7 @@ namespace Commutator
                     return;
                 var reader = new Thread(() =>
                 {
-                    try
-                    {
-                        string line;
-                        while ((line = input.ReadLine()) != null)
-                            output.WriteLine(client.Reply(line));
-                    }
+                    try { Serve(input, write, client.Reply); }
                     catch (IOException) { }
                     catch (InvalidOperationException) { }
                     finally
@@ -97,15 +107,45 @@ namespace Commutator
                         catch (InvalidOperationException) { }
                     }
                 }) { IsBackground = true };
-                // Dialogs and clipboard calls need STA, but service calls must leave the tray's pump free.
-                reader.SetApartmentState(ApartmentState.STA);
                 reader.Start();
                 Application.Run(context);
             }
         }
 
+        // Each request gets its own thread and the reply carries the request's number, so a file dialog
+        // or a slow site check does not hold up polls of the routing state.
+        internal static void Serve(TextReader input, Action<string> write, Func<string, string> reply)
+        {
+            string line;
+            while ((line = input.ReadLine()) != null)
+            {
+                string request = line;
+                var worker = new Thread(() =>
+                {
+                    try { write(reply(request)); }
+                    catch (IOException) { }
+                    catch (ObjectDisposedException) { }
+                }) { IsBackground = true };
+                // Dialogs and clipboard calls need STA, and service calls leave the tray's pump free.
+                worker.SetApartmentState(ApartmentState.STA);
+                worker.Start();
+            }
+        }
+
+        internal static string TrayEvent(WindowsTray.TrayCommand command)
+        {
+            return Json().Serialize(new { tray_action = command });
+        }
+
+        private static JavaScriptSerializer Json()
+        {
+            // JavaScriptSerializer does not promise thread safety, and requests now run concurrently.
+            return new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+        }
+
         internal string Reply(string line)
         {
+            var json = Json();
             Request request = null;
             ClientReply response;
             try
@@ -115,7 +155,7 @@ namespace Commutator
             }
             catch (UnauthorizedAccessException)
             {
-                overview.Invalidate();
+                InvalidateChecks();
                 UpdateTray("Нет доступа к службе", RoutingHealth.Offline, false, false, Array.Empty<TrayDirection>());
                 response = new ClientReply { unavailable = true, error = "Нет доступа к службе. Войдите в сеанс оператора Коммутатора." };
             }
@@ -125,7 +165,7 @@ namespace Commutator
                 bool unavailable = connectionFailed || request != null && (request.op == "poll" || request.op == "snapshot");
                 if (unavailable)
                 {
-                    overview.Invalidate();
+                    InvalidateChecks();
                     UpdateTray("Служба недоступна", RoutingHealth.Offline, false, false, Array.Empty<TrayDirection>());
                 }
                 response = new ClientReply
@@ -135,8 +175,8 @@ namespace Commutator
                         error is OpenVpnSessionException ? error.Message : "Не удалось выполнить действие в Коммутаторе."
                 };
             }
-            if (trayDispatcher != null)
-                response.tray_action = (WindowsTray.TrayCommand)trayDispatcher.Invoke(new Func<WindowsTray.TrayCommand>(tray.TakeAction));
+            // The window matches replies to requests by this number; "id" names a direction.
+            response.seq = request == null ? 0 : request.seq;
             return json.Serialize(response);
         }
 
@@ -262,7 +302,8 @@ namespace Commutator
         {
             if (fields.Any(field => field == null || field.IndexOf('\0') >= 0))
                 throw new OpenVpnSessionException("Введён недопустимый символ.");
-            return pipe(fields);
+            lock (pipeGate)
+                return pipe(fields);
         }
 
         private string Diagnostics(Request request)
@@ -432,6 +473,19 @@ namespace Commutator
 
         private object Snapshot(bool refreshChecks = false)
         {
+            // The subscription cache and overview checks are shared by concurrent requests.
+            lock (snapshotGate)
+                return ReadSnapshot(refreshChecks);
+        }
+
+        private void InvalidateChecks()
+        {
+            lock (snapshotGate)
+                overview.Invalidate();
+        }
+
+        private object ReadSnapshot(bool refreshChecks)
+        {
             var status = Send("directions.desktop-status");
             RoutingHealth health;
             if (status.Length < 4 || (status.Length - 4) % 3 != 0 || !Enum.TryParse(status[2], out health))
@@ -556,6 +610,7 @@ namespace Commutator
 
         private sealed class ClientReply
         {
+            public long seq { get; set; }
             public object state { get; set; }
             public object draft { get; set; }
             public object assignment { get; set; }
@@ -568,11 +623,11 @@ namespace Commutator
             public WindowsUpdater.Status update { get; set; }
             public bool quit { get; set; }
             public string direction_check { get; set; }
-            public WindowsTray.TrayCommand tray_action { get; set; }
         }
 
         public sealed class Request
         {
+            public long seq { get; set; }
             public string op { get; set; }
             public long owner { get; set; }
             public bool enabled { get; set; }

@@ -1,6 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
@@ -13,10 +14,16 @@ use slint::{
 
 slint::include_modules!();
 
+mod link;
 #[cfg(target_os = "macos")]
 mod macos;
 
-#[derive(Clone, Deserialize, Serialize)]
+pub use link::Link;
+
+// Replies come from separately built clients; a missing field takes its default instead of
+// failing the whole reply, which the window would otherwise treat as a lost connection.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct RouteData {
     id: String,
     name: String,
@@ -68,7 +75,8 @@ impl From<Route> for RouteData {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct ProfileData {
     id: String,
     name: String,
@@ -101,7 +109,8 @@ impl From<ProfileData> for Vpn {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Snapshot {
     status: String,
     #[serde(default)]
@@ -258,10 +267,38 @@ impl Reply {
             ..Self::default()
         }
     }
+
+    /// The action failed, but the connection to the service is still usable.
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            error: Some(message.into()),
+            ..Self::default()
+        }
+    }
 }
 
-pub trait Backend: Send + 'static {
-    fn request(&mut self, request: Value) -> Reply;
+/// Commands and polls call the backend from separate threads, so a slow command never holds up
+/// the state shown in the window.
+pub trait Backend: Send + Sync + 'static {
+    fn request(&self, request: Value) -> Reply;
+
+    /// Messages that arrived without a request, such as a command from the Windows tray.
+    fn events(&self) -> Vec<Reply> {
+        Vec::new()
+    }
+}
+
+fn worker(backend: Arc<impl Backend>, replies: Sender<(String, Reply)>) -> Sender<Value> {
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for request in rx {
+            let operation = request["op"].as_str().unwrap_or("").to_owned();
+            if replies.send((operation, backend.request(request))).is_err() {
+                break;
+            }
+        }
+    });
+    tx
 }
 
 fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
@@ -286,6 +323,7 @@ fn apply_reply(
     tray: &Tray,
     draft: &VecModel<Route>,
     saved_fallback: &std::cell::RefCell<SharedString>,
+    tray_shown: &Cell<bool>,
     operation: &str,
     reply: Reply,
 ) {
@@ -322,11 +360,12 @@ fn apply_reply(
             i32::from(state.running)
         });
         tray.set_status(window.get_status());
-        if let Some(visible) = state.tray_visible
-            && visible != window.get_tray_visible()
-        {
+        // The settings switch writes tray-visible itself, so the icon's actual state is kept here.
+        if let Some(visible) = state.tray_visible {
             window.set_tray_visible(visible);
-            let _ = if visible { tray.show() } else { tray.hide() };
+            if tray_shown.replace(visible) != visible {
+                let _ = if visible { tray.show() } else { tray.hide() };
+            }
         }
         let routes: Vec<Route> = state.routes.into_iter().map(Route::from).collect();
         if !window.get_live_routes().iter().eq(routes.iter().cloned()) {
@@ -454,26 +493,63 @@ fn apply_reply(
     if reply.quit {
         let _ = slint::quit_event_loop();
     }
-    if operation == "poll" {
-        window.set_polling(false);
-    } else {
-        window.set_busy(false);
-    }
 }
 
-fn dispatch(window: &DesktopWindow, tx: &Sender<Value>, mut request: Value) {
-    if !window.get_busy() {
-        window.set_busy(true);
+/// Commands run one at a time on their own worker. A command sent while another runs waits in
+/// that queue instead of being dropped, and the window stays busy until both finish.
+#[derive(Clone)]
+struct Commands {
+    tx: Sender<Value>,
+    in_flight: Rc<Cell<usize>>,
+    /// Advances whenever a command starts or ends.
+    epoch: Rc<Cell<u64>>,
+    poll_epoch: Rc<Cell<u64>>,
+}
+
+impl Commands {
+    fn new(tx: Sender<Value>) -> Self {
+        Self {
+            tx,
+            in_flight: Rc::default(),
+            epoch: Rc::default(),
+            poll_epoch: Rc::default(),
+        }
+    }
+
+    fn send(&self, window: &DesktopWindow, mut request: Value) {
         request["owner"] = json!(native_window_id(window));
-        if tx.send(request).is_err() {
+        if self.tx.send(request).is_ok() {
+            self.in_flight.set(self.in_flight.get() + 1);
+            self.epoch.set(self.epoch.get() + 1);
+            window.set_busy(true);
+        } else {
             window.set_online(false);
-            window.set_busy(false);
             window.set_error("Не удалось связаться с клиентом службы.".into());
         }
     }
+
+    fn finished(&self, window: &DesktopWindow) {
+        self.in_flight.set(self.in_flight.get().saturating_sub(1));
+        self.epoch.set(self.epoch.get() + 1);
+        window.set_busy(self.in_flight.get() > 0);
+    }
+
+    fn poll_sent(&self) {
+        self.poll_epoch.set(self.epoch.get());
+    }
+
+    /// A poll that overlapped a command may describe the state from before it, and showing it
+    /// would briefly undo what the command's own reply already shows.
+    fn poll_is_current(&self) -> bool {
+        self.poll_epoch.get() == self.epoch.get()
+    }
 }
 
-fn bind_site_rule(window: &DesktopWindow, tx: Sender<Value>) {
+fn dispatch(window: &DesktopWindow, commands: &Commands, request: Value) {
+    commands.send(window, request);
+}
+
+fn bind_site_rule(window: &DesktopWindow, tx: Commands) {
     let weak = window.as_weak();
     window.on_add_site_rule(move |id| {
         if let Some(window) = weak.upgrade() {
@@ -522,7 +598,7 @@ fn show_window(window: &DesktopWindow) {
 }
 
 pub fn run(
-    mut backend: impl Backend,
+    backend: impl Backend,
     check_activation: impl Fn() -> bool + 'static,
 ) -> Result<(), slint::PlatformError> {
     let window = DesktopWindow::new()?;
@@ -565,20 +641,12 @@ pub fn run(
     });
     window.on_choice_names(|choices| model(choices.iter().map(|vpn| vpn.name)));
 
-    // The GUI never waits for the service or for an open file dialog.
-    let (tx, rx) = mpsc::channel::<Value>();
+    // The GUI never waits for the service or for an open file dialog, and polls never wait
+    // behind a command.
+    let backend = Arc::new(backend);
     let (reply_tx, reply_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for request in rx {
-            let operation = request["op"].as_str().unwrap_or("").to_owned();
-            if reply_tx
-                .send((operation, backend.request(request)))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    let tx = Commands::new(worker(backend.clone(), reply_tx.clone()));
+    let poll_lane = worker(backend.clone(), reply_tx);
 
     macro_rules! action {
         ($handler:ident, || $request:expr) => { action!($handler, | | $request) };
@@ -802,17 +870,41 @@ pub fn run(
     let weak_tray = tray.as_weak();
     let action_tx = tx.clone();
     let tray_actions = RefCell::new(VecDeque::new());
+    // Windows keeps its own tray icon in the client, so the Slint icon starts hidden there.
+    let tray_shown = Cell::new(!cfg!(windows));
     let updates = Timer::default();
     updates.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         if let (Some(window), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
             if check_activation() {
                 show_window(&window);
             }
-            if let Ok((operation, mut reply)) = reply_rx.try_recv() {
+            for event in backend.events() {
+                if let Some(action) = event.tray_action {
+                    tray_actions.borrow_mut().push_back(action);
+                }
+            }
+            while let Ok((operation, mut reply)) = reply_rx.try_recv() {
                 if let Some(action) = reply.tray_action.take() {
                     tray_actions.borrow_mut().push_back(action);
                 }
-                apply_reply(&window, &tray, &draft, &saved_fallback, &operation, reply);
+                if operation == "poll" {
+                    window.set_polling(false);
+                    if !action_tx.poll_is_current() {
+                        continue;
+                    }
+                }
+                apply_reply(
+                    &window,
+                    &tray,
+                    &draft,
+                    &saved_fallback,
+                    &tray_shown,
+                    &operation,
+                    reply,
+                );
+                if operation != "poll" {
+                    action_tx.finished(&window);
+                }
             }
             if !window.get_busy()
                 && let Some(action) = tray_actions.borrow_mut().pop_front()
@@ -842,14 +934,14 @@ pub fn run(
         }
     });
     let weak = window.as_weak();
-    let poll_tx = tx.clone();
+    let poll_commands = tx.clone();
     let poll = Timer::default();
     poll.start(TimerMode::Repeated, Duration::from_secs(3), move || {
         if let Some(window) = weak.upgrade()
-            && !window.get_busy()
             && !window.get_polling()
-            && poll_tx.send(diagnostic_request(&window, "poll")).is_ok()
+            && poll_lane.send(diagnostic_request(&window, "poll")).is_ok()
         {
+            poll_commands.poll_sent();
             window.set_polling(true);
         }
     });
@@ -881,20 +973,323 @@ fn diagnostic_request(window: &DesktopWindow, operation: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-    use slint::platform::{Platform, WindowAdapter};
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 
-    struct OverviewTestPlatform;
+    /// Each test runs on its own thread, and Slint keeps one platform per thread.
+    fn init() {
+        thread_local!(static READY: Cell<bool> = const { Cell::new(false) });
+        if !READY.replace(true) {
+            i_slint_backend_testing::init_no_event_loop();
+        }
+    }
 
-    impl Platform for OverviewTestPlatform {
-        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    /// Text elements carry their text as a label, so tests also match the widget role.
+    fn element(window: &DesktopWindow, label: &str, role: AccessibleRole) -> ElementHandle {
+        ElementQuery::from_root(window)
+            .match_descendants()
+            .match_accessible_label(label)
+            .match_accessible_role(role)
+            .find_first()
+            .unwrap_or_else(|| panic!("no {role:?} labelled {label}"))
+    }
+
+    /// The event loop runs change handlers between events; tests have no loop, so they do it here.
+    fn settle() {
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn switch(window: &DesktopWindow, label: &str) -> ElementHandle {
+        element(window, label, AccessibleRole::Switch)
+    }
+
+    fn field(window: &DesktopWindow, label: &str) -> ElementHandle {
+        element(window, label, AccessibleRole::TextInput)
+    }
+
+    fn route(id: &str, name: &str, enabled: bool, rules: &str) -> Value {
+        json!({"id":id,"name":name,"vpn":"profile","enabled":enabled,"block":true,"rules":rules})
+    }
+
+    fn state(running: bool, routes: Value) -> Value {
+        json!({
+            "status": if running { "VPN включён" } else { "VPN выключен" },
+            "running": running, "can_toggle": true, "routes": routes, "fallback": "",
+            "profiles": [{"id":"profile","name":"Профиль"}],
+            "choices": [{"id":"profile","name":"Профиль"}], "can_edit_profiles": true,
+        })
+    }
+
+    struct Harness {
+        window: DesktopWindow,
+        tray: Tray,
+        draft: Rc<VecModel<Route>>,
+        saved_fallback: RefCell<SharedString>,
+        tray_shown: Cell<bool>,
+    }
+
+    impl Harness {
+        fn new(initial: Value) -> Self {
+            init();
+            let harness = Self {
+                window: DesktopWindow::new().unwrap(),
+                tray: Tray::new().unwrap(),
+                draft: Rc::new(VecModel::default()),
+                saved_fallback: RefCell::default(),
+                tray_shown: Cell::new(false),
+            };
+            harness.window.set_routes(harness.draft.clone().into());
+            harness.reply("snapshot", json!({"state": initial}));
+            harness
+        }
+
+        fn reply(&self, operation: &str, reply: Value) {
+            let reply: Reply = serde_json::from_value(reply).unwrap();
+            apply_reply(
+                &self.window,
+                &self.tray,
+                &self.draft,
+                &self.saved_fallback,
+                &self.tray_shown,
+                operation,
+                reply,
+            );
+            settle();
         }
     }
 
     #[test]
+    fn routing_switch_follows_the_service_after_a_refused_toggle() {
+        let harness = Harness::new(state(false, json!([])));
+        let requested = Rc::new(Cell::new(None));
+        let sink = requested.clone();
+        harness
+            .window
+            .on_toggle_routing(move |enabled| sink.set(Some(enabled)));
+        let toggle = switch(&harness.window, "Маршрутизация VPN");
+
+        toggle.invoke_accessible_default_action();
+
+        settle();
+        assert_eq!(requested.get(), Some(true));
+        harness.reply(
+            "set_routing",
+            json!({"state": state(false, json!([])), "error": "Отказ"}),
+        );
+        assert_eq!(
+            toggle.accessible_checked(),
+            Some(false),
+            "a refused toggle stays visible"
+        );
+
+        harness.reply("poll", json!({"state": state(true, json!([]))}));
+        assert_eq!(
+            toggle.accessible_checked(),
+            Some(true),
+            "later service state is shown"
+        );
+    }
+
+    #[test]
+    fn direction_switch_follows_the_service_after_a_refused_toggle() {
+        let routes = json!([route("work", "Работа", false, "")]);
+        let harness = Harness::new(state(true, routes.clone()));
+        let requested = Rc::new(RefCell::new(None));
+        let sink = requested.clone();
+        harness
+            .window
+            .on_toggle_direction(move |id, enabled| *sink.borrow_mut() = Some((id, enabled)));
+        let toggle = switch(&harness.window, "Работа");
+
+        toggle.invoke_accessible_default_action();
+
+        settle();
+        assert_eq!(*requested.borrow(), Some(("work".into(), true)));
+        harness.reply(
+            "set_direction",
+            json!({"state": state(true, routes), "error": "Отказ"}),
+        );
+        assert_eq!(
+            switch(&harness.window, "Работа").accessible_checked(),
+            Some(false),
+            "a refused toggle stays visible"
+        );
+
+        harness.reply(
+            "poll",
+            json!({"state": state(true, json!([route("work", "Работа", true, "")]))}),
+        );
+        assert_eq!(
+            switch(&harness.window, "Работа").accessible_checked(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn launch_switch_follows_the_service_after_a_refused_toggle() {
+        let mut settings = state(false, json!([]));
+        settings["login_supported"] = json!(true);
+        let harness = Harness::new(settings.clone());
+        harness.window.set_page(3);
+        let toggle = switch(&harness.window, "Открывать при входе в систему");
+
+        toggle.invoke_accessible_default_action();
+
+        settle();
+        harness.reply(
+            "set_login",
+            json!({"state": settings.clone(), "error": "Отказ"}),
+        );
+        assert_eq!(toggle.accessible_checked(), Some(false));
+
+        settings["launch_at_login"] = json!(true);
+        harness.reply("poll", json!({"state": settings}));
+        assert_eq!(toggle.accessible_checked(), Some(true));
+    }
+
+    #[test]
+    fn editor_shows_the_selected_direction_after_editing_another() {
+        let harness = Harness::new(state(
+            false,
+            json!([
+                route("work", "Работа", true, "work.example"),
+                route("home", "Личный", false, "home.example")
+            ]),
+        ));
+        let window = &harness.window;
+        window.set_page(1);
+        window.set_selected(0);
+        field(window, "Название направления").set_accessible_value("Работа 2");
+        settle();
+        field(window, "Правила").set_accessible_value("edited.example");
+        settle();
+        switch(window, "Направление включено").invoke_accessible_default_action();
+        settle();
+        let edited = harness.draft.row_data(0).unwrap();
+        assert_eq!(
+            (edited.name.as_str(), edited.rules.as_str(), edited.enabled),
+            ("Работа 2", "edited.example", false)
+        );
+        assert!(window.get_dirty());
+
+        window.set_selected(1);
+        settle();
+        assert_eq!(
+            field(window, "Название направления")
+                .accessible_value()
+                .unwrap(),
+            "Личный"
+        );
+        assert_eq!(
+            field(window, "Правила").accessible_value().unwrap(),
+            "home.example"
+        );
+        assert_eq!(
+            switch(window, "Направление включено").accessible_checked(),
+            Some(false)
+        );
+
+        window.set_selected(0);
+        settle();
+        assert_eq!(
+            field(window, "Название направления")
+                .accessible_value()
+                .unwrap(),
+            "Работа 2"
+        );
+        restore_draft(
+            window,
+            &harness.draft,
+            harness.saved_fallback.borrow().clone(),
+        );
+        settle();
+        assert_eq!(
+            field(window, "Название направления")
+                .accessible_value()
+                .unwrap(),
+            "Работа"
+        );
+        assert_eq!(
+            field(window, "Правила").accessible_value().unwrap(),
+            "work.example"
+        );
+        assert_eq!(
+            switch(window, "Направление включено").accessible_checked(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_reply_without_optional_fields_keeps_the_service_online() {
+        let harness = Harness::new(state(false, json!([])));
+        let reply: Reply = serde_json::from_value(
+            json!({"state": {"status": "VPN выключен", "routes": [{"id": "work"}]}}),
+        )
+        .unwrap();
+        apply_reply(
+            &harness.window,
+            &harness.tray,
+            &harness.draft,
+            &harness.saved_fallback,
+            &harness.tray_shown,
+            "poll",
+            reply,
+        );
+        assert!(harness.window.get_online());
+        assert_eq!(harness.window.get_status(), "VPN выключен");
+        assert_eq!(
+            harness.window.get_live_routes().row_data(0).unwrap().id,
+            "work"
+        );
+    }
+
+    #[test]
+    fn a_command_sent_during_another_waits_instead_of_being_dropped() {
+        init();
+        let window = DesktopWindow::new().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let commands = Commands::new(sender);
+
+        commands.send(&window, json!({"op":"import_file"}));
+        commands.send(&window, json!({"op":"set_routing","enabled":true}));
+        let sent: Vec<_> = receiver
+            .try_iter()
+            .map(|request| request["op"].clone())
+            .collect();
+        assert_eq!(sent, ["import_file", "set_routing"]);
+        assert!(window.get_busy());
+        commands.finished(&window);
+        assert!(window.get_busy(), "the second command still runs");
+        commands.finished(&window);
+        assert!(!window.get_busy());
+    }
+
+    #[test]
+    fn a_poll_that_overlapped_a_command_is_not_shown() {
+        init();
+        let window = DesktopWindow::new().unwrap();
+        let (sender, _receiver) = mpsc::channel();
+        let commands = Commands::new(sender);
+
+        commands.poll_sent();
+        assert!(commands.poll_is_current());
+        commands.send(&window, json!({"op":"set_routing","enabled":true}));
+        assert!(
+            !commands.poll_is_current(),
+            "sent before the command started"
+        );
+        commands.poll_sent();
+        commands.finished(&window);
+        assert!(
+            !commands.poll_is_current(),
+            "answered after the command finished"
+        );
+        commands.poll_sent();
+        assert!(commands.poll_is_current());
+    }
+
+    #[test]
     fn adding_checked_site_keeps_other_draft_edits_and_skips_duplicate_rules() {
-        slint::platform::set_platform(Box::new(OverviewTestPlatform)).unwrap();
+        init();
         let window = DesktopWindow::new().unwrap();
         let draft = VecModel::from(vec![
             Route {
@@ -910,7 +1305,7 @@ mod tests {
             },
         ]);
         let (sender, receiver) = mpsc::channel();
-        bind_site_rule(&window, sender);
+        bind_site_rule(&window, Commands::new(sender));
         window.set_site_rule_host("check.example".into());
         window.invoke_add_site_rule("work".into());
         let request = receiver.try_recv().unwrap();

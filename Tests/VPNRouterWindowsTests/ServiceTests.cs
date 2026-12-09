@@ -20,6 +20,8 @@ namespace Commutator
             RefreshesDesktopOverviewChecks();
             AddsOnlyTheCheckedDomainThroughTheDesktopClient();
             Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
+            AnswersPollsWhileAnotherRequestWaits();
+            Console.WriteLine("OK: the desktop client answers polls during a dialog or a site check and numbers its replies.");
             if (args.SequenceEqual(new[] { "--overview" }))
                 return 0;
             string catalog = Path.Combine(Path.GetTempPath(), "commutator-test-" + Guid.NewGuid().ToString("N"));
@@ -181,6 +183,51 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void AnswersPollsWhileAnotherRequestWaits()
+        {
+            // A dialog stays open, or a site check waits on DNS, until this gate opens.
+            using (var held = new ManualResetEventSlim())
+            using (var release = new ManualResetEventSlim())
+            {
+                var replies = new System.Collections.Concurrent.BlockingCollection<string>();
+                var input = new StringReader("{\"seq\":1,\"op\":\"import_file\",\"id\":\"work\"}\n{\"seq\":2,\"op\":\"poll\"}\n");
+                var serving = Task.Run(() => DesktopClient.Serve(input, replies.Add, line =>
+                {
+                    if (line.Contains("import_file"))
+                    {
+                        held.Set();
+                        release.Wait();
+                    }
+                    return line;
+                }));
+                if (!held.Wait(5000))
+                    throw new Exception("The slow request did not start.");
+                string first;
+                if (!replies.TryTake(out first, 5000) || !first.Contains("\"poll\""))
+                    throw new Exception("A poll waited behind an open dialog: " + first);
+                release.Set();
+                string second;
+                if (!replies.TryTake(out second, 5000) || !second.Contains("import_file"))
+                    throw new Exception("The slow request never answered: " + second);
+                serving.Wait(5000);
+            }
+
+            var client = new DesktopClient(fields =>
+            {
+                if (fields[0] == "directions.desktop-status")
+                    throw new IOException("Synthetic service timeout.");
+                throw new Exception("Unexpected command: " + fields[0]);
+            }, uri => null);
+            var json = new JavaScriptSerializer();
+            var reply = json.Deserialize<Dictionary<string, object>>(client.Reply("{\"seq\":7,\"op\":\"poll\",\"id\":\"work\"}"));
+            Equal("7", reply["seq"].ToString());
+            Equal("True", reply["unavailable"].ToString());
+            var tray = json.Deserialize<Dictionary<string, object>>(DesktopClient.TrayEvent(
+                new WindowsTray.TrayCommand { op = "set_routing", id = "", enabled = true }));
+            if (tray.ContainsKey("seq") || (string)((Dictionary<string, object>)tray["tray_action"])["op"] != "set_routing")
+                throw new Exception("A tray command must arrive as an event without a request number.");
         }
 
         private static void SelectsOnlyNewerWindowsReleaseAssets()

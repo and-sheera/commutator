@@ -13,7 +13,7 @@ unsafe extern "C" {
 struct Bridge(Request);
 
 impl Backend for Bridge {
-    fn request(&mut self, request: Value) -> Reply {
+    fn request(&self, request: Value) -> Reply {
         let result = CString::new(request.to_string()).ok().and_then(|input| {
             let output = (self.0)(input.as_ptr());
             if output.is_null() {

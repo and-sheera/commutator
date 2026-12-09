@@ -1,14 +1,20 @@
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufReader, ErrorKind};
 use std::os::windows::{ffi::OsStrExt, process::CommandExt};
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 
-use commutator_desktop::{Backend, Reply};
+use commutator_desktop::{Backend, Link, Reply};
 use serde_json::Value;
 
 pub struct Bridge {
     activation_event: String,
-    client: Option<(Child, BufReader<ChildStdout>)>,
+    client: Mutex<Option<(Child, Link<ChildStdin>)>>,
+    next_id: AtomicU64,
+    events: Sender<Reply>,
+    received: Mutex<Receiver<Reply>>,
 }
 
 const CLIENT_DISCONNECTED: &str = "Клиент службы Коммутатора перестал отвечать.";
@@ -33,50 +39,74 @@ fn start_client(executable: &Path, activation_event: &str) -> Result<Child, &'st
 
 impl Bridge {
     pub fn new(activation_event: &str) -> Self {
+        let (events, received) = mpsc::channel();
         Self {
             activation_event: activation_event.to_owned(),
-            client: None,
+            client: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            events,
+            received: Mutex::new(received),
         }
     }
 
-    fn exchange(&mut self, request: Value) -> Result<Reply, &'static str> {
-        if self.client.is_none() {
-            let executable = std::env::current_exe()
-                .map_err(|_| "Не удалось определить путь к приложению Коммутатор.")?
-                .with_file_name("Commutator.exe");
-            let mut child = start_client(&executable, &self.activation_event)?;
-            let output = BufReader::new(child.stdout.take().ok_or(CLIENT_DISCONNECTED)?);
-            self.client = Some((child, output));
+    fn connect(&self) -> Result<(Child, Link<ChildStdin>), &'static str> {
+        let executable = std::env::current_exe()
+            .map_err(|_| "Не удалось определить путь к приложению Коммутатор.")?
+            .with_file_name("Commutator.exe");
+        let mut child = start_client(&executable, &self.activation_event)?;
+        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            return Err(CLIENT_DISCONNECTED);
+        };
+        Ok((
+            child,
+            Link::new(input, BufReader::new(output), self.events.clone()),
+        ))
+    }
+
+    fn start(&self, request: Value) -> Result<Receiver<Reply>, &'static str> {
+        let mut client = self.client.lock().unwrap();
+        if client.as_ref().is_some_and(|(_, link)| !link.is_open()) {
+            stop(client.take());
         }
-        let (child, output) = self.client.as_mut().ok_or(CLIENT_DISCONNECTED)?;
-        let input = child.stdin.as_mut().ok_or(CLIENT_DISCONNECTED)?;
-        serde_json::to_writer(&mut *input, &request).map_err(|_| CLIENT_DISCONNECTED)?;
-        input.write_all(b"\n").map_err(|_| CLIENT_DISCONNECTED)?;
-        input.flush().map_err(|_| CLIENT_DISCONNECTED)?;
-        let mut line = String::new();
-        output
-            .read_line(&mut line)
-            .map_err(|_| CLIENT_DISCONNECTED)?;
-        serde_json::from_str(&line).map_err(|_| CLIENT_DISCONNECTED)
+        if client.is_none() {
+            *client = Some(self.connect()?);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (_, link) = client.as_mut().ok_or(CLIENT_DISCONNECTED)?;
+        link.send(id, request).ok_or_else(|| {
+            stop(client.take());
+            CLIENT_DISCONNECTED
+        })
+    }
+}
+
+fn stop(client: Option<(Child, Link<ChildStdin>)>) {
+    if let Some((mut child, _)) = client {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
 impl Backend for Bridge {
-    fn request(&mut self, request: Value) -> Reply {
-        self.exchange(request).unwrap_or_else(|message| {
-            if let Some((mut child, _)) = self.client.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            Reply::unavailable(message)
-        })
+    fn request(&self, request: Value) -> Reply {
+        // The lock covers only the write; the reply is awaited without it.
+        match self.start(request) {
+            Ok(reply) => reply
+                .recv()
+                .unwrap_or_else(|_| Reply::unavailable(CLIENT_DISCONNECTED)),
+            Err(message) => Reply::unavailable(message),
+        }
+    }
+
+    fn events(&self) -> Vec<Reply> {
+        self.received.lock().unwrap().try_iter().collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{CLIENT_MISSING, Instance, start_client};
-
     #[test]
     fn missing_companion_reports_how_to_open_the_installed_app() {
         let missing = std::env::temp_dir().join(format!("Commutator-{}.exe", uuid::Uuid::new_v4()));

@@ -47,6 +47,33 @@ component Hint inherits Text {
     vertical-alignment: center;
 }
 
+// A user edit assigns the widget's own property and drops its binding, so these widgets copy the
+// model value again whenever it changes. Without that, a field keeps showing what was typed for the
+// previously selected direction or a value that was discarded.
+component DraftSwitch inherits Switch {
+    in property <bool> value;
+    checked: root.value;
+    changed value => { self.checked = self.value; }
+}
+
+component DraftLineEdit inherits LineEdit {
+    in property <string> value;
+    text: root.value;
+    changed value => { self.text = self.value; }
+}
+
+component DraftTextEdit inherits TextEdit {
+    in property <string> value;
+    text: root.value;
+    changed value => { self.text = self.value; }
+}
+
+component DraftComboBox inherits ComboBox {
+    in property <int> value;
+    current-index: root.value;
+    changed value => { self.current-index = self.value; }
+}
+
 component SectionBox inherits Rectangle {
     background: Palette.control-background;
     border-color: Palette.border;
@@ -87,9 +114,9 @@ component RouteOption inherits VerticalLayout {
     callback toggled(bool);
 
     spacing: 4px;
-    Switch {
+    DraftSwitch {
         text: root.label;
-        checked: root.checked;
+        value: root.checked;
         enabled: root.enabled;
         toggled => { root.toggled(self.checked); }
     }
@@ -163,7 +190,7 @@ export component DesktopWindow inherits Window {
     background: Palette.background;
 
     in property <bool> online;
-    in property <bool> running;
+    in-out property <bool> running;
     in property <bool> can-toggle;
     in property <bool> busy;
     in property <bool> polling;
@@ -179,13 +206,13 @@ export component DesktopWindow inherits Window {
     in property <[Vpn]> vpn-choices;
     in property <bool> can-edit-profiles;
     in property <bool> login-supported;
-    in property <bool> launch-at-login;
+    in-out property <bool> launch-at-login;
     in property <bool> management-supported;
     in property <bool> windows-updates;
     in-out property <string> update-message;
     in property <bool> update-can-download;
     in property <bool> update-can-install;
-    in property <bool> tray-visible: true;
+    in-out property <bool> tray-visible: true;
     in property <bool> subscription-agent-supported;
     in property <string> subscription-agent;
     in property <bool> checks-supported;
@@ -203,7 +230,7 @@ export component DesktopWindow inherits Window {
     in-out property <string> direction-check;
     in property <string> diagnostics;
     in property <bool> traffic-supported;
-    in property <bool> watching-traffic;
+    in-out property <bool> watching-traffic;
     in property <string> traffic;
     in-out property <string> log-query;
     in-out property <int> log-size;
@@ -331,7 +358,7 @@ export component DesktopWindow inherits Window {
                     }
                     Switch {
                         accessible-label: "Маршрутизация VPN";
-                        checked: root.running;
+                        checked <=> root.running;
                         enabled: root.online && root.can-toggle && !root.busy && !root.dirty;
                         toggled => { root.toggle-routing(self.checked); }
                     }
@@ -425,7 +452,7 @@ export component DesktopWindow inherits Window {
                                 clicked => { root.open-route(row.id); }
                             }
                             Switch {
-                                checked: row.enabled;
+                                checked <=> row.enabled;
                                 enabled: root.online && !root.busy && !root.dirty && row.vpn != "";
                                 accessible-label: row.name;
                                 toggled => { root.toggle-direction(row.id, self.checked); }
@@ -535,9 +562,9 @@ export component DesktopWindow inherits Window {
                             spacing: 10px;
                             HorizontalLayout {
                                 Heading { text: root.current.name == "" ? "Направление" : root.current.name; wrap: word-wrap; horizontal-stretch: 1; }
-                                Switch {
+                                DraftSwitch {
                                     accessible-label: "Направление включено";
-                                    checked: root.current.enabled;
+                                    value: root.current.enabled;
                                     enabled: root.online && !root.busy && root.current.vpn != "";
                                     toggled => { root.routes[root.selected].enabled = self.checked; root.dirty = true; }
                                 }
@@ -547,8 +574,8 @@ export component DesktopWindow inherits Window {
                                     spacing: 8px;
                                     Row {
                                         Hint { text: "Название"; min-width: 78px; }
-                                        LineEdit {
-                                            text: root.current.name;
+                                        DraftLineEdit {
+                                            value: root.current.name;
                                             enabled: root.online && !root.busy;
                                             accessible-label: "Название направления";
                                             horizontal-stretch: 1;
@@ -557,9 +584,9 @@ export component DesktopWindow inherits Window {
                                     }
                                     Row {
                                         Hint { text: "VPN"; }
-                                        ComboBox {
+                                        DraftComboBox {
                                             model: root.choice-names(root.vpn-choices);
-                                            current-index: root.route-vpn;
+                                            value: root.route-vpn;
                                             enabled: root.online && !root.busy;
                                             accessible-label: "VPN";
                                             selected => {
@@ -577,9 +604,9 @@ export component DesktopWindow inherits Window {
                                     }
                                     if root.server-choices.length > 0: Row {
                                         Hint { text: "Сервер"; }
-                                        ComboBox {
+                                        DraftComboBox {
                                             model: root.choice-names(root.server-choices);
-                                            current-index: root.explicit-server >= 0 ? root.explicit-server :
+                                            value: root.explicit-server >= 0 ? root.explicit-server :
                                                 root.route-vpn >= 0 ? root.choice-index(root.server-choices, root.vpn-choices[root.route-vpn].default-target) : -1;
                                             accessible-label: "Сервер VPN";
                                             enabled: root.online && !root.busy;
@@ -632,8 +659,8 @@ export component DesktopWindow inherits Window {
                                     clicked => { root.server-rules(root.current.vpn); }
                                 }
                             }
-                            if root.shows-custom-rules: TextEdit {
-                                text: root.current.rules;
+                            if root.shows-custom-rules: DraftTextEdit {
+                                value: root.current.rules;
                                 enabled: root.online && !root.busy;
                                 min-height: 126px;
                                 accessible-label: "Правила";
@@ -712,13 +739,13 @@ export component DesktopWindow inherits Window {
                 Heading { text: "Запуск и значок приложения"; }
                 if root.login-supported: Switch {
                     text: "Открывать при входе в систему";
-                    checked: root.launch-at-login;
+                    checked <=> root.launch-at-login;
                     enabled: root.online && !root.busy;
                     toggled => { root.set-login(self.checked); }
                 }
                 if root.management-supported: Switch {
                     text: "Показывать в строке меню";
-                    checked: root.tray-visible;
+                    checked <=> root.tray-visible;
                     enabled: !root.busy;
                     toggled => { root.set-tray(self.checked); }
                 }
@@ -727,8 +754,8 @@ export component DesktopWindow inherits Window {
                     Heading { text: "Подписки"; }
                     HorizontalLayout {
                         spacing: 8px;
-                        browser-agent := LineEdit {
-                            text: root.subscription-agent;
+                        browser-agent := DraftLineEdit {
+                            value: root.subscription-agent;
                             placeholder-text: "User-Agent";
                             accessible-label: "User-Agent подписок";
                             horizontal-stretch: 1;
@@ -805,7 +832,7 @@ export component DesktopWindow inherits Window {
                 }
                 if root.show-traffic: Switch {
                     text: "Записывать трафик";
-                    checked: root.watching-traffic;
+                    checked <=> root.watching-traffic;
                     enabled: root.online && !root.busy;
                     toggled => { root.set-traffic(self.checked); }
                 }

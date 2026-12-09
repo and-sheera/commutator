@@ -14,7 +14,6 @@ namespace Commutator
         private readonly NotifyIcon notification;
         private readonly string activationEvent;
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
-        private readonly Queue<TrayCommand> commands = new Queue<TrayCommand>();
         private string currentStatus;
         private RoutingHealth currentHealth;
         private TrayDirection[] currentDirections = Array.Empty<TrayDirection>();
@@ -107,15 +106,14 @@ namespace Commutator
                     activation.Set();
         }
 
+        // Raised on the tray's UI thread; the desktop client forwards it to the window at once.
+        public event Action<TrayCommand> Command;
+
         private void Enqueue(string operation, string id = "", bool enabled = false)
         {
-            if (commands.Count < RoutingDirections.MaxDirections)
-                commands.Enqueue(new TrayCommand { op = operation, id = id, enabled = enabled });
-        }
-
-        public TrayCommand TakeAction()
-        {
-            return commands.Count == 0 ? null : commands.Dequeue();
+            var handler = Command;
+            if (handler != null)
+                handler(new TrayCommand { op = operation, id = id, enabled = enabled });
         }
 
         public void Dispose()
