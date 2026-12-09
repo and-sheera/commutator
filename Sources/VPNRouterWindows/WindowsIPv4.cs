@@ -12,6 +12,8 @@ namespace Commutator
     internal static class WindowsIPv4
     {
         private const uint ManagedMetric = 2718, NetManagementProtocol = 3;
+        private const ushort InterNetwork = 2, InterNetworkV6 = 23;
+
         public static IEnumerable<IPAddress> DnsServers(IPInterfaceProperties properties)
         {
             return properties.DnsAddresses.Where(address => address.AddressFamily == AddressFamily.InterNetwork);
@@ -46,48 +48,75 @@ namespace Commutator
             throw new Win32Exception((int)result);
         }
 
-        public static bool UsesAdapter(IPAddress address, uint index, int minimumPrefix = 0)
+        /// The usual network's IPv6 gateway on this interface, or null when it has none: then the
+        /// service cannot send IPv6 there past a VPN that takes the rest.
+        public static IPAddress Gateway6(uint index)
         {
-            IPv4Route route;
-            uint destination = BitConverter.ToUInt32(address.GetAddressBytes(), 0);
-            uint mask = minimumPrefix == 0 ? 0u : unchecked((uint)IPAddress.HostToNetworkOrder(-1 << (32 - minimumPrefix)));
-            return GetBestRoute(destination, 0, out route) == 0 && route.InterfaceIndex == index && (route.Mask & mask) == mask;
+            try
+            {
+                return ReadRoutes6().Where(row => row.InterfaceIndex == index && row.Destination.Length == 0)
+                    .OrderBy(row => row.Metric).Select(row => Address(row.NextHop))
+                    .FirstOrDefault(gateway => !gateway.Equals(IPAddress.IPv6Any));
+            }
+            catch (Win32Exception) { return null; }
         }
 
-        public static uint AddRoute(IPAddress address, uint index, uint nextHop, byte prefix)
+        public static bool UsesAdapter(IPAddress address, uint index, int minimumPrefix = 0)
         {
-            var route = Route(address, index, nextHop, prefix);
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                var destination = Socket(address);
+                ForwardRow best;
+                SocketAddress source;
+                return GetBestRoute2(IntPtr.Zero, 0, IntPtr.Zero, ref destination, 0, out best, out source) == 0 &&
+                    best.InterfaceIndex == index && best.Destination.Length >= minimumPrefix;
+            }
+            IPv4Route route;
+            uint target = BitConverter.ToUInt32(address.GetAddressBytes(), 0);
+            uint mask = minimumPrefix == 0 ? 0u : unchecked((uint)IPAddress.HostToNetworkOrder(-1 << (32 - minimumPrefix)));
+            return GetBestRoute(target, 0, out route) == 0 && route.InterfaceIndex == index && (route.Mask & mask) == mask;
+        }
+
+        public static bool HasOtherRoute(IPPrefix destination, uint index)
+        {
+            if (destination.IsIPv6)
+                return ReadRoutes6().Any(row => row.InterfaceIndex != index && row.Destination.Length == destination.Prefix &&
+                    Address(row.Destination.Address).Equals(destination.Address));
+            uint target = BitConverter.ToUInt32(destination.Address.GetAddressBytes(), 0);
+            uint mask = destination.Prefix == 0 ? 0u : unchecked((uint)IPAddress.HostToNetworkOrder(-1 << (32 - destination.Prefix)));
+            return ReadRoutes().Any(route => route.Destination == target && route.Mask == mask && route.InterfaceIndex != index);
+        }
+
+        public static uint AddRoute(ManagedRoute managed)
+        {
+            var route = Route(managed);
             return CreateIpForwardEntry2(ref route);
         }
 
-        public static bool RouteExists(IPAddress address, uint index, uint nextHop, byte prefix)
+        public static bool RouteExists(ManagedRoute managed)
         {
-            var route = Route(address, index, nextHop, prefix);
+            var route = Route(managed);
             return GetIpForwardEntry2(ref route) == 0;
         }
 
-        public static uint RemoveOwnedRoute(IPAddress address, uint index, uint nextHop, byte prefix)
+        public static uint RemoveOwnedRoute(ManagedRoute managed)
         {
-            var route = Route(address, index, nextHop, prefix);
+            var route = Route(managed);
             uint result = GetIpForwardEntry2(ref route);
             if (result != 0 || route.Protocol != NetManagementProtocol || route.Metric != ManagedMetric)
                 return result;
             return DeleteIpForwardEntry2(ref route);
         }
 
-        private static ForwardRow Route(IPAddress address, uint index, uint nextHop, byte prefix)
+        private static ForwardRow Route(ManagedRoute managed)
         {
             ForwardRow route;
             InitializeIpForwardEntry(out route);
-            route.InterfaceIndex = index;
-            route.Destination = new AddressPrefix
-            {
-                Address = new SocketAddress { Family = 2, IPv4 = BitConverter.ToUInt32(address.GetAddressBytes(), 0) },
-                Length = prefix
-            };
+            route.InterfaceIndex = managed.Index;
+            route.Destination = new AddressPrefix { Address = Socket(managed.Address), Length = managed.Prefix };
             // Wintun is a layer-3 interface. An unspecified next hop declares the route on-link.
-            route.NextHop = new SocketAddress { Family = 2, IPv4 = nextHop };
-            route.SitePrefixLength = prefix;
+            route.NextHop = Socket(managed.NextHop);
+            route.SitePrefixLength = managed.Prefix;
             // A distinct metric lets recovery distinguish an owned row from a replacement for the same prefix.
             route.Metric = ManagedMetric;
             route.Protocol = NetManagementProtocol;
@@ -95,9 +124,48 @@ namespace Commutator
             return route;
         }
 
-        // SOCKADDR_INET is a union sized for SOCKADDR_IN6.
+        private static ForwardRow[] ReadRoutes6()
+        {
+            IntPtr table;
+            uint result = GetIpForwardTable2(InterNetworkV6, out table);
+            if (result != 0)
+                throw new Win32Exception((int)result);
+            try
+            {
+                var rows = new ForwardRow[Marshal.ReadInt32(table)];
+                int rowSize = Marshal.SizeOf(typeof(ForwardRow));
+                // MIB_IPFORWARD_TABLE2 aligns its rows to their 64-bit LUID.
+                for (int i = 0; i < rows.Length; i++)
+                    rows[i] = Marshal.PtrToStructure<ForwardRow>(IntPtr.Add(table, 8 + i * rowSize));
+                return rows;
+            }
+            finally { FreeMibTable(table); }
+        }
+
+        private static SocketAddress Socket(IPAddress address)
+        {
+            var bytes = address.GetAddressBytes();
+            if (address.AddressFamily == AddressFamily.InterNetwork)
+                return new SocketAddress { Family = InterNetwork, A = BitConverter.ToUInt32(bytes, 0) };
+            return new SocketAddress
+            {
+                Family = InterNetworkV6, B = BitConverter.ToUInt32(bytes, 0), C = BitConverter.ToUInt32(bytes, 4),
+                D = BitConverter.ToUInt32(bytes, 8), E = BitConverter.ToUInt32(bytes, 12), F = (uint)address.ScopeId
+            };
+        }
+
+        private static IPAddress Address(SocketAddress socket)
+        {
+            if (socket.Family == InterNetwork)
+                return new IPAddress(BitConverter.GetBytes(socket.A));
+            var bytes = new[] { socket.B, socket.C, socket.D, socket.E }.SelectMany(BitConverter.GetBytes).ToArray();
+            return new IPAddress(bytes, socket.F);
+        }
+
+        // SOCKADDR_INET: SOCKADDR_IN keeps its address in A; SOCKADDR_IN6 has the flow label in A,
+        // the address in B..E and the scope in F.
         [StructLayout(LayoutKind.Sequential, Size = 28)]
-        private struct SocketAddress { public ushort Family, Port; public uint IPv4; }
+        private struct SocketAddress { public ushort Family, Port; public uint A, B, C, D, E, F; }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct AddressPrefix { public SocketAddress Address; public byte Length; }
@@ -119,7 +187,17 @@ namespace Commutator
         private static extern uint GetBestRoute(uint destination, uint source, out IPv4Route route);
 
         [DllImport("iphlpapi.dll")]
+        private static extern uint GetBestRoute2(IntPtr interfaceLuid, uint interfaceIndex, IntPtr sourceAddress,
+            ref SocketAddress destination, uint sortOptions, out ForwardRow bestRoute, out SocketAddress bestSource);
+
+        [DllImport("iphlpapi.dll")]
         private static extern uint GetIpForwardTable(IntPtr table, ref int size, [MarshalAs(UnmanagedType.Bool)] bool order);
+
+        [DllImport("iphlpapi.dll")]
+        private static extern uint GetIpForwardTable2(ushort family, out IntPtr table);
+
+        [DllImport("iphlpapi.dll")]
+        private static extern void FreeMibTable(IntPtr memory);
 
         [DllImport("iphlpapi.dll")]
         private static extern void InitializeIpForwardEntry(out ForwardRow route);

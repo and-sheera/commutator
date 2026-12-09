@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,13 +14,18 @@ namespace Commutator
 {
     internal sealed class SplitRoutingSession
     {
-        private const string RouteFile = "routes.v1";
+        // IPv6 rows live in a file of their own: a version that knows only IPv4 refuses a list it
+        // cannot read, and would then fail to start after a rollback.
+        private const string RouteFile = "routes.v1", RouteFile6 = "routes6.v1";
         private const string RouteNotSelected = "Windows не выбрала маршрут нужного направления.";
         private const uint NotFound = 1168, AlreadyExists = 5010;
         private static readonly IPAddress[] HalfNetworks = { IPAddress.Any, IPAddress.Parse("128.0.0.0") };
+        private static readonly IPAddress[] HalfNetworks6 = { IPAddress.IPv6Any, IPAddress.Parse("8000::") };
         private readonly object gate = new object();
+        private readonly IRoutingSystem system;
         private readonly IPv4Route gateway;
-        private readonly string routeFile;
+        private readonly IPAddress gateway6;
+        private readonly string routeFile, routeFile6;
         private readonly WindowsDnsPolicy dnsPolicy;
         private readonly DnsUpstream direct;
         private readonly IPAddress[] networkDns;
@@ -30,18 +36,18 @@ namespace Commutator
         private Dictionary<string, DnsUpstream> upstreams = new Dictionary<string, DnsUpstream>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<IPAddress, int> endpoints = new Dictionary<IPAddress, int>();
         private RoutingPolicy policy;
-        private IReadOnlyDictionary<IPv4Network, uint> networks = new Dictionary<IPv4Network, uint>();
+        private IReadOnlyDictionary<IPPrefix, uint> networks = new Dictionary<IPPrefix, uint>();
         private Dictionary<IPAddress, DnsUpstream> resolvers = new Dictionary<IPAddress, DnsUpstream>();
         private readonly Dictionary<string, IPAddress[]> endpointNames = new Dictionary<string, IPAddress[]>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> connected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> ownDns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool policyReady;
         private DateTime nextMaintenance;
-        private uint fallbackIndex;
-        private bool policyAttempted;
+        private uint fallbackIndex, fallbackIndex6;
+        private bool policyAttempted, reportedNoGateway6;
         private SplitDnsProxy proxy;
         private readonly DnsDiagnostics diagnostics;
-        private LeakProtection protection;
+        private IRoutingFilters protection;
 
         private sealed class Binding
         {
@@ -70,43 +76,41 @@ namespace Commutator
             public override int GetHashCode() { return unchecked((int)Index * 4 + (Resolver ? 2 : 0) + (Traffic ? 1 : 0)); }
         }
 
-        private struct ManagedRoute : IEquatable<ManagedRoute>
+        public SplitRoutingSession(string catalog, IPv4Route[] gateways, DnsDiagnostics diagnostics)
+            : this(catalog, OnlyGateway(gateways), WindowsIPv4.Gateway6(OnlyGateway(gateways).InterfaceIndex),
+                NetworkDnsOf(OnlyGateway(gateways).InterfaceIndex), diagnostics, WindowsRoutingSystem.Instance)
         {
-            public IPAddress Address;
-            public uint Index, NextHop;
-            public byte Prefix;
-
-            public bool Equals(ManagedRoute other)
-            {
-                return Address.Equals(other.Address) && Index == other.Index && NextHop == other.NextHop && Prefix == other.Prefix;
-            }
-
-            public override bool Equals(object other)
-            {
-                return other is ManagedRoute && Equals((ManagedRoute)other);
-            }
-
-            public override int GetHashCode()
-            {
-                return Address.GetHashCode() ^ Index.GetHashCode() ^ NextHop.GetHashCode() ^ Prefix;
-            }
         }
 
-        public SplitRoutingSession(string catalog, IPv4Route[] gateways, DnsDiagnostics diagnostics)
+        internal SplitRoutingSession(string catalog, IPv4Route gateway, IPAddress gateway6, IPAddress[] networkDns,
+            DnsDiagnostics diagnostics, IRoutingSystem system)
         {
+            this.system = system;
             this.diagnostics = diagnostics;
-            if (gateways.Length != 1)
-                throw new OpenVpnSessionException("Для маршрутизации нужен один шлюз обычной сети IPv4.");
-            gateway = gateways[0];
+            this.gateway = gateway;
+            this.gateway6 = gateway6;
+            this.networkDns = networkDns;
             routeFile = Path.Combine(catalog, RouteFile);
+            routeFile6 = Path.Combine(catalog, RouteFile6);
             dnsPolicy = new WindowsDnsPolicy(catalog);
             direct = new DnsUpstream(gateway.InterfaceIndex);
+        }
+
+        private static IPv4Route OnlyGateway(IPv4Route[] gateways)
+        {
+            if (gateways.Length != 1)
+                throw new OpenVpnSessionException("Для маршрутизации нужен один шлюз обычной сети IPv4.");
+            return gateways[0];
+        }
+
+        private static IPAddress[] NetworkDnsOf(uint index)
+        {
             var properties = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4))
                 .Select(adapter => adapter.GetIPProperties())
-                .FirstOrDefault(candidate => candidate.GetIPv4Properties().Index == direct.Index);
-            networkDns = properties == null ? Array.Empty<IPAddress>() : WindowsIPv4.DnsServers(properties)
-                .Where(address => !IPAddress.IsLoopback(address) && WindowsIPv4.UsesAdapter(address, direct.Index))
+                .FirstOrDefault(candidate => candidate.GetIPv4Properties().Index == index);
+            return properties == null ? Array.Empty<IPAddress>() : WindowsIPv4.DnsServers(properties)
+                .Where(address => !IPAddress.IsLoopback(address) && WindowsIPv4.UsesAdapter(address, index))
                 .Distinct().ToArray();
         }
 
@@ -136,9 +140,10 @@ namespace Commutator
                     {
                         pendingPaths.Add(endpoint);
                         protection.AllowDestinations(0, new[] { endpoint });
-                        RemoveRoutes(route => route.Address.Equals(endpoint) && route.Prefix == 32 && route.Index != direct.Index);
+                        RemoveRoutes(route => route.Address.Equals(endpoint) && route.IsHost && route.Index != direct.Index);
                     }
-                    if (!EnsureRoute(endpoint, direct.Index, 32))
+                    ManagedRoute pinned;
+                    if (!TryRoute(endpoint, direct.Index, IPPrefix.HostPrefix(endpoint), out pinned) || !EnsureRoute(pinned))
                         throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
                     if (protection != null)
                         protection.AllowDestinations(direct.Index, new[] { endpoint }, allowTraffic: false);
@@ -158,7 +163,7 @@ namespace Commutator
                 else
                 {
                     if (protection == null)
-                        RemoveRoutes(route => route.Address.Equals(endpoint) && route.Prefix == 32 && route.Index == direct.Index);
+                        RemoveRoutes(route => route.Address.Equals(endpoint) && route.IsHost && route.Index == direct.Index);
                     endpoints.Remove(endpoint);
                 }
             }
@@ -168,7 +173,7 @@ namespace Commutator
         {
             using (var current = Process.GetCurrentProcess())
             {
-                protection = new LeakProtection(gateway.InterfaceIndex);
+                protection = system.OpenFilters(gateway.InterfaceIndex);
                 protection.Install(networkDns, openVpnPath, amneziaPath, current.MainModule.FileName);
                 foreach (var endpoint in endpoints.Keys)
                     protection.AllowDestinations(direct.Index, new[] { endpoint }, allowTraffic: false);
@@ -206,9 +211,17 @@ namespace Commutator
                     if (!upstreams.TryGetValue(profile, out upstream))
                         return DirectionRules.Empty;
                     return new DirectionRules(upstream.ServerRules.Domains, upstream.ServerRules.Networks.Concat(upstream.AdapterDns
-                        .Where(IsUnicast).Select(address => new IPv4Network(IPv4Network.Number(address), 32))));
+                        .Where(IsUnicast).Select(address => new IPv4Network(IPv4Network.Number(address), 32))),
+                        upstream.ServerRules.Networks6);
                 });
                 fallbackIndex = PathIndex(policy.Fallback);
+                fallbackIndex6 = PathIndex(policy.Fallback, true);
+                // As the Mac warns: the rest goes through a VPN with IPv6, and direct IPv6 has no way out.
+                if (fallbackIndex6 != 0 && fallbackIndex6 != direct.Index && gateway6 == null && !reportedNoGateway6)
+                {
+                    diagnostics.Record(DnsFailure.NoIPv6Gateway, direct.Index);
+                    reportedNoGateway6 = true;
+                }
                 resolvers = networkDns.ToDictionary(address => address, address => direct);
                 foreach (var direction in settings.Items.Where(item => item.Enabled))
                 {
@@ -217,13 +230,13 @@ namespace Commutator
                         continue;
                     foreach (var server in upstream.AdapterDns)
                         if (!resolvers.ContainsKey(server) && !endpoints.ContainsKey(server) && IsUnicast(server) &&
-                            PathIndex(policy.ForAddress(IPv4Network.Number(server), Array.Empty<string>())) == upstream.Index)
+                            PathIndex(policy.ForAddress(server, Array.Empty<string>())) == upstream.Index)
                             resolvers.Add(server, upstream);
                 }
 
-                var exceptions = new[] { new IPv4Network(0x7f000000, 8) }.Concat(endpoints.Keys.Concat(networkDns)
-                    .Select(address => new IPv4Network(IPv4Network.Number(address), 32)));
-                networks = policy.Networks(exceptions).ToDictionary(pair => pair.Key, pair => PathIndex(pair.Value));
+                var exceptions = new[] { new IPPrefix(IPAddress.Parse("127.0.0.0"), 8) }
+                    .Concat(endpoints.Keys.Concat(networkDns).Select(IPPrefix.Host));
+                networks = policy.Networks(exceptions).ToDictionary(pair => pair.Key, pair => PathIndex(pair.Value, pair.Key.IsIPv6));
                 foreach (var address in resolvers.Keys)
                     GetBinding(address);
 
@@ -243,7 +256,7 @@ namespace Commutator
                 {
                     DnsUpstream owner;
                     if (resolvers.TryGetValue(address, out owner) && bindings[address].Path.Resolver &&
-                        WindowsIPv4.UsesAdapter(address, owner.Index))
+                        system.UsesAdapter(address, owner.Index))
                         servers.Add(new DnsServer(address, owner.Index));
                 }
                 if (!upstream.Servers.SequenceEqual(servers))
@@ -257,10 +270,17 @@ namespace Commutator
             return endpointNames.TryGetValue(name, out addresses) && addresses.Any(endpoints.ContainsKey);
         }
 
-        private uint PathIndex(RoutingDirection direction)
+        // Where a direction's traffic leaves, by interface; 0 blocks it. A VPN that carries no IPv6
+        // gets none of it: its direction's IPv6 is blocked rather than sent around the tunnel.
+        private uint PathIndex(RoutingDirection direction, bool ipv6 = false)
         {
             string profile = RoutingPolicy.TrafficProfile(direction, connected.Contains);
-            return profile == null ? 0 : profile == RoutingDirections.Direct ? direct.Index : upstreams[profile].Index;
+            if (profile == null)
+                return 0;
+            if (profile == RoutingDirections.Direct)
+                return direct.Index;
+            var upstream = upstreams[profile];
+            return ipv6 && !upstream.SupportsIPv6 ? 0 : upstream.Index;
         }
 
         public string CheckConnection(RoutingDirection direction, CancellationToken stop)
@@ -324,8 +344,7 @@ namespace Commutator
         public string[] DescribeSite(string host, string ip)
         {
             IPAddress address = null;
-            if (ip.Length > 0 && (!IPAddress.TryParse(ip, out address) ||
-                address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork))
+            if (ip.Length > 0 && (!IPAddress.TryParse(ip, out address) || address.AddressFamily != AddressFamily.InterNetwork))
                 throw new OpenVpnSessionException("Укажите IPv4-адрес.");
             host = DomainRules.Normalize(host);
             if (host.Length == 0 && address == null)
@@ -347,10 +366,10 @@ namespace Commutator
                 {
                     if (binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
                         return new[] { "адрес зарезервирован для DNS", "" };
-                    direction = binding.Dns.DirectionFor(IPv4Network.Number(address), policy, connected.Contains, out named);
+                    direction = binding.Dns.DirectionFor(address, policy, connected.Contains, out named);
                 }
                 else
-                    direction = policy.ForAddress(IPv4Network.Number(address), Array.Empty<string>());
+                    direction = policy.ForAddress(address, Array.Empty<string>());
 
                 // Worded as the macOS window's «через «Работа»» and «напрямую».
                 string path = RoutingPolicy.TrafficProfile(direction, connected.Contains);
@@ -368,7 +387,7 @@ namespace Commutator
             }
         }
 
-        private DnsUpstream SelectUpstream(string name)
+        internal DnsUpstream SelectUpstream(string name)
         {
             lock (gate)
             {
@@ -387,10 +406,16 @@ namespace Commutator
             return WindowsDnsPolicy.FlushAsync();
         }
 
-        private static bool IsUnicast(IPAddress address)
+        // Addresses a name may bind: not loopback, link-local, multicast or an IPv4 address dressed as IPv6.
+        // Unique local IPv6 may, so that a VPN's private network keeps its direction.
+        internal static bool IsUnicast(IPAddress address)
         {
-            return address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
-                IPv4Network.IsUnicast(IPv4Network.Number(address));
+            if (address.AddressFamily == AddressFamily.InterNetwork)
+                return IPv4Network.IsUnicast(IPv4Network.Number(address));
+            if (address.AddressFamily != AddressFamily.InterNetworkV6 || address.IsIPv4MappedToIPv6 ||
+                address.Equals(IPAddress.IPv6Any) || address.Equals(IPAddress.IPv6Loopback))
+                return false;
+            return !LeakProtection.LinkScope6.Any(scope => scope.Contains(address));
         }
 
         private Binding GetBinding(IPAddress address)
@@ -404,7 +429,7 @@ namespace Commutator
             return binding;
         }
 
-        private void AcceptAnswers(string name, DnsUpstream upstream, DnsServer[] servers, IPAddress[] answers)
+        internal void AcceptAnswers(string name, DnsUpstream upstream, DnsServer[] servers, IPAddress[] answers)
         {
             lock (gate)
             {
@@ -414,8 +439,10 @@ namespace Commutator
                     throw new OpenVpnSessionException("DNS направления недоступен.");
                 }
 
-                var distinct = answers.Distinct().ToArray();
                 bool endpoint = IsEndpoint(name);
+                // VPN servers are reached over IPv4 only, so their IPv6 answers bind nothing.
+                var distinct = answers.Distinct().Where(address => !endpoint || address.AddressFamily == AddressFamily.InterNetwork)
+                    .ToArray();
                 if (distinct.Any(address => !IsUnicast(address) || endpoints.ContainsKey(address) != endpoint))
                 {
                     diagnostics.Record(DnsFailure.AddressConflict, upstream.Index);
@@ -424,7 +451,7 @@ namespace Commutator
                 if (endpoint)
                     return;
 
-                var now = DateTime.UtcNow;
+                var now = system.Now;
                 foreach (var address in distinct)
                     GetBinding(address).Dns.Observe(name, now);
                 if (distinct.Length != 0 && ApplyPaths(false, distinct))
@@ -432,7 +459,13 @@ namespace Commutator
                 foreach (var address in distinct)
                 {
                     var path = bindings[address].Path;
-                    if (path == null || path.Index == 0 || !path.Traffic || !WindowsIPv4.UsesAdapter(address, path.Index))
+                    if (path == null || !path.Traffic)
+                        throw new OpenVpnSessionException(RouteNotSelected);
+                    // The filters already hold IPv6 to the chosen interface and block it elsewhere,
+                    // also when its VPN carries no IPv6: the client then falls back to IPv4.
+                    if (address.AddressFamily == AddressFamily.InterNetworkV6)
+                        continue;
+                    if (path.Index == 0 || !system.UsesAdapter(address, path.Index))
                         throw new OpenVpnSessionException(RouteNotSelected);
                 }
             }
@@ -443,8 +476,8 @@ namespace Commutator
             if (endpoints.ContainsKey(address))
                 return new AddressPath(direct.Index, networkDns.Contains(address), false);
             bool named;
-            var direction = binding.Dns.DirectionFor(IPv4Network.Number(address), policy, connected.Contains, out named);
-            uint index = PathIndex(direction);
+            var direction = binding.Dns.DirectionFor(address, policy, connected.Contains, out named);
+            uint index = PathIndex(direction, address.AddressFamily == AddressFamily.InterNetworkV6);
             DnsUpstream resolver;
             if (resolvers.TryGetValue(address, out resolver) &&
                 (resolver == direct || !named || index == resolver.Index))
@@ -474,7 +507,8 @@ namespace Commutator
 
             if (reconfigure)
             {
-                protection.SetPolicy(fallbackIndex, upstreams.Values.Select(path => path.Index).Distinct(), networks, changes.Keys);
+                protection.SetPolicy(new FilterPolicy(fallbackIndex, fallbackIndex6,
+                    upstreams.Values.Select(path => path.Index).Distinct(), networks), changes.Keys);
                 ReplaceRoutes(changes);
             }
             else
@@ -501,11 +535,20 @@ namespace Commutator
         {
             // Remove obsolete rows while the old and new interfaces are both blocked for changed hosts.
             var wantedRoutes = new HashSet<ManagedRoute>();
+            Action<IPAddress, uint, byte> want = (address, index, prefix) =>
+            {
+                ManagedRoute route;
+                if (TryRoute(address, index, prefix, out route))
+                    wantedRoutes.Add(route);
+            };
             if (fallbackIndex != 0 && fallbackIndex != direct.Index)
                 foreach (var address in HalfNetworks)
-                    wantedRoutes.Add(Route(address, fallbackIndex, 1));
+                    want(address, fallbackIndex, 1);
+            if (fallbackIndex6 != 0 && fallbackIndex6 != direct.Index)
+                foreach (var address in HalfNetworks6)
+                    want(address, fallbackIndex6, 1);
             foreach (var pair in networks.Where(pair => pair.Value != 0))
-                wantedRoutes.Add(Route(pair.Key.Address, pair.Value, pair.Key.Prefix));
+                want(pair.Key.Address, pair.Value, pair.Key.Prefix);
             var hostPaths = new Dictionary<IPAddress, AddressPath>();
             foreach (var pair in bindings)
             {
@@ -516,10 +559,10 @@ namespace Commutator
                     hostPaths.Add(pair.Key, path);
             }
 
-            // A learned host can override a static /32 from a lower direction.
+            // A learned host can override a static host route from a lower direction.
             wantedRoutes.RemoveWhere(route => HostRouteChanged(route, hostPaths));
             foreach (var pair in hostPaths.Where(pair => pair.Value.Index != 0))
-                wantedRoutes.Add(Route(pair.Key, pair.Value.Index, 32));
+                want(pair.Key, pair.Value.Index, IPPrefix.HostPrefix(pair.Key));
 
             RemoveRoutes(route => !wantedRoutes.Contains(route));
             retryRoutes.IntersectWith(wantedRoutes);
@@ -530,7 +573,7 @@ namespace Commutator
         private static bool HostRouteChanged(ManagedRoute route, Dictionary<IPAddress, AddressPath> paths)
         {
             AddressPath path;
-            return route.Prefix == 32 && paths.TryGetValue(route.Address, out path) && (path == null || path.Index != route.Index);
+            return route.IsHost && paths.TryGetValue(route.Address, out path) && (path == null || path.Index != route.Index);
         }
 
         private void ReplaceHostRoutes(Dictionary<IPAddress, AddressPath> changes)
@@ -538,7 +581,11 @@ namespace Commutator
             RemoveRoutes(route => HostRouteChanged(route, changes));
             retryRoutes.RemoveWhere(route => HostRouteChanged(route, changes));
             foreach (var pair in changes.Where(pair => pair.Value != null && pair.Value.Index != 0))
-                CheckRoute(Route(pair.Key, pair.Value.Index, 32));
+            {
+                ManagedRoute route;
+                if (TryRoute(pair.Key, pair.Value.Index, IPPrefix.HostPrefix(pair.Key), out route))
+                    CheckRoute(route);
+            }
         }
 
         public void RetryRoutes()
@@ -557,32 +604,25 @@ namespace Commutator
         {
             lock (gate)
             {
-                var now = DateTime.UtcNow;
+                var now = system.Now;
                 if (!policyReady || now < nextMaintenance)
                     return;
                 nextMaintenance = now.AddSeconds(10);
                 if (!bindings.Values.Any(binding => binding.Dns.HasLiveNames))
                     return;
-                HashSet<IPAddress> open;
-                try
-                {
-                    open = new HashSet<IPAddress>(IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
-                        .Where(connection => connection.State != TcpState.Closed && connection.State != TcpState.TimeWait &&
-                            connection.State != TcpState.DeleteTcb).Select(connection => connection.RemoteEndPoint.Address));
-                }
-                catch (NetworkInformationException)
-                {
+                var open = system.OpenConnections();
+                if (open == null)
                     return;
-                }
                 bool changed = false;
                 foreach (var pair in bindings.Where(pair => pair.Value.Dns.HasLiveNames))
                 {
                     // A client may still hold a known address while its protected direction is down.
-                    if (pair.Value.Path != null && pair.Value.Path.Index == 0)
+                    // An IPv6 address blocked only because its VPN carries no IPv6 expires as usual.
+                    if (pair.Value.Path != null && pair.Value.Path.Index == 0 && !BlockedByFamily(pair.Key, pair.Value))
                         continue;
                     changed |= pair.Value.Dns.Maintain(now, open.Contains(pair.Key));
                 }
-                // Expiry can uncover a static /32 that a learned address previously overrode.
+                // Expiry can uncover a static host route that a learned address previously overrode.
                 if (changed)
                 {
                     ApplyPaths(true);
@@ -591,61 +631,76 @@ namespace Commutator
             }
         }
 
+        private bool BlockedByFamily(IPAddress address, Binding binding)
+        {
+            if (address.AddressFamily != AddressFamily.InterNetworkV6)
+                return false;
+            bool named;
+            return PathIndex(binding.Dns.DirectionFor(address, policy, connected.Contains, out named)) != 0;
+        }
+
         private void CheckRoute(ManagedRoute route)
         {
-            if (EnsureRoute(route.Address, route.Index, route.Prefix))
+            if (EnsureRoute(route))
                 retryRoutes.Remove(route);
             else
                 retryRoutes.Add(route);
         }
 
-        private ManagedRoute Route(IPAddress address, uint index, byte prefix)
+        // Tunnels take routes on-link; the usual network needs its gateway, and without an IPv6 one
+        // there is no IPv6 route to make.
+        private bool TryRoute(IPAddress address, uint index, byte prefix, out ManagedRoute route)
         {
-            return new ManagedRoute { Address = address, Index = index, NextHop = NextHop(index), Prefix = prefix };
+            bool v6 = address.AddressFamily == AddressFamily.InterNetworkV6;
+            IPAddress nextHop;
+            if (index == gateway.InterfaceIndex)
+                nextHop = v6 ? gateway6 : new IPAddress((long)gateway.NextHop);
+            else
+            {
+                var tunnel = upstreams.Values.FirstOrDefault(path => path.Index == index);
+                nextHop = v6 ? IPAddress.IPv6Any : new IPAddress((long)(tunnel == null ? 0 : tunnel.NextHop));
+            }
+            route = new ManagedRoute { Address = address, Index = index, NextHop = nextHop, Prefix = prefix };
+            return nextHop != null;
         }
 
-        private bool EnsureRoute(IPAddress address, uint index, byte prefix)
+        private bool EnsureRoute(ManagedRoute route)
         {
-            if (prefix == 32 && !endpoints.ContainsKey(address) && WindowsIPv4.UsesAdapter(address, index, 2))
+            if (route.IsHost && !endpoints.ContainsKey(route.Address) && system.UsesAdapter(route.Address, route.Index, 2))
                 return true;
 
-            uint destination = BitConverter.ToUInt32(address.GetAddressBytes(), 0);
-            uint mask = unchecked((uint)IPAddress.HostToNetworkOrder(-1 << (32 - prefix)));
-            uint nextHop = NextHop(index);
-            var matching = WindowsIPv4.ReadRoutes().Where(route => route.Destination == destination && route.Mask == mask).ToArray();
-            var key = new ManagedRoute { Address = address, Index = index, NextHop = nextHop, Prefix = prefix };
-            if (matching.Any(route => route.InterfaceIndex != index))
+            if (system.HasOtherRoute(new IPPrefix(route.Address, route.Prefix), route.Index))
             {
-                diagnostics.Record(DnsFailure.RouteConflict, index);
+                diagnostics.Record(DnsFailure.RouteConflict, route.Index);
                 return false;
             }
             // Look up the exact row with the same API used to create it.
-            if (!WindowsIPv4.RouteExists(address, index, nextHop, prefix))
+            if (!system.RouteExists(route))
             {
                 // Journal intent before calling Windows so cleanup can identify the row after a service crash.
-                if (routes.Add(key))
+                if (routes.Add(route))
                 {
                     try { SaveRoutes(); }
                     catch
                     {
-                        routes.Remove(key);
+                        routes.Remove(route);
                         throw;
                     }
                 }
-                uint result = WindowsIPv4.AddRoute(address, index, nextHop, prefix);
-                if (result == AlreadyExists && WindowsIPv4.RouteExists(address, index, nextHop, prefix))
+                uint result = system.AddRoute(route);
+                if (result == AlreadyExists && system.RouteExists(route))
                     result = 0;
                 if (result != 0)
                 {
-                    diagnostics.Record(DnsFailure.AddRoute, index, result);
+                    diagnostics.Record(DnsFailure.AddRoute, route.Index, result);
                     if (result == NotFound || result == AlreadyExists)
                         return false;
                     throw new OpenVpnSessionException(RouteNotSelected);
                 }
             }
-            bool selected = prefix != 32 || WindowsIPv4.UsesAdapter(address, index, 2);
+            bool selected = !route.IsHost || system.UsesAdapter(route.Address, route.Index, 2);
             if (!selected)
-                diagnostics.Record(DnsFailure.RouteNotSelected, index);
+                diagnostics.Record(DnsFailure.RouteNotSelected, route.Index);
             return selected;
         }
 
@@ -653,7 +708,7 @@ namespace Commutator
         {
             var removed = routes.Where(predicate).ToArray();
             foreach (var route in removed)
-                RemoveOwnedRoute(route);
+                RemoveOwnedRoute(system, route);
             if (removed.Length != 0)
             {
                 routes.ExceptWith(removed);
@@ -668,59 +723,70 @@ namespace Commutator
 
         private void SaveRoutes()
         {
-            if (routes.Count == 0)
+            SaveRoutes(routeFile, routes.Where(route => !route.IsIPv6), route => BitConverter.ToUInt32(route.NextHop.GetAddressBytes(), 0)
+                .ToString(CultureInfo.InvariantCulture));
+            SaveRoutes(routeFile6, routes.Where(route => route.IsIPv6), route => route.NextHop.ToString());
+        }
+
+        private static void SaveRoutes(string file, IEnumerable<ManagedRoute> rows, Func<ManagedRoute, string> nextHop)
+        {
+            var lines = rows.Select(route => string.Format(CultureInfo.InvariantCulture,
+                "{0} {1} {2} {3}", route.Address, route.Index, nextHop(route), route.Prefix)).ToArray();
+            if (lines.Length == 0)
             {
-                File.Delete(routeFile);
+                File.Delete(file);
                 return;
             }
 
-            string temporary = routeFile + ".tmp";
+            string temporary = file + ".tmp";
             try
             {
-                File.WriteAllLines(temporary, routes.Select(route => string.Format(CultureInfo.InvariantCulture,
-                    "{0} {1} {2} {3}", route.Address, route.Index, route.NextHop, route.Prefix)), OpenVpnProfile.Utf8);
-                AtomicFile.Commit(temporary, routeFile, File.Exists(routeFile));
+                File.WriteAllLines(temporary, lines, OpenVpnProfile.Utf8);
+                AtomicFile.Commit(temporary, file, File.Exists(file));
             }
             finally { File.Delete(temporary); }
         }
 
         public static void ClearPreviousRoutes(string catalog)
         {
-            string path = Path.Combine(catalog, RouteFile);
-            if (File.Exists(path))
+            ClearPreviousRoutes(catalog, WindowsRoutingSystem.Instance);
+        }
+
+        internal static void ClearPreviousRoutes(string catalog, IRoutingSystem system)
+        {
+            foreach (string name in new[] { RouteFile, RouteFile6 })
             {
-                foreach (string line in File.ReadLines(path, OpenVpnProfile.Utf8))
+                bool v6 = name == RouteFile6;
+                string path = Path.Combine(catalog, name);
+                if (File.Exists(path))
                 {
-                    var fields = line.Split(' ');
-                    IPAddress address;
-                    uint index, nextHop;
-                    byte prefix;
-                    if (fields.Length != 4 || !IPAddress.TryParse(fields[0], out address) ||
-                        address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
-                        !uint.TryParse(fields[1], out index) || index == 0 || !uint.TryParse(fields[2], out nextHop) ||
-                        !byte.TryParse(fields[3], out prefix) || prefix < 1 || prefix > 32 ||
-                        !new IPv4Network(IPv4Network.Number(address), prefix).Address.Equals(address))
-                        throw new OpenVpnSessionException("Не удалось прочитать список временных маршрутов IPv4.");
-                    RemoveOwnedRoute(new ManagedRoute { Address = address, Index = index, NextHop = nextHop, Prefix = prefix });
+                    foreach (string line in File.ReadLines(path, OpenVpnProfile.Utf8))
+                    {
+                        var fields = line.Split(' ');
+                        IPAddress address, nextHop = null;
+                        uint index, nextHop4;
+                        byte prefix;
+                        var family = v6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork;
+                        bool hop = v6 ? fields.Length == 4 && IPAddress.TryParse(fields[2], out nextHop) && nextHop.AddressFamily == family
+                            : fields.Length == 4 && uint.TryParse(fields[2], out nextHop4) && (nextHop = new IPAddress((long)nextHop4)) != null;
+                        if (!hop || !IPAddress.TryParse(fields[0], out address) || address.AddressFamily != family ||
+                            !uint.TryParse(fields[1], out index) || index == 0 ||
+                            !byte.TryParse(fields[3], out prefix) || prefix < 1 || prefix > IPPrefix.HostPrefix(address) ||
+                            !new IPPrefix(address, prefix).Address.Equals(address))
+                            throw new OpenVpnSessionException("Не удалось прочитать список временных маршрутов.");
+                        RemoveOwnedRoute(system, new ManagedRoute { Address = address, Index = index, NextHop = nextHop, Prefix = prefix });
+                    }
+                    File.Delete(path);
                 }
-                File.Delete(path);
+                File.Delete(path + ".tmp");
             }
-            File.Delete(path + ".tmp");
         }
 
-        private static void RemoveOwnedRoute(ManagedRoute route)
+        private static void RemoveOwnedRoute(IRoutingSystem system, ManagedRoute route)
         {
-            uint result = WindowsIPv4.RemoveOwnedRoute(route.Address, route.Index, route.NextHop, route.Prefix);
+            uint result = system.RemoveOwnedRoute(route);
             if (result != 0 && result != NotFound)
-                throw new OpenVpnSessionException("Не удалось удалить временный маршрут IPv4.");
-        }
-
-        private uint NextHop(uint index)
-        {
-            if (index == gateway.InterfaceIndex)
-                return gateway.NextHop;
-            var tunnel = upstreams.Values.FirstOrDefault(path => path.Index == index);
-            return tunnel == null ? 0 : tunnel.NextHop;
+                throw new OpenVpnSessionException("Не удалось удалить временный маршрут.");
         }
 
         public async Task StopAsync()

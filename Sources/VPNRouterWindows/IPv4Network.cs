@@ -94,26 +94,28 @@ namespace Commutator
         public static readonly DirectionRules Empty = new DirectionRules(Array.Empty<string>(), Array.Empty<IPv4Network>());
         public readonly string[] Domains;
         public readonly IPv4Network[] Networks;
-        /// Every rule the user wrote, IPv6 ones included, for the shared limit.
+        public readonly IPPrefix[] Networks6;
+        /// Every rule the user wrote, for the shared limit.
         public readonly int Count;
         private readonly string text;
 
-        public DirectionRules(IEnumerable<string> domains, IEnumerable<IPv4Network> networks)
+        public DirectionRules(IEnumerable<string> domains, IEnumerable<IPv4Network> networks, IEnumerable<IPPrefix> networks6 = null)
         {
             Domains = domains.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             Networks = networks.Distinct().ToArray();
-            Count = Domains.Length + Networks.Length;
+            Networks6 = (networks6 ?? Array.Empty<IPPrefix>()).Distinct().ToArray();
+            Count = Domains.Length + Networks.Length + Networks6.Length;
         }
 
-        private DirectionRules(IEnumerable<string> domains, IEnumerable<IPv4Network> networks, int count, string text)
-            : this(domains, networks)
+        private DirectionRules(IEnumerable<string> domains, IEnumerable<IPv4Network> networks, IEnumerable<IPPrefix> networks6,
+            int count, string text)
+            : this(domains, networks, networks6)
         {
             Count = count;
             this.text = text;
         }
 
-        // The core reads a list the way the Mac does. IPv6 rules are kept but not applied: Windows
-        // blocks outgoing IPv6 while routing is on.
+        // The core reads a list the way the Mac does, IPv4 and IPv6 networks alike.
         public static DirectionRules Parse(string text, string directionName = null)
         {
             object[] rules;
@@ -126,24 +128,29 @@ namespace Commutator
             }
             var domains = new List<string>();
             var networks = new List<IPv4Network>();
+            var networks6 = new List<IPPrefix>();
             var values = new List<string>();
             foreach (Dictionary<string, object> rule in rules)
             {
                 string normalized = (string)rule["normalized"];
                 IPv4Network network;
+                IPPrefix network6;
                 values.Add((string)rule["value"]);
+                int family = rule.ContainsKey("family") ? Convert.ToInt32(rule["family"]) : 0;
                 if ((string)rule["kind"] == "domain")
                     domains.Add(normalized);
-                else if (rule.ContainsKey("family") && Convert.ToInt32(rule["family"]) == 4 &&
-                    IPv4Network.TryParse(normalized, out network))
+                else if (family == 4 && IPv4Network.TryParse(normalized, out network))
                     networks.Add(network);
+                else if (family == 6 && IPPrefix.TryParse(normalized, out network6) && network6.IsIPv6)
+                    networks6.Add(network6);
             }
-            return new DirectionRules(domains, networks, rules.Length, string.Join("\n", values));
+            return new DirectionRules(domains, networks, networks6, rules.Length, string.Join("\n", values));
         }
 
         public override string ToString()
         {
-            return text ?? string.Join("\n", Domains.Concat(Networks.Select(network => network.ToString())));
+            return text ?? string.Join("\n", Domains.Concat(Networks.Select(network => network.ToString()))
+                .Concat(Networks6.Select(network => network.ToString())));
         }
     }
 }

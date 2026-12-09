@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 
 namespace Commutator
 {
@@ -41,6 +42,11 @@ namespace Commutator
         }
 
         public RoutingDirection DirectionFor(uint address, RoutingPolicy policy, Func<string, bool> connected, out bool named)
+        {
+            return DirectionFor(new IPv4Network(address, 32).Address, policy, connected, out named);
+        }
+
+        public RoutingDirection DirectionFor(IPAddress address, RoutingPolicy policy, Func<string, bool> connected, out bool named)
         {
             var live = names.Where(entry => entry.Value != DateTime.MinValue).Select(entry => entry.Key).ToArray();
             var expired = names.Where(entry => entry.Value == DateTime.MinValue).Select(entry => entry.Key);

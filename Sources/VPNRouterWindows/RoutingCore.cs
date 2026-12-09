@@ -128,9 +128,38 @@ namespace Commutator
             return commutator_policy_match_domain(this, domain, (uint)domain.Length);
         }
 
+        internal void AddNetwork(int rank, IPPrefix network)
+        {
+            ulong high, low;
+            uint family = Split(network.Address, out high, out low);
+            commutator_policy_add_network(this, rank, family, high, low, network.Prefix);
+        }
+
         internal int MatchAddress(uint address, int nameRank)
         {
             return commutator_policy_match_address(this, 4, 0, address, nameRank);
+        }
+
+        internal int MatchAddress(System.Net.IPAddress address, int nameRank)
+        {
+            ulong high, low;
+            uint family = Split(address, out high, out low);
+            return commutator_policy_match_address(this, family, high, low, nameRank);
+        }
+
+        // The FFI takes an address as its family and 128 bits, IPv4 in the low 32.
+        private static uint Split(System.Net.IPAddress address, out ulong high, out ulong low)
+        {
+            var bytes = address.GetAddressBytes();
+            high = low = 0;
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                if (bytes.Length == 16 && i < 8)
+                    high = (high << 8) | bytes[i];
+                else
+                    low = (low << 8) | bytes[i];
+            }
+            return bytes.Length == 16 ? 6u : 4u;
         }
 
         internal int Select(int matched)

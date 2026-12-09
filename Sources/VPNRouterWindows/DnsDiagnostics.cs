@@ -7,7 +7,7 @@ namespace Commutator
     internal enum DnsFailure
     {
         NoUpstream, Busy, NoResolvers, ResolverIo, InvalidReply, Socket, UpstreamChanged,
-        AnswerRejected, Windows, AddressConflict, RouteConflict, AddRoute, RouteNotSelected
+        AnswerRejected, Windows, AddressConflict, RouteConflict, AddRoute, RouteNotSelected, NoIPv6Gateway
     }
 
     internal sealed class DnsDiagnostics

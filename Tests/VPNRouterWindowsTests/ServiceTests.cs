@@ -62,6 +62,8 @@ namespace Commutator
                 CapsTrackedDnsAnswers();
                 RoutesKnownAddressAcrossExpiryAndOutage();
                 Console.WriteLine("OK: rule lists, DNS suffixes, shared addresses, overlapping networks and OpenVPN rule updates.");
+                RoutesIPv6LikeTheMac(catalog);
+                Console.WriteLine("OK: IPv6 follows the directions as on the Mac: per-VPN support, direct exit, the rest, outages and AAAA answers.");
                 StartsLikeTheMacAndKeepsSavedDirections(catalog);
                 Console.WriteLine("OK: a new install has the Mac's directions and saved v1/v2 files read unchanged.");
                 TransfersRouteDraftsBetweenWindows();
@@ -1187,7 +1189,7 @@ namespace Commutator
                 return direction == null ? "" : direction.Id;
             };
             Func<RoutingPolicy, uint, string> laid = (policy, address) =>
-                string.Join(",", policy.Networks(Array.Empty<IPv4Network>()).Where(pair => pair.Key.Contains(address))
+                string.Join(",", policy.Networks(Array.Empty<IPPrefix>()).Where(pair => pair.Key.Contains(address))
                     .Select(pair => pair.Value.Id));
 
             // A higher, narrower network wins inside a lower, wider one; a lower network inside a
@@ -1287,7 +1289,7 @@ namespace Commutator
             Equal("work.ovpn", connectedWithoutDns);
             Equal("direct", RoutingPolicy.ResolverProfile(connectedWithoutDns, profile => false));
             Equal("work.ovpn", RoutingPolicy.ResolverProfile(connectedWithoutDns, profile => true));
-            var networks = policy.Networks(new[] { new IPv4Network(0xc0000201, 32) }).ToArray();
+            var networks = policy.Networks(new[] { IPPrefix.From(new IPv4Network(0xc0000201, 32)) }).ToArray();
             Equal("first", networks.Single(pair => pair.Key.Contains(0xc000027f)).Value.Id);
             Equal("second", networks.Single(pair => pair.Key.Contains(0xc0000280)).Value.Id);
             if (networks.Any(pair => pair.Key.Contains(0xc0000201)))
@@ -1420,6 +1422,174 @@ namespace Commutator
             Equal(null, RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
             binding.Observe("other.test", now.AddSeconds(61));
             Equal("other.ovpn", RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
+        }
+
+        // Records what the session asks of Windows: routes as a table, filters as the last policy and
+        // per-address paths, so IPv6 can be checked without touching the machine.
+        private sealed class FakeRouting : IRoutingSystem, IRoutingFilters
+        {
+            public DateTime Clock = new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
+            public readonly HashSet<ManagedRoute> Routes = new HashSet<ManagedRoute>();
+            public readonly Dictionary<IPAddress, string> Paths = new Dictionary<IPAddress, string>();
+            public readonly HashSet<IPAddress> Open = new HashSet<IPAddress>();
+            public FilterPolicy Policy;
+            public uint Physical;
+
+            public DateTime Now { get { return Clock; } }
+
+            public bool UsesAdapter(IPAddress address, uint index, int minimumPrefix = 0)
+            {
+                var best = Routes.Where(route => new IPPrefix(route.Address, route.Prefix).Contains(address))
+                    .OrderByDescending(route => route.Prefix).Select(route => (ManagedRoute?)route).FirstOrDefault();
+                if (best == null)
+                    return minimumPrefix == 0 && index == Physical;
+                return best.Value.Index == index && best.Value.Prefix >= minimumPrefix;
+            }
+
+            public bool HasOtherRoute(IPPrefix destination, uint index) { return false; }
+            public bool RouteExists(ManagedRoute route) { return Routes.Contains(route); }
+            public uint AddRoute(ManagedRoute route) { Routes.Add(route); return 0; }
+            public uint RemoveOwnedRoute(ManagedRoute route) { return Routes.Remove(route) ? 0u : 1168u; }
+            public ICollection<IPAddress> OpenConnections() { return Open; }
+            public IRoutingFilters OpenFilters(uint networkIndex) { return this; }
+
+            public void Install(IPAddress[] networkDns, string openVpnPath, string amneziaPath, string proxyPath) { }
+            public void AllowTransport(string executable, bool udpOnly) { }
+            public void Close() { }
+
+            public void SetPolicy(FilterPolicy policy, IEnumerable<IPAddress> invalidate)
+            {
+                Policy = policy;
+                foreach (var address in invalidate)
+                    Paths[address] = "0";
+            }
+
+            public void ForgetDestinations(IEnumerable<IPAddress> addresses)
+            {
+                foreach (var address in addresses.ToArray())
+                    Paths.Remove(address);
+            }
+
+            public void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false, bool allowTraffic = true)
+            {
+                foreach (var address in destinations.ToArray())
+                    Paths[address] = index.ToString() + (allowTraffic ? "" : " control");
+            }
+
+            public string Route(string destination)
+            {
+                IPPrefix prefix;
+                IPPrefix.TryParse(destination, out prefix);
+                var found = Routes.Where(route => route.Address.Equals(prefix.Address) && route.Prefix == prefix.Prefix)
+                    .Select(route => route.Index + " via " + route.NextHop).ToArray();
+                return string.Join(",", found);
+            }
+
+            public string Networks6()
+            {
+                return string.Join(" ", Policy.Networks.Where(pair => pair.Key.IsIPv6).OrderBy(pair => pair.Key.ToString(), StringComparer.Ordinal)
+                    .Select(pair => pair.Key + "=" + pair.Value));
+            }
+        }
+
+        private static void RoutesIPv6LikeTheMac(string catalog)
+        {
+            var system = new FakeRouting { Physical = 7 };
+            string folder = Path.Combine(catalog, "ipv6");
+            Directory.CreateDirectory(folder);
+            var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
+            var session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"), Array.Empty<IPAddress>(),
+                new DnsDiagnostics(), system);
+            session.InstallProtection(null, null);
+            // «Работа» has a VPN with IPv6, «Дом» one without, «Офис» one that is down.
+            var work = new DnsUpstream(11) { Connected = true, SupportsIPv6 = true };
+            var home = new DnsUpstream(12) { Connected = true };
+            var office = new DnsUpstream(13);
+            var tunnels = new Dictionary<string, DnsUpstream> { { "work.ovpn", work }, { "home.ovpn", home }, { "office.ovpn", office } };
+            Func<string, RoutingDirections> directions = fallback => new RoutingDirections(fallback, new[]
+            {
+                new RoutingDirection("work", "Работа", true, "work.ovpn", "2001:db8:1::/48\nwork.test"),
+                new RoutingDirection("direct", "Напрямую", true, "direct", "2001:db8:2::/48\ndirect.test"),
+                new RoutingDirection("home", "Дом", true, "home.ovpn", "2001:db8::/32\nhome.test"),
+                new RoutingDirection("office", "Офис", true, "office.ovpn", "2001:db9:dead::/48"),
+                new RoutingDirection("soft", "Мягкий", true, "office.ovpn", "2001:db9:beef::/48", blockWhenDown: false),
+                new RoutingDirection("rest", "Остальное", true, "home.ovpn", "")
+            });
+
+            // The rest goes through a VPN without IPv6: its IPv6 is blocked, IPv4 takes the halves.
+            session.Configure(directions("rest"), tunnels);
+            Equal("12 0", system.Policy.Fallback + " " + system.Policy.Fallback6);
+            Equal("", system.Route("::/1") + system.Route("8000::/1"));
+            Equal("12 via 0.0.0.0", system.Route("0.0.0.0/1"));
+            // Each direction's IPv6 goes where its VPN can carry it: into «Работа», out directly, or
+            // nowhere for «Дом» and for «Офис» while it is down; «Мягкий» goes direct meanwhile.
+            string laid = system.Networks6();
+            foreach (string expected in new[] { "2001:db8:1::/48=11", "2001:db8:2::/48=7", "2001:db9:dead::/48=0", "2001:db9:beef::/48=7" })
+                if (!laid.Split(' ').Contains(expected))
+                    throw new InvalidOperationException("Missing " + expected + " in " + laid);
+            if (system.Policy.Networks.Any(pair => pair.Key.IsIPv6 && pair.Value == 12))
+                throw new InvalidOperationException("A VPN without IPv6 must not receive IPv6: " + laid);
+            if (!system.Policy.Networks.Any(pair => pair.Key.IsIPv6 && pair.Value == 0 && pair.Key.Contains(IPAddress.Parse("2001:db8:3::1"))))
+                throw new InvalidOperationException("«Дом» keeps its IPv6 network, blocked: " + laid);
+            Equal("11 via ::", system.Route("2001:db8:1::/48"));
+            Equal("7 via fe80::1", system.Route("2001:db8:2::/48"));
+            Equal("7 via fe80::1", system.Route("2001:db9:beef::/48"));
+            Equal("", system.Route("2001:db9:dead::/48") + system.Route("2001:db8::/32"));
+
+            // AAAA answers bind like A ones: a direct site gets its host route, a site of «Дом» is
+            // blocked yet answered, so the client falls back to IPv4 at once.
+            var directSite = IPAddress.Parse("2001:db9:1::5");
+            var homeSite = IPAddress.Parse("2001:db9:2::7");
+            var upstream = session.SelectUpstream("direct.test");
+            session.AcceptAnswers("direct.test", upstream, upstream.Servers, new[] { directSite });
+            upstream = session.SelectUpstream("home.test");
+            session.AcceptAnswers("home.test", upstream, upstream.Servers, new[] { homeSite, IPAddress.Parse("192.0.2.7") });
+            Equal("7", system.Paths[directSite]);
+            Equal("7 via fe80::1", system.Route("2001:db9:1::5/128"));
+            Equal("0", system.Paths[homeSite]);
+            Equal("", system.Route("2001:db9:2::7/128"));
+            Equal("12", system.Paths[IPAddress.Parse("192.0.2.7")]);
+            // Link-local and multicast answers are refused; unique local ones keep their direction.
+            upstream = session.SelectUpstream("work.test");
+            try
+            {
+                session.AcceptAnswers("work.test", upstream, upstream.Servers, new[] { IPAddress.Parse("fe80::9") });
+                throw new InvalidOperationException("A link-local answer must not bind.");
+            }
+            catch (OpenVpnSessionException) { }
+            session.AcceptAnswers("work.test", upstream, upstream.Servers, new[] { IPAddress.Parse("fd00:1::9") });
+            Equal("11", system.Paths[IPAddress.Parse("fd00:1::9")]);
+            if (!LeakProtection.LinkScope6.Select(scope => scope.ToString()).SequenceEqual(new[] { "fe80::/10", "ff00::/8" }) ||
+                LeakProtection.UniqueLocal6.ToString() != "fc00::/7" || LeakProtection.UniqueLocalWeight >= LeakProtection.NetworkWeight ||
+                LeakProtection.UniqueLocalWeight <= LeakProtection.DefaultWeight)
+                throw new InvalidOperationException("Link-local, multicast and unique local IPv6 must pass as on the Mac.");
+            if (!File.ReadAllText(Path.Combine(folder, "routes6.v1")).Contains("2001:db9:1::5 7 fe80::1 128") ||
+                File.ReadAllText(Path.Combine(folder, "routes.v1")).Contains(":"))
+                throw new InvalidOperationException("IPv6 routes are journaled apart from IPv4 ones.");
+
+            // The binding lasts its minute, then goes, with its route and its filters.
+            system.Clock = system.Clock.AddSeconds(61);
+            session.MaintainBindings();
+            if (system.Paths.ContainsKey(directSite) || system.Paths.ContainsKey(homeSite) || system.Route("2001:db9:1::5/128").Length != 0)
+                throw new InvalidOperationException("Expired AAAA bindings must go.");
+
+            // The rest through a VPN with IPv6 takes ::/1 and 8000::/1 there; direct rest takes none.
+            session.Configure(directions(""), tunnels);
+            Equal("7 7", system.Policy.Fallback + " " + system.Policy.Fallback6);
+            var withWork = new RoutingDirections("rest", directions("rest").Items.Select(item => item.Id == "rest"
+                ? new RoutingDirection("rest", "Остальное", true, "work.ovpn", "") : item).ToArray());
+            session.Configure(withWork, tunnels);
+            Equal("11 11", system.Policy.Fallback + " " + system.Policy.Fallback6);
+            Equal("11 via ::", system.Route("::/1"));
+            Equal("11 via ::", system.Route("8000::/1"));
+            // «Офис» comes up: without IPv6 support its network stays blocked rather than going around.
+            office.Connected = true;
+            session.Configure(withWork, tunnels);
+            if (!system.Networks6().Split(' ').Contains("2001:db9:dead::/48=0"))
+                throw new InvalidOperationException("A connected VPN without IPv6 must keep its IPv6 blocked.");
+            session.StopAsync().GetAwaiter().GetResult();
+            Equal("0", system.Routes.Count.ToString());
+            Directory.Delete(folder, true);
         }
 
         private static void CapsTrackedDnsAnswers()

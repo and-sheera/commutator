@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 
 namespace Commutator
 {
@@ -23,6 +24,8 @@ namespace Commutator
                 foreach (string domain in user[i].Domains.Concat(server[i].Domains))
                     core.AddDomain(i, domain);
                 foreach (var network in user[i].Networks.Concat(server[i].Networks))
+                    core.AddNetwork(i, network);
+                foreach (var network in user[i].Networks6.Concat(server[i].Networks6))
                     core.AddNetwork(i, network);
             }
         }
@@ -59,10 +62,21 @@ namespace Commutator
 
         public RoutingDirection ForAddress(uint address, IEnumerable<string> names)
         {
+            return ForAddress(new IPv4Network(address, 32).Address, names);
+        }
+
+        public RoutingDirection ForAddress(IPAddress address, IEnumerable<string> names)
+        {
             return DirectionAt(core.Select(MatchAddressRank(address, names)));
         }
 
         public RoutingDirection ForKnownAddress(uint address, string[] names, IEnumerable<string> expired,
+            Func<string, bool> connected, out bool named)
+        {
+            return ForKnownAddress(new IPv4Network(address, 32).Address, names, expired, connected, out named);
+        }
+
+        public RoutingDirection ForKnownAddress(IPAddress address, string[] names, IEnumerable<string> expired,
             Func<string, bool> connected, out bool named)
         {
             named = names.Length != 0;
@@ -80,7 +94,7 @@ namespace Commutator
             return ForAddress(address, duringOutage);
         }
 
-        private int MatchAddressRank(uint address, IEnumerable<string> names)
+        private int MatchAddressRank(IPAddress address, IEnumerable<string> names)
         {
             int rank = -1;
             foreach (string name in names)
@@ -97,26 +111,23 @@ namespace Commutator
             return rank < 0 ? null : active[rank];
         }
 
-        /// Networks of each active direction, cut so that none overlaps an exception or a network of
-        /// a higher direction: WFP filters need exact ranges.
-        public IEnumerable<KeyValuePair<IPv4Network, RoutingDirection>> Networks(IEnumerable<IPv4Network> exceptions)
+        /// Networks of each active direction, IPv4 and IPv6, cut so that none overlaps an exception
+        /// or a network of a higher direction: WFP filters need exact ranges.
+        public IEnumerable<KeyValuePair<IPPrefix, RoutingDirection>> Networks(IEnumerable<IPPrefix> exceptions)
         {
             var lanes = Enumerable.Range(0, active.Length)
-                .Select(i => user[i].Networks.Concat(server[i].Networks).Select(Cidr).ToArray()).ToArray();
+                .Select(i => user[i].Networks.Concat(server[i].Networks).Select(IPPrefix.From)
+                    .Concat(user[i].Networks6).Concat(server[i].Networks6).Select(network => network.ToString()).ToArray())
+                .ToArray();
             var laid = (object[])RoutingCore.Call("layout_networks",
-                new { exceptions = exceptions.Select(Cidr).ToArray(), lanes = lanes });
+                new { exceptions = exceptions.Select(network => network.ToString()).ToArray(), lanes = lanes });
             foreach (Dictionary<string, object> item in laid)
             {
-                IPv4Network network;
-                if (!IPv4Network.TryParse((string)item["network"], out network))
+                IPPrefix network;
+                if (!IPPrefix.TryParse((string)item["network"], out network))
                     throw new System.IO.InvalidDataException();
-                yield return new KeyValuePair<IPv4Network, RoutingDirection>(network, active[Convert.ToInt32(item["lane"])]);
+                yield return new KeyValuePair<IPPrefix, RoutingDirection>(network, active[Convert.ToInt32(item["lane"])]);
             }
-        }
-
-        private static string Cidr(IPv4Network network)
-        {
-            return network.Address + "/" + network.Prefix;
         }
     }
 }

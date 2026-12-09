@@ -49,13 +49,18 @@ namespace Commutator
                 throw new InvalidDataException();
         }
 
-        public IPAddress[] IPv4Answers(byte[] answer)
+        /// A and AAAA answers alike: both bind a site's addresses to its direction.
+        public IPAddress[] Answers(byte[] answer)
         {
             var read = (Dictionary<string, object>)Core("dns_reply", new { message = Convert.ToBase64String(answer) });
-            // The service routes IPv4 only: AAAA answers are left to the IPv6 block.
             return ((object[])read["addresses"]).Cast<Dictionary<string, object>>()
-                .Select(record => IPAddress.Parse((string)record["address"]))
-                .Where(address => address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).ToArray();
+                .Select(record => IPAddress.Parse((string)record["address"])).ToArray();
+        }
+
+        /// VPN servers are reached over IPv4.
+        public IPAddress[] IPv4Answers(byte[] answer)
+        {
+            return Answers(answer).Where(address => address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).ToArray();
         }
 
         public void CapAnswerTtl(byte[] answer, byte limit)

@@ -8,7 +8,7 @@ using Microsoft.Win32;
 namespace Commutator
 {
     // What the service compares across network changes and boots, as NetworkSnapshot.routingIdentity
-    // on the Mac: the one IPv4 gateway, its interface's addresses and its DNS servers. Our tunnels
+    // on the Mac: the one IPv4 gateway, the IPv6 one, its interface's addresses and its DNS servers. Our tunnels
     // and NRPT rules change none of these.
     internal static class SystemNetwork
     {
@@ -30,8 +30,10 @@ namespace Commutator
                 var addresses = properties.UnicastAddresses.Where(item => item.Address.AddressFamily == AddressFamily.InterNetwork)
                     .Select(item => item.Address + "/" + item.PrefixLength.ToString(CultureInfo.InvariantCulture));
                 var dns = WindowsIPv4.DnsServers(properties).Select(address => address.ToString());
+                // Direct IPv6 leaves through this gateway, so a new one is a new network too.
+                var gateway6 = WindowsIPv4.Gateway6(gateway.InterfaceIndex);
                 return string.Join(" ", new[] { gateway.InterfaceIndex.ToString(CultureInfo.InvariantCulture),
-                    gateway.NextHop.ToString(CultureInfo.InvariantCulture) }
+                    gateway.NextHop.ToString(CultureInfo.InvariantCulture), gateway6 == null ? "-" : gateway6.ToString() }
                     .Concat(addresses.OrderBy(item => item, StringComparer.Ordinal))
                     .Concat(dns.OrderBy(item => item, StringComparer.Ordinal)));
             }

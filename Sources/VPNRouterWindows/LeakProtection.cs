@@ -7,18 +7,29 @@ using System.Runtime.InteropServices;
 
 namespace Commutator
 {
-    internal sealed class LeakProtection
+    // IPv4 and IPv6 get the same rules on their own layers, as the Mac's PF policy gives both
+    // families one table per direction.
+    internal sealed class LeakProtection : IRoutingFilters
     {
         private const string Name = "Commutator";
         private const uint Permit = 0x1002, Block = 0x1001;
-        private const uint Equal = 0, FlagsAllSet = 6, FlagsNoneSet = 8, NotEqual = 10;
-        private const uint UInt8 = 1, UInt16 = 2, UInt32 = 3, UInt64 = 4, ByteBlob = 12, V4Mask = 0x100;
+        private const uint Equal = 0, FlagsAllSet = 6, NotEqual = 10;
+        private const uint UInt8 = 1, UInt16 = 2, UInt32 = 3, UInt64 = 4, ByteArray16 = 11, ByteBlob = 12,
+            V4Mask = 0x100, V6Mask = 0x101;
         private const uint DynamicSession = 1, LoopbackFlag = 1, ClearActionRight = 8, RpcAuthWinNT = 10;
-        private const byte DefaultWeight = 0, FallbackWeight = 2, NetworkWeight = 3, HostWeight = 4,
+        internal const byte DefaultWeight = 0, UniqueLocalWeight = 1, FallbackWeight = 2, NetworkWeight = 3, HostWeight = 4,
             DnsBlockWeight = 8, EssentialWeight = 12;
+        /// Link-local and multicast never leave the link, whatever interface carries them.
+        internal static readonly IPPrefix[] LinkScope6 =
+            { new IPPrefix(IPAddress.Parse("fe80::"), 10), new IPPrefix(IPAddress.Parse("ff00::"), 8) };
+        /// Unique local IPv6 is not routed on the internet. It passes below the directions, so a VPN
+        /// that pushes such a network keeps its kill switch.
+        internal static readonly IPPrefix UniqueLocal6 = new IPPrefix(IPAddress.Parse("fc00::"), 7);
         private const ushort DnsPort = 53;
         private static readonly Guid Connect = new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82");
         private static readonly Guid Receive = new Guid("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
+        private static readonly Guid Connect6 = new Guid("4a72393b-319f-44bc-84c3-ba54dcb3b6b4");
+        private static readonly Guid Receive6 = new Guid("a3b42c97-9f04-4672-b87e-cee9c483257f");
         private static readonly Guid OutboundPacketV4 = new Guid("1e5c9fae-8a84-4135-a331-950b54229ecd");
         private static readonly Guid OutboundPacketV6 = new Guid("a3b3ab6b-3564-488c-9117-f34e82142763");
         private static readonly Guid AppId = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
@@ -30,6 +41,9 @@ namespace Commutator
         private static readonly Guid LocalPort = new Guid("0c1ba1af-5765-453f-af22-a8f791ac775b");
         private static readonly Guid Protocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
         private static readonly Guid[] AleLayers = { Connect, Receive };
+        private static readonly Guid[] AleLayers6 = { Connect6, Receive6 };
+        // Unmanaged copies of IPv6 condition values, freed once their filter is added.
+        private readonly List<IntPtr> buffers = new List<IntPtr>();
         private readonly Guid sublayer = Guid.NewGuid();
         private readonly uint networkIndex;
         private readonly ulong networkLuid;
@@ -71,7 +85,16 @@ namespace Commutator
                         Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
                         Add(ale, DefaultWeight, Block);
                     }
-                    Add(OutboundPacketV6, DefaultWeight, Block, Scalar(Flags, UInt32, LoopbackFlag, FlagsNoneSet));
+                    foreach (Guid ale in AleLayers6)
+                    {
+                        Add(ale, EssentialWeight, Permit, Scalar(Flags, UInt32, LoopbackFlag, FlagsAllSet));
+                        foreach (var scope in LinkScope6)
+                            Add(ale, EssentialWeight, Permit, Address(scope));
+                        // The proxy asks only the usual network's IPv4 resolvers.
+                        Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
+                        Add(ale, UniqueLocalWeight, Permit, Address(UniqueLocal6));
+                        Add(ale, DefaultWeight, Block);
+                    }
                     if (openVpn != IntPtr.Zero)
                         AddTransportFilters(openVpn, udpOnly: false);
                     if (amnezia != IntPtr.Zero)
@@ -114,9 +137,11 @@ namespace Commutator
                 Add(layer, EssentialWeight, Permit, fields);
         }
 
-        public void SetPolicy(uint fallback, IEnumerable<uint> tunnels, IReadOnlyDictionary<IPv4Network, uint> networks,
-            IEnumerable<IPAddress> invalidate)
+        public void SetPolicy(FilterPolicy target, IEnumerable<IPAddress> invalidate)
         {
+            uint fallback = target.Fallback, fallback6 = target.Fallback6;
+            var tunnels = target.Tunnels;
+            var networks = target.Networks;
             var next = new List<ulong>();
             var adapters = new Dictionary<uint, ulong>();
             foreach (uint index in tunnels)
@@ -135,31 +160,43 @@ namespace Commutator
             Update(() =>
             {
                 Delete(policy);
-                Delete(expired.Select(index => guardedAdapters[index].Filter));
+                Delete(expired.SelectMany(index => new[] { guardedAdapters[index].Filter, guardedAdapters[index].Filter6 }));
                 if (fallback != 0)
                     foreach (Guid ale in AleLayers)
                         next.Add(Add(ale, FallbackWeight, Permit, Number(LocalInterface, Luid(fallback))));
+                if (fallback6 != 0)
+                    foreach (Guid ale in AleLayers6)
+                        next.Add(Add(ale, FallbackWeight, Permit, Number(LocalInterface, Luid(fallback6))));
                 foreach (var pair in networks)
                 {
+                    bool v6 = pair.Key.IsIPv6;
                     if (pair.Value != 0)
                     {
                         ulong luid = Luid(pair.Value);
-                        foreach (Guid ale in AleLayers)
+                        foreach (Guid ale in Ale(v6))
                             next.Add(Add(ale, NetworkWeight, Permit, Address(pair.Key), Number(LocalInterface, luid)));
-                        next.Add(Add(OutboundPacketV4, NetworkWeight, Permit, Address(pair.Key),
+                        next.Add(Add(Packet(v6), NetworkWeight, Permit, Address(pair.Key),
                             Scalar(InterfaceIndex, UInt32, pair.Value)));
                     }
                     next.Add(pair.Value == 0
-                        ? Add(OutboundPacketV4, NetworkWeight, Block, Address(pair.Key))
-                        : Add(OutboundPacketV4, NetworkWeight, Block, Address(pair.Key), Scalar(InterfaceIndex, UInt32, pair.Value, NotEqual)));
+                        ? Add(Packet(v6), NetworkWeight, Block, Address(pair.Key))
+                        : Add(Packet(v6), NetworkWeight, Block, Address(pair.Key), Scalar(InterfaceIndex, UInt32, pair.Value, NotEqual)));
                 }
                 // Keep the source guard until the adapter disappears, including while a removed tunnel is closing.
                 foreach (var adapter in adapters.Where(pair => !guards.ContainsKey(pair.Key)))
-                    guards.Add(adapter.Key, new AdapterGuard { Luid = adapter.Value, Filter =
-                        Add(OutboundPacketV4, EssentialWeight, Block, Number(LocalInterface, adapter.Value),
-                            Scalar(InterfaceIndex, UInt32, adapter.Key, NotEqual)) });
+                    guards.Add(adapter.Key, new AdapterGuard
+                    {
+                        Luid = adapter.Value,
+                        Filter = Add(OutboundPacketV4, EssentialWeight, Block, Number(LocalInterface, adapter.Value),
+                            Scalar(InterfaceIndex, UInt32, adapter.Key, NotEqual)),
+                        Filter6 = Add(OutboundPacketV6, EssentialWeight, Block, Number(LocalInterface, adapter.Value),
+                            Scalar(InterfaceIndex, UInt32, adapter.Key, NotEqual))
+                    });
                 foreach (uint index in guards.Keys.Where(candidate => candidate != fallback))
                     next.Add(Add(OutboundPacketV4, DefaultWeight, Block, Scalar(InterfaceIndex, UInt32, index)));
+                // A tunnel without IPv6 carries none: only what a direction lets through reaches it.
+                foreach (uint index in guards.Keys.Where(candidate => candidate != fallback6))
+                    next.Add(Add(OutboundPacketV6, DefaultWeight, Block, Scalar(InterfaceIndex, UInt32, index)));
                 foreach (var address in invalidate)
                 {
                     ulong[] previous;
@@ -179,7 +216,7 @@ namespace Commutator
 
         private struct AdapterGuard
         {
-            public ulong Luid, Filter;
+            public ulong Luid, Filter, Filter6;
         }
 
         public void ForgetDestinations(IEnumerable<IPAddress> addresses)
@@ -219,10 +256,11 @@ namespace Commutator
 
         private IEnumerable<ulong> AddPath(IPAddress address, uint index, bool resolver, bool allowTraffic)
         {
+            bool v6 = address.AddressFamily == AddressFamily.InterNetworkV6;
             if (index != 0)
             {
                 ulong luid = Luid(index);
-                foreach (Guid ale in AleLayers)
+                foreach (Guid ale in Ale(v6))
                 {
                     if (allowTraffic)
                         yield return Add(ale, HostWeight, Permit, Number(LocalInterface, luid), Address(address));
@@ -230,12 +268,16 @@ namespace Commutator
                         yield return Add(ale, EssentialWeight, Permit, Number(LocalInterface, luid), Address(address),
                             Scalar(RemotePort, UInt16, DnsPort));
                 }
-                yield return Add(OutboundPacketV4, HostWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
+                yield return Add(Packet(v6), HostWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
             }
             // This also blocks previously authorized flows when the chosen path changes.
-            yield return index == 0 ? Add(OutboundPacketV4, HostWeight, Block, Address(address)) :
-                Add(OutboundPacketV4, HostWeight, Block, Address(address), Scalar(InterfaceIndex, UInt32, index, NotEqual));
+            yield return index == 0 ? Add(Packet(v6), HostWeight, Block, Address(address)) :
+                Add(Packet(v6), HostWeight, Block, Address(address), Scalar(InterfaceIndex, UInt32, index, NotEqual));
         }
+
+        private static Guid[] Ale(bool v6) { return v6 ? AleLayers6 : AleLayers; }
+
+        private static Guid Packet(bool v6) { return v6 ? OutboundPacketV6 : OutboundPacketV4; }
 
         private void Delete(IEnumerable<ulong> filters)
         {
@@ -301,23 +343,38 @@ namespace Commutator
             }
             finally
             {
-                foreach (IntPtr number in numbers)
+                foreach (IntPtr number in numbers.Concat(buffers))
                     Marshal.FreeHGlobal(number);
+                buffers.Clear();
                 pinned.Free();
             }
             Check(result);
             return id;
         }
 
-        private static Condition Address(IPAddress address)
+        private Condition Address(IPAddress address)
         {
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+                return Pointer(RemoteAddress, ByteArray16, Buffer(address.GetAddressBytes()));
             return Scalar(RemoteAddress, UInt32, IPv4Network.Number(address));
         }
 
-        private static Condition Address(IPv4Network network)
+        private Condition Address(IPPrefix network)
         {
+            // FWP_V6_ADDR_AND_MASK is the address in network order, then the prefix length.
+            if (network.IsIPv6)
+                return Pointer(RemoteAddress, V6Mask, Buffer(network.Address.GetAddressBytes().Concat(new[] { network.Prefix }).ToArray()));
+            var v4 = new IPv4Network(IPv4Network.Number(network.Address), network.Prefix);
             // FWP_V4_ADDR_AND_MASK is two UINT32 fields in host byte order.
-            return Pointer(RemoteAddress, V4Mask, new IntPtr(unchecked((long)((ulong)network.Mask << 32 | network.Value))));
+            return Pointer(RemoteAddress, V4Mask, new IntPtr(unchecked((long)((ulong)v4.Mask << 32 | v4.Value))));
+        }
+
+        private IntPtr Buffer(byte[] bytes)
+        {
+            IntPtr buffer = Marshal.AllocHGlobal(bytes.Length);
+            buffers.Add(buffer);
+            Marshal.Copy(bytes, 0, buffer, bytes.Length);
+            return buffer;
         }
 
         private static Condition Scalar(Guid key, uint type, uint value, uint match = Equal)

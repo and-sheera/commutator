@@ -35,6 +35,8 @@ namespace Commutator
         public readonly SemaphoreSlim Requests = new SemaphoreSlim(16);
         public bool Connected;
         public uint NextHop;
+        /// The tunnel carries IPv6: only then does its direction's IPv6 go into it rather than being blocked.
+        public bool SupportsIPv6 { get; set; }
         public IPAddress[] AdapterDns = Array.Empty<IPAddress>();
         public DnsServer[] TunnelResolvers = Array.Empty<DnsServer>();
         public bool HasOwnDns { get { return AdapterDns.Length != 0 || TunnelResolvers.Length != 0; } }
@@ -226,7 +228,7 @@ namespace Commutator
                             diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
                             break;
                         }
-                        var addresses = question.IPv4Answers(answer);
+                        var addresses = question.Answers(answer);
                         acceptAnswers(question.Name, upstream, servers, addresses);
                         if (addresses.Length != 0)
                             question.CapAnswerTtl(answer, DnsAddressBinding.Lifetime);

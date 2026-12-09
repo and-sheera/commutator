@@ -83,6 +83,7 @@ $arguments = @(
     (Join-Path $sources 'RoutingTunnel.cs')
     (Join-Path $sources 'DomainRules.cs')
     (Join-Path $sources 'IPv4Network.cs')
+    (Join-Path $sources 'RoutingSystem.cs')
     (Join-Path $sources 'SplitRoutingSession.cs')
     (Join-Path $sources 'WindowsDnsPolicy.cs')
     (Join-Path $sources 'LeakProtection.cs')
