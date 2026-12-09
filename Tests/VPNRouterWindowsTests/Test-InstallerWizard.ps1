@@ -28,9 +28,9 @@ public static class InstallerTestWindow
 try {
     Set-Content -LiteralPath (Join-Path $payload 'packet.txt') -Encoding Ascii -Value 'offline-fixture'
     Set-Content -LiteralPath (Join-Path $payload 'windows-package.ps1') -Encoding UTF8 -Value @'
-param([switch]$Install, [switch]$Uninstall, [switch]$Quiet, [string]$PublisherSource, [version]$UpdateVersion)
+param([switch]$Install, [switch]$Uninstall, [switch]$Quiet, [switch]$KeepMaintenance, [string]$PublisherSource, [version]$UpdateVersion)
 $ErrorActionPreference = 'Stop'
-if ($Uninstall -and $Quiet) {
+if ($Uninstall -and $Quiet -and $KeepMaintenance) {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     [Console]::WriteLine('Проверка удаления')
     [IO.File]::WriteAllText($env:COMMUTATOR_WIZARD_TEST_EVIDENCE, 'uninstall')

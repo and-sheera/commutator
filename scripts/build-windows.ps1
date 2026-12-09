@@ -2,12 +2,14 @@
     [switch]$Test,
     [switch]$Package,
     [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
-    [string]$Target = 'x86_64-pc-windows-msvc'
+    [string]$Target = 'x86_64-pc-windows-msvc',
+    [string]$OutputDirectory,
+    [version]$ApplicationVersion
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$outputDirectory = Join-Path $projectRoot 'Build\Windows'
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $projectRoot 'Build\Windows' }
 $output = Join-Path $outputDirectory 'Commutator.exe'
 $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
 if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
@@ -28,10 +30,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать библи�
 Copy-Item -LiteralPath (Join-Path $routingBuild "$Target\release\commutator_routing.dll") -Destination $routingLibrary -Force
 
 $sources = Join-Path $projectRoot 'Sources\VPNRouterWindows'
-$appInfo = [xml](Get-Content -Raw -LiteralPath (Join-Path $projectRoot 'Config\AppInfo.plist'))
-$version = [version]$appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
+if (-not $ApplicationVersion) {
+    $appInfo = [xml](Get-Content -Raw -LiteralPath (Join-Path $projectRoot 'Config\AppInfo.plist'))
+    $ApplicationVersion = [version]$appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
+}
 $versionSource = Join-Path $outputDirectory 'Version.cs'
-Set-Content -LiteralPath $versionSource -Encoding ASCII -Value ('[assembly: System.Reflection.AssemblyVersion("{0}")]' -f $version)
+Set-Content -LiteralPath $versionSource -Encoding ASCII -Value ('[assembly: System.Reflection.AssemblyVersion("{0}")]' -f $ApplicationVersion)
 $arguments = @(
     '/nologo'
     '/target:winexe'

@@ -9,12 +9,15 @@ AppVersion={#PackageVersion}
 VersionInfoVersion={#PackageVersion}
 VersionInfoOriginalFileName=Commutator-Setup-x64.exe
 OutputBaseFilename=Commutator-Setup-x64
+#ifdef WizardTest
+DefaultDirName={#WizardTestDirectory}\App
+#else
 DefaultDirName={autopf}\Commutator
+#endif
 Uninstallable=NeedsUninstaller
 UninstallDisplayName=Коммутатор
 UninstallDisplayIcon={commonpf64}\Commutator\CommutatorDesktop.exe
 #ifdef WizardTest
-CreateAppDir=no
 CreateUninstallRegKey=no
 UninstallFilesDir={#WizardTestDirectory}\Uninstall
 #else
@@ -23,7 +26,7 @@ UninstallFilesDir={commonpf64}\Commutator Uninstall
 DisableStartupPrompt=yes
 DisableWelcomePage=no
 DisableReadyPage=no
-DisableDirPage=yes
+DisableDirPage=no
 UsePreviousAppDir=no
 DirExistsWarning=no
 DisableProgramGroupPage=yes
@@ -48,6 +51,10 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Messages]
 ru.WelcomeLabel1=Установка Коммутатора
 ru.WelcomeLabel2=Мастер установит приложение, системную службу и VPN-компоненты.%n%nЕсли Коммутатор уже открыт, выйдите из него через значок в трее.
+ru.WizardSelectDir=Папка установки
+ru.SelectDirDesc=Проверьте, где будет установлен Коммутатор.
+ru.SelectDirLabel3=Коммутатор будет установлен в системную папку.
+ru.SelectDirBrowseLabel=Нажмите «Далее», чтобы продолжить.
 ru.ReadyLabel1=Мастер готов установить Коммутатор.
 ru.ReadyLabel2a=Проверьте папку установки и нажмите «Установить».
 ru.FinishedHeadingLabel=Установка завершена
@@ -55,6 +62,12 @@ ru.FinishedLabel=Откройте «Коммутатор» из меню «Пу�
 ru.FinishedLabelNoIcons=Откройте «Коммутатор» из меню «Пуск».
 ru.FinishedRestartLabel=Чтобы завершить установку Коммутатора, перезагрузите компьютер. Перезагрузить сейчас?
 ru.ConfirmUninstall=Удалить «%1», профили VPN и правила маршрутизации?
+
+#ifndef WizardTest
+[UninstallDelete]
+Type: files; Name: "{commonpf64}\Commutator Maintenance\windows-package.ps1"
+Type: dirifempty; Name: "{commonpf64}\Commutator Maintenance"
+#endif
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{tmp}"; Flags: dontcopy
@@ -74,6 +87,34 @@ var
   RestartAfterUninstall: Boolean;
   InstallOutput: String;
 
+function CreateWindowsMutex(Attributes: NativeUInt; InitialOwner: LongBool; const Name: String): NativeUInt;
+  external 'CreateMutexW@kernel32.dll stdcall';
+
+function AcquireOperationLock: Boolean;
+var
+  Handle: NativeUInt;
+begin
+#ifdef WizardTest
+  Handle := CreateWindowsMutex(0, False, '{#WizardTest}');
+#else
+  Handle := CreateWindowsMutex(0, False, 'Global\Commutator.Inno');
+#endif
+  // Keep the handle open until the native process has finished writing or removing its uninstall log.
+  Result := (Handle <> 0) and (DLLGetLastError <> 183);
+  if not Result then
+    SuppressibleMsgBox('Дождитесь завершения другой установки или удаления Коммутатора.', mbError, MB_OK, IDOK);
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := AcquireOperationLock;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := AcquireOperationLock;
+end;
+
 function NeedsUninstaller: Boolean;
 #ifndef WizardTest
 var
@@ -81,10 +122,11 @@ var
 #endif
 begin
 #ifdef WizardTest
-  Result := not FileExists('{#WizardTestDirectory}\Uninstall\unins000.exe');
+  Result := not FileExists('{#WizardTestDirectory}\Uninstall\unins000.exe') or
+    not FileExists('{#WizardTestDirectory}\Uninstall\unins000.dat');
 #else
   Result := not RegQueryStringValue(HKLM64, UninstallKey, 'UninstallString', Command) or
-    not FileExists(RemoveQuotes(Command));
+    not FileExists(RemoveQuotes(Command)) or not FileExists(ChangeFileExt(RemoveQuotes(Command), '.dat'));
 #endif
 end;
 
@@ -107,17 +149,16 @@ begin
 #endif
 end;
 
-function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
-  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
-begin
-  Result := 'Каталог установки' + NewLine + Space + ExpandConstant('{commonpf64}\Commutator');
-end;
-
 procedure InitializeWizard;
 begin
-#ifndef WizardTest
+#ifdef WizardTest
+  WizardForm.DirEdit.Text := '{#WizardTestDirectory}\App';
+#else
   WizardForm.DirEdit.Text := ExpandConstant('{commonpf64}\Commutator');
 #endif
+  WizardForm.DirEdit.ReadOnly := True;
+  WizardForm.DirBrowseButton.Visible := False;
+  WizardForm.DiskSpaceLabel.Visible := False;
 end;
 
 procedure FailInstallation(const Message: String);
@@ -224,9 +265,18 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
+#ifndef WizardTest
+  // A retry can reach this point after PowerShell has already removed all installed application state.
+  if not RegKeyExists(HKLM64, PackageKey) then
+  begin
+    if DirExists(ExpandConstant('{commonpf64}\Commutator')) then
+      FailInstallation('Не удалось подтвердить, что файлы принадлежат установке Коммутатора.');
+    Exit;
+  end;
+#endif
   InstallOutput := '';
   UninstallProgressForm.StatusLabel.Caption := 'Остановка службы и удаление компонентов…';
-  if not ExecAndLogOutput(PowerShellPath, PackageCommand(MaintenanceScript) + ' -Uninstall -Quiet',
+  if not ExecAndLogOutput(PowerShellPath, PackageCommand(MaintenanceScript) + ' -Uninstall -Quiet -KeepMaintenance',
     '', SW_HIDE, ewWaitUntilTerminated, ExitCode, @ReportInstallOutput) then
     FailInstallation('Не удалось запустить сценарий удаления. ' + SysErrorMessage(ExitCode));
   RestartAfterUninstall := ExitCode = RestartRequired;

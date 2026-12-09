@@ -103,17 +103,22 @@ try {
     foreach ($name in $files.Keys) {
         Copy-Item -LiteralPath $files[$name] -Destination (Join-Path $payloadDirectory $name)
     }
-    & $compiler /Qp "/O$stage" "/DPackageVersion=$version" "/DPayloadDir=$payloadDirectory" $installer | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать установщик Коммутатора.' }
+    $compilerLog = & $compiler "/O$stage" "/DPackageVersion=$version" "/DPayloadDir=$payloadDirectory" $installer |
+        Where-Object { $_ }
+    if ($LASTEXITCODE -ne 0) {
+        $compilerLog | Out-Host
+        throw 'Не удалось собрать установщик Коммутатора.'
+    }
     $package = Join-Path $stage $packageName
     $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
     Set-Content -LiteralPath "$package.sha256" -Encoding ASCII -Value "$hash  $packageName"
     if ($Test) {
-        & (Join-Path $project 'Tests\VPNRouterWindowsTests\InstallerPackageTests.ps1') -Package $package -PayloadDirectory $payloadDirectory | Out-Host
+        & (Join-Path $project 'Tests\VPNRouterWindowsTests\InstallerPackageTests.ps1') -Package $package `
+            -PayloadDirectory $payloadDirectory -CompilerLog $compilerLog | Out-Host
     }
     if ($AcceptanceFixtures) {
         & (Join-Path $project 'Tests\VPNRouterWindowsTests\New-InstallerLifecycleFixtures.ps1') -InnoCompiler $compiler `
-            -Installer $installer -Baseline $package -PayloadDirectory $payloadDirectory -Version $version | Out-Host
+            -Installer $installer -Baseline $package -PayloadDirectory $payloadDirectory -Version $version -Target $DesktopTarget | Out-Host
     }
     Copy-Item -LiteralPath $package -Destination $output -Force
     Copy-Item -LiteralPath "$package.sha256" -Destination "$output.sha256" -Force

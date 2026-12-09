@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Installer,
     [Parameter(Mandatory)][string]$Baseline,
     [Parameter(Mandatory)][string]$PayloadDirectory,
-    [Parameter(Mandatory)][version]$Version
+    [Parameter(Mandatory)][version]$Version,
+    [Parameter(Mandatory)][string]$Target
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +24,12 @@ foreach ($number in 1, 2) {
         $name = 'broken'
         # Windows refuses to start this image after setup has registered the service.
         [IO.File]::WriteAllText((Join-Path $PayloadDirectory 'Commutator.exe'), 'Deliberately invalid service image')
+    }
+    else {
+        $fixtureService = Join-Path (Split-Path -Parent $PayloadDirectory) 'fixture-service'
+        $binary = & (Join-Path $root 'scripts\build-windows.ps1') -OutputDirectory $fixtureService `
+            -Target $Target -ApplicationVersion $fixtureVersion
+        Copy-Item -LiteralPath $binary -Destination (Join-Path $PayloadDirectory 'Commutator.exe') -Force
     }
     & $InnoCompiler /Q "/O$output" "/F$name" "/DPackageVersion=$fixtureVersion" "/DPayloadDir=$PayloadDirectory" $Installer | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Failed to build $name installer fixture." }

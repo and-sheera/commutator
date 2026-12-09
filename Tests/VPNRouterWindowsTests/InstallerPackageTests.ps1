@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Package,
-    [Parameter(Mandatory)][string]$PayloadDirectory
+    [Parameter(Mandatory)][string]$PayloadDirectory,
+    [Parameter(Mandatory)][string[]]$CompilerLog
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,13 @@ $payloadFiles = @(
 $staged = @(Get-ChildItem -LiteralPath $PayloadDirectory -File | Where-Object Length -gt 0)
 if (Compare-Object -ReferenceObject $payloadFiles -DifferenceObject $staged.Name -CaseSensitive) {
     throw 'The inputs to the offline EXE do not contain the expected payload.'
+}
+foreach ($file in $staged) {
+    $compressed = 'Compressing: ' + $file.FullName
+    $extended = 'Compressing: \\?\' + $file.FullName
+    if (-not ($CompilerLog | Where-Object { ($_.Trim() -replace '\s{2,}\([^)]*\)$', '') -in $compressed, $extended })) {
+        throw "The Inno compiler did not embed $($file.Name) in the EXE."
+    }
 }
 $embedded = [xml][IO.File]::ReadAllText((Join-Path $PayloadDirectory 'AppInfo.plist'))
 if ([version]$embedded.SelectSingleNode($versionNode).InnerText -ne $version) {

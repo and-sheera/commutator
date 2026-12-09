@@ -144,6 +144,11 @@ try {
     $subscription = (Send @('subscription.import', 'QA subscription', 'https://qa-provider.invalid/fixture', 'QA'))[1]
     $null = Send @('directions.apply.v2', 'rest', 'saved', 'Saved VPN', '0', $profile, '1',
         'example.test', 'rest', 'Direct', '1', 'direct', '1', '')
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ((Send @('subscription.details', $subscription))[2] -eq '1') {
+        if ($deadline.Elapsed.TotalSeconds -gt 40) { throw 'The initial subscription refresh did not settle.' }
+        Start-Sleep -Milliseconds 250
+    }
     $catalog = Get-ProfileHashes
     if ($catalog.Split(',').Count -ne 3) { throw 'The test catalog was not created.' }
 

@@ -13,6 +13,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][int]$DesktopProcess,
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][int]$ClientProcess,
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall,
+    [Parameter(ParameterSetName = 'Uninstall')][switch]$KeepMaintenance,
     [Parameter(ParameterSetName = 'Uninstall')][switch]$Quiet
 )
 
@@ -174,8 +175,12 @@ if ($ApplyUpdate) {
     }
 }
 
-function Remove-Package {
+function Remove-Package([bool]$PreserveMaintenance = $false) {
     Assert-InstalledDirectory $maintenance
+    $licenses = 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md'
+    if (Get-ChildItem -LiteralPath $maintenance -Force | Where-Object { $_.Name -notin ($licenses + 'windows-package.ps1') }) {
+        throw 'В каталоге обслуживания остались дополнительные файлы. Проверьте их и повторите удаление.'
+    }
     $record = Get-ItemProperty -LiteralPath $packageKey
     $packageId = [guid]::ParseExact($record.PackageId, 'D')
     if (Test-Path -LiteralPath (Join-Path $appDirectory "package-$packageId")) {
@@ -193,10 +198,13 @@ function Remove-Package {
             Remove-ItemProperty -LiteralPath $run -Name 'Commutator' -ErrorAction SilentlyContinue
         }
     }
-    foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
+    foreach ($file in $licenses) {
         [IO.File]::Delete((Join-Path $maintenance $file))
     }
-    [IO.Directory]::Delete($maintenance)
+    if (-not $PreserveMaintenance) {
+        [IO.File]::Delete($maintenanceScript)
+        [IO.Directory]::Delete($maintenance)
+    }
     Remove-Item -LiteralPath $packageKey
 }
 
@@ -506,7 +514,7 @@ try {
     if (-not $locked) { throw 'Установка или удаление Коммутатора уже выполняется.' }
     try {
         if ($Install) { Install-Package }
-        else { Remove-Package }
+        else { Remove-Package ([bool]$KeepMaintenance) }
     }
     finally { $mutex.ReleaseMutex() }
 }
