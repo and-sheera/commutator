@@ -53,7 +53,7 @@ namespace Commutator
                     !Version.TryParse(tag.TrimStart('v'), out version))
                     continue;
                 version = Normalize(version);
-                if (version <= newest)
+                if (!RoutingCore.IsNewer(tag, newest.ToString()))
                     continue;
                 string expected = "https://github.com/" + Repository + "/releases/download/" + tag + "/" + PackageName;
                 foreach (var asset in release.assets)

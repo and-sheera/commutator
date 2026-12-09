@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 
 namespace Commutator
@@ -45,6 +48,54 @@ namespace Commutator
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         [DefaultDllImportSearchPaths(Search)]
         private static extern Traffic commutator_policy_traffic(Path path, uint blockWhenDown);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        [DefaultDllImportSearchPaths(Search)]
+        private static extern IntPtr commutator_call(byte[] operation, byte[] input);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        [DefaultDllImportSearchPaths(Search)]
+        private static extern void commutator_string_free(IntPtr value);
+
+        // Settings, rules, route transfer, network layout and versions live in the shared core, so
+        // Windows and macOS read and check them the same way.
+        internal static object Call(string operation, object input)
+        {
+            var json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+            IntPtr reply = commutator_call(Terminated(operation), Terminated(input == null ? "" : json.Serialize(input)));
+            if (reply == IntPtr.Zero)
+                throw new InvalidDataException();
+            string text;
+            try
+            {
+                int length = 0;
+                while (Marshal.ReadByte(reply, length) != 0)
+                    length++;
+                var bytes = new byte[length];
+                Marshal.Copy(reply, bytes, 0, length);
+                text = Encoding.UTF8.GetString(bytes);
+            }
+            finally { commutator_string_free(reply); }
+            var result = json.DeserializeObject(text) as Dictionary<string, object>;
+            object value;
+            if (result == null)
+                throw new InvalidDataException();
+            if (result.TryGetValue("error", out value))
+                throw new OpenVpnSessionException(value as string ?? "Ядро Коммутатора не смогло выполнить действие.");
+            return result["ok"];
+        }
+
+        internal static bool IsNewer(string candidate, string installed)
+        {
+            return (bool)Call("version_newer", new { candidate = candidate, installed = installed });
+        }
+
+        private static byte[] Terminated(string value)
+        {
+            var bytes = Encoding.UTF8.GetBytes(value);
+            Array.Resize(ref bytes, bytes.Length + 1);
+            return bytes;
+        }
 
         private enum Path : uint { Direct = 0, TunnelUp = 1, TunnelDown = 2 }
         internal enum Traffic : uint { Blocked = 0, Direct = 1, Tunnel = 2 }

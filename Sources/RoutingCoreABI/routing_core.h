@@ -35,4 +35,9 @@ uint32_t commutator_network_claim(CommutatorNetworkClaims *claims, uint32_t fami
 
 uint32_t commutator_policy_traffic(uint32_t path, uint32_t block_when_down);
 
+// Settings, rules, route transfer, network layout and versions: an operation and JSON in, and
+// {"ok": ...} or {"error": "..."} out. Free the reply with commutator_string_free.
+char *commutator_call(const char *operation, const char *input);
+void commutator_string_free(char *value);
+
 #endif

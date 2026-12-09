@@ -82,20 +82,6 @@ namespace Commutator
 
         public bool Contains(uint address) { return (address & Mask) == Value; }
 
-        public IEnumerable<IPv4Network> Excluding(IPv4Network other)
-        {
-            if (other.Prefix <= Prefix && other.Contains(Value))
-                yield break;
-            if (!Contains(other.Value))
-            {
-                yield return this;
-                yield break;
-            }
-            // Each sibling along the excluded prefix covers a disjoint part of the remainder.
-            for (byte prefix = (byte)(Prefix + 1); prefix <= other.Prefix; prefix++)
-                yield return new IPv4Network(other.Value ^ (1u << (32 - prefix)), prefix);
-        }
-
         public bool Equals(IPv4Network other) { return Value == other.Value && Prefix == other.Prefix; }
         public override bool Equals(object other) { return other is IPv4Network && Equals((IPv4Network)other); }
         public override int GetHashCode() { return unchecked((int)Value) ^ Prefix; }
@@ -108,46 +94,56 @@ namespace Commutator
         public static readonly DirectionRules Empty = new DirectionRules(Array.Empty<string>(), Array.Empty<IPv4Network>());
         public readonly string[] Domains;
         public readonly IPv4Network[] Networks;
+        /// Every rule the user wrote, IPv6 ones included, for the shared limit.
+        public readonly int Count;
+        private readonly string text;
 
         public DirectionRules(IEnumerable<string> domains, IEnumerable<IPv4Network> networks)
         {
             Domains = domains.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             Networks = networks.Distinct().ToArray();
+            Count = Domains.Length + Networks.Length;
         }
 
+        private DirectionRules(IEnumerable<string> domains, IEnumerable<IPv4Network> networks, int count, string text)
+            : this(domains, networks)
+        {
+            Count = count;
+            this.text = text;
+        }
+
+        // The core reads a list the way the Mac does. IPv6 rules are kept but not applied: Windows
+        // blocks outgoing IPv6 while routing is on.
         public static DirectionRules Parse(string text, string directionName = null)
         {
+            object[] rules;
+            try { rules = (object[])RoutingCore.Call("parse_rules", new { text = text }); }
+            catch (OpenVpnSessionException error)
+            {
+                if (directionName == null)
+                    throw;
+                throw new OpenVpnSessionException("«" + directionName + "»: " + error.Message);
+            }
             var domains = new List<string>();
             var networks = new List<IPv4Network>();
-            foreach (string line in text.Split('\n').Select(value => value.Trim()).Where(value => value.Length != 0))
+            var values = new List<string>();
+            foreach (Dictionary<string, object> rule in rules)
             {
-                try
-                {
-                    IPv4Network network;
-                    if (IPv4Network.TryParse(line, out network))
-                    {
-                        if (network.Prefix <= 1)
-                            throw new OpenVpnSessionException("Для всего Интернета выберите направление для остального трафика.");
-                        networks.Add(network);
-                    }
-                    else
-                        domains.Add(DomainRules.Normalize(line));
-                    if (domains.Count + networks.Count > Limit)
-                        throw new OpenVpnSessionException("Разрешено не более 500 правил.");
-                }
-                catch (OpenVpnSessionException error)
-                {
-                    if (directionName == null)
-                        throw;
-                    throw new OpenVpnSessionException("«" + directionName + "», строка «" + line + "». " + error.Message);
-                }
+                string normalized = (string)rule["normalized"];
+                IPv4Network network;
+                values.Add((string)rule["value"]);
+                if ((string)rule["kind"] == "domain")
+                    domains.Add(normalized);
+                else if (rule.ContainsKey("family") && Convert.ToInt32(rule["family"]) == 4 &&
+                    IPv4Network.TryParse(normalized, out network))
+                    networks.Add(network);
             }
-            return new DirectionRules(domains, networks);
+            return new DirectionRules(domains, networks, rules.Length, string.Join("\n", values));
         }
 
         public override string ToString()
         {
-            return string.Join("\n", Domains.Concat(Networks.Select(network => network.ToString())));
+            return text ?? string.Join("\n", Domains.Concat(Networks.Select(network => network.ToString())));
         }
     }
 }

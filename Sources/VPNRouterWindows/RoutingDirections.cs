@@ -28,25 +28,20 @@ namespace Commutator
         public const string FileName = "directions.v1";
         public const string Direct = "direct";
         public const int MaxDirections = 128;
-        private const string TransferHeader = "# Коммутатор для Windows: маршруты.";
-        private static readonly char[] TransferNewlines = { '\n', '\r', '\v', '\f', '\u0085', '\u2028', '\u2029' };
+        /// Empty when nothing takes the rest: it then goes straight out, as on the Mac.
         public readonly string Fallback;
         public readonly RoutingDirection[] Items;
 
         public RoutingDirections(string fallback, RoutingDirection[] items)
         {
-            Fallback = fallback;
+            Fallback = fallback ?? "";
             Items = items;
         }
 
+        /// A new install starts with the Mac's directions, under the same fixed ids.
         public static RoutingDirections Default()
         {
-            return new RoutingDirections("personal", new[]
-            {
-                new RoutingDirection("work", "Работа", false, "", ""),
-                new RoutingDirection("direct", "Напрямую", false, Direct, ""),
-                new RoutingDirection("personal", "Личный", false, "", "")
-            });
+            return FromCore(RoutingCore.Call("defaults", null));
         }
 
         public static RoutingDirections Parse(string[] fields, Func<string, string> resolveProfile)
@@ -71,13 +66,18 @@ namespace Commutator
                 string block = version2 ? fields[i + 4] : "1";
                 if (block != "0" && block != "1")
                     throw Invalid();
-                string text = version2 ? fields[i + 5] : DomainRules.Normalize(fields[i + 4]);
-                var rules = DirectionRules.Parse(text);
-                ruleCount += rules.Domains.Length + rules.Networks.Length;
-                CheckRuleLimit(ruleCount);
-                items.Add(new RoutingDirection(id, name, enabled == "1", profile, rules.ToString(), block == "1"));
+                string text = fields[i + (version2 ? 5 : 4)];
+                // The rest's direction applies no rules, so its kept list is not checked either.
+                if (id != fields[1])
+                {
+                    var rules = DirectionRules.Parse(text, name);
+                    ruleCount += rules.Count;
+                    CheckRuleLimit(ruleCount);
+                    text = rules.ToString();
+                }
+                items.Add(new RoutingDirection(id, name, enabled == "1", profile, text, block == "1"));
             }
-            if (items.Count == 0 ? fields[1].Length != 0 : !ids.Contains(fields[1]))
+            if (fields[1].Length != 0 && !ids.Contains(fields[1]))
                 throw Invalid();
             return new RoutingDirections(fields[1], items.ToArray());
         }
@@ -88,130 +88,72 @@ namespace Commutator
             return new[] { command, Fallback }.Concat(Items.SelectMany(item =>
                 version2
                     ? new[] { item.Id, item.Name, item.Enabled ? "1" : "0", item.Profile, item.BlockWhenDown ? "1" : "0", item.RuleText }
-                    : new[] { item.Id, item.Name, item.Enabled ? "1" : "0", item.Profile, DirectionRules.Parse(item.RuleText).Domains.FirstOrDefault() ?? "" })).ToArray();
+                    : new[] { item.Id, item.Name, item.Enabled ? "1" : "0", item.Profile, FirstDomain(item.RuleText) })).ToArray();
+        }
+
+        // The one-rule window of old reads only the first site. The rest's kept list is unchecked.
+        private static string FirstDomain(string text)
+        {
+            try { return DirectionRules.Parse(text).Domains.FirstOrDefault() ?? ""; }
+            catch (OpenVpnSessionException) { return ""; }
+        }
+
+        /// These directions as the user's draft is applied: names, the rules of each and their
+        /// total are checked with the Mac's messages, and nothing changes on an error.
+        public RoutingDirections Validated()
+        {
+            return FromCore(RoutingCore.Call("apply_draft", ToCore()));
         }
 
         public string ExportRoutes()
         {
-            var lines = new List<string> { TransferHeader };
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in Items)
-            {
-                string name = item.Name.Trim();
-                CheckTransferName(name);
-                if (!names.Add(name))
-                    throw DuplicateTransferName(name);
-                lines.Add("[" + name + "]");
-                foreach (string line in TransferLines(item.RuleText))
-                {
-                    if (line[0] == '#' || IsTransferSection(line))
-                        throw new OpenVpnSessionException("«" + name + "»: исправьте строку «" + line + "» перед копированием.");
-                    lines.Add(line);
-                }
-            }
-            return string.Join("\n", lines) + "\n";
+            return (string)RoutingCore.Call("export_routes", ToCore());
         }
 
         public RoutingDirections ImportRoutes(string text)
         {
-            var imported = new List<RoutingDirection>(Items);
-            string name = null;
-            var rules = new List<string>();
-            foreach (string line in TransferLines(text))
-            {
-                if (line[0] == '#')
-                    continue;
-                if (IsTransferSection(line))
-                {
-                    if (name != null)
-                        ImportSection(imported, name, rules);
-                    name = line.Substring(1, line.Length - 2).Trim();
-                    CheckTransferName(name);
-                    rules.Clear();
-                }
-                else if (name == null)
-                    throw InvalidTransfer();
-                else
-                    rules.Add(line);
-            }
-            if (name == null)
-                throw InvalidTransfer();
-            ImportSection(imported, name, rules);
-            int ruleCount = 0;
-            // Count retained rules first so a new overflow points to a direction from the paste.
-            foreach (var item in imported.OrderBy(item => !Items.Contains(item)))
-            {
-                DirectionRules parsed;
-                // Pasting can coexist with unrelated edits that still need fixing before Apply.
-                try { parsed = DirectionRules.Parse(item.RuleText); }
-                catch (OpenVpnSessionException) { continue; }
-                ruleCount += parsed.Domains.Length + parsed.Networks.Length;
-                CheckRuleLimit(ruleCount, item.Name);
-            }
-
-            return new RoutingDirections(Items.Length == 0 ? imported[0].Id : Fallback, imported.ToArray());
+            return FromCore(RoutingCore.Call("import_routes", new { settings = ToCore(), text = text ?? "" }));
         }
 
-        private static void ImportSection(List<RoutingDirection> imported, string name, List<string> rules)
-        {
-            int index = FindTransferDirection(imported, name);
-            string text = string.Join("\n", rules);
-            // Validate with the same parser as Apply, and keep the original spelling in the draft.
-            DirectionRules.Parse(text, name);
-
-            if (index >= 0)
-            {
-                var existing = imported[index];
-                imported[index] = new RoutingDirection(existing.Id, existing.Name, existing.Enabled, existing.Profile, text, existing.BlockWhenDown);
-                return;
-            }
-            if (imported.Count == MaxDirections)
-                throw new OpenVpnSessionException("Разрешено не более " + MaxDirections + " направлений.");
-            imported.Add(new RoutingDirection(Guid.NewGuid().ToString("N"), name, false, "", text));
-        }
-
-        private static int FindTransferDirection(List<RoutingDirection> imported, string name)
-        {
-            Predicate<RoutingDirection> matches = item => string.Equals(item.Name.Trim(), name, StringComparison.OrdinalIgnoreCase);
-            int index = imported.FindIndex(matches);
-            if (index >= 0 && imported.FindIndex(index + 1, matches) >= 0)
-                throw DuplicateTransferName(name);
-            return index;
-        }
-
-        private static bool IsTransferSection(string line)
-        {
-            return line.Length > 2 && line[0] == '[' && line[line.Length - 1] == ']';
-        }
-
-        private static void CheckRuleLimit(int count, string directionName = null)
+        private static void CheckRuleLimit(int count)
         {
             if (count > DirectionRules.Limit)
+                throw new OpenVpnSessionException("Разрешено не более " + DirectionRules.Limit + " правил");
+        }
+
+        // The core names a direction's exit as "direct", "unset" or {"vpn": profile}; Windows keeps
+        // the profile, "direct" or an empty string.
+        private object ToCore()
+        {
+            return new Dictionary<string, object>
             {
-                string context = directionName == null ? "" : "«" + directionName + "»: ";
-                throw new OpenVpnSessionException(context + "Разрешено не более " + DirectionRules.Limit + " правил.");
-            }
+                { "fallback", Fallback.Length == 0 ? null : Fallback },
+                { "directions", Items.Select(item => new Dictionary<string, object>
+                    {
+                        { "id", item.Id },
+                        { "name", item.Name },
+                        { "exit", item.Profile == Direct ? (object)"direct" : item.Profile.Length == 0
+                            ? (object)"unset" : new Dictionary<string, object> { { "vpn", item.Profile } } },
+                        { "enabled", item.Enabled },
+                        { "block_when_down", item.BlockWhenDown },
+                        { "rules", item.RuleText }
+                    }).ToArray() }
+            };
         }
 
-        private static IEnumerable<string> TransferLines(string text)
+        private static RoutingDirections FromCore(object value)
         {
-            return text.Split(TransferNewlines).Select(line => line.Trim()).Where(line => line.Length != 0);
-        }
-
-        private static void CheckTransferName(string name)
-        {
-            if (name.Length == 0 || name.Length > 128 || name.Any(char.IsControl) || name.IndexOfAny(TransferNewlines) >= 0)
-                throw new OpenVpnSessionException("Для переноса маршрутов укажите название направления длиной от 1 до 128 символов в одной строке.");
-        }
-
-        private static OpenVpnSessionException InvalidTransfer()
-        {
-            return new OpenVpnSessionException("В буфере обмена нет маршрутов Коммутатора. Сначала скопируйте их кнопкой «Скопировать маршруты».");
-        }
-
-        private static OpenVpnSessionException DuplicateTransferName(string name)
-        {
-            return new OpenVpnSessionException("Название направления «" + name + "» повторяется.");
+            var settings = (Dictionary<string, object>)value;
+            var items = ((object[])settings["directions"]).Cast<Dictionary<string, object>>().Select(item =>
+            {
+                var vpn = item["exit"] as Dictionary<string, object>;
+                string profile = vpn != null ? (string)vpn["vpn"] : (string)item["exit"] == "direct" ? Direct : "";
+                return new RoutingDirection((string)item["id"], (string)item["name"], (bool)item["enabled"], profile,
+                    (string)item["rules"], (bool)item["block_when_down"]);
+            }).ToArray();
+            object fallback;
+            settings.TryGetValue("fallback", out fallback);
+            return new RoutingDirections(fallback as string, items);
         }
 
         public RoutingDirections Resolve(Func<string, string> resolveProfile)

@@ -15,23 +15,11 @@ namespace Commutator
             string name = input.Trim();
             if (name.Length == 0)
                 return name;
-            if (name.StartsWith("*.", StringComparison.Ordinal))
-                name = name.Substring(2);
-            name = name.Trim('.');
-            if (name.Length == 0 || name.Length > 253)
+            // The core spells site names the way both platforms match them.
+            var normalized = RoutingCore.Call("normalize_domain", new { text = name }) as string;
+            if (normalized == null)
                 throw new OpenVpnSessionException("Введите домен, например example.org.");
-            try
-            {
-                name = new IdnMapping { UseStd3AsciiRules = true }.GetAscii(name);
-                if (name.EndsWith(".", StringComparison.Ordinal))
-                    name = name.Substring(0, name.Length - 1);
-                IPAddress address;
-                if (Uri.CheckHostName(name) == UriHostNameType.Dns && !name.All(ch => ch == '.' || ch >= '0' && ch <= '9') &&
-                    !IPAddress.TryParse(name, out address))
-                    return name.ToLowerInvariant();
-            }
-            catch (ArgumentException) { }
-            throw new OpenVpnSessionException("Введите домен, IPv4-адрес или сеть в формате CIDR, по одному правилу на строку.");
+            return normalized;
         }
 
     }

@@ -43,6 +43,8 @@ namespace Commutator
                 CapsTrackedDnsAnswers();
                 RoutesKnownAddressAcrossExpiryAndOutage();
                 Console.WriteLine("OK: rule lists, DNS suffixes, shared addresses, overlapping networks and OpenVPN rule updates.");
+                StartsLikeTheMacAndKeepsSavedDirections(catalog);
+                Console.WriteLine("OK: a new install has the Mac's directions and saved v1/v2 files read unchanged.");
                 TransfersRouteDraftsBetweenWindows();
                 MatchesLiteralDirectionNamesIgnoringOnlyCase();
                 RejectsInvalidRouteTransfersWithoutChangingTheDraft();
@@ -389,6 +391,28 @@ namespace Commutator
             return details;
         }
 
+        private static void StartsLikeTheMacAndKeepsSavedDirections(string catalog)
+        {
+            // The Mac's RouterSettings(): order, names, switches, rules, the rest and LegacyIDs.
+            var defaults = new RoutingController(catalog, (updates, stop, report) => Task.FromResult(0))
+                .Dispatch(new[] { "directions.get.v2" });
+            Equal("directions.v2\0c0de0000-0000-4000-8000-000000000013\0" +
+                "c0de0000-0000-4000-8000-000000000011\0Работа\00\0\01\0\0" +
+                "c0de0000-0000-4000-8000-000000000013\0Личный\00\0\01\0\0" +
+                "c0de0000-0000-4000-8000-000000000012\0Напрямую\01\0direct\01\0.ru\n.su\n.рф",
+                string.Join("\0", defaults));
+
+            var v1 = RoutingDirections.Parse(new[] { "directions", "home",
+                "office", "Работа", "1", "work.ovpn", "Corp.Example",
+                "home", "Личный", "1", "personal.ovpn", "" }, profile => profile);
+            Equal("office,home|Corp.Example,|home", string.Join(",", v1.Items.Select(item => item.Id)) + "|" +
+                string.Join(",", v1.Items.Select(item => item.RuleText)) + "|" + v1.Fallback);
+            var stored = new[] { "directions.v2", "rest",
+                "office", "Работа", "1", "work.ovpn", "0", "office.test\n192.0.2.0/24\n2001:db8::/32",
+                "rest", "Остальное", "1", "direct", "1", "kept for later" };
+            Equal(string.Join("\0", stored), string.Join("\0", RoutingDirections.Parse(stored, profile => profile).Fields("directions.v2")));
+        }
+
         private static void TransfersRouteDraftsBetweenWindows()
         {
             var source = new RoutingDirections("work", new[]
@@ -398,12 +422,14 @@ namespace Commutator
                 new RoutingDirection("custom", "openvpn", true, "direct", ".рф\n192.0.2.7")
             });
             string exported = source.ExportRoutes();
-            Equal("# Коммутатор для Windows: маршруты.\n" +
+            // One format with the Mac: either imports the other's export.
+            Equal("# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n" +
                 "[Работа]\ncorp.example.com\n10.0.0.0/8\n[Напрямую]\n[openvpn]\n.рф\n192.0.2.7\n", exported);
             var empty = new RoutingDirections("", Array.Empty<RoutingDirection>());
             var newDraft = empty.ImportRoutes(exported.Replace("\n", "\r\n"));
             Equal(exported, newDraft.ExportRoutes());
-            Equal(newDraft.Items[0].Id, newDraft.Fallback);
+            // As on the Mac, an import never picks the direction for the rest.
+            Equal("", newDraft.Fallback);
             foreach (var item in newDraft.Items)
                 if (item.Enabled || item.Profile.Length != 0)
                     throw new Exception("A new direction must be off and have no VPN.");
@@ -441,18 +467,28 @@ namespace Commutator
             Reject(() => large.ImportRoutes("[Работа]\n" + string.Join("\n", Enumerable.Range(1, 201).Select(i => "host" + i + ".test"))));
             Equal("unsaved.test", large.Items[0].RuleText);
 
-            const string invalidRule = "2001:db8::/32";
+            const string invalidRule = "not a site!";
             try
             {
                 draft.ImportRoutes("[Работа]\nreplacement.test\n[Новое]\n" + invalidRule);
-                throw new Exception("IPv6 must be rejected on Windows.");
+                throw new Exception("A line that is not a rule must be rejected.");
             }
             catch (OpenVpnSessionException error)
             {
                 if (!error.Message.Contains("Новое") || !error.Message.Contains(invalidRule))
-                    throw new Exception("The error must identify the direction and the unsupported rule.");
+                    throw new Exception("The error must identify the direction and the line.");
             }
             Equal(before, draft.ExportRoutes());
+
+            // A Mac export may carry IPv6 and links: kept as written, IPv6 is not applied while
+            // Windows blocks it.
+            var mac = draft.ImportRoutes("# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\r\n[Работа]\n" +
+                "2001:db8::/32\n# пометка\nhttps://wiki.corp.example/page\n10.0.0.0/8\n");
+            Equal("2001:db8::/32\nhttps://wiki.corp.example/page\n10.0.0.0/8", mac.Items[0].RuleText);
+            var applied = DirectionRules.Parse(mac.Validated().Items[0].RuleText);
+            Equal("wiki.corp.example", string.Join(",", applied.Domains));
+            Equal("10.0.0.0/8", string.Join(",", applied.Networks.Select(network => network.ToString())));
+            Equal("3", applied.Count.ToString());
         }
 
         private static void MatchesLiteralDirectionNamesIgnoringOnlyCase()
@@ -489,13 +525,17 @@ namespace Commutator
                 "rest", "Остальной трафик", "1", "direct", "1", "" });
             var saved = new RoutingController(catalog, run).Dispatch(new[] { "directions.get.v2" });
             Equal("0", saved[6]);
-            Equal("office.test\n192.0.2.0/24\n203.0.113.8", saved[7]);
+            // Kept as written, as on the Mac; policy reads the normalized form.
+            Equal("*.office.test\n192.0.2.19/24\n203.0.113.8", saved[7]);
             var toggled = service.Dispatch(new[] { "directions.set-enabled.v2", "office", "0" });
             saved[4] = "0";
             Equal(String.Join("\0", saved), String.Join("\0", toggled));
             Reject(() => service.Dispatch(new[] { "directions.set-enabled.v2", "missing", "1" }));
-            Reject(() => service.Dispatch(new[] { "directions.apply.v2", "office",
+            Reject(() => service.Dispatch(new[] { "directions.apply.v2", "",
                 "office", "Работа", "1", "work.ovpn", "1", "0.0.0.0/1" }));
+            // The rest's direction applies no rules, so its kept list waits unchecked, as on the Mac.
+            service.Dispatch(new[] { "directions.apply.v2", "office",
+                "office", "Работа", "1", "work.ovpn", "1", "0.0.0.0/1" });
             File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
         }
 
@@ -724,10 +764,11 @@ namespace Commutator
                 }
             };
             var service = new RoutingController(catalog, run);
-            var first = new[] { "directions.apply", "home",
-                "office", "Работа", "1", "work.ovpn", "work.test",
-                "home", "Личный", "1", "personal.ovpn", "",
-                "shared", "Общий VPN", "1", "WORK.ovpn", "shared.test" };
+            // A new install already has multi-line lists, which the one-rule window of old cannot edit.
+            var first = new[] { "directions.apply.v2", "home",
+                "office", "Работа", "1", "work.ovpn", "1", "work.test",
+                "home", "Личный", "1", "personal.ovpn", "1", "",
+                "shared", "Общий VPN", "1", "WORK.ovpn", "1", "shared.test" };
             service.Dispatch(first);
             service.Dispatch(new[] { "directions.start" });
             WaitUntil(() => Volatile.Read(ref applied) == 1);
@@ -738,8 +779,8 @@ namespace Commutator
 
             var office = pool.Items[Path.Combine(catalog, "work.ovpn")];
             var changed = (string[])first.Clone();
-            changed[8] = "Дом";
-            changed[16] = "new.test";
+            changed[9] = "Дом";
+            changed[19] = "new.test";
             service.Dispatch(changed);
             WaitUntil(() => Volatile.Read(ref applied) == 2);
             Equal("2", started.ToString());
@@ -749,7 +790,7 @@ namespace Commutator
                 !ReferenceEquals(office, pool.Items[Path.Combine(catalog, "work.ovpn")]))
                 throw new Exception("Unchanged tunnels must keep their identity.");
 
-            changed[15] = "third.ovpn";
+            changed[17] = "third.ovpn";
             service.Dispatch(changed);
             WaitUntil(() => Volatile.Read(ref applied) == 3);
             Equal("3", started.ToString());
@@ -758,7 +799,7 @@ namespace Commutator
             var third = pool.Items[Path.Combine(catalog, "third.ovpn")];
 
             changed[5] = RoutingDirections.Direct;
-            changed[6] = "new.test";
+            changed[7] = "new.test";
             service.Dispatch(changed);
             WaitUntil(() => Volatile.Read(ref applied) == 4);
             Equal("1", stopped.ToString());
@@ -768,7 +809,7 @@ namespace Commutator
                 throw new Exception("Both unaffected tunnels must keep their identity.");
 
             changed[1] = "office";
-            changed[14] = "0";
+            changed[16] = "0";
             service.Dispatch(changed);
             WaitUntil(() => Volatile.Read(ref applied) == 5);
             Equal("2", stopped.ToString());

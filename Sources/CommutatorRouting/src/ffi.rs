@@ -1,6 +1,40 @@
 use crate::{NetworkClaims, Path, Policy, select_direction};
+use std::ffi::{CStr, CString, c_char};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::slice;
+
+/// Runs one core operation. Both strings are NUL-terminated UTF-8 JSON owned by the caller; the
+/// reply is owned by the core until `commutator_string_free`. Null only for a null operation.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_call(
+    operation: *const c_char,
+    input: *const c_char,
+) -> *mut c_char {
+    if operation.is_null() {
+        return std::ptr::null_mut();
+    }
+    let operation = unsafe { CStr::from_ptr(operation) }
+        .to_string_lossy()
+        .into_owned();
+    let input = if input.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(input) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    // A panic must not unwind into C# or Swift.
+    let reply = std::panic::catch_unwind(|| crate::call(&operation, &input))
+        .unwrap_or_else(|_| r#"{"error":"Ядро Коммутатора не смогло выполнить действие."}"#.into());
+    CString::new(reply).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_string_free(value: *mut c_char) {
+    if !value.is_null() {
+        drop(unsafe { CString::from_raw(value) });
+    }
+}
 
 // Each adapter builds a policy with exclusive access before publishing it.
 // Queries borrow an immutable handle. The owner releases it after all queries finish.

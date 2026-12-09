@@ -89,32 +89,26 @@ namespace Commutator
             return rank < 0 ? null : active[rank];
         }
 
+        /// Networks of each active direction, cut so that none overlaps an exception or a network of
+        /// a higher direction: WFP filters need exact ranges.
         public IEnumerable<KeyValuePair<IPv4Network, RoutingDirection>> Networks(IEnumerable<IPv4Network> exceptions)
         {
-            var covered = exceptions.ToList();
-            for (int i = 0; i < active.Length; i++)
+            var lanes = Enumerable.Range(0, active.Length)
+                .Select(i => user[i].Networks.Concat(server[i].Networks).Select(Cidr).ToArray()).ToArray();
+            var laid = (object[])RoutingCore.Call("layout_networks",
+                new { exceptions = exceptions.Select(Cidr).ToArray(), lanes = lanes });
+            foreach (Dictionary<string, object> item in laid)
             {
-                foreach (var network in user[i].Networks.Concat(server[i].Networks))
-                {
-                    IEnumerable<IPv4Network> remaining = new[] { network };
-                    foreach (var previous in covered)
-                    {
-                        if (previous.Prefix <= network.Prefix && previous.Contains(network.Value))
-                        {
-                            remaining = Array.Empty<IPv4Network>();
-                            break;
-                        }
-                        if (network.Contains(previous.Value))
-                        {
-                            var cut = previous;
-                            remaining = remaining.SelectMany(part => part.Excluding(cut)).ToArray();
-                        }
-                    }
-                    foreach (var part in remaining)
-                        yield return new KeyValuePair<IPv4Network, RoutingDirection>(part, active[i]);
-                    covered.Add(network);
-                }
+                IPv4Network network;
+                if (!IPv4Network.TryParse((string)item["network"], out network))
+                    throw new System.IO.InvalidDataException();
+                yield return new KeyValuePair<IPv4Network, RoutingDirection>(network, active[Convert.ToInt32(item["lane"])]);
             }
+        }
+
+        private static string Cidr(IPv4Network network)
+        {
+            return network.Address + "/" + network.Prefix;
         }
     }
 }

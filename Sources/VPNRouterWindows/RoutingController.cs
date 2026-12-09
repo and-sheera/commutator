@@ -69,7 +69,7 @@ namespace Commutator
             {
                 string resolvedProfile = ResolveProfile(profiles, profile, subscriptions);
                 return Path.GetFileName(resolvedProfile);
-            });
+            }).Validated();
             var resolved = settings.Resolve(profile => ResolveProfile(profiles, profile, subscriptions));
             WriteDirections(settings, resolved);
             return settings;

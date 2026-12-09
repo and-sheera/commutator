@@ -1,6 +1,16 @@
 use std::net::IpAddr;
 
+mod call;
 mod ffi;
+pub mod legacy;
+pub mod network;
+pub mod rules;
+pub mod settings;
+pub mod transfer;
+pub mod version;
+
+pub use call::call;
+use network::Network;
 
 pub enum Path {
     Direct,
@@ -28,25 +38,6 @@ impl Path {
             Self::TunnelUp => Traffic::Tunnel,
             Self::TunnelDown if !block_when_down => Traffic::Direct,
             Self::TunnelDown | Self::Unavailable => Traffic::Blocked,
-        }
-    }
-}
-
-struct Network {
-    address: IpAddr,
-    prefix: u32,
-}
-
-impl Network {
-    fn contains(&self, candidate: IpAddr) -> bool {
-        match (self.address, candidate) {
-            (IpAddr::V4(network), IpAddr::V4(address)) => {
-                (u32::from(network) ^ u32::from(address)).leading_zeros() >= self.prefix
-            }
-            (IpAddr::V6(network), IpAddr::V6(address)) => {
-                (u128::from(network) ^ u128::from(address)).leading_zeros() >= self.prefix
-            }
-            _ => false,
         }
     }
 }
