@@ -66,7 +66,6 @@ $arguments = @(
     (Join-Path $sources 'DesktopClient.cs')
     (Join-Path $sources 'OverviewChecks.cs')
     (Join-Path $sources 'WindowsUpdater.cs')
-    (Join-Path $sources 'WindowsTray.cs')
     (Join-Path $sources 'MainWindow.cs')
     (Join-Path $sources 'ProfilesWindow.cs')
     (Join-Path $sources 'SubscriptionWindow.cs')

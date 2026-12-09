@@ -24,7 +24,7 @@ namespace Commutator
                 int parentId;
                 if (args.Length == 1)
                     DesktopClient.Run();
-                else if (args.Length == 3 && args[1] == "--tray" && Int32.TryParse(args[2], out parentId) && parentId > 0)
+                else if (args.Length == 3 && args[1] == "--parent" && Int32.TryParse(args[2], out parentId) && parentId > 0)
                     DesktopClient.Run(parentId);
                 return;
             }

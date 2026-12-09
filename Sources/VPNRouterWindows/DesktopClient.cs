@@ -24,8 +24,6 @@ namespace Commutator
         private readonly object pipeGate = new object();
         private readonly object snapshotGate = new object();
         private readonly Dictionary<string, Choice[]> subscriptionChoices = new Dictionary<string, Choice[]>();
-        private readonly WindowsTray tray;
-        private readonly Control trayDispatcher;
         private readonly WindowsUpdater updater = new WindowsUpdater();
         private readonly int parentId;
         private readonly Func<string[], string[]> pipe;
@@ -36,13 +34,11 @@ namespace Commutator
         private string catalogVersion;
 
         internal DesktopClient(Func<string[], string[]> pipe, Func<Uri, OverviewChecks.Response> fetch)
-            : this(null, null, 0, pipe, fetch) { }
+            : this(0, pipe, fetch) { }
 
-        private DesktopClient(WindowsTray tray = null, Control trayDispatcher = null, int parentId = 0,
-            Func<string[], string[]> pipe = null, Func<Uri, OverviewChecks.Response> fetch = null)
+        private DesktopClient(int parentId = 0, Func<string[], string[]> pipe = null,
+            Func<Uri, OverviewChecks.Response> fetch = null)
         {
-            this.tray = tray;
-            this.trayDispatcher = trayDispatcher;
             this.parentId = parentId;
             this.pipe = pipe ?? (fields => RoutingService.SendAsync(fields).GetAwaiter().GetResult());
             overview = new OverviewChecks(fetch, DescribeSiteRoute);
@@ -55,7 +51,7 @@ namespace Commutator
             using (var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true })
             {
                 if (parentId.HasValue)
-                    RunWithTray(input, output, parentId.Value);
+                    RunForWindow(input, output, parentId.Value);
                 else
                 {
                     var client = new DesktopClient();
@@ -66,7 +62,8 @@ namespace Commutator
             }
         }
 
-        private static void RunWithTray(StreamReader input, StreamWriter output, int parentId)
+        // The window owns the tray icon and its menu; this client answers it and lives as long as it.
+        private static void RunForWindow(StreamReader input, StreamWriter output, int parentId)
         {
             Process owner;
             try { owner = Process.GetProcessById(parentId); }
@@ -74,21 +71,13 @@ namespace Commutator
             using (owner)
             using (var context = new ApplicationContext())
             using (var ui = new Control())
-            using (var tray = new WindowsTray())
             {
-                var client = new DesktopClient(tray, ui, parentId);
+                var client = new DesktopClient(parentId);
                 var handle = ui.Handle;
                 Action<string> write = message =>
                 {
                     lock (output)
                         output.WriteLine(message);
-                };
-                // A tray command reaches the window at once instead of waiting for the next reply.
-                tray.Command += command =>
-                {
-                    try { write(TrayEvent(command)); }
-                    catch (IOException) { }
-                    catch (ObjectDisposedException) { }
                 };
                 // A modal dialog can keep the bridge from reading EOF when Slint exits.
                 owner.SynchronizingObject = ui;
@@ -132,11 +121,6 @@ namespace Commutator
             }
         }
 
-        internal static string TrayEvent(WindowsTray.TrayCommand command)
-        {
-            return Json().Serialize(new { tray_action = command });
-        }
-
         private static JavaScriptSerializer Json()
         {
             // JavaScriptSerializer does not promise thread safety, and requests now run concurrently.
@@ -156,7 +140,6 @@ namespace Commutator
             catch (UnauthorizedAccessException)
             {
                 InvalidateChecks();
-                UpdateTray("Нет доступа к службе", RoutingHealth.Offline, false, false, Array.Empty<TrayDirection>());
                 response = new ClientReply { unavailable = true, error = "Нет доступа к службе. Войдите в сеанс оператора Коммутатора." };
             }
             catch (Exception error)
@@ -164,10 +147,7 @@ namespace Commutator
                 bool connectionFailed = error is TimeoutException || error is IOException || error is OperationCanceledException;
                 bool unavailable = connectionFailed || request != null && (request.op == "poll" || request.op == "snapshot");
                 if (unavailable)
-                {
                     InvalidateChecks();
-                    UpdateTray("Служба недоступна", RoutingHealth.Offline, false, false, Array.Empty<TrayDirection>());
-                }
                 response = new ClientReply
                 {
                     unavailable = unavailable,
@@ -178,12 +158,6 @@ namespace Commutator
             // The window matches replies to requests by this number; "id" names a direction.
             response.seq = request == null ? 0 : request.seq;
             return json.Serialize(response);
-        }
-
-        private void UpdateTray(string status, RoutingHealth health, bool running, bool canToggle, TrayDirection[] directions)
-        {
-            if (trayDispatcher != null)
-                trayDispatcher.Invoke(new Action(() => tray.Update(status, health, running, canToggle, directions)));
         }
 
         private ClientReply Dispatch(Request request)
@@ -203,6 +177,16 @@ namespace Commutator
                 case "set_routing":
                     Send(request.enabled ? "directions.start" : "directions.stop");
                     break;
+                // The window asks before quitting takes VPN down, as the macOS app does.
+                case "confirm_quit":
+                    return new ClientReply { confirmed = MessageBox.Show(owner,
+                        "Выйти из Коммутатора?\n\nVPN тоже выключится: весь трафик пойдёт напрямую, без туннелей.",
+                        "Коммутатор", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) ==
+                        DialogResult.OK };
+                case "alert":
+                    MessageBox.Show(owner, request.title + "\n\n" + request.text, "Коммутатор",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return new ClientReply();
                 case "set_direction":
                     Send("directions.set-enabled.v2", request.id, request.enabled ? "1" : "0");
                     break;
@@ -461,7 +445,7 @@ namespace Commutator
 
         // A direction's tunnel while routing runs it, as the macOS tunnel phases describe one. A
         // direction cut off or sent direct while its VPN is down is still being reconnected.
-        private static object Tunnel(TrayDirection state)
+        private static object Tunnel(DirectionState state)
         {
             switch (state.Health)
             {
@@ -527,9 +511,9 @@ namespace Commutator
                 subscriptionChoices.Clear();
                 catalogVersion = status[3];
             }
-            var states = new Dictionary<string, TrayDirection>(StringComparer.Ordinal);
+            var states = new Dictionary<string, DirectionState>(StringComparer.Ordinal);
             for (int i = 4; i < status.Length; i += 3)
-                states.Add(status[i], new TrayDirection { Detail = status[i + 1], Health = status[i + 2] });
+                states.Add(status[i], new DirectionState { Detail = status[i + 1], Health = status[i + 2] });
             var saved = RoutingDirections.Parse(Send("directions.get.v2"), id => id);
             var profiles = Send("profiles.list");
             if (profiles.Length == 0 || profiles[0] != "profiles" || (profiles.Length - 1) % 3 != 0)
@@ -559,21 +543,6 @@ namespace Commutator
                     choices.Add(profile);
             }
             bool running = status[0] != RoutingController.Off, canToggle = status[0] != RoutingController.Stopping;
-            var directions = saved.Items.Select(route =>
-            {
-                TrayDirection state;
-                if (!states.TryGetValue(route.Id, out state))
-                {
-                    state.Detail = route.Enabled ? running ? "Ожидает подключения" : "Маршрутизация выключена" : "Выключено";
-                    state.Health = "";
-                }
-                state.Id = route.Id;
-                state.Name = route.Name;
-                state.Enabled = route.Enabled;
-                state.CanToggle = canToggle && status[0] != RoutingController.CleanupRequired && route.Profile != "";
-                return state;
-            }).ToArray();
-            UpdateTray(status[1], health, running, canToggle, directions);
             var checks = overview.Observe(String.Join("\0", status.Where((value, index) => index != 3)), refreshChecks);
             return new
             {
@@ -594,7 +563,11 @@ namespace Commutator
                 profiles = catalog,
                 choices,
                 profile_name_supported = true,
-                routes = saved.Items.Select((route, index) => RouteFields(route, Tunnel(directions[index]))).ToArray()
+                routes = saved.Items.Select(route =>
+                {
+                    DirectionState state;
+                    return RouteFields(route, states.TryGetValue(route.Id, out state) ? Tunnel(state) : null);
+                }).ToArray()
             };
         }
 
@@ -617,6 +590,12 @@ namespace Commutator
             return result;
         }
 
+        // A direction's state as the service reports it: its health and the service's words for it.
+        private struct DirectionState
+        {
+            public string Detail, Health;
+        }
+
         private sealed class DialogOwner : IWin32Window
         {
             public DialogOwner(IntPtr handle) { Handle = handle; }
@@ -637,6 +616,7 @@ namespace Commutator
             public object site_rule { get; set; }
             public WindowsUpdater.Status update { get; set; }
             public bool quit { get; set; }
+            public bool confirmed { get; set; }
             public string direction_check { get; set; }
         }
 
@@ -657,6 +637,7 @@ namespace Commutator
             public bool view_log { get; set; }
             public int log_count { get; set; }
             public string query { get; set; }
+            public string title { get; set; }
         }
 
         public sealed class Route

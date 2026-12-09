@@ -20,7 +20,7 @@ pub struct Link<W> {
 }
 
 impl<W: Write> Link<W> {
-    pub fn new(input: W, output: impl BufRead + Send + 'static, events: Sender<Reply>) -> Self {
+    pub fn new(input: W, output: impl BufRead + Send + 'static) -> Self {
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let replies = pending.clone();
         std::thread::spawn(move || {
@@ -29,23 +29,19 @@ impl<W: Write> Link<W> {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                let id = message.get("seq").and_then(Value::as_u64);
+                // A line without a number answers no request.
+                let Some(id) = message.get("seq").and_then(Value::as_u64) else {
+                    continue;
+                };
                 let reply = serde_json::from_value(message)
                     .unwrap_or_else(|_| Reply::failed(UNEXPECTED_REPLY));
-                match id {
-                    Some(id) => {
-                        let waiting = replies
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .and_then(|map| map.remove(&id));
-                        if let Some(waiting) = waiting {
-                            let _ = waiting.send(reply);
-                        }
-                    }
-                    None => {
-                        let _ = events.send(reply);
-                    }
+                let waiting = replies
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|map| map.remove(&id));
+                if let Some(waiting) = waiting {
+                    let _ = waiting.send(reply);
                 }
             }
             // Dropping the senders wakes every request still waiting for this client.
@@ -85,11 +81,10 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn replies_reach_their_requests_in_any_order_and_events_arrive_without_one() {
+    fn replies_reach_their_requests_in_any_order() {
         let (client_reads, window_writes) = std::io::pipe().unwrap();
         let (window_reads, mut client_writes) = std::io::pipe().unwrap();
-        let (events, received) = mpsc::channel();
-        let mut link = Link::new(window_writes, BufReader::new(window_reads), events);
+        let mut link = Link::new(window_writes, BufReader::new(window_reads));
 
         let dialog = link
             .send(1, json!({"op":"import_file","id":"work"}))
@@ -107,20 +102,11 @@ mod tests {
             (Some("import_file"), Some("work"))
         );
 
-        // The client answers the poll while the file dialog is still open, then the tray.
+        // The client answers the poll while the file dialog is still open; a stray line is skipped.
+        writeln!(client_writes, r#"{{"error":"stray"}}"#).unwrap();
         writeln!(client_writes, r#"{{"seq":2,"error":"poll"}}"#).unwrap();
-        writeln!(
-            client_writes,
-            r#"{{"tray_action":{{"op":"set_routing","id":"","enabled":true}}}}"#
-        )
-        .unwrap();
         let polled = poll.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(polled.error.as_deref().unwrap_or(""), "poll");
-        let event = received.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(
-            event.tray_action.map(|action| (action.op, action.enabled)),
-            Some(("set_routing".into(), true))
-        );
         assert!(
             dialog.try_recv().is_err(),
             "the dialog request is still open"
@@ -142,8 +128,7 @@ mod tests {
     fn a_lost_client_wakes_waiting_requests() {
         let (_client_reads, window_writes) = std::io::pipe().unwrap();
         let (window_reads, client_writes) = std::io::pipe().unwrap();
-        let (events, _received) = mpsc::channel();
-        let mut link = Link::new(window_writes, BufReader::new(window_reads), events);
+        let mut link = Link::new(window_writes, BufReader::new(window_reads));
         let waiting = link.send(1, json!({"op":"poll"})).unwrap();
 
         drop(client_writes);

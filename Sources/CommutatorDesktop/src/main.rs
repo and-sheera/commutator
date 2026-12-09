@@ -3,7 +3,7 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(instance) = windows::Instance::open(&std::env::current_exe()?.canonicalize()?)? {
-        let bridge = windows::Bridge::new(instance.name());
+        let bridge = windows::Bridge::new();
         commutator_desktop::run(bridge, move || instance.take_signal())?;
     }
     Ok(())

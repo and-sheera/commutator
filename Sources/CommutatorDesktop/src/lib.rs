@@ -1,5 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
@@ -308,7 +307,6 @@ pub struct Reply {
     site_result: Option<String>,
     site_rule_host: Option<String>,
     site_rule: Option<SiteRule>,
-    tray_action: Option<TrayAction>,
     draft: Option<Draft>,
     assignment: Option<Assignment>,
     update: Option<UpdateStatus>,
@@ -316,6 +314,9 @@ pub struct Reply {
     quit: bool,
     #[serde(default)]
     unavailable: bool,
+    /// The answer to the system's «Выйти из Коммутатора?».
+    #[serde(default)]
+    confirmed: bool,
 }
 
 #[derive(Deserialize)]
@@ -323,13 +324,6 @@ struct UpdateStatus {
     message: String,
     can_download: bool,
     can_install: bool,
-}
-
-#[derive(Deserialize)]
-struct TrayAction {
-    op: String,
-    id: String,
-    enabled: bool,
 }
 
 impl Reply {
@@ -355,10 +349,9 @@ impl Reply {
 pub trait Backend: Send + Sync + 'static {
     fn request(&self, request: Value) -> Reply;
 
-    /// Messages that arrived without a request, such as a command from the Windows tray.
-    fn events(&self) -> Vec<Reply> {
-        Vec::new()
-    }
+    /// Shows a notice from the system, on the UI thread. macOS leaves it to the app's own model,
+    /// which posts the same notice through the Notification Center.
+    fn notify(&self, _title: &str, _body: &str) {}
 }
 
 fn worker(backend: Arc<impl Backend>, replies: Sender<(String, Reply)>) -> Sender<Value> {
@@ -450,6 +443,44 @@ struct Shell {
     /// The settings switch writes tray-visible itself, so the icon's actual state is kept here.
     tray_shown: Cell<bool>,
     errors: RefCell<Errors>,
+    /// The last routing phase seen, so a notice goes out only when it changes.
+    phase: Cell<Option<Phase>>,
+    /// A notice for the system to show, taken by the event loop.
+    notice: RefCell<Option<(String, String)>>,
+    /// «Выйти» is waiting for VPN to go off.
+    quitting: Cell<bool>,
+}
+
+/// What a reply asks of the window beyond showing it.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Nothing,
+    Send(Value),
+    Quit,
+}
+
+fn follow(next: Next, window: &DesktopWindow, commands: &Commands) {
+    match next {
+        Next::Nothing => {}
+        Next::Send(request) => dispatch(window, commands, request),
+        Next::Quit => {
+            let _ = slint::quit_event_loop();
+        }
+    }
+}
+
+/// How sites see you, as the SwiftUI menu puts it in a word: the country, or that nobody answered.
+fn seen_as(check: &ConnectionCheck, checking: bool) -> SharedString {
+    if checking {
+        return "…".into();
+    }
+    match check.status.as_str() {
+        "Проверено" if !check.location.is_empty() => check.location.clone(),
+        "Проверено" if !check.address.is_empty() => check.address.clone(),
+        "Проверено" => "ответили".into(),
+        "Нет ответа" => "нет ответа".into(),
+        _ => "—".into(),
+    }
 }
 
 impl Shell {
@@ -459,14 +490,16 @@ impl Shell {
             saved_fallback: RefCell::default(),
             tray_shown: Cell::new(tray_shown),
             errors: RefCell::default(),
+            phase: Cell::default(),
+            notice: RefCell::default(),
+            quitting: Cell::default(),
         });
         window.set_routes(shell.draft.clone().into());
         let weak = window.as_weak();
         let errors = Rc::downgrade(&shell);
         window.on_dismiss_error(move || {
             if let (Some(window), Some(shell)) = (weak.upgrade(), errors.upgrade()) {
-                shell.errors.borrow_mut().dismiss();
-                shell.show_error(&window);
+                shell.dismiss_error(&window);
             }
         });
         window.on_check_rules(|routes, fallback| rules_error(&routes, &fallback).into());
@@ -485,18 +518,122 @@ impl Shell {
         self.show_error(window);
     }
 
+    fn dismiss_error(&self, window: &DesktopWindow) {
+        self.errors.borrow_mut().dismiss();
+        self.show_error(window);
+    }
+
+    /// «Выйти», from the tray. Quitting takes VPN down too, so it is confirmed first while VPN is
+    /// on, as the SwiftUI app does.
+    fn request_exit(&self, window: &DesktopWindow) -> Next {
+        if window.get_busy() {
+            // A command still runs; its result decides what quitting would leave behind.
+            show_window(window);
+            return Next::Nothing;
+        }
+        if window.get_dirty() {
+            window.set_page(1);
+            self.fail(window, "Примените или отмените правки перед выходом.");
+            show_window(window);
+            return Next::Nothing;
+        }
+        if !window.get_running() {
+            return Next::Quit;
+        }
+        // The client's dialog is owned by the window, and Windows may leave a dialog of a window
+        // that is not in front behind the others.
+        #[cfg(windows)]
+        show_window(window);
+        Next::Send(json!({"op": "confirm_quit"}))
+    }
+
+    /// The tray menu, from what the window shows.
+    fn sync_tray(&self, window: &DesktopWindow, tray: &Tray) {
+        macro_rules! sync {
+            ($get:ident, $set:ident, $value:expr) => {{
+                let value = $value;
+                if tray.$get() != value {
+                    tray.$set(value);
+                }
+            }};
+        }
+        let online = window.get_online();
+        let free = online && !window.get_busy() && !window.get_dirty();
+        sync!(get_status, set_status, window.get_status());
+        sync!(get_running, set_running, window.get_running());
+        sync!(
+            get_can_toggle,
+            set_can_toggle,
+            free && window.get_can_toggle()
+        );
+        sync!(
+            get_error,
+            set_error,
+            if window.get_error_dismissable() {
+                window.get_error()
+            } else {
+                SharedString::default()
+            }
+        );
+        sync!(
+            get_update,
+            set_update,
+            if window.get_update_can_download() || window.get_update_can_install() {
+                window.get_update_message()
+            } else {
+                SharedString::default()
+            }
+        );
+        sync!(get_directions, set_directions, window.get_live_routes());
+        sync!(
+            get_can_toggle_directions,
+            set_can_toggle_directions,
+            free && window.get_can_toggle()
+        );
+        sync!(
+            get_add_vpn,
+            set_add_vpn,
+            online && window.get_profiles().row_count() == 0
+        );
+        sync!(
+            get_checks_supported,
+            set_checks_supported,
+            window.get_checks_supported()
+        );
+        let checking = window.get_checking();
+        sync!(get_checking, set_checking, checking);
+        sync!(get_checked_at, set_checked_at, window.get_checked_at());
+        sync!(
+            get_foreign,
+            set_foreign,
+            seen_as(&window.get_foreign_check(), checking)
+        );
+        sync!(
+            get_domestic,
+            set_domestic,
+            seen_as(&window.get_domestic_check(), checking)
+        );
+    }
+
     fn restore_draft(&self, window: &DesktopWindow) {
         restore_draft(window, &self.draft, self.saved_fallback.borrow().clone());
     }
 
-    fn apply(&self, window: &DesktopWindow, tray: &Tray, operation: &str, reply: Reply) {
+    fn apply(&self, window: &DesktopWindow, tray: &Tray, operation: &str, reply: Reply) -> Next {
         let draft = &*self.draft;
+        let failure = reply.error.clone();
+        let (quit, confirmed) = (reply.quit, reply.confirmed);
         if let Some(state) = reply.state {
             let clock = Clock {
                 now: state.now.unwrap_or_else(unix_now),
                 offset: state.utc_offset,
             };
             let (routes, summary) = present(&state, clock);
+            if let Some(notice) =
+                view::notification(self.phase.replace(Some(state.phase)), state.phase, &summary)
+            {
+                self.notice.replace(Some(notice));
+            }
             self.errors.borrow_mut().routing(
                 (state.phase == Phase::Error && !state.message.is_empty())
                     .then(|| state.message.clone()),
@@ -667,10 +804,89 @@ impl Shell {
             window.set_update_can_download(update.can_download);
             window.set_update_can_install(update.can_install);
         }
-        if reply.quit {
-            let _ = slint::quit_event_loop();
+        if quit {
+            return Next::Quit;
+        }
+        match operation {
+            "confirm_quit" if confirmed => {
+                self.quitting.set(true);
+                Next::Send(json!({"op": "set_routing", "enabled": false}))
+            }
+            "set_routing" if self.quitting.replace(false) => {
+                if failure.is_none() && window.get_online() && !window.get_running() {
+                    Next::Quit
+                } else {
+                    Next::Send(json!({
+                        "op": "alert", "title": "VPN не выключился",
+                        "text": failure.unwrap_or_else(|| "Системный компонент не ответил".into()),
+                    }))
+                }
+            }
+            _ => Next::Nothing,
         }
     }
+}
+
+/// Connects the tray menu. Its commands go out at once, like the window's.
+fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Commands) {
+    let weak = window.as_weak();
+    tray.on_open_window(move || {
+        if let Some(window) = weak.upgrade() {
+            show_window(&window);
+        }
+    });
+    let (weak, commands) = (window.as_weak(), tx.clone());
+    tray.on_toggle_routing(move |enabled| {
+        if let Some(window) = weak.upgrade() {
+            dispatch(
+                &window,
+                &commands,
+                json!({"op": "set_routing", "enabled": enabled}),
+            );
+        }
+    });
+    let (weak, commands) = (window.as_weak(), tx.clone());
+    tray.on_toggle_direction(move |id, enabled| {
+        if let Some(window) = weak.upgrade() {
+            dispatch(
+                &window,
+                &commands,
+                json!({"op": "set_direction", "id": id.as_str(), "enabled": enabled}),
+            );
+        }
+    });
+    let (weak, errors) = (window.as_weak(), shell.clone());
+    tray.on_dismiss_error(move || {
+        if let Some(window) = weak.upgrade() {
+            errors.dismiss_error(&window);
+        }
+    });
+    let weak = window.as_weak();
+    tray.on_open_update(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_page(3);
+            show_window(&window);
+        }
+    });
+    let weak = window.as_weak();
+    tray.on_add_vpn_clicked(move || {
+        if let Some(window) = weak.upgrade() {
+            window.invoke_show_adding_vpn();
+            show_window(&window);
+        }
+    });
+    let (weak, commands) = (window.as_weak(), tx.clone());
+    tray.on_check(move || {
+        if let Some(window) = weak.upgrade() {
+            dispatch(&window, &commands, json!({"op": "check_connection"}));
+        }
+    });
+    let (weak, exiting, commands) = (window.as_weak(), shell.clone(), tx.clone());
+    tray.on_exit_app(move || {
+        if let Some(window) = weak.upgrade() {
+            follow(exiting.request_exit(&window), &window, &commands);
+        }
+    });
 }
 
 /// What an operation holds up while it runs. Checks and reading the log change nothing, so they
@@ -1033,8 +1249,7 @@ pub fn run(
     window.set_windows_updates(cfg!(windows));
     let tray = Tray::new()?;
     let about = AboutWindow::new()?;
-    // Windows keeps its own tray icon in the client, so the Slint icon starts hidden there.
-    let shell = Shell::new(&window, !cfg!(windows));
+    let shell = Shell::new(&window, true);
     // The GUI never waits for the service or for an open file dialog, and polls never wait
     // behind a command.
     let backend = Arc::new(backend);
@@ -1043,38 +1258,12 @@ pub fn run(
     let poll_lane = worker(backend.clone(), reply_tx);
 
     bind(&window, &shell, &tx);
+    bind_tray(&window, &tray, &shell, &tx);
     {
-        let weak = window.as_weak();
-        tray.on_open_window(move || {
-            if let Some(window) = weak.upgrade() {
-                show_window(&window);
-            }
-        });
-        let weak = about.as_weak();
-        tray.on_about(move || {
-            if let Some(about) = weak.upgrade() {
-                let _ = about.show();
-            }
-        });
         let weak = about.as_weak();
         window.on_about(move || {
             if let Some(about) = weak.upgrade() {
                 let _ = about.show();
-            }
-        });
-        let weak = window.as_weak();
-        let exiting = shell.clone();
-        tray.on_exit_app(move || {
-            if let Some(window) = weak.upgrade() {
-                if window.get_busy() || window.get_dirty() {
-                    if window.get_dirty() {
-                        window.set_page(1);
-                        exiting.fail(&window, "Примените или отмените правки перед выходом.");
-                    }
-                    show_window(&window);
-                } else {
-                    let _ = slint::quit_event_loop();
-                }
             }
         });
     }
@@ -1082,58 +1271,29 @@ pub fn run(
     let weak = window.as_weak();
     let weak_tray = tray.as_weak();
     let action_tx = tx.clone();
-    let tray_actions = RefCell::new(VecDeque::new());
     let updates = Timer::default();
     updates.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         if let (Some(window), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
             if check_activation() {
                 show_window(&window);
             }
-            for event in backend.events() {
-                if let Some(action) = event.tray_action {
-                    tray_actions.borrow_mut().push_back(action);
-                }
-            }
-            while let Ok((operation, mut reply)) = reply_rx.try_recv() {
-                if let Some(action) = reply.tray_action.take() {
-                    tray_actions.borrow_mut().push_back(action);
-                }
+            while let Ok((operation, reply)) = reply_rx.try_recv() {
                 if operation == "poll" {
                     window.set_polling(false);
                     if !action_tx.poll_is_current() {
                         continue;
                     }
                 }
-                shell.apply(&window, &tray, &operation, reply);
+                let next = shell.apply(&window, &tray, &operation, reply);
                 if operation != "poll" {
                     action_tx.finished(&window, &operation);
                 }
+                follow(next, &window, &action_tx);
             }
-            if !window.get_busy()
-                && let Some(action) = tray_actions.borrow_mut().pop_front()
-            {
-                match action.op.as_str() {
-                    "about" => tray.invoke_about(),
-                    "exit" => tray.invoke_exit_app(),
-                    "set_routing" | "set_direction" if window.get_dirty() => {
-                        window.set_page(1);
-                        shell.fail(&window, "Примените или отмените правки маршрутов.");
-                        show_window(&window);
-                    }
-                    "set_routing" | "set_direction"
-                        if window.get_online() && window.get_can_toggle() =>
-                    {
-                        dispatch(
-                            &window,
-                            &action_tx,
-                            json!({
-                                "op": action.op, "id": action.id, "enabled": action.enabled
-                            }),
-                        );
-                    }
-                    _ => {}
-                }
+            if let Some((title, body)) = shell.notice.take() {
+                backend.notify(&title, &body);
             }
+            shell.sync_tray(&window, &tray);
         }
     });
     let weak = window.as_weak();
@@ -1149,11 +1309,7 @@ pub fn run(
         }
     });
     tray.set_state(2);
-    tray.set_status(window.get_status());
     window.show()?;
-    #[cfg(windows)]
-    tray.hide()?;
-    #[cfg(not(windows))]
     tray.show()?;
     dispatch(&window, &tx, json!({"op":"snapshot"}));
     #[cfg(windows)]
@@ -1242,10 +1398,12 @@ mod tests {
             let shell = Shell::new(&window, false);
             let (sender, sent) = mpsc::channel();
             let commands = Commands::new(sender);
+            let tray = Tray::new().unwrap();
             bind(&window, &shell, &commands);
+            bind_tray(&window, &tray, &shell, &commands);
             let harness = Self {
                 window,
-                tray: Tray::new().unwrap(),
+                tray,
                 shell,
                 commands,
                 sent,
@@ -1255,13 +1413,22 @@ mod tests {
         }
 
         /// The service's answer to an operation, shown as the event loop would show it.
-        fn reply(&self, operation: &str, reply: Value) {
+        /// The service's answer to an operation, shown as the event loop would show it. What the
+        /// window does next is returned instead of done, so tests can see it.
+        fn reply(&self, operation: &str, reply: Value) -> Next {
             let reply: Reply = serde_json::from_value(reply).unwrap();
-            self.shell.apply(&self.window, &self.tray, operation, reply);
+            let next = self.shell.apply(&self.window, &self.tray, operation, reply);
             if operation != "poll" {
                 self.commands.finished(&self.window, operation);
             }
+            self.shell.sync_tray(&self.window, &self.tray);
             settle();
+            next
+        }
+
+        fn sync(&self) {
+            settle();
+            self.shell.sync_tray(&self.window, &self.tray);
         }
 
         fn next_request(&self) -> Value {
@@ -1701,6 +1868,244 @@ mod tests {
         assert!(switch(window, "Работа").accessible_enabled().unwrap());
         harness.reply("check_connection", json!({}));
         assert!(!window.get_checking());
+    }
+
+    #[test]
+    fn the_tray_menu_follows_routing_like_the_menu_bar() {
+        let harness = Harness::new(state(false, json!([route("work", "Работа", true, "")])));
+        let tray = &harness.tray;
+        assert_eq!(tray.get_status(), "Выключен");
+        assert_eq!(tray.get_state(), 0);
+        assert!(!tray.get_running());
+        assert!(tray.get_can_toggle());
+        assert_eq!(tray.get_error(), "");
+        assert_eq!(tray.get_update(), "");
+        assert!(!tray.get_add_vpn());
+        let row = tray.get_directions().row_data(0).unwrap();
+        assert_eq!(
+            (row.name.as_str(), row.detail.as_str()),
+            ("Работа", "Профиль · включится с VPN")
+        );
+        assert!(tray.get_can_toggle_directions());
+
+        let mut partial = state(true, json!([route("work", "Работа", true, "")]));
+        partial["phase"] = json!("degraded");
+        partial["routes"][0]["tunnel"] = json!({"phase": "reconnecting"});
+        harness.reply("poll", json!({ "state": partial }));
+        assert_eq!(tray.get_status(), "Работает частично");
+        assert_eq!(tray.get_state(), 2);
+        assert!(tray.get_running());
+        assert_eq!(
+            tray.get_directions().row_data(0).unwrap().detail,
+            "Профиль · переподключение"
+        );
+
+        let mut failed = state(true, json!([route("work", "Работа", true, "")]));
+        failed["phase"] = json!("error");
+        failed["message"] = json!("Не удалось настроить DNS");
+        harness.reply("poll", json!({ "state": failed }));
+        assert_eq!(tray.get_state(), 2);
+        assert_eq!(tray.get_error(), "Не удалось настроить DNS");
+        tray.invoke_dismiss_error();
+        harness.sync();
+        assert_eq!(tray.get_error(), "", "«Скрыть» hides it in the window too");
+        assert_eq!(harness.window.get_error(), "");
+
+        harness.reply(
+            "update_check",
+            json!({"update": {"message": "Доступна версия 2.0", "can_download": true, "can_install": false}}),
+        );
+        assert_eq!(tray.get_update(), "Доступна версия 2.0");
+        tray.invoke_open_update();
+        assert_eq!(harness.window.get_page(), 3);
+
+        harness.reply(
+            "poll",
+            json!({"unavailable": true, "error": "Служба Коммутатора не отвечает."}),
+        );
+        assert_eq!(tray.get_status(), "Служба недоступна");
+        assert!(
+            !tray.get_can_toggle(),
+            "nothing to switch without the service"
+        );
+        assert_eq!(tray.get_error(), "", "the status line already says why");
+    }
+
+    #[test]
+    fn without_a_vpn_the_tray_offers_to_add_one() {
+        let mut empty = state(false, json!([]));
+        empty["profiles"] = json!([]);
+        empty["choices"] = json!([]);
+        let harness = Harness::new(empty);
+        assert!(harness.tray.get_add_vpn());
+        harness.tray.invoke_add_vpn_clicked();
+        settle();
+        assert_eq!(harness.window.get_page(), 2);
+        button(&harness.window, "Закрыть форму добавления");
+    }
+
+    #[test]
+    fn how_sites_see_you_is_put_in_a_word() {
+        let mut snapshot = state(true, json!([]));
+        snapshot["checks_supported"] = json!(true);
+        snapshot["checked_at"] = json!("14:05");
+        snapshot["foreign_check"] =
+            json!({"status": "Проверено", "location": "NL, Amsterdam", "address": "203.0.113.5"});
+        snapshot["domestic_check"] = json!({"status": "Нет ответа"});
+        let harness = Harness::new(snapshot);
+        let tray = &harness.tray;
+        assert!(tray.get_checks_supported());
+        assert_eq!(tray.get_checked_at(), "14:05");
+        assert_eq!(tray.get_foreign(), "NL, Amsterdam");
+        assert_eq!(tray.get_domestic(), "нет ответа");
+
+        tray.invoke_check();
+        assert_eq!(harness.next_request()["op"], "check_connection");
+        harness.sync();
+        assert!(tray.get_checking());
+        assert_eq!(tray.get_foreign(), "…");
+    }
+
+    #[test]
+    fn tray_commands_go_out_at_once() {
+        let harness = Harness::new(state(false, json!([route("work", "Работа", false, "")])));
+        let tray = &harness.tray;
+
+        tray.invoke_toggle_routing(true);
+        let request = harness.next_request();
+        assert_eq!(
+            (&request["op"], &request["enabled"]),
+            (&json!("set_routing"), &json!(true))
+        );
+        harness.sync();
+        assert!(
+            !tray.get_can_toggle(),
+            "waits for the command, as the window does"
+        );
+        assert!(!tray.get_can_toggle_directions());
+        harness.reply(
+            "set_routing",
+            json!({"state": state(true, json!([route("work", "Работа", false, "")]))}),
+        );
+        assert!(tray.get_running());
+        assert!(tray.get_can_toggle());
+
+        tray.invoke_toggle_direction("work".into(), true);
+        let request = harness.next_request();
+        assert_eq!(
+            (&request["op"], &request["id"], &request["enabled"]),
+            (&json!("set_direction"), &json!("work"), &json!(true))
+        );
+        harness.reply(
+            "set_direction",
+            json!({"state": state(true, json!([route("work", "Работа", true, "")]))}),
+        );
+
+        harness.window.set_dirty(true);
+        harness.sync();
+        assert!(
+            !tray.get_can_toggle(),
+            "edits on «Маршруты» are applied or discarded first"
+        );
+    }
+
+    #[test]
+    fn quitting_with_vpn_off_needs_no_question() {
+        let harness = Harness::new(state(false, json!([])));
+        assert_eq!(harness.shell.request_exit(&harness.window), Next::Quit);
+    }
+
+    #[test]
+    fn quitting_with_vpn_on_asks_and_turns_it_off_first() {
+        let harness = Harness::new(state(true, json!([])));
+
+        harness.tray.invoke_exit_app();
+        assert_eq!(harness.next_request()["op"], "confirm_quit");
+        assert_eq!(
+            harness.reply("confirm_quit", json!({"confirmed": false})),
+            Next::Nothing,
+            "«Отмена» keeps everything as it was"
+        );
+
+        harness.tray.invoke_exit_app();
+        harness.next_request();
+        let off = harness.reply("confirm_quit", json!({"confirmed": true}));
+        assert_eq!(
+            off,
+            Next::Send(json!({"op": "set_routing", "enabled": false}))
+        );
+        assert_eq!(
+            harness.reply("set_routing", json!({"state": state(false, json!([]))})),
+            Next::Quit
+        );
+    }
+
+    #[test]
+    fn quitting_stops_when_vpn_does_not_go_off() {
+        let harness = Harness::new(state(true, json!([])));
+        harness.reply("confirm_quit", json!({"confirmed": true}));
+        let next = harness.reply(
+            "set_routing",
+            json!({"state": state(true, json!([])), "error": "Служба не ответила"}),
+        );
+        assert_eq!(
+            next,
+            Next::Send(
+                json!({"op": "alert", "title": "VPN не выключился", "text": "Служба не ответила"})
+            )
+        );
+
+        harness.reply("confirm_quit", json!({"confirmed": true}));
+        let next = harness.reply("set_routing", json!({"unavailable": true}));
+        assert_eq!(
+            next,
+            Next::Send(
+                json!({"op": "alert", "title": "VPN не выключился", "text": "Системный компонент не ответил"})
+            )
+        );
+        assert_eq!(
+            harness.reply("set_routing", json!({"state": state(false, json!([]))})),
+            Next::Nothing,
+            "a later switch is not a quit"
+        );
+    }
+
+    #[test]
+    fn quitting_with_unapplied_routes_shows_them_first() {
+        let harness = Harness::new(state(true, json!([])));
+        harness.window.set_dirty(true);
+        assert_eq!(harness.shell.request_exit(&harness.window), Next::Nothing);
+        assert_eq!(harness.window.get_page(), 1);
+        assert_eq!(
+            harness.window.get_error(),
+            "Примените или отмените правки перед выходом."
+        );
+    }
+
+    #[test]
+    fn a_notice_goes_out_when_routing_changes() {
+        let harness = Harness::new(state(false, json!([])));
+        assert_eq!(
+            harness.shell.notice.take(),
+            None,
+            "the first state is no change"
+        );
+
+        let mut starting = state(true, json!([]));
+        starting["phase"] = json!("starting");
+        harness.reply("set_routing", json!({ "state": starting }));
+        assert_eq!(harness.shell.notice.take(), None);
+
+        harness.reply("poll", json!({"state": state(true, json!([]))}));
+        assert_eq!(
+            harness.shell.notice.take(),
+            Some((
+                "VPN: работает".to_owned(),
+                "Сайты из направлений — по своим VPN, остальной трафик — напрямую".to_owned()
+            ))
+        );
+        harness.reply("poll", json!({"state": state(true, json!([]))}));
+        assert_eq!(harness.shell.notice.take(), None, "no change, no notice");
     }
 
     #[test]

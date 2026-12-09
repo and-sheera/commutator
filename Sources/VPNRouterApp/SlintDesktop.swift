@@ -79,6 +79,23 @@ private final class DesktopBridge {
         case "manage":
             await manage(request.task)
             return stateReply(error: model.errorMessage)
+        // The shell's «Выйти» asks as AppDelegate does: quitting takes VPN down too.
+        case "confirm_quit":
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Выйти из Коммутатора?"
+            alert.informativeText = "VPN тоже выключится: весь трафик пойдёт напрямую, без туннелей."
+            alert.addButton(withTitle: "Выключить VPN и выйти")
+            alert.addButton(withTitle: "Отмена")
+            var reply = Reply()
+            reply.confirmed = alert.runModal() == .alertFirstButtonReturn
+            return reply
+        case "alert":
+            let alert = NSAlert()
+            alert.messageText = request.title ?? ""
+            alert.informativeText = request.text ?? ""
+            alert.runModal()
+            return Reply()
         case "set_tray":
             UserDefaults.standard.set(request.enabled == true, forKey: "showsMenuBarExtra")
             return stateReply()
@@ -395,6 +412,7 @@ private struct Request: Decodable {
     var view_log: Bool?
     var log_count: Int?
     var query: String?
+    var title: String?
 }
 
 private struct Reply: Encodable {
@@ -405,6 +423,7 @@ private struct Reply: Encodable {
     var assignment: Assignment?
     var site_rule: SiteRule?
     var unavailable = false
+    var confirmed = false
 }
 
 private struct Snapshot: Encodable {

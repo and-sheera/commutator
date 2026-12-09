@@ -163,21 +163,67 @@ export component AboutWindow inherits Window {
     }
 }
 
+// The menu bar menu of the SwiftUI app, in a native menu: state and the main switch, what needs
+// the user's attention, the directions, how sites see you, then the window and quitting.
 export component Tray inherits SystemTrayIcon {
     in property <string> status;
     in property <int> state;
+    in-out property <bool> running;
+    in property <bool> can-toggle;
+    // An error to read and hide, or else an update waiting to be installed.
+    in property <string> error;
+    in property <string> update;
+    in property <[Route]> directions;
+    in property <bool> can-toggle-directions;
+    in property <bool> add-vpn;
+    in property <bool> checks-supported;
+    in property <bool> checking;
+    in property <string> checked-at;
+    in property <string> foreign;
+    in property <string> domestic;
     callback open-window();
-    callback about();
+    callback toggle-routing(bool);
+    callback toggle-direction(string, bool);
+    callback dismiss-error();
+    callback open-update();
+    callback add-vpn-clicked();
+    callback check();
     callback exit-app();
     icon: state == 1 ? @image-url("tray-on.svg") : state == 0 ? @image-url("tray-off.svg") : @image-url("tray-unavailable.svg");
-    tooltip: "Коммутатор · " + status;
+    tooltip: "Коммутатор: " + status;
     clicked => { open-window(); }
     Menu {
-        MenuItem { title: "Открыть Коммутатор"; activated => { root.open-window(); } }
-        MenuItem { title: root.status; enabled: false; }
+        MenuItem {
+            title: "VPN · " + root.status;
+            checkable: true;
+            checked <=> root.running;
+            enabled: root.can-toggle;
+            activated => { root.toggle-routing(self.checked); }
+        }
+        if root.error != "": MenuItem { title: root.error; enabled: false; }
+        if root.error != "": MenuItem { title: "Скрыть"; activated => { root.dismiss-error(); } }
+        if root.error == "" && root.update != "": MenuItem { title: root.update; activated => { root.open-update(); } }
         MenuSeparator {}
-        MenuItem { title: "О программе"; activated => { root.about(); } }
-        MenuItem { title: "Выйти из приложения"; activated => { root.exit-app(); } }
+        MenuItem { title: "Направления"; enabled: false; }
+        for row in root.directions: MenuItem {
+            title: row.detail == "" ? row.name : row.name + " · " + row.detail;
+            checkable: true;
+            checked <=> row.enabled;
+            enabled: root.can-toggle-directions && row.vpn != "";
+            activated => { root.toggle-direction(row.id, self.checked); }
+        }
+        if root.add-vpn: MenuItem { title: "Добавить VPN…"; activated => { root.add-vpn-clicked(); } }
+        if root.checks-supported: MenuSeparator {}
+        if root.checks-supported: MenuItem {
+            title: root.checked-at == "" ? "Как вас видят сайты" : "Как вас видят сайты · " + root.checked-at;
+            enabled: false;
+        }
+        if root.checks-supported: MenuItem { title: "Зарубежные сайты: " + root.foreign; enabled: false; }
+        if root.checks-supported: MenuItem { title: "Российские сайты: " + root.domestic; enabled: false; }
+        if root.checks-supported: MenuItem { title: "Проверить ещё раз"; enabled: !root.checking; activated => { root.check(); } }
+        MenuSeparator {}
+        MenuItem { title: "Открыть Коммутатор…"; activated => { root.open-window(); } }
+        MenuItem { title: "Выйти"; activated => { root.exit-app(); } }
     }
 }
 
@@ -305,6 +351,13 @@ export component DesktopWindow inherits Window {
     callback dismiss-error();
     // Why «Применить» would fail, said while the lists are still being typed.
     out property <string> rules-error: dirty ? check-rules(routes, fallback) : "";
+
+    // «Добавить VPN…» from the tray, as from «Обзор».
+    public function show-adding-vpn() {
+        root.page = 2;
+        root.adding-vpn = true;
+        root.import-direction = "";
+    }
 
     function move-route(target: int) {
         let row = routes[selected];

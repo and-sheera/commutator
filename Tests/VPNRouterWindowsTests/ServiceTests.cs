@@ -226,10 +226,6 @@ namespace Commutator
             var reply = json.Deserialize<Dictionary<string, object>>(client.Reply("{\"seq\":7,\"op\":\"poll\",\"id\":\"work\"}"));
             Equal("7", reply["seq"].ToString());
             Equal("True", reply["unavailable"].ToString());
-            var tray = json.Deserialize<Dictionary<string, object>>(DesktopClient.TrayEvent(
-                new WindowsTray.TrayCommand { op = "set_routing", id = "", enabled = true }));
-            if (tray.ContainsKey("seq") || (string)((Dictionary<string, object>)tray["tray_action"])["op"] != "set_routing")
-                throw new Exception("A tray command must arrive as an event without a request number.");
         }
 
         private static void SelectsOnlyNewerWindowsReleaseAssets()
