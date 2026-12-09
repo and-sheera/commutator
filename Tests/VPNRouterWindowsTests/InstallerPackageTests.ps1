@@ -1,7 +1,8 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$Package,
     [Parameter(Mandatory)][string]$PayloadDirectory,
-    [Parameter(Mandatory)][string[]]$CompilerLog
+    [Parameter(Mandatory)][string[]]$CompilerLog,
+    [Parameter(Mandatory)][string]$Publisher
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,11 @@ $actual = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBui
 if ($actual -ne $expected -or $info.OriginalFilename.TrimEnd() -cne $packageFile.Name) {
     throw 'The installation package must expose the application version and name in Windows file metadata.'
 }
+# The UAC prompt, Explorer and the list of apps show these details. Inno pads version strings with spaces.
+if ($info.FileDescription.TrimEnd() -cne 'Установка Коммутатора' -or $info.ProductName.TrimEnd() -cne 'Коммутатор' -or
+    $info.CompanyName.TrimEnd() -cne $Publisher -or -not $info.LegalCopyright.Contains($Publisher)) {
+    throw 'The installation package must describe itself and its publisher in Russian.'
+}
 
 $payloadFiles = @(
     'EngineFiles.zip', 'Xray.zip', 'Commutator.exe', 'commutator_routing.dll', 'CommutatorDesktop.exe',
@@ -39,6 +45,28 @@ foreach ($file in $staged) {
     $extended = 'Compressing: \\?\' + $file.FullName
     if (-not ($CompilerLog | Where-Object { ($_.Trim() -replace '\s{2,}\([^)]*\)$', '') -in $compressed, $extended })) {
         throw "The Inno compiler did not embed $($file.Name) in the EXE."
+    }
+}
+if (-not ('InstallerPackageIcons' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class InstallerPackageIcons
+{
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconExW(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+    public static uint Count(string file) { return ExtractIconExW(file, -1, null, null, 0); }
+}
+'@
+}
+foreach ($name in 'Commutator.exe', 'CommutatorDesktop.exe') {
+    $file = Join-Path $PayloadDirectory $name
+    $details = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+    # The Start shortcut and the uninstall entry take their icon from these executables.
+    if ([InstallerPackageIcons]::Count($file) -lt 1 -or $details.ProductName -cne 'Коммутатор' -or
+        $details.CompanyName -cne $Publisher -or -not $details.FileDescription) {
+        throw "$name must carry the Commutator icon and publisher details."
     }
 }
 $embedded = [xml][IO.File]::ReadAllText((Join-Path $PayloadDirectory 'AppInfo.plist'))
@@ -70,4 +98,4 @@ foreach ($name in $payloads.Keys) {
     }
     finally { $stream.Dispose() }
 }
-"OK: $($packageFile.Name), application version $expected, SHA-256 $hash, embedded service, desktop, engines and drivers."
+"OK: $($packageFile.Name), application version $expected, SHA-256 $hash, publisher details, icons, embedded service, desktop, engines and drivers."

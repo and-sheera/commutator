@@ -48,7 +48,9 @@ if ($result -eq 1) { [Console]::Error.WriteLine('Подставная ошибк
 exit $result
 '@
     Copy-Item -LiteralPath (Join-Path $payload 'windows-package.ps1') -Destination $stage
-    & $compiler /Q "/O$stage" "/DWizardTest=$caseId" "/DWizardTestDirectory=$stage" /DPackageVersion=1.2.3.4 "/DPayloadDir=$payload" $installer | Out-Host
+    $branding = & (Join-Path $root 'scripts\windows-branding.ps1') -OutputDirectory (Join-Path $stage 'Branding')
+    & $compiler /Q "/O$stage" "/DWizardTest=$caseId" "/DWizardTestDirectory=$stage" /DPackageVersion=1.2.3.4 "/DPayloadDir=$payload" `
+        @($branding.InnoDefines) $installer | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Failed to build the wizard fixture.' }
     $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $resultFile
     foreach ($scenario in @(@(0, 0), @(3010, 3010), @(1, 3))) {
@@ -134,10 +136,11 @@ finally {
     $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $priorEvidence
     foreach ($file in [IO.Directory]::EnumerateFiles($payload)) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($payload)
-    $uninstallDirectory = Join-Path $stage 'Uninstall'
-    if (Test-Path -LiteralPath $uninstallDirectory) {
-        foreach ($file in [IO.Directory]::EnumerateFiles($uninstallDirectory)) { [IO.File]::Delete($file) }
-        [IO.Directory]::Delete($uninstallDirectory)
+    foreach ($directory in (Join-Path $stage 'Uninstall'), (Join-Path $stage 'Branding')) {
+        if (Test-Path -LiteralPath $directory) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($directory)) { [IO.File]::Delete($file) }
+            [IO.Directory]::Delete($directory)
+        }
     }
     foreach ($file in [IO.Directory]::EnumerateFiles($stage)) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($stage)

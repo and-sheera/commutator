@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Baseline,
     [Parameter(Mandatory)][string]$PayloadDirectory,
     [Parameter(Mandatory)][version]$Version,
-    [Parameter(Mandatory)][string]$Target
+    [Parameter(Mandatory)][string]$Target,
+    [Parameter(Mandatory)][string[]]$InnoDefines
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,7 +32,7 @@ foreach ($number in 1, 2) {
             -Target $Target -ApplicationVersion $fixtureVersion
         Copy-Item -LiteralPath $binary -Destination (Join-Path $PayloadDirectory 'Commutator.exe') -Force
     }
-    & $InnoCompiler /Q "/O$output" "/F$name" "/DPackageVersion=$fixtureVersion" "/DPayloadDir=$PayloadDirectory" $Installer | Out-Host
+    & $InnoCompiler /Q "/O$output" "/F$name" "/DPackageVersion=$fixtureVersion" "/DPayloadDir=$PayloadDirectory" @InnoDefines $Installer | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Failed to build $name installer fixture." }
 }
 $output

@@ -103,8 +103,21 @@ try {
     foreach ($name in $files.Keys) {
         Copy-Item -LiteralPath $files[$name] -Destination (Join-Path $payloadDirectory $name)
     }
-    $compilerLog = & $compiler "/O$stage" "/DPackageVersion=$version" "/DPayloadDir=$payloadDirectory" $installer |
-        Where-Object { $_ }
+    # Count the files the maintenance script installs: archives are extracted and Xray keeps only two files.
+    $installedSize = [long]0
+    foreach ($file in Get-ChildItem -LiteralPath $payloadDirectory -File) {
+        if ($file.Extension -ne '.zip') { $installedSize += $file.Length; continue }
+        $archive = [IO.Compression.ZipFile]::OpenRead($file.FullName)
+        try {
+            foreach ($entry in $archive.Entries) {
+                if ($file.Name -ne 'Xray.zip' -or $entry.FullName -in 'xray.exe', 'wintun.dll') { $installedSize += $entry.Length }
+            }
+        }
+        finally { $archive.Dispose() }
+    }
+    $branding = & (Join-Path $PSScriptRoot 'windows-branding.ps1') -OutputDirectory (Join-Path $build 'Branding')
+    $compilerLog = & $compiler "/O$stage" "/DPackageVersion=$version" "/DPayloadDir=$payloadDirectory" `
+        "/DInstalledSize=$installedSize" @($branding.InnoDefines) $installer | Where-Object { $_ }
     if ($LASTEXITCODE -ne 0) {
         $compilerLog | Out-Host
         throw 'Не удалось собрать установщик Коммутатора.'
@@ -114,11 +127,12 @@ try {
     Set-Content -LiteralPath "$package.sha256" -Encoding ASCII -Value "$hash  $packageName"
     if ($Test) {
         & (Join-Path $project 'Tests\VPNRouterWindowsTests\InstallerPackageTests.ps1') -Package $package `
-            -PayloadDirectory $payloadDirectory -CompilerLog $compilerLog | Out-Host
+            -PayloadDirectory $payloadDirectory -CompilerLog $compilerLog -Publisher $branding.Publisher | Out-Host
     }
     if ($AcceptanceFixtures) {
         & (Join-Path $project 'Tests\VPNRouterWindowsTests\New-InstallerLifecycleFixtures.ps1') -InnoCompiler $compiler `
-            -Installer $installer -Baseline $package -PayloadDirectory $payloadDirectory -Version $version -Target $DesktopTarget | Out-Host
+            -Installer $installer -Baseline $package -PayloadDirectory $payloadDirectory -Version $version -Target $DesktopTarget `
+            -InnoDefines $branding.InnoDefines | Out-Host
     }
     Copy-Item -LiteralPath $package -Destination $output -Force
     Copy-Item -LiteralPath "$package.sha256" -Destination "$output.sha256" -Force

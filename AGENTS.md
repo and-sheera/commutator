@@ -16,7 +16,7 @@ Windows — единый установщик собирает `scripts/build-wi
 Оболочка Slint — Rust 1.95+ и Cargo с `Cargo.lock`. Отдельное окно Windows собирает `scripts/build-desktop-windows.ps1`, связку Slint и Swift на Mac — `zsh scripts/build-desktop-macos.sh`.
 make release публикует релиз — агенту не запускать.
 make app требует полный Xcode: actool собирает Config/Symbols.xcassets (свои SF Symbols: kommutator.bar.* — строка меню, kommutator.off — «Обзор»).
-После замены Config/IconArtwork.png или правки scripts/make-icon.swift — make icon, результат коммитится.
+После замены Config/IconArtwork.png или правки scripts/make-icon.swift — make icon, результат коммитится. Значок и картинки мастера для Windows scripts/windows-branding.ps1 делает при каждой сборке.
 
 # Conventions
 - Имя в интерфейсе и текстах — «Коммутатор» (склоняется), его задаёт Config/ru.lproj/InfoPlist.strings. Латиницей — Commutator: файл .app, pkg, репозиторий. CFBundleDisplayName в AppInfo.plist совпадает с именем файла, иначе Finder не подставит русское имя.

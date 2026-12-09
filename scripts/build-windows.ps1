@@ -34,8 +34,16 @@ if (-not $ApplicationVersion) {
     $appInfo = [xml](Get-Content -Raw -LiteralPath (Join-Path $projectRoot 'Config\AppInfo.plist'))
     $ApplicationVersion = [version]$appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
 }
+$branding = & (Join-Path $PSScriptRoot 'windows-branding.ps1') -OutputDirectory (Join-Path $outputDirectory 'Branding')
 $versionSource = Join-Path $outputDirectory 'Version.cs'
-Set-Content -LiteralPath $versionSource -Encoding ASCII -Value ('[assembly: System.Reflection.AssemblyVersion("{0}")]' -f $ApplicationVersion)
+# Explorer, Task Manager and the service list show these values for Commutator.exe.
+Set-Content -LiteralPath $versionSource -Encoding UTF8 -Value @(
+    ('[assembly: System.Reflection.AssemblyVersion("{0}")]' -f $ApplicationVersion)
+    '[assembly: System.Reflection.AssemblyTitle("Служба Коммутатора")]'
+    ('[assembly: System.Reflection.AssemblyProduct("{0}")]' -f $branding.Product)
+    ('[assembly: System.Reflection.AssemblyCompany("{0}")]' -f $branding.Publisher)
+    ('[assembly: System.Reflection.AssemblyCopyright("{0}")]' -f $branding.Copyright)
+)
 $arguments = @(
     '/nologo'
     '/target:winexe'
@@ -51,6 +59,7 @@ $arguments = @(
     '/reference:System.Web.Extensions.dll'
     "/out:$output"
     "/resource:$projectRoot\Config\AppIcon.png,Commutator.AppIcon.png"
+    "/win32icon:$($branding.Icon)"
     $versionSource
     (Join-Path $sources 'AtomicFile.cs')
     (Join-Path $sources 'Program.cs')

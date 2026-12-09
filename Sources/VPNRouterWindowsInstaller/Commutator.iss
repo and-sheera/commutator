@@ -1,4 +1,8 @@
-﻿[Setup]
+﻿#ifndef BrandingDir
+  #error Передайте /DBrandingDir с результатом scripts\windows-branding.ps1.
+#endif
+
+[Setup]
 #ifdef WizardTest
 AppName={#WizardTest}
 #else
@@ -6,8 +10,20 @@ AppName=Коммутатор
 #endif
 AppId=Commutator
 AppVersion={#PackageVersion}
+AppPublisher={#AppPublisher}
+AppPublisherURL={#AppUrl}
+AppSupportURL={#AppUrl}/issues
+AppUpdatesURL={#AppUrl}/releases
+AppCopyright={#AppCopyright}
 VersionInfoVersion={#PackageVersion}
+VersionInfoDescription=Установка Коммутатора
+VersionInfoProductName=Коммутатор
 VersionInfoOriginalFileName=Commutator-Setup-x64.exe
+SetupIconFile={#BrandingDir}\AppIcon.ico
+#ifdef InstalledSize
+; The maintenance script installs the files, so Inno cannot measure them for the list of apps.
+UninstallDisplaySize={#InstalledSize}
+#endif
 OutputBaseFilename=Commutator-Setup-x64
 #ifdef WizardTest
 DefaultDirName={#WizardTestDirectory}\App
@@ -33,7 +49,9 @@ DisableProgramGroupPage=yes
 CloseApplications=no
 RestartApplications=no
 WizardStyle=modern windows11 dynamic
-WizardSmallImageFile=..\..\Config\AppIcon.png
+WizardImageFile={#BrandingDir}\WizardLight-*.png
+WizardImageFileDynamicDark={#BrandingDir}\WizardDark-*.png
+WizardSmallImageFile={#BrandingDir}\WizardSmall-*.png
 SetupArchitecture=x64
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
@@ -62,6 +80,13 @@ ru.FinishedLabel=Откройте «Коммутатор» из меню «Пу�
 ru.FinishedLabelNoIcons=Откройте «Коммутатор» из меню «Пуск».
 ru.FinishedRestartLabel=Чтобы завершить установку Коммутатора, перезагрузите компьютер. Перезагрузить сейчас?
 ru.ConfirmUninstall=Удалить «%1», профили VPN и правила маршрутизации?
+ru.UninstallAppTitle=Удаление
+ru.UninstallAppFullTitle=Удаление — %1
+ru.WizardUninstalling=Удаление
+ru.UninstalledAndNeedsRestart=Чтобы завершить удаление Коммутатора, перезагрузите компьютер. Перезагрузить сейчас?
+ru.UninstallStatusLabel=Подождите, пока Коммутатор будет удалён с компьютера.
+ru.UninstalledAll=Коммутатор удалён с компьютера.
+ru.UninstalledMost=Коммутатор удалён.%n%nЧасть элементов удалить не удалось. Их можно удалить вручную.
 
 #ifndef WizardTest
 [UninstallDelete]
@@ -276,9 +301,15 @@ begin
 #endif
   InstallOutput := '';
   UninstallProgressForm.StatusLabel.Caption := 'Остановка службы и удаление компонентов…';
-  if not ExecAndLogOutput(PowerShellPath, PackageCommand(MaintenanceScript) + ' -Uninstall -Quiet -KeepMaintenance',
-    '', SW_HIDE, ewWaitUntilTerminated, ExitCode, @ReportInstallOutput) then
-    FailInstallation('Не удалось запустить сценарий удаления. ' + SysErrorMessage(ExitCode));
+  // The script reports no percentage, so show activity the same way as the install wizard.
+  UninstallProgressForm.ProgressBar.Style := npbstMarquee;
+  try
+    if not ExecAndLogOutput(PowerShellPath, PackageCommand(MaintenanceScript) + ' -Uninstall -Quiet -KeepMaintenance',
+      '', SW_HIDE, ewWaitUntilTerminated, ExitCode, @ReportInstallOutput) then
+      FailInstallation('Не удалось запустить сценарий удаления. ' + SysErrorMessage(ExitCode));
+  finally
+    UninstallProgressForm.ProgressBar.Style := npbstNormal;
+  end;
   RestartAfterUninstall := ExitCode = RestartRequired;
   if (ExitCode <> 0) and not RestartAfterUninstall then
   begin
