@@ -74,6 +74,9 @@ namespace Commutator
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
                 ReportsDiagnosticStateWithoutPrivateNames(catalog);
                 Console.WriteLine("OK: the diagnostic report includes engine and DNS status without private data.");
+                ChecksEachDirectionThroughItsOwnResolver(catalog);
+                ChecksTheServerOnlyWhereTheEngineCan(catalog);
+                Console.WriteLine("OK: a direction's check names its way and its DNS, and the server check is offered only for Xray.");
                 RecordsConnectionsWithTheirRoutes();
                 KeepsTrafficInMemoryAndOutOfTheReport(catalog);
                 ReportsRecordedTrafficToTheWindow();
@@ -347,6 +350,21 @@ namespace Commutator
             Equal("NoResolvers interface=17 code=0", report[5]);
             if (report.Any(line => line.Contains("Офис") || line.Contains(".example") || line.Contains("Ссылка") || line.Contains("Подписка")))
                 throw new Exception("The copied log named a VPN.");
+
+            // Whatever an engine line carries, the copy hides server addresses, keys, mail and certificate
+            // fields, and keeps one alias per address so a route and a handshake still tie together.
+            string key = Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray());
+            var engine = client.LogReport("Маршрутизация: подключена", new[]
+            {
+                "handshake with 198.51.100.8:51820 PrivateKey = " + key,
+                "route 198.51.100.8 via 10.8.0.1, CN=Acme CA, emailAddress=admin@acme.example",
+                "peer [2001:db8::8]:51820"
+            }).Split(new[] { Environment.NewLine }, StringSplitOptions.None);
+            string tail = string.Join("|", engine.Skip(engine.Length - 3));
+            Equal("handshake with адрес#1:51820 PrivateKey = BwcH…|route адрес#1 via 10.8.0.1, CN=<скрыто>, emailAddress=<скрыто>|" +
+                "peer [адрес#2]:51820", tail);
+            if (engine.Any(line => line.Contains("198.51.100.8") || line.Contains(key) || line.Contains("acme.example")))
+                throw new Exception("The copied log exposed a server address, a key or a mail address.");
         }
 
         private static void AnswersQuestionsByButtonPlace()
@@ -2370,6 +2388,213 @@ namespace Commutator
             finally
             {
                 service.BeginShutdown().GetAwaiter().GetResult();
+            }
+        }
+
+        // A DNS answer to one query: its question and one A record, as a resolver gives it.
+        private static byte[] AnswerA(byte[] query, string address)
+        {
+            int end = 12;
+            while (query[end] != 0)
+                end += query[end] + 1;
+            end += 5;
+            var answer = new List<byte>(query.Take(end));
+            answer[2] = 0x81;
+            answer[3] = 0x80;
+            answer[6] = 0;
+            answer[7] = 1;
+            answer[8] = answer[9] = answer[10] = answer[11] = 0;
+            answer.AddRange(new byte[] { 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4 });
+            answer.AddRange(IPAddress.Parse(address).GetAddressBytes());
+            return answer.ToArray();
+        }
+
+        private static void ChecksEachDirectionThroughItsOwnResolver(string catalog)
+        {
+            var system = new FakeRouting { Physical = 7 };
+            string folder = Path.Combine(catalog, "connection-check");
+            Directory.CreateDirectory(folder);
+            var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
+            // No network DNS here: the direct way has nobody to ask, so its check says so.
+            var session = new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(), new DnsDiagnostics(), system);
+            session.InstallProtection(null, null);
+            try { CheckEachDirection(session); }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void CheckEachDirection(SplitRoutingSession session)
+        {
+            int asked = 0;
+            var work = new DnsUpstream(11)
+            {
+                Connected = true,
+                TunnelResolvers = new[] { new DnsServer(IPAddress.Parse("10.8.0.1"), 11, (server, query, stop) =>
+                {
+                    Interlocked.Increment(ref asked);
+                    return AnswerA(query, "192.0.2.10");
+                }) }
+            };
+            var home = new DnsUpstream(12)
+            {
+                Connected = true,
+                TunnelResolvers = new[] { new DnsServer(IPAddress.Parse("10.9.0.1"), 12, (server, query, stop) =>
+                {
+                    throw new IOException("The test resolver does not answer.");
+                }) }
+            };
+            var tunnels = new Dictionary<string, DnsUpstream> { { "work.ovpn", work }, { "home.ovpn", home }, { "office.ovpn", new DnsUpstream(13) } };
+            var settings = new RoutingDirections("home", new[]
+            {
+                new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
+                new RoutingDirection("direct", "Напрямую", true, "direct", "direct.test"),
+                new RoutingDirection("office", "Офис", true, "office.ovpn", "office.test"),
+                new RoutingDirection("soft", "Мягкий", true, "office.ovpn", "soft.test", blockWhenDown: false),
+                new RoutingDirection("home", "Дом", true, "home.ovpn", "")
+            });
+            session.Configure(settings, tunnels);
+            Func<string, string> check = id => session.CheckConnection(settings.Items.First(item => item.Id == id), CancellationToken.None);
+
+            Equal("VPN подключён · DNS VPN отвечает.", check("work"));
+            Equal("1", asked.ToString());
+            Equal("VPN подключён · DNS VPN не ответил на тестовый запрос.", check("home"));
+            Equal("VPN недоступен. Трафик заблокирован.", check("office"));
+            Equal("VPN недоступен, используется прямой выход · DNS обычной сети не ответил на тестовый запрос.", check("soft"));
+            Equal("Прямой выход · DNS обычной сети не ответил на тестовый запрос.", check("direct"));
+            // A resolver busy with the user's own queries is not reported as down.
+            for (int i = 0; i < 16; i++)
+                work.Requests.Wait(0);
+            try { Equal("VPN подключён · DNS VPN обрабатывает другие запросы. Повторите проверку.", check("work")); }
+            finally { work.Requests.Release(16); }
+            Equal("1", asked.ToString());
+            using (var stopped = new CancellationTokenSource())
+            {
+                stopped.Cancel();
+                Equal("Маршрутизация сейчас меняется.", session.CheckConnection(settings.Items[0], stopped.Token));
+            }
+        }
+
+        // A SOCKS5 door with a login, as Xray opens for the service's own checks.
+        private sealed class SocksDoor : IDisposable
+        {
+            private readonly System.Net.Sockets.TcpListener listener =
+                new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            public readonly string User = "probe", Password = "door-secret";
+            public volatile string Answer = "HTTP/1.1 204 No Content\r\n\r\n";
+            public int Requests;
+
+            public SocksDoor()
+            {
+                listener.Start();
+                Task.Run(() => Serve());
+            }
+
+            public int Port { get { return ((IPEndPoint)listener.LocalEndpoint).Port; } }
+
+            private void Serve()
+            {
+                while (true)
+                {
+                    System.Net.Sockets.TcpClient client;
+                    try { client = listener.AcceptTcpClient(); }
+                    catch (System.Net.Sockets.SocketException) { return; }
+                    catch (ObjectDisposedException) { return; }
+                    catch (InvalidOperationException) { return; }
+                    using (client)
+                    using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            Read(stream, 3);
+                            stream.Write(new byte[] { 5, 2 }, 0, 2);
+                            string user = Encoding.ASCII.GetString(Read(stream, Read(stream, 2)[1]));
+                            string password = Encoding.ASCII.GetString(Read(stream, Read(stream, 1)[0]));
+                            bool allowed = user == User && password == Password;
+                            stream.Write(new byte[] { 1, (byte)(allowed ? 0 : 1) }, 0, 2);
+                            if (!allowed)
+                                continue;
+                            var request = Read(stream, 5);
+                            Read(stream, request[4] + 2);
+                            stream.Write(new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 }, 0, 10);
+                            var http = new StringBuilder();
+                            while (!http.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                                http.Append((char)Read(stream, 1)[0]);
+                            Interlocked.Increment(ref Requests);
+                            var reply = Encoding.ASCII.GetBytes(Answer);
+                            stream.Write(reply, 0, reply.Length);
+                        }
+                        catch (IOException) { }
+                    }
+                }
+            }
+
+            private static byte[] Read(Stream stream, int count)
+            {
+                var buffer = new byte[count];
+                for (int read = 0; read < count;)
+                {
+                    int got = stream.Read(buffer, read, count - read);
+                    if (got == 0)
+                        throw new IOException("The probe closed the connection.");
+                    read += got;
+                }
+                return buffer;
+            }
+
+            public void Dispose() { listener.Stop(); }
+        }
+
+        private static void ChecksTheServerOnlyWhereTheEngineCan(string catalog)
+        {
+            var started = new TaskCompletionSource<RoutingUpdates>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var service = new RoutingController(catalog, async (updates, stop, status) =>
+            {
+                string folder = Path.Combine(catalog, "server-check");
+                Directory.CreateDirectory(folder);
+                var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
+                updates.Session = new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(), new DnsDiagnostics(),
+                    new FakeRouting { Physical = 7 });
+                started.TrySetResult(updates);
+                await Task.Delay(Timeout.Infinite, stop);
+            });
+            Equal("Маршрутизация ещё не подключена.", service.Dispatch(new[] { "directions.check-server", "personal" })[0]);
+            service.Dispatch(new[] { "start", "personal.ovpn", "", "", "" });
+            try
+            {
+                if (!started.Task.Wait(3000))
+                    throw new TimeoutException("Routing did not start.");
+                var updates = started.Task.Result;
+                Equal("Направление выключено или недоступно.", service.Dispatch(new[] { "directions.check-connection", "work" })[0]);
+                // OpenVPN, AmneziaWG and WireGuard have no server check of their own: only Xray answers one.
+                Equal("Проверка сервера для этого направления пока недоступна.",
+                    service.Dispatch(new[] { "directions.check-server", "personal" })[0]);
+                string profile = updates.Current.Items.First(item => item.Id == "personal").Profile;
+                using (var door = new SocksDoor())
+                {
+                    updates.XrayChecks = new Dictionary<string, XrayTunnel>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        { profile, new XrayTunnel(door.Port, door.User, door.Password) }
+                    };
+                    Equal("Личный · Сервер Xray ответил.", service.Dispatch(new[] { "directions.check-server", "personal" })[0]);
+                    door.Answer = "HTTP/1.1 502 Bad Gateway\r\n\r\n";
+                    Equal("Личный · Сервер Xray не ответил на тестовый запрос.",
+                        service.Dispatch(new[] { "directions.check-server", "personal" })[0]);
+                    Equal("2", door.Requests.ToString());
+                    // A door the service did not open, or a wrong login, is no answer either.
+                    updates.XrayChecks = new Dictionary<string, XrayTunnel>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        { profile, new XrayTunnel(door.Port, door.User, "wrong") }
+                    };
+                    Equal("Личный · Сервер Xray не ответил на тестовый запрос.",
+                        service.Dispatch(new[] { "directions.check-server", "personal" })[0]);
+                    Equal("2", door.Requests.ToString());
+                }
+            }
+            finally
+            {
+                service.BeginShutdown().GetAwaiter().GetResult();
+                string folder = Path.Combine(catalog, "server-check");
+                if (Directory.Exists(folder))
+                    Directory.Delete(folder, true);
             }
         }
 

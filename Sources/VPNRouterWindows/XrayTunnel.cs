@@ -29,6 +29,14 @@ namespace Commutator
 
         public XrayTunnel(VpnProfiles profiles) { this.profiles = profiles; }
 
+        // The service tests stand a SOCKS door of their own in for the engine's.
+        internal XrayTunnel(int probePort, string user, string password)
+        {
+            this.probePort = probePort;
+            this.user = user;
+            this.password = password;
+        }
+
         public static string InstalledExecutable(string catalog)
         {
             // Restrict execution to the service's ACL-protected catalog because WFP permits the engine's transport.
