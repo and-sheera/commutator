@@ -7,6 +7,9 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $manifest = Join-Path $root 'Sources\CommutatorDesktop\Cargo.toml'
 $targetDir = Join-Path $root 'Build\Slint'
+if ($env:CARGO_TARGET_DIR) {
+    $targetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_TARGET_DIR)
+}
 $output = Join-Path $root 'Build\Windows\CommutatorDesktop.exe'
 $cargo = Get-Command cargo -CommandType Application
 $branding = & (Join-Path $PSScriptRoot 'windows-branding.ps1') -OutputDirectory (Join-Path $root 'Build\Windows\Branding')

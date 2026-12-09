@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::windows::{ffi::OsStrExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -11,6 +11,26 @@ pub struct Bridge {
     client: Option<(Child, BufReader<ChildStdout>)>,
 }
 
+const CLIENT_DISCONNECTED: &str = "Клиент службы Коммутатора перестал отвечать.";
+const CLIENT_MISSING: &str = "Рядом с CommutatorDesktop.exe отсутствует Commutator.exe. Запустите установленный Коммутатор из меню «Пуск». Для первой установки используйте установщик.";
+
+fn start_client(executable: &Path, activation_event: &str) -> Result<Child, &'static str> {
+    Command::new(executable)
+        .arg("--desktop-client")
+        .arg("--tray")
+        .arg(std::process::id().to_string())
+        .env("COMMUTATOR_DESKTOP_ACTIVATION_EVENT", activation_event)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => CLIENT_MISSING,
+            _ => "Не удалось запустить клиент службы Коммутатора.",
+        })
+}
+
 impl Bridge {
     pub fn new(activation_event: &str) -> Self {
         Self {
@@ -19,51 +39,49 @@ impl Bridge {
         }
     }
 
-    fn exchange(&mut self, request: Value) -> Option<Reply> {
+    fn exchange(&mut self, request: Value) -> Result<Reply, &'static str> {
         if self.client.is_none() {
             let executable = std::env::current_exe()
-                .ok()?
+                .map_err(|_| "Не удалось определить путь к приложению Коммутатор.")?
                 .with_file_name("Commutator.exe");
-            let mut child = Command::new(executable)
-                .arg("--desktop-client")
-                .arg("--tray")
-                .arg(std::process::id().to_string())
-                .env("COMMUTATOR_DESKTOP_ACTIVATION_EVENT", &self.activation_event)
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let output = BufReader::new(child.stdout.take()?);
+            let mut child = start_client(&executable, &self.activation_event)?;
+            let output = BufReader::new(child.stdout.take().ok_or(CLIENT_DISCONNECTED)?);
             self.client = Some((child, output));
         }
-        let (child, output) = self.client.as_mut()?;
-        let input = child.stdin.as_mut()?;
-        serde_json::to_writer(&mut *input, &request).ok()?;
-        input.write_all(b"\n").ok()?;
-        input.flush().ok()?;
+        let (child, output) = self.client.as_mut().ok_or(CLIENT_DISCONNECTED)?;
+        let input = child.stdin.as_mut().ok_or(CLIENT_DISCONNECTED)?;
+        serde_json::to_writer(&mut *input, &request).map_err(|_| CLIENT_DISCONNECTED)?;
+        input.write_all(b"\n").map_err(|_| CLIENT_DISCONNECTED)?;
+        input.flush().map_err(|_| CLIENT_DISCONNECTED)?;
         let mut line = String::new();
-        output.read_line(&mut line).ok()?;
-        serde_json::from_str(&line).ok()
+        output
+            .read_line(&mut line)
+            .map_err(|_| CLIENT_DISCONNECTED)?;
+        serde_json::from_str(&line).map_err(|_| CLIENT_DISCONNECTED)
     }
 }
 
 impl Backend for Bridge {
     fn request(&mut self, request: Value) -> Reply {
-        self.exchange(request).unwrap_or_else(|| {
+        self.exchange(request).unwrap_or_else(|message| {
             if let Some((mut child, _)) = self.client.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            Reply::unavailable("Не удалось запустить клиент службы Коммутатора.")
+            Reply::unavailable(message)
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Instance;
+    use super::{CLIENT_MISSING, Instance, start_client};
+
+    #[test]
+    fn missing_companion_reports_how_to_open_the_installed_app() {
+        let missing = std::env::temp_dir().join(format!("Commutator-{}.exe", uuid::Uuid::new_v4()));
+        assert_eq!(start_client(&missing, "").err(), Some(CLIENT_MISSING));
+    }
 
     #[test]
     fn windows_from_different_directories_activate_independently() {

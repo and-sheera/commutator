@@ -532,12 +532,24 @@ pub fn run(
     let draft = Rc::new(VecModel::<Route>::default());
     let saved_fallback = Rc::new(std::cell::RefCell::new(SharedString::default()));
     window.set_routes(draft.clone().into());
-    window.set_route_names(
-        Rc::new(slint::MapModel::new(draft.clone(), |row: Route| {
-            StandardListViewItem::from(row.name)
+    window.on_route_items(|routes, fallback, choices| {
+        Rc::new(slint::MapModel::new(routes, move |row: Route| {
+            let detail = if row.id == fallback {
+                "Остальной трафик".into()
+            } else {
+                choices
+                    .iter()
+                    .find(|vpn| vpn.id == row.vpn)
+                    .map_or_else(SharedString::default, |vpn| vpn.name)
+            };
+            if detail.is_empty() {
+                StandardListViewItem::from(row.name)
+            } else {
+                StandardListViewItem::from(SharedString::from(format!("{}\n{}", row.name, detail)))
+            }
         }))
-        .into(),
-    );
+        .into()
+    });
     window.on_choice_index(|choices, id| {
         choices
             .iter()
