@@ -193,11 +193,11 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
     #expect(throws: RouterErrorInfo.self) {
         try AmneziaWGProfileParser.parse("""
             [Interface]
-            PrivateKey = secret
+            PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
             Address = 10.0.0.2/32
             PostUp = touch /tmp/owned
             [Peer]
-            PublicKey = peer
+            PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
             Endpoint = vpn.example:51820
             AllowedIPs = 0.0.0.0/0
             """)
@@ -207,13 +207,13 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
 @Test func amneziaParserProducesSetConf() throws {
     let profile = try AmneziaWGProfileParser.parse("""
         [Interface]
-        PrivateKey = secret
+        PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
         Address = 10.0.0.2/32, fd00::2/128
         DNS = 1.1.1.1
         Jc = 4
 
         [Peer]
-        PublicKey = peer
+        PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
         Endpoint = vpn.example:51820
         AllowedIPs = 0.0.0.0/0, ::/0
         """)
@@ -225,12 +225,12 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
 
     let wireGuard = try AmneziaWGProfileParser.parse("""
         [Interface]
-        PrivateKey = secret
+        PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
         Address = 10.0.0.2/32
         SaveConfig = true
 
         [Peer]
-        PublicKey = peer
+        PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
         Endpoint = vpn.example:51820
         AllowedIPs = 0.0.0.0/0
         """)
@@ -240,8 +240,8 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
 }
 
 /// Mirrors Qt's `qCompress`: 4-byte big-endian uncompressed size, then a zlib
-/// stream (the Adler-32 trailer, which nothing reads, is left out), base64url
-/// with no padding.
+/// stream with its Adler-32 trailer, which the core checks; base64url with no
+/// padding.
 private func makeVpnLink(_ json: [String: Any]) throws -> String {
     let data = try JSONSerialization.data(withJSONObject: json)
     let source = [UInt8](data)
@@ -256,6 +256,10 @@ private func makeVpnLink(_ json: [String: Any]) throws -> String {
     withUnsafeBytes(of: &size) { blob.append(contentsOf: $0) }
     blob.append(contentsOf: [0x78, 0xDA])
     blob.append(contentsOf: compressed[0..<compressedCount])
+    var a: UInt32 = 1, b: UInt32 = 0
+    for byte in source { a = (a + UInt32(byte)) % 65521; b = (b + a) % 65521 }
+    var checksum = ((b << 16) | a).bigEndian
+    withUnsafeBytes(of: &checksum) { blob.append(contentsOf: $0) }
     let base64 = blob.base64EncodedString()
         .replacingOccurrences(of: "+", with: "-")
         .replacingOccurrences(of: "/", with: "_")
@@ -267,12 +271,12 @@ private let testAmneziaNativeConfig = """
     [Interface]
     Address = 10.8.1.2/32
     DNS = 1.1.1.1, 1.0.0.1
-    PrivateKey = client-priv
+    PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
     Jc = 4
 
     [Peer]
-    PublicKey = server-pub
-    PresharedKey = psk
+    PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
+    PresharedKey = cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrMTI=
     AllowedIPs = 0.0.0.0/0, ::/0
     Endpoint = vpn.example:51820
     PersistentKeepalive = 25
@@ -281,7 +285,7 @@ private let testAmneziaNativeConfig = """
 /// testAmneziaNativeConfig in an "amnezia-awg2" container with mtu "1376",
 /// packed by Python's zlib the way Qt packs it: the helper above shares the
 /// decoder's framework, so only this catches a mismatch with the real format.
-private let qtPackedAmneziaLink = "vpn://AAACXnjahZHBTsMwDIbve4oq565ruxWmShwQcBiTpkoc1wlljcci0jRK0g6Y9u44CUIrF5IenP_7nbj2eRLhIk0nLeUStCFltPWaW-ffaOxCE6GthC9Op_T0lpN4bEQNLeNsDwQ19hWvOXBnIOeahEONp5psV9KCPtAGdnUt7xnTYEx0F2VpskyyJJ_Nc9QfNy9OS_yOMUhxZwgqzQdqYQ2fyBvBQdqpQg3Rc4PSAgP8thWAdg9U_V7wJtgN6AH0VPV7fxGYI9XAAlPm3ZUjRHcCtqpcRal_NJ2lcVSWsxTxk2Sq49IiHJRM4IO2SkBZZMvc4Qpby43FktYAigo-ADrzoiYx_vixM3ZDWwhtuMoPWHXaOlQUi3zhhNb2wZrNb29qcvnTf99ql-R67JPIiF8m42gX0gmDA-2FffhnzIRJkzn2M4MrOQ-ynwiZXL4BtXSmTQ"
+private let qtPackedAmneziaLink = "vpn://AAACNnicjVFhT8IwEP0rpJ9xbENUSPiAinMQyRQzcIyYbjugseuWtgyQ8N-9bUT9ZEzb5N57d5e7viOJM6EpEyAV6TUWxx-MkNBUwCejF3S3tkkT8W6N9JFwqvQ7Zq5YickxJDUIEYVk4QoNckVjWIahGCSJBKUa_YZlGjeGZditto38_WRackZ1mhiYeCwUPMkKqmEMB9Snjq8ipzuP2iMVDDc8cvaFb3cPkfPiBrO9iqykiNP9x9Or28faUYw1lxjgXXgAspzA20acxXW_2PF5nGoO81sezEcymPNdMPMP1PY739rsgb3Zz_1qFlAbKiE5Vz9O5H_eeZoB59kOEtcrtzerBc2W2Wz0ei0T5aFI8owJjWKRCwP2NM059DrWjV3KHnrClAahxwA55awAzLQ7IToRklRv69-22tdXNbXJlJ7QFGr-V8tazjOpS6nqfyKn0xIdTWBFt1zf_eV6IpRV8mevyOkLYwS2MA"
 
 private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: String = "awg", lastConfig: [String: Any]? = nil) throws -> String {
     let lastConfig = lastConfig ?? ["config": testAmneziaNativeConfig, "hostName": "vpn.example", "port": 51820]
@@ -859,11 +863,11 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect(throws: RouterErrorInfo.self) {
         try AmneziaWGProfileParser.parse("""
             [Interface]
-            PrivateKey = secret
+            PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
             Address = 10.0.0.2/32
             ThisLineHasNoEquals
             [Peer]
-            PublicKey = peer
+            PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
             Endpoint = vpn.example:51820
             AllowedIPs = 0.0.0.0/0
             """)
@@ -885,7 +889,7 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect {
         try AmneziaWGProfileParser.parse(short)
     } throws: { error in
-        (error as? RouterErrorInfo)?.message == "Ровно один AWG peer должен содержать 0.0.0.0/0"
+        (error as? RouterErrorInfo)?.message == "Профилю VPN нужны IPv4 Address, PrivateKey и один Peer с PublicKey, Endpoint и AllowedIPs = 0.0.0.0/0."
     }
 }
 
@@ -951,7 +955,7 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
 }
 
 @Test func amneziaPassesProtocol3KeysThroughToSetConf() throws {
-    // AmneziaWG 3.x adds interface knobs; awg setconf validates them, not us.
+    // AmneziaWG 3.x adds interface knobs; the core lists them, awg setconf checks their values.
     let profile = try AmneziaWGProfileParser.parse("""
         [Interface]
         PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=

@@ -1817,7 +1817,7 @@ namespace Commutator
                 var saved = new VpnProfiles(catalog).ReadWireGuard(awg);
                 Equal("1.1.1.1,1.0.0.1", string.Join(",", saved.Dns.Select(address => address.ToString())));
                 string runtime = saved.RuntimeConfig(IPAddress.Parse("192.0.2.6"));
-                foreach (string line in new[] { "Table = off", "Address = 10.1.1.2/32", "mtu = 1380", "jc = 4",
+                foreach (string line in new[] { "Table = off", "Address = 10.1.1.2/32", "MTU = 1380", "Jc = 4",
                     "Endpoint = 192.0.2.6:51820", "PersistentKeepalive = 25" })
                     if (!runtime.Split('\n').Contains(line))
                         throw new Exception("The runtime config did not preserve the expected VPN settings.");

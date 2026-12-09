@@ -1,3 +1,4 @@
+import Foundation
 import RoutingCoreABI
 
 /// The Rust handle is populated during initialization and read concurrently by the DNS proxy and daemon.
@@ -79,5 +80,31 @@ public enum RoutingPathState {
         case UInt32(COMMUTATOR_TRAFFIC_TUNNEL): return .tunnel
         default: return .blocked
         }
+    }
+}
+
+/// One core operation, as Windows calls it: JSON in, `{"ok": …}` or
+/// `{"error": "text for the user"}` out.
+enum CoreCall {
+    struct Text: Encodable { let text: String }
+
+    private struct Reply<Value: Decodable>: Decodable {
+        let ok: Value?
+        let error: String?
+    }
+
+    static func run<Input: Encodable, Value: Decodable>(
+        _ operation: String, _ input: Input, as type: Value.Type
+    ) throws -> Value {
+        let failure = RouterErrorInfo(.invalidConfiguration, "Ядро Коммутатора не смогло выполнить действие.")
+        let request = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
+        guard let reply = commutator_call(operation, request) else { throw failure }
+        defer { commutator_string_free(reply) }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoded = try? decoder.decode(Reply<Value>.self, from: Data(String(cString: reply).utf8))
+        if let error = decoded?.error { throw RouterErrorInfo(.invalidConfiguration, error) }
+        guard let value = decoded?.ok else { throw failure }
+        return value
     }
 }

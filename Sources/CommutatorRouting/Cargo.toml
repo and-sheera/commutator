@@ -11,6 +11,8 @@ ffi = []
 
 # Agreed in local/rust-desktop-shell/issues/04: serde, serde_json, idna, base64 and miniz_oxide.
 [dependencies]
+base64 = "0.23"
 idna = "1.1"
+miniz_oxide = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

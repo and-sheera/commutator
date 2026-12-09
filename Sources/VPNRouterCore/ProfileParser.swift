@@ -1,4 +1,3 @@
-import Compression
 import Foundation
 
 /// One `remote` line of a profile: a server openvpn may connect to.
@@ -245,220 +244,55 @@ public struct AmneziaWGProfile: Sendable {
     public let addresses: [String]
     public let dnsServers: [String]
     public let endpoint: String
+    /// The endpoint without its port: what a resolver, a route and a pass rule take.
+    public let endpointHost: String
     public let supportsIPv6: Bool
     public let mtu: Int?
     /// WireGuard when the profile uses only native keys; AmneziaWG when at
-    /// least one non-empty protocol extension is present.
+    /// least one protocol extension is present.
     public let protocolTitle: String
-
-    /// The endpoint without its port: what a resolver, a route and a pass rule take.
-    public var endpointHost: String {
-        if endpoint.hasPrefix("["), let end = endpoint.firstIndex(of: "]") {
-            return String(endpoint[endpoint.index(after: endpoint.startIndex)..<end])
-        }
-        return endpoint.split(separator: ":").first.map(String.init) ?? endpoint
-    }
 }
 
+/// The shared core checks the profile and unpacks Amnezia's link, as on Windows:
+/// only the keys it lists reach awg setconf. This side renders what awg setconf
+/// takes; addresses, DNS and MTU stay the daemon's to apply.
 public enum AmneziaWGProfileParser {
+    private struct Parsed: Decodable {
+        let `protocol`: String
+        let interface: [[String]]
+        let peer: [[String]]
+        let addresses: [String]
+        let dns: [String]
+        let allowedIps: [String]
+        let host: String
+        let endpoint: String
+        let keepalive: Int
+        let mtu: Int?
+        let ipv6: Bool
+    }
+
     public static func parse(_ text: String) throws -> AmneziaWGProfile {
-        var section = ""
-        var interfaceLines: [String] = []
-        var peerSections: [[String]] = []
-        var currentPeer: [String] = []
-        var addresses: [String] = []
-        var dns: [String] = []
-        var endpoint: String?
-        var mtu: Int?
-        var defaultPeers = 0
-        var currentPeerHasDefault = false
-        var currentPeerHasKeepalive = false
-        var supportsIPv6 = false
-        var usesAmneziaExtensions = false
-        let wireGuardInterfaceKeys: Set<String> = ["privatekey", "listenport", "fwmark"]
-        let wireGuardPeerKeys: Set<String> = ["publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive"]
-
-        func finishPeer() {
-            guard !currentPeer.isEmpty else { return }
-            var peer = currentPeer
-            if !currentPeerHasKeepalive { peer.append("PersistentKeepalive = 25") }
-            peerSections.append(peer)
-            if currentPeerHasDefault { defaultPeers += 1 }
-        }
-
-        for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
-            if line.hasPrefix("[") && line.hasSuffix("]") {
-                if section == "peer" { finishPeer(); currentPeer = []; currentPeerHasDefault = false; currentPeerHasKeepalive = false }
-                section = String(line.dropFirst().dropLast()).lowercased()
-                guard section == "interface" || section == "peer" else {
-                    throw RouterErrorInfo(.invalidConfiguration, "Неизвестная секция AWG: \(line)")
-                }
-                continue
-            }
-            // Split on the first "=" by index: `split` drops empty fields, so a
-            // blank knob like "I2 =" would look like a line with no separator at
-            // all, and a base64 key ending in "=" must keep its padding.
-            guard let separator = line.firstIndex(of: "=") else {
-                throw RouterErrorInfo(.invalidConfiguration, "Некорректная строка AWG: \(line)")
-            }
-            let rawKey = String(line[..<separator]).trimmingCharacters(in: .whitespaces)
-            let value = String(line[line.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
-            guard !rawKey.isEmpty else { throw RouterErrorInfo(.invalidConfiguration, "Некорректная строка AWG: \(line)") }
-            let key = rawKey.lowercased()
-            if section == "interface" {
-                switch key {
-                case "address": addresses += value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                case "dns": dns += value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                // Dropping MTU silently blackholes large packets on links that
-                // need a smaller one; routing tables stay ours, so "table" does not.
-                case "mtu":
-                    guard let value = Int(value), (1280...9000).contains(value) else {
-                        throw RouterErrorInfo(.invalidConfiguration, "Некорректный MTU в AWG-профиле")
-                    }
-                    mtu = value
-                // wg-quick's own keys, not WireGuard's: awg setconf rejects them.
-                case "table", "saveconfig": break
-                case "preup", "postup", "predown", "postdown":
-                    throw RouterErrorInfo(.invalidConfiguration, "Скрипты в AWG-профиле не поддерживаются")
-                // I1..I5 are routinely left blank; an empty knob sets nothing and
-                // awg setconf rejects a bare "I2 =".
-                default: if !value.isEmpty {
-                    interfaceLines.append("\(rawKey) = \(value)")
-                    usesAmneziaExtensions = usesAmneziaExtensions || !wireGuardInterfaceKeys.contains(key)
-                }
-                }
-            } else if section == "peer" {
-                if !value.isEmpty {
-                    currentPeer.append("\(rawKey) = \(value)")
-                    usesAmneziaExtensions = usesAmneziaExtensions || !wireGuardPeerKeys.contains(key)
-                }
-                if key == "endpoint" { endpoint = value }
-                if key == "persistentkeepalive" { currentPeerHasKeepalive = true }
-                if key == "allowedips" {
-                    let values = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                    // AllowedIPs may span several lines, each adding to the list.
-                    currentPeerHasDefault = currentPeerHasDefault || values.contains("0.0.0.0/0")
-                    supportsIPv6 = supportsIPv6 || values.contains("::/0")
-                }
-            } else {
-                throw RouterErrorInfo(.invalidConfiguration, "Параметр AWG находится вне секции")
-            }
-        }
-        if section == "peer" { finishPeer() }
-
-        guard !addresses.isEmpty else { throw RouterErrorInfo(.invalidConfiguration, "В AWG-профиле отсутствует Address") }
-        guard addresses.allSatisfy({ CIDR($0) != nil }), addresses.contains(where: { !$0.contains(":") }) else {
-            throw RouterErrorInfo(.invalidConfiguration, "AWG Address должен содержать корректный IPv4 CIDR")
-        }
-        guard dns.allSatisfy({ IPAddress($0) != nil }) else {
-            throw RouterErrorInfo(.invalidConfiguration, "Некорректный DNS в AWG-профиле")
-        }
-        guard interfaceLines.contains(where: { $0.lowercased().hasPrefix("privatekey ") }) else {
-            throw RouterErrorInfo(.invalidConfiguration, "В AWG-профиле отсутствует PrivateKey")
-        }
-        guard defaultPeers == 1 else {
-            throw RouterErrorInfo(.invalidConfiguration, "Ровно один AWG peer должен содержать 0.0.0.0/0")
-        }
-        guard peerSections.count == 1 else {
-            throw RouterErrorInfo(.invalidConfiguration, "MVP поддерживает ровно один AWG peer")
-        }
-        guard let endpoint, !endpoint.isEmpty else { throw RouterErrorInfo(.invalidConfiguration, "В AWG-профиле отсутствует Endpoint") }
-        guard validEndpoint(endpoint) else { throw RouterErrorInfo(.invalidConfiguration, "Некорректный AWG Endpoint") }
-
-        var rendered = ["[Interface]"] + interfaceLines
-        for peer in peerSections { rendered += ["", "[Peer]"] + peer }
+        let parsed = try CoreCall.run("parse_wireguard", CoreCall.Text(text: text), as: Parsed.self)
+        let interface = parsed.interface.map { "\($0[0]) = \($0[1])" }
+        let peer = parsed.peer.map { "\($0[0]) = \($0[1])" } + [
+            "AllowedIPs = " + parsed.allowedIps.joined(separator: ", "),
+            "Endpoint = " + parsed.endpoint,
+            "PersistentKeepalive = \(parsed.keepalive)",
+        ]
         return .init(
-            setConf: rendered.joined(separator: "\n") + "\n",
-            addresses: addresses,
-            dnsServers: dns,
-            endpoint: endpoint,
-            supportsIPv6: supportsIPv6,
-            mtu: mtu,
-            protocolTitle: usesAmneziaExtensions ? "AmneziaWG" : "WireGuard"
+            setConf: (["[Interface]"] + interface + ["", "[Peer]"] + peer).joined(separator: "\n") + "\n",
+            addresses: parsed.addresses,
+            dnsServers: parsed.dns,
+            endpoint: parsed.endpoint,
+            endpointHost: parsed.host,
+            supportsIPv6: parsed.ipv6,
+            mtu: parsed.mtu,
+            protocolTitle: parsed.protocol
         )
     }
 
-    private static func validEndpoint(_ value: String) -> Bool {
-        let portText: String
-        let host: String
-        if value.hasPrefix("["), let end = value.firstIndex(of: "]"), value.index(after: end) < value.endIndex,
-           value[value.index(after: end)] == ":" {
-            host = String(value[value.index(after: value.startIndex)..<end])
-            portText = String(value[value.index(end, offsetBy: 2)...])
-        } else {
-            let parts = value.split(separator: ":", omittingEmptySubsequences: false)
-            guard parts.count == 2 else { return false }
-            host = String(parts[0]); portText = String(parts[1])
-        }
-        guard let port = Int(portText), (1...65_535).contains(port) else { return false }
-        return IPAddress(host) != nil || RuleSet.normalizeDomain(host) != nil
-    }
-
-    /// Amnezia's «Поделиться VPN» link: base64url of a Qt `qCompress` blob
-    /// (4-byte big-endian uncompressed size, then a zlib stream) that inflates
-    /// to JSON. An AmneziaWG or WireGuard container in it keeps, in `last_config`
-    /// (itself a JSON string), the same `.conf` text a manual export gives, under
-    /// `config`; the ordinary `.conf` parser takes it from there.
+    /// Amnezia's «Поделиться VPN» link, unpacked to the `.conf` text it carries.
     public static func nativeConfig(fromVpnLink text: String) throws -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("vpn://") else {
-            throw RouterErrorInfo(.invalidConfiguration, "Ожидалась ссылка вида vpn://…")
-        }
-        var base64 = String(trimmed.dropFirst("vpn://".count))
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        while base64.count % 4 != 0 { base64 += "=" }
-        guard let compressed = Data(base64Encoded: base64), compressed.count > 6 else {
-            throw RouterErrorInfo(.invalidConfiguration, "Не удалось декодировать ссылку vpn://")
-        }
-        let expectedSize = compressed.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
-        // Apple's COMPRESSION_ZLIB is raw DEFLATE: the 2-byte zlib header Qt
-        // writes has to go; the Adler-32 trailer is simply left unread.
-        guard let json = zlibInflate(compressed.dropFirst(6), expectedSize: expectedSize),
-              let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
-              let containers = root["containers"] as? [[String: Any]]
-        else {
-            throw RouterErrorInfo(.invalidConfiguration, "Не удалось распаковать ссылку vpn://")
-        }
-        // Keyed by protocol, not by container name: "amnezia-awg" and the newer
-        // "amnezia-awg2" both keep theirs under "awg".
-        for container in containers {
-            guard let proto = (container["awg"] ?? container["wireguard"]) as? [String: Any],
-                  let lastConfigText = (proto["last_config"] as? String)?.data(using: .utf8),
-                  let lastConfig = try? JSONSerialization.jsonObject(with: lastConfigText) as? [String: Any],
-                  var config = lastConfig["config"] as? String, !config.isEmpty
-            else { continue }
-            // Amnezia stores the template's DNS placeholders and fills them from
-            // the link's top-level dns1/dns2 only at connect time; its defaults
-            // apply when those are missing.
-            let primary = (root["dns1"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "1.1.1.1"
-            let secondary = (root["dns2"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "1.0.0.1"
-            config = config
-                .replacingOccurrences(of: "$PRIMARY_DNS", with: primary)
-                .replacingOccurrences(of: "$SECONDARY_DNS", with: secondary)
-            // The text carries no MTU line; Amnezia runs it with the MTU kept beside it.
-            if let mtu = lastConfig["mtu"] as? String, !mtu.isEmpty,
-               !config.lowercased().contains("\nmtu"), let header = config.range(of: "[Interface]") {
-                config.insert(contentsOf: "\nMTU = \(mtu)", at: header.upperBound)
-            }
-            return config
-        }
-        throw RouterErrorInfo(.invalidConfiguration, "В ссылке vpn:// нет готового профиля AmneziaWG — поделитесь соединением в Amnezia («Поделиться VPN»)")
-    }
-
-    private static func zlibInflate(_ data: Data, expectedSize: Int) -> Data? {
-        // The size comes from the link itself; a profile is a few KB.
-        guard (1...(1 << 20)).contains(expectedSize) else { return nil }
-        var output = [UInt8](repeating: 0, count: expectedSize)
-        let source = [UInt8](data)
-        let decodedCount = output.withUnsafeMutableBufferPointer { dst in
-            source.withUnsafeBufferPointer { src in
-                compression_decode_buffer(dst.baseAddress!, expectedSize, src.baseAddress!, src.count, nil, COMPRESSION_ZLIB)
-            }
-        }
-        guard decodedCount == expectedSize else { return nil }
-        return Data(output)
+        try CoreCall.run("unpack_vpn_link", CoreCall.Text(text: text), as: String.self)
     }
 }
