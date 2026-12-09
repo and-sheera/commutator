@@ -2483,7 +2483,9 @@ pub fn run(
 }
 
 fn diagnostic_request(window: &DesktopWindow, operation: &str) -> Value {
-    json!({"op": operation, "view_log": window.get_page() == 4 && !window.get_show_traffic()})
+    let diagnostics = window.get_page() == 4;
+    json!({"op": operation, "view_log": diagnostics && !window.get_show_traffic(),
+           "view_traffic": diagnostics && window.get_show_traffic()})
 }
 
 #[cfg(test)]
@@ -3450,6 +3452,16 @@ mod tests {
         window.set_page(4);
         window.set_show_traffic(true);
         settle();
+        window.invoke_load_log();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"snapshot","view_log":false,"view_traffic":true}),
+            "the service sends connections only while they are shown"
+        );
+        harness.reply(
+            "snapshot",
+            json!({"state": traffic_state(false, false, json!([]))}),
+        );
         assert!(exists(
             window,
             "Запись соединений выключена",
@@ -3560,7 +3572,7 @@ mod tests {
         window.invoke_load_log();
         assert_eq!(
             harness.next_request(),
-            json!({"op":"snapshot","view_log":true}),
+            json!({"op":"snapshot","view_log":true,"view_traffic":false}),
             "the log loads as soon as it is opened"
         );
         let lines: Vec<String> = ["первое", "Ошибка: второе", "третье"]

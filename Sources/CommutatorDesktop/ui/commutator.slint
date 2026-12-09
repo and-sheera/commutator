@@ -1660,7 +1660,7 @@ export component DesktopWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     if root.traffic-supported: Button { text: "Журнал"; checkable: true; checked: !root.show-traffic; clicked => { root.show-traffic = false; if root.online { root.load-log(); } } }
-                    if root.traffic-supported: Button { text: "Трафик"; checkable: true; checked: root.show-traffic; clicked => { root.show-traffic = true; } }
+                    if root.traffic-supported: Button { text: "Трафик"; checkable: true; checked: root.show-traffic; clicked => { root.show-traffic = true; if root.online { root.load-log(); } } }
                     // One search field, as the Mac's toolbar has; the log filters as you type.
                     if !root.show-traffic: LineEdit {
                         text <=> root.log-query;

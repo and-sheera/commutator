@@ -36,6 +36,14 @@ namespace Commutator
         private string[] directionStates = Array.Empty<string>();
         private string phase = Off, message = OffMessage;
 
+        // «Трафик»: the connections recorded while routing runs and the user asked for it, kept in
+        // memory only; the choice to record is kept across restarts as the Mac keeps watchTraffic.
+        private readonly TrafficMonitor traffic;
+        private readonly Func<IEnumerable<TrafficConnection>> trafficSample;
+        private Timer trafficTimer;
+        private int trafficBusy;
+        private bool watchTraffic;
+
         private CancellationTokenSource stop;
         private Task operation = Task.FromResult(0);
         private Func<Task> retryCleanup;
@@ -43,12 +51,71 @@ namespace Commutator
         private bool failed;
 
         public RoutingController(string catalog, RunDirections run,
-            Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null)
+            Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null,
+            TrafficMonitor traffic = null, Func<IEnumerable<TrafficConnection>> trafficSample = null)
         {
             this.catalog = catalog;
             savedProfiles = new VpnProfiles(catalog);
             runDirections = run;
             this.fetchSubscription = fetchSubscription ?? XraySubscription.Download;
+            this.traffic = traffic ?? TrafficMonitor.ForSystem();
+            this.trafficSample = trafficSample ?? SystemTraffic.Connections;
+            if (File.Exists(TrafficWatchPath))
+                WatchTraffic(true);
+        }
+
+        internal TrafficMonitor Traffic { get { return traffic; } }
+
+        private string TrafficWatchPath { get { return Path.Combine(catalog, "traffic-watch"); } }
+
+        // Call under the gate or from the constructor.
+        private void WatchTraffic(bool enabled)
+        {
+            watchTraffic = enabled;
+            if (enabled && trafficTimer == null)
+                trafficTimer = new Timer(state => SampleTraffic(), null, 2000, 2000);
+            else if (!enabled && trafficTimer != null)
+            {
+                trafficTimer.Dispose();
+                trafficTimer = null;
+                traffic.Pause();
+            }
+        }
+
+        private string[] TrafficStatus()
+        {
+            return new[] { "traffic", watchTraffic ? "1" : "0" }.Concat(traffic.Fields()).ToArray();
+        }
+
+        // One snapshot of the system's connections every two seconds, as TrafficMonitor on the
+        // Mac takes one from nettop, while routing runs.
+        internal void SampleTraffic()
+        {
+            if (Interlocked.Exchange(ref trafficBusy, 1) == 1)
+                return;
+            try
+            {
+                TrafficRoutes routes = null;
+                lock (gate)
+                {
+                    var updates = directionUpdates;
+                    var session = updates == null ? null : updates.Session;
+                    if (watchTraffic && phase == Active && session != null)
+                        routes = session.TrafficRoutes((updates.Applied ?? updates.Current).Items);
+                }
+                if (routes == null)
+                {
+                    traffic.Pause();
+                    return;
+                }
+                traffic.Record(trafficSample(), routes, DateTime.UtcNow);
+            }
+            catch (System.ComponentModel.Win32Exception) { }
+            catch (OutOfMemoryException) { }
+            finally
+            {
+                Volatile.Write(ref trafficBusy, 0);
+            }
         }
 
         private string SettingsPath { get { return Path.Combine(catalog, RoutingDirections.FileName); } }
@@ -177,6 +244,11 @@ namespace Commutator
                             return DirectionSnapshot().Concat(new[] { subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) }).ToArray();
                         case "directions.desktop-status":
                             return DesktopStatus();
+                        case "traffic.status":
+                            return TrafficStatus();
+                        case "traffic.clear":
+                            traffic.Clear();
+                            return TrafficStatus();
                         case "status":
                             return Snapshot();
                         case "profiles":
@@ -201,6 +273,17 @@ namespace Commutator
                 }
                 if (request.Length != 0 && request[0] == "directions.apply.v2")
                     return SaveDirections(request).Fields("directions.v2");
+                if (request.Length == 2 && request[0] == "traffic.watch")
+                {
+                    if (request[1] != "0" && request[1] != "1")
+                        throw new OpenVpnSessionException("Укажите, записывать ли соединения.");
+                    if (request[1] == "1")
+                        File.WriteAllText(TrafficWatchPath, "1");
+                    else
+                        File.Delete(TrafficWatchPath);
+                    WatchTraffic(request[1] == "1");
+                    return TrafficStatus();
+                }
                 if (request.Length == 3 && request[0] == "directions.add-site-rule.v2")
                     return new[] { AddSiteRule(request[1], request[2]) };
                 if (request.Length == 3 && request[0] == "directions.set-enabled.v2")
@@ -754,15 +837,20 @@ namespace Commutator
         private string AddSiteRule(string id, string host)
         {
             RequireDirectionsEditable();
-            string domain = DomainRules.Normalize(host);
-            if (!domain.Contains("."))
+            System.Net.IPAddress address;
+            // An address from «Трафик» is a rule too, as the Mac's addRule takes it.
+            bool literal = System.Net.IPAddress.TryParse((host ?? "").Trim(), out address) &&
+                address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
+            string domain = literal ? address.ToString() : DomainRules.Normalize(host);
+            if (!literal && !domain.Contains("."))
                 throw new OpenVpnSessionException("Укажите полное имя сайта.");
             var settings = LoadDirections();
             int index = Array.FindIndex(settings.Items, candidate => candidate.Id == id && candidate.Id != settings.Fallback);
             if (index < 0)
                 throw new OpenVpnSessionException("В это направление нельзя добавить правило сайта.");
             var item = settings.Items[index];
-            if (DirectionRules.Parse(item.RuleText).Domains.Contains(domain))
+            if (literal ? item.RuleText.Split('\n').Any(line => line.Trim() == domain)
+                : DirectionRules.Parse(item.RuleText).Domains.Contains(domain))
                 return domain;
             var rules = item.RuleText.Length == 0 ? domain : item.RuleText + "\n" + domain;
             Func<RoutingDirection, RoutingDirection> update = direction => direction.Id == id

@@ -17,6 +17,12 @@ namespace Commutator
                 !String.Equals(entry.Key, host, StringComparison.OrdinalIgnoreCase));
         }
 
+        // The name last answered for this address, for «Трафик»: a live one before an expired one.
+        public string Latest
+        {
+            get { return names.Count == 0 ? null : names.OrderByDescending(entry => entry.Value).First().Key; }
+        }
+
         public void Observe(string name, DateTime now)
         {
             names[name] = now.AddSeconds(Lifetime);

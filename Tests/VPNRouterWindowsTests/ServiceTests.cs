@@ -66,6 +66,10 @@ namespace Commutator
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
                 ReportsDiagnosticStateWithoutPrivateNames(catalog);
                 Console.WriteLine("OK: the diagnostic report includes engine and DNS status without private data.");
+                RecordsConnectionsWithTheirRoutes();
+                KeepsTrafficInMemoryAndOutOfTheReport(catalog);
+                ReportsRecordedTrafficToTheWindow();
+                Console.WriteLine("OK: «Трафик» records connections with their owner, name and route, in memory and out of the log.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
                 Console.WriteLine("OK: both tunnel states are visible and failed cleanup can be retried.");
                 ReportsStartupErrorAfterRollback(catalog);
@@ -1535,6 +1539,194 @@ namespace Commutator
             }
         }
 
+        private static TrafficConnection Connection(int pid, string local, string remote, int port)
+        {
+            return new TrafficConnection { Pid = pid, Local = IPAddress.Parse(local), Remote = IPAddress.Parse(remote), Port = port };
+        }
+
+        private static TrafficMonitor FakeTraffic(List<string> asked)
+        {
+            return new TrafficMonitor(
+                pid => pid == 4 ? new TrafficOwner { App = "System", System = true } :
+                    new TrafficOwner { App = "Safari", Path = @"C:\Program Files\Safari\safari.exe" },
+                local =>
+                {
+                    switch (local.ToString())
+                    {
+                        case "10.8.0.2": return new TrafficInterface { Index = 20, Name = "OpenVPN Data Channel Offload", Tunnel = true };
+                        case "192.168.1.5": return new TrafficInterface { Index = 5, Name = "Ethernet" };
+                        case "10.9.0.2": return new TrafficInterface { Index = 30, Name = "Другой VPN", Tunnel = true };
+                        default: return null;
+                    }
+                },
+                (address, found) =>
+                {
+                    asked.Add(address.ToString());
+                    if (address.ToString() == "142.250.1.1")
+                        found("lhr25s.1e100.net");
+                },
+                7);
+        }
+
+        private static TrafficRoutes Routes(bool ready, params uint[] tunnels)
+        {
+            return new TrafficRoutes
+            {
+                Tunnels = tunnels.ToDictionary(index => index, index => index == 20 ? "Работа" : "Дом"),
+                Direct = 5,
+                Ready = ready,
+                Name = address => address.ToString() == "17.253.144.10" ? "apple.com" : null
+            };
+        }
+
+        // Thirteen fields an entry: id, time, pid, app, path, system, component, address, port,
+        // name, its source, route, early.
+        private static string[][] TrafficRows(string[] fields)
+        {
+            Equal("0", (fields.Length % 13).ToString());
+            return Enumerable.Range(0, fields.Length / 13).Select(row => fields.Skip(row * 13).Take(13).ToArray()).ToArray();
+        }
+
+        private static void RecordsConnectionsWithTheirRoutes()
+        {
+            var asked = new List<string>();
+            var monitor = FakeTraffic(asked);
+            var start = new DateTime(2026, 12, 9, 10, 0, 0, DateTimeKind.Utc);
+            // Before any tunnel is up: a direct connection was opened before VPN could take it.
+            monitor.Record(new[]
+            {
+                Connection(100, "10.8.0.2", "17.253.144.10", 443),
+                Connection(100, "192.168.1.5", "142.250.1.1", 443),
+                Connection(4, "10.9.0.2", "149.154.167.50", 443),
+                Connection(7, "10.7.0.2", "1.1.1.1", 853)
+            }, Routes(false, 20), start);
+            var rows = TrafficRows(monitor.Fields());
+            Equal(4.ToString(), rows.Length.ToString());
+            Func<string, string[]> row = address => rows.Single(fields => fields[7] == address);
+            Equal("Safari|C:\\Program Files\\Safari\\safari.exe|0|0|apple.com|dns|Работа|",
+                string.Join("|", row("17.253.144.10").Skip(3).Take(3).Concat(row("17.253.144.10").Skip(6).Take(1))
+                    .Concat(row("17.253.144.10").Skip(9))));
+            Equal("Напрямую (Ethernet)|before_tunnel", row("142.250.1.1")[11] + "|" + row("142.250.1.1")[12]);
+            Equal("lhr25s.1e100.net|reverse", row("142.250.1.1")[9] + "|" + row("142.250.1.1")[10]);
+            Equal("System|1|Чужой туннель (Другой VPN)|", row("149.154.167.50")[3] + "|" + row("149.154.167.50")[5] + "|" +
+                row("149.154.167.50")[11] + "|" + row("149.154.167.50")[12]);
+            Equal("1|Закрытый интерфейс (10.7.0.2)|||", row("1.1.1.1")[6] + "|" + row("1.1.1.1")[11] + "|" +
+                row("1.1.1.1")[9] + "|" + row("1.1.1.1")[10] + "|" + row("1.1.1.1")[12]);
+            Equal(new DateTimeOffset(start).ToUnixTimeMilliseconds().ToString(), row("1.1.1.1")[1]);
+            if (asked.Contains("17.253.144.10"))
+                throw new Exception("A name the service's DNS gave needs no reverse lookup.");
+
+            // The same connections are news only after five quiet minutes; a new one after the
+            // tunnel came up is no longer early, and another program's tunnel becomes ours once
+            // the session names it.
+            monitor.Record(new[]
+            {
+                Connection(100, "10.8.0.2", "17.253.144.10", 443),
+                Connection(100, "192.168.1.5", "93.184.216.34", 80)
+            }, Routes(true, 20, 30), start.AddSeconds(2));
+            rows = TrafficRows(monitor.Fields());
+            Equal("5", rows.Length.ToString());
+            Equal("93.184.216.34|", rows[0][7] + "|" + rows[0][12]);
+            Equal("Дом", row("149.154.167.50")[11]);
+            monitor.Record(new[] { Connection(100, "10.8.0.2", "17.253.144.10", 443) }, Routes(true, 20), start.AddMinutes(8));
+            Equal("6", TrafficRows(monitor.Fields()).Length.ToString());
+
+            // Recording paused and resumed: what is open then was open before recording.
+            monitor.Pause();
+            monitor.Record(new[] { Connection(100, "192.168.1.5", "8.8.4.4", 443) }, Routes(true, 20), start.AddMinutes(9));
+            Equal("before_recording", TrafficRows(monitor.Fields())[0][12]);
+
+            // Capped, newest first.
+            monitor.Record(Enumerable.Range(0, TrafficMonitor.Limit + 50).Select(port =>
+                Connection(100, "10.8.0.2", "10.0.0.1", port + 1)).ToArray(), Routes(true, 20), start.AddMinutes(10));
+            Equal(TrafficMonitor.Limit.ToString(), monitor.Count.ToString());
+            monitor.Clear();
+            Equal("0", monitor.Count.ToString());
+        }
+
+        private static void KeepsTrafficInMemoryAndOutOfTheReport(string catalog)
+        {
+            var asked = new List<string>();
+            var service = new RoutingController(catalog, (updates, stop, status) => Task.FromResult(0), null,
+                FakeTraffic(asked), () => new[] { Connection(100, "10.8.0.2", "17.253.144.10", 443) });
+            try
+            {
+                Equal("traffic|0", string.Join("|", service.Dispatch(new[] { "traffic.status" })));
+                Reject(() => service.Dispatch(new[] { "traffic.watch", "yes" }));
+                Equal("traffic|1", string.Join("|", service.Dispatch(new[] { "traffic.watch", "1" })));
+                // Kept across a restart of the service, as watchTraffic on the Mac.
+                Equal("traffic|1", string.Join("|", new RoutingController(catalog, (updates, stop, status) => Task.FromResult(0), null,
+                    FakeTraffic(asked)).Dispatch(new[] { "traffic.status" })));
+                // Routing off: nothing is recorded.
+                service.SampleTraffic();
+                Equal("0", service.Traffic.Count.ToString());
+
+                service.Traffic.Record(new[] { Connection(100, "10.8.0.2", "17.253.144.10", 443) }, Routes(true, 20), DateTime.UtcNow);
+                var recorded = service.Dispatch(new[] { "traffic.status" });
+                Equal("17.253.144.10|apple.com|Работа", recorded[9] + "|" + recorded[11] + "|" + recorded[13]);
+                if (service.Dispatch(new[] { "directions.diagnostic-report" }).Any(line =>
+                    line.Contains("17.253.144.10") || line.Contains("apple.com") || line.Contains("Safari")))
+                    throw new Exception("The diagnostic report included recorded traffic.");
+                if (Directory.GetFiles(catalog, "*", SearchOption.AllDirectories).Any(path =>
+                    File.ReadAllText(path).Contains("17.253.144.10") || File.ReadAllText(path).Contains("apple.com")))
+                    throw new Exception("Recorded traffic reached the disk.");
+                Equal("traffic|1", string.Join("|", service.Dispatch(new[] { "traffic.clear" })));
+                Equal("traffic|0", string.Join("|", service.Dispatch(new[] { "traffic.watch", "0" })));
+                if (File.Exists(Path.Combine(catalog, "traffic-watch")))
+                    throw new Exception("Recording stayed on after it was switched off.");
+
+                // «Добавить в направление» from «Трафик» takes an address as well as a site.
+                var saved = RoutingDirections.Parse(service.Dispatch(new[] { "directions.get.v2" }), id => id);
+                string target = saved.Items.First(item => item.Id != saved.Fallback).Id;
+                Equal("17.253.144.10", service.Dispatch(new[] { "directions.add-site-rule.v2", target, " 17.253.144.10 " })[0]);
+                Equal("17.253.144.10", service.Dispatch(new[] { "directions.add-site-rule.v2", target, "17.253.144.10" })[0]);
+                var work = RoutingDirections.Parse(service.Dispatch(new[] { "directions.get.v2" }), id => id).Items.Single(item => item.Id == target);
+                Equal("1", work.RuleText.Split('\n').Count(line => line == "17.253.144.10").ToString());
+            }
+            finally
+            {
+                service.Dispatch(new[] { "traffic.watch", "0" });
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+            }
+        }
+
+        private static void ReportsRecordedTrafficToTheWindow()
+        {
+            var sent = new List<string>();
+            var client = new DesktopClient(fields =>
+            {
+                sent.Add(string.Join("|", fields));
+                switch (fields[0])
+                {
+                    case "directions.desktop-status": return new[] { "active", "VPN включён", "Connected", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles" };
+                    case "traffic.status":
+                    case "traffic.watch":
+                    case "traffic.clear":
+                        return new[] { "traffic", "1", "id1", "1796810400000", System.Diagnostics.Process.GetCurrentProcess().Id.ToString(),
+                            "Safari", "C:\\safari.exe", "0", "0", "17.253.144.10", "443", "apple.com", "dns", "Напрямую (Ethernet)", "" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => null);
+            var json = new JavaScriptSerializer();
+            var state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"poll\"}"))["state"];
+            Equal("True|0", state["traffic_supported"] + "|" + ((System.Collections.ArrayList)state["traffic"]).Count);
+            if (sent.Any(line => line.StartsWith("traffic.", StringComparison.Ordinal)))
+                throw new Exception("Traffic was asked while it was not shown.");
+            state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
+                client.Reply("{\"op\":\"poll\",\"view_traffic\":true}"))["state"];
+            Equal("True", state["watching_traffic"].ToString());
+            var entry = (Dictionary<string, object>)((System.Collections.ArrayList)state["traffic"])[0];
+            Equal("id1|Safari|Safari|tcp|apple.com|dns|True|False", string.Join("|", entry["id"], entry["app"], entry["process"],
+                entry["proto"], entry["name"], entry["name_source"], entry["own_check"], entry["component"]));
+            Equal("1796810400", entry["stamp"].ToString());
+            client.Reply("{\"op\":\"set_traffic\",\"enabled\":false}");
+            Equal("traffic.watch|0", sent.Last(line => line.StartsWith("traffic.watch", StringComparison.Ordinal)));
+            client.Reply("{\"op\":\"clear_traffic\"}");
+            Equal("traffic.clear", sent.Last(line => line.StartsWith("traffic.", StringComparison.Ordinal)));
+        }
+
         private static void ReportsDiagnosticStateWithoutPrivateNames(string catalog)
         {
             var service = new RoutingController(catalog, async (updates, stop, status) =>
@@ -1671,6 +1863,13 @@ namespace Commutator
                     {
                         await RoutingPipe.SendAsync(pipeName, handle => true, "status");
                         throw new InvalidOperationException("Pipe accepted a removed operator.");
+                    }
+                    catch (UnauthorizedAccessException) { }
+                    // Recorded connections are the operators' alone.
+                    try
+                    {
+                        await RoutingPipe.SendAsync(pipeName, handle => true, "traffic.status");
+                        throw new InvalidOperationException("Pipe gave traffic to a removed operator.");
                     }
                     catch (UnauthorizedAccessException) { }
                     Volatile.Write(ref currentMembers, members);

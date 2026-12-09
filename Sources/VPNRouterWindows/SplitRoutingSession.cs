@@ -293,6 +293,33 @@ namespace Commutator
             }
         }
 
+        // «Трафик»: the directions each tunnel interface carries, the main interface, and the names
+        // this session's DNS gave addresses.
+        public TrafficRoutes TrafficRoutes(IEnumerable<RoutingDirection> directions)
+        {
+            lock (gate)
+            {
+                var tunnels = new Dictionary<uint, string>();
+                foreach (var group in directions.Where(direction => direction.Enabled && direction.Profile != RoutingDirections.Direct)
+                    .GroupBy(direction => direction.Profile, StringComparer.OrdinalIgnoreCase))
+                {
+                    DnsUpstream upstream;
+                    if (upstreams.TryGetValue(group.Key, out upstream) && upstream.Index != 0)
+                        tunnels[upstream.Index] = String.Join(", ", group.Select(direction => direction.Name));
+                }
+                return new TrafficRoutes { Tunnels = tunnels, Direct = direct.Index, Ready = connected.Count != 0, Name = NameOf };
+            }
+        }
+
+        private string NameOf(IPAddress address)
+        {
+            lock (gate)
+            {
+                Binding binding;
+                return bindings.TryGetValue(address, out binding) ? binding.Dns.Latest : null;
+            }
+        }
+
         public string[] DescribeSite(string host, string ip)
         {
             IPAddress address = null;

@@ -24,6 +24,9 @@ namespace Commutator
         // client gives up after 1.5 s, so calls to it stay sequential within this client.
         private readonly object pipeGate = new object();
         private readonly object snapshotGate = new object();
+        // «Трафик» as the service last sent it: whether it records, and the rows.
+        private volatile Tuple<bool, object[]> trafficShown = Tuple.Create(false, new object[0]);
+        private volatile bool viewingTraffic;
         private readonly Dictionary<string, Choice[]> subscriptionChoices = new Dictionary<string, Choice[]>();
         // What the page shows of a saved VPN, read once until a profile changes.
         private readonly Dictionary<string, Choice> profileDetails = new Dictionary<string, Choice>(StringComparer.Ordinal);
@@ -178,6 +181,10 @@ namespace Commutator
                     return Update(request.op, owner);
                 case "poll":
                 case "snapshot":
+                    // «Трафик» is asked of the service only while it is shown: up to a thousand rows.
+                    viewingTraffic = request.view_traffic;
+                    if (viewingTraffic)
+                        ReadTraffic(Send("traffic.status"));
                     if (request.view_log) return new ClientReply { state = Snapshot(), log = Log() };
                     break;
                 case "set_routing":
@@ -195,6 +202,12 @@ namespace Commutator
                     break;
                 case "set_login":
                     SetLogin(request.enabled);
+                    break;
+                case "set_traffic":
+                    ReadTraffic(Send("traffic.watch", request.enabled ? "1" : "0"));
+                    break;
+                case "clear_traffic":
+                    ReadTraffic(Send("traffic.clear"));
                     break;
                 case "save_routes":
                     Send(Draft(request).Fields("directions.apply.v2"));
@@ -808,6 +821,43 @@ namespace Commutator
             return String.IsNullOrWhiteSpace(name) ? fallback : name.Trim();
         }
 
+        // The connections the service recorded, as the window's TrafficEntry: the service sends
+        // thirteen fields a connection.
+        private void ReadTraffic(string[] reply)
+        {
+            if (reply.Length < 2 || reply[0] != "traffic" || (reply.Length - 2) % 13 != 0)
+                throw new InvalidDataException();
+            int own = Process.GetCurrentProcess().Id;
+            var entries = new List<object>();
+            for (int i = 2; i < reply.Length; i += 13)
+            {
+                long milliseconds = Int64.Parse(reply[i + 1], CultureInfo.InvariantCulture);
+                var time = DateTimeOffset.FromUnixTimeMilliseconds(milliseconds).ToLocalTime();
+                entries.Add(new
+                {
+                    id = reply[i],
+                    time = time.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                    stamp = milliseconds / 1000.0,
+                    app = reply[i + 3],
+                    // A Windows program is named by its own file; helpers are not told apart.
+                    process = reply[i + 3],
+                    path = reply[i + 4],
+                    system = reply[i + 5] == "1",
+                    component = reply[i + 6] == "1",
+                    // The window's ping of servers runs in this process.
+                    own_check = reply[i + 2] == own.ToString(CultureInfo.InvariantCulture),
+                    address = reply[i + 7],
+                    port = reply[i + 8],
+                    proto = "tcp",
+                    name = reply[i + 9],
+                    name_source = reply[i + 10],
+                    via = reply[i + 11],
+                    early = reply[i + 12]
+                });
+            }
+            trafficShown = Tuple.Create(reply[1] == "1", entries.ToArray());
+        }
+
         private object Snapshot(bool refreshChecks = false)
         {
             // The subscription cache and overview checks are shared by concurrent requests.
@@ -876,6 +926,9 @@ namespace Commutator
                 can_toggle = canToggle,
                 login_supported = true,
                 launch_at_login = LaunchAtLogin(),
+                traffic_supported = true,
+                watching_traffic = trafficShown.Item1,
+                traffic = viewingTraffic ? trafficShown.Item2 : new object[0],
                 checks_supported = true,
                 checked_at = checks.Time,
                 foreign_check = checks.Foreign,
@@ -967,6 +1020,7 @@ namespace Commutator
             public string direction { get; set; }
             public string text { get; set; }
             public bool view_log { get; set; }
+            public bool view_traffic { get; set; }
             public string title { get; set; }
             public string[] buttons { get; set; }
             public string[] lines { get; set; }
