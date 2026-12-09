@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
-    ComponentHandle, Model, ModelExt, ModelRc, SharedString, StandardListViewItem, Timer,
-    TimerMode, VecModel,
+    ComponentHandle, DataTransfer, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode,
+    VecModel,
 };
 
 slint::include_modules!();
@@ -128,23 +128,50 @@ struct ProfileData {
     /// A subscription server the provider no longer offers.
     #[serde(default)]
     unavailable: bool,
+    /// What an OpenVPN server sent on its last connection; absent before the first one.
+    server_rules: Option<ServerRulesData>,
+    /// The networks the OpenVPN profile routes by itself.
+    profile_networks: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ServerRulesData {
+    networks: Vec<String>,
+    domains: Vec<String>,
+    dns: Vec<String>,
+    /// When it was received, in seconds since 1970.
+    received_at: Option<i64>,
+}
+
+/// What a direction runs, as its row names it: the VPN and, for a subscription, the server.
+/// `choices` gives each VPN and server as (id, name, parent).
+fn vpn_title<'a>(
+    choices: impl Iterator<Item = (&'a str, &'a str, &'a str)> + Clone,
+    id: &str,
+) -> String {
+    match id {
+        "direct" => "Без VPN".into(),
+        "" => "VPN не выбран".into(),
+        id => match choices.clone().find(|vpn| vpn.0 == id) {
+            None => "VPN удалён".into(),
+            Some((_, name, "")) => name.into(),
+            Some((_, name, parent)) => match choices.clone().find(|vpn| vpn.0 == parent) {
+                Some((_, parent, _)) => format!("{parent} · {name}"),
+                None => name.into(),
+            },
+        },
+    }
 }
 
 impl ProfileData {
-    /// What a direction runs, as its row names it: the VPN and, for a subscription, the server.
     fn title(choices: &[ProfileData], id: &str) -> String {
-        match id {
-            "direct" => "Без VPN".into(),
-            "" => "VPN не выбран".into(),
-            id => match choices.iter().find(|vpn| vpn.id == id) {
-                None => "VPN удалён".into(),
-                Some(vpn) if vpn.parent.is_empty() => vpn.name.clone(),
-                Some(vpn) => match choices.iter().find(|parent| parent.id == vpn.parent) {
-                    Some(parent) => format!("{} · {}", parent.name, vpn.name),
-                    None => vpn.name.clone(),
-                },
-            },
-        }
+        vpn_title(
+            choices
+                .iter()
+                .map(|vpn| (vpn.id.as_str(), vpn.name.as_str(), vpn.parent.as_str())),
+            id,
+        )
     }
 
     /// A direction that is on yet cannot run: no VPN picked, or its VPN gone.
@@ -156,6 +183,37 @@ impl ProfileData {
                 .iter()
                 .find(|vpn| vpn.id == id)
                 .is_none_or(|vpn| vpn.unavailable),
+        }
+    }
+}
+
+impl ProfileData {
+    fn into_vpn(self, clock: Clock) -> Vpn {
+        let pushed = self.server_rules.as_ref();
+        let server_rules = ServerRules {
+            pushed: pushed.is_some(),
+            networks: pushed
+                .map(|rules| rules.networks.join("\n"))
+                .unwrap_or_default()
+                .into(),
+            domains: pushed
+                .map(|rules| rules.domains.join("\n"))
+                .unwrap_or_default()
+                .into(),
+            dns: pushed
+                .map(|rules| rules.dns.join("\n"))
+                .unwrap_or_default()
+                .into(),
+            profile_networks: self.profile_networks.join("\n").into(),
+            received: pushed
+                .and_then(|rules| rules.received_at)
+                .map(|at| clock.time(at))
+                .unwrap_or_default()
+                .into(),
+        };
+        Vpn {
+            server_rules,
+            ..Vpn::from(self)
         }
     }
 }
@@ -175,8 +233,41 @@ impl From<ProfileData> for Vpn {
             credentials: vpn.credentials,
             parent: vpn.parent.into(),
             default_target: vpn.default_target.into(),
+            server_rules: ServerRules::default(),
         }
     }
+}
+
+/// The VPN picker of a direction: «Без VPN», each VPN with its protocol, and «Не выбран» only while
+/// the direction has no VPN or its VPN is gone.
+fn vpn_options(top: &ModelRc<Vpn>, current: &str, choices: &ModelRc<Vpn>) -> Vec<Vpn> {
+    let mut options = vec![Vpn {
+        id: "direct".into(),
+        name: "Без VPN".into(),
+        ..Vpn::default()
+    }];
+    options.extend(top.iter().map(|vpn| Vpn {
+        name: if vpn.detail.is_empty() {
+            vpn.name.clone()
+        } else {
+            format!("{} · {}", vpn.name, vpn.detail).into()
+        },
+        ..vpn
+    }));
+    if current.is_empty() || (current != "direct" && !choices.iter().any(|vpn| vpn.id == current)) {
+        options.push(Vpn {
+            id: current.into(),
+            name: "Не выбран".into(),
+            ..Vpn::default()
+        });
+    }
+    options
+}
+
+/// The fields the user edits, to tell an edited draft from the applied one.
+fn same_routes(a: impl Iterator<Item = Route>, b: impl Iterator<Item = Route>) -> bool {
+    let key = |row: Route| (row.id, row.name, row.vpn, row.enabled, row.block, row.rules);
+    a.map(key).eq(b.map(key))
 }
 
 #[derive(Default, Deserialize)]
@@ -314,9 +405,8 @@ pub struct Reply {
     quit: bool,
     #[serde(default)]
     unavailable: bool,
-    /// The answer to the system's «Выйти из Коммутатора?».
-    #[serde(default)]
-    confirmed: bool,
+    /// The button the user pressed in the system's question, from 0; the last one cancels.
+    choice: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -449,6 +539,49 @@ struct Shell {
     notice: RefCell<Option<(String, String)>>,
     /// «Выйти» is waiting for VPN to go off.
     quitting: Cell<bool>,
+    /// The question put to the user, waiting for the answer.
+    question: RefCell<Option<Question>>,
+    /// What «Применить» from a question leads to once the routes are applied.
+    after_save: Cell<Option<AfterSave>>,
+    /// A direction was deleted while other edits wait: they stay after it is applied.
+    keep_draft: Cell<bool>,
+}
+
+/// A question the window puts to the user through the system's dialog.
+#[derive(Clone, Debug, PartialEq)]
+enum Question {
+    Quit,
+    Delete(String),
+    /// Leaving «Маршруты» for another page with edits not applied.
+    LeaveRoutes(i32),
+    /// «Выйти» with edits not applied.
+    ExitWithEdits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterSave {
+    Page(i32),
+    Exit,
+}
+
+fn ask(title: &str, text: &str, buttons: &[&str], destructive: bool) -> Value {
+    json!({"op": "ask", "title": title, "text": text, "buttons": buttons, "destructive": destructive})
+}
+
+/// Edits about to be left behind are applied or dropped, as a document asks on close.
+fn ask_about_edits() -> Value {
+    ask(
+        "Применить изменения маршрутов?",
+        "Пока они не применены, трафик идёт по-старому. Если не применить, правки пропадут.",
+        &["Применить", "Не применять", "Отмена"],
+        false,
+    )
+}
+
+/// The draft as the service takes it: only what the user edits.
+fn draft_request(operation: &str, routes: impl Iterator<Item = Route>, fallback: &str) -> Value {
+    let routes = routes.map(RouteData::from).collect::<Vec<_>>();
+    json!({"op": operation, "routes": routes, "fallback": fallback})
 }
 
 /// What a reply asks of the window beyond showing it.
@@ -493,6 +626,9 @@ impl Shell {
             phase: Cell::default(),
             notice: RefCell::default(),
             quitting: Cell::default(),
+            question: RefCell::default(),
+            after_save: Cell::default(),
+            keep_draft: Cell::default(),
         });
         window.set_routes(shell.draft.clone().into());
         let weak = window.as_weak();
@@ -512,39 +648,212 @@ impl Shell {
         window.set_error_dismissable(true);
     }
 
-    /// The user's own action could not go ahead.
-    fn fail(&self, window: &DesktopWindow, message: &str) {
-        self.errors.borrow_mut().failed(message.into());
-        self.show_error(window);
-    }
-
     fn dismiss_error(&self, window: &DesktopWindow) {
         self.errors.borrow_mut().dismiss();
         self.show_error(window);
     }
 
-    /// «Выйти», from the tray. Quitting takes VPN down too, so it is confirmed first while VPN is
-    /// on, as the SwiftUI app does.
+    fn put(&self, question: Question, request: Value) -> Next {
+        self.question.replace(Some(question));
+        Next::Send(request)
+    }
+
+    /// «Выйти», from the tray. Edits are applied or dropped first, and quitting takes VPN down
+    /// too, so it is confirmed while VPN is on, as the SwiftUI app does.
     fn request_exit(&self, window: &DesktopWindow) -> Next {
         if window.get_busy() {
             // A command still runs; its result decides what quitting would leave behind.
             show_window(window);
             return Next::Nothing;
         }
-        if window.get_dirty() {
-            window.set_page(1);
-            self.fail(window, "Примените или отмените правки перед выходом.");
-            show_window(window);
-            return Next::Nothing;
-        }
-        if !window.get_running() {
+        self.continue_exit(window)
+    }
+
+    /// Quitting once nothing runs: also after the answer or the apply it waited for, whose reply
+    /// is still being taken.
+    fn continue_exit(&self, window: &DesktopWindow) -> Next {
+        if !window.get_dirty() && !window.get_running() {
             return Next::Quit;
         }
         // The client's dialog is owned by the window, and Windows may leave a dialog of a window
         // that is not in front behind the others.
-        #[cfg(windows)]
         show_window(window);
-        Next::Send(json!({"op": "confirm_quit"}))
+        if window.get_dirty() {
+            window.set_page(1);
+            return self.put(Question::ExitWithEdits, ask_about_edits());
+        }
+        self.put(
+            Question::Quit,
+            ask(
+                "Выйти из Коммутатора?",
+                "VPN тоже выключится: весь трафик пойдёт напрямую, без туннелей.",
+                &["Выключить VPN и выйти", "Отмена"],
+                false,
+            ),
+        )
+    }
+
+    /// Another page, from the sidebar or a link. Leaving «Маршруты» with edits asks first.
+    fn open_page(&self, window: &DesktopWindow, page: i32) -> Next {
+        if window.get_page() == 1 && page != 1 && window.get_dirty() {
+            return self.put(Question::LeaveRoutes(page), ask_about_edits());
+        }
+        window.set_page(page);
+        Next::Nothing
+    }
+
+    /// «Удалить направление…»: confirmed first, as on the Mac.
+    fn request_delete(&self, window: &DesktopWindow, id: &str) -> Next {
+        let Some(row) = self.draft.iter().find(|row| row.id == id) else {
+            return Next::Nothing;
+        };
+        let _ = window;
+        self.put(
+            Question::Delete(id.into()),
+            ask(
+                &format!("Удалить направление «{}»?", row.name),
+                "Его сайты пойдут туда же, куда остальной трафик. Правила направления удалятся.",
+                &["Удалить", "Отмена"],
+                true,
+            ),
+        )
+    }
+
+    /// Gone at once rather than left as an edit waiting for «Применить»: a direction removed from
+    /// the list must not keep running. Other edits stay as they are.
+    fn delete_direction(&self, window: &DesktopWindow, id: &str) -> Next {
+        let draft = &*self.draft;
+        let Some(index) = draft.iter().position(|row| row.id == id) else {
+            return Next::Nothing;
+        };
+        draft.remove(index);
+        let required = window.get_fallback_required();
+        // The service needs somewhere for the rest when it requires one.
+        let next_fallback = |fallback: SharedString, rows: &[Route]| {
+            if fallback != id {
+                fallback
+            } else if required {
+                rows.last().map(|row| row.id.clone()).unwrap_or_default()
+            } else {
+                SharedString::default()
+            }
+        };
+        let rows = draft.iter().collect::<Vec<_>>();
+        window.set_fallback(next_fallback(window.get_fallback(), &rows));
+        window.set_selected(if rows.is_empty() { -1 } else { 0 });
+        let live = window.get_live_routes();
+        if !live.iter().any(|row| row.id == id) {
+            window.set_dirty(
+                !same_routes(draft.iter(), live.iter())
+                    || window.get_fallback() != *self.saved_fallback.borrow(),
+            );
+            return Next::Nothing;
+        }
+        let saved = live.iter().filter(|row| row.id != id).collect::<Vec<_>>();
+        let saved_fallback = next_fallback(self.saved_fallback.borrow().clone(), &saved);
+        self.keep_draft.set(
+            !same_routes(draft.iter(), saved.iter().cloned())
+                || window.get_fallback() != saved_fallback,
+        );
+        window.set_dirty(true);
+        Next::Send(draft_request(
+            "save_routes",
+            saved.into_iter(),
+            &saved_fallback,
+        ))
+    }
+
+    /// The user's answer to the question put last.
+    fn answer(&self, window: &DesktopWindow, choice: Option<i32>) -> Next {
+        let Some(question) = self.question.take() else {
+            return Next::Nothing;
+        };
+        let save = |after: AfterSave| {
+            self.after_save.set(Some(after));
+            Next::Send(draft_request(
+                "save_routes",
+                window.get_routes().iter(),
+                &window.get_fallback(),
+            ))
+        };
+        match (question, choice) {
+            (Question::Quit, Some(0)) => {
+                self.quitting.set(true);
+                Next::Send(json!({"op": "set_routing", "enabled": false}))
+            }
+            (Question::Delete(id), Some(0)) => self.delete_direction(window, &id),
+            (Question::LeaveRoutes(page), Some(0)) => save(AfterSave::Page(page)),
+            (Question::LeaveRoutes(page), Some(1)) => {
+                self.restore_draft(window);
+                window.set_page(page);
+                Next::Nothing
+            }
+            (Question::ExitWithEdits, Some(0)) => save(AfterSave::Exit),
+            (Question::ExitWithEdits, Some(1)) => {
+                self.restore_draft(window);
+                self.continue_exit(window)
+            }
+            _ => Next::Nothing,
+        }
+    }
+
+    fn move_direction(&self, window: &DesktopWindow, from: i32, to: i32) {
+        let draft = &*self.draft;
+        let count = draft.row_count() as i32;
+        if from == to || !(0..count).contains(&from) || !(0..count).contains(&to) {
+            return;
+        }
+        let row = draft.row_data(from as usize).unwrap();
+        draft.remove(from as usize);
+        draft.insert(to as usize, row);
+        window.set_selected(to);
+        window.set_dirty(true);
+    }
+
+    /// A new direction at the bottom of the list, selected for editing. Only «Применить» brings
+    /// it into effect.
+    fn add_direction(&self, window: &DesktopWindow) {
+        let draft = &*self.draft;
+        // Names must differ, and a second «+» should not land on an error.
+        let taken = draft
+            .iter()
+            .map(|row| row.name.trim().to_lowercase())
+            .collect::<Vec<_>>();
+        let base = "Новое направление";
+        let name = (1..)
+            .map(|i| {
+                if i == 1 {
+                    base.to_owned()
+                } else {
+                    format!("{base} {i}")
+                }
+            })
+            .find(|name| !taken.contains(&name.to_lowercase()))
+            .unwrap();
+        let vpn = window.get_vpn_choices().row_data(0).map_or_else(
+            || "direct".into(),
+            |vpn| {
+                if vpn.default_target.is_empty() {
+                    vpn.id
+                } else {
+                    vpn.default_target
+                }
+            },
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        if draft.row_count() == 0 && window.get_fallback_required() {
+            window.set_fallback(id.as_str().into());
+        }
+        draft.push(Route {
+            id: id.into(),
+            name: name.into(),
+            vpn,
+            enabled: true,
+            block: true,
+            ..Route::default()
+        });
+        window.set_selected(draft.row_count() as i32 - 1);
+        window.set_dirty(true);
     }
 
     /// The tray menu, from what the window shows.
@@ -622,7 +931,8 @@ impl Shell {
     fn apply(&self, window: &DesktopWindow, tray: &Tray, operation: &str, reply: Reply) -> Next {
         let draft = &*self.draft;
         let failure = reply.error.clone();
-        let (quit, confirmed) = (reply.quit, reply.confirmed);
+        let (quit, choice) = (reply.quit, reply.choice);
+        let keep_draft = operation == "save_routes" && self.keep_draft.replace(false);
         if let Some(state) = reply.state {
             let clock = Clock {
                 now: state.now.unwrap_or_else(unix_now),
@@ -694,7 +1004,7 @@ impl Shell {
                 window.set_rule_directions(model(rule_directions));
             }
             self.saved_fallback.replace(state.fallback.into());
-            if (operation == "save_routes" && reply.error.is_none())
+            if (operation == "save_routes" && reply.error.is_none() && !keep_draft)
                 || (!window.get_dirty()
                     && (!draft.iter().eq(window.get_live_routes().iter())
                         || window.get_fallback() != *self.saved_fallback.borrow()))
@@ -702,24 +1012,19 @@ impl Shell {
                 self.restore_draft(window);
             }
 
-            let profiles: Vec<Vpn> = state.profiles.into_iter().map(Vpn::from).collect();
+            let profiles: Vec<Vpn> = state
+                .profiles
+                .into_iter()
+                .map(|vpn| vpn.into_vpn(clock))
+                .collect();
             if !window.get_profiles().iter().eq(profiles.iter().cloned()) {
                 window.set_profiles(model(profiles));
             }
-            let choices = [
-                Vpn {
-                    name: "VPN не выбран".into(),
-                    ..Vpn::default()
-                },
-                Vpn {
-                    id: "direct".into(),
-                    name: "Без VPN".into(),
-                    ..Vpn::default()
-                },
-            ]
-            .into_iter()
-            .chain(state.choices.into_iter().map(Vpn::from))
-            .collect::<Vec<_>>();
+            let choices = state
+                .choices
+                .into_iter()
+                .map(|vpn| vpn.into_vpn(clock))
+                .collect::<Vec<_>>();
             if !window.get_choices().iter().eq(choices.iter().cloned()) {
                 window.set_vpn_choices(model(
                     choices.iter().filter(|vpn| vpn.parent.is_empty()).cloned(),
@@ -799,6 +1104,9 @@ impl Shell {
             rule.merge_into(draft);
             window.set_site_rule_notice("Правило добавлено.".into());
         }
+        if operation == "copy_routes" && failure.is_none() {
+            window.set_routes_copied(true);
+        }
         if let Some(update) = reply.update {
             window.set_update_message(update.message.into());
             window.set_update_can_download(update.can_download);
@@ -808,10 +1116,15 @@ impl Shell {
             return Next::Quit;
         }
         match operation {
-            "confirm_quit" if confirmed => {
-                self.quitting.set(true);
-                Next::Send(json!({"op": "set_routing", "enabled": false}))
-            }
+            "ask" => self.answer(window, choice),
+            "save_routes" => match self.after_save.take() {
+                Some(AfterSave::Page(page)) if failure.is_none() => {
+                    window.set_page(page);
+                    Next::Nothing
+                }
+                Some(AfterSave::Exit) if failure.is_none() => self.continue_exit(window),
+                _ => Next::Nothing,
+            },
             "set_routing" if self.quitting.replace(false) => {
                 if failure.is_none() && window.get_online() && !window.get_running() {
                     Next::Quit
@@ -861,11 +1174,11 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
             errors.dismiss_error(&window);
         }
     });
-    let weak = window.as_weak();
+    let (weak, opening, commands) = (window.as_weak(), shell.clone(), tx.clone());
     tray.on_open_update(move || {
         if let Some(window) = weak.upgrade() {
-            window.set_page(3);
             show_window(&window);
+            follow(opening.open_page(&window, 3), &window, &commands);
         }
     });
     let weak = window.as_weak();
@@ -1024,24 +1337,36 @@ fn show_window(window: &DesktopWindow) {
 /// Connects the window's controls to the draft and to the commands they send.
 fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
     let draft = shell.draft.clone();
-    window.on_route_items(|routes, fallback, choices| {
-        Rc::new(slint::MapModel::new(routes, move |row: Route| {
-            let detail = if row.id == fallback {
-                "Остальной трафик".into()
-            } else {
-                choices
-                    .iter()
-                    .find(|vpn| vpn.id == row.vpn)
-                    .map_or_else(SharedString::default, |vpn| vpn.name)
-            };
-            if detail.is_empty() {
-                StandardListViewItem::from(row.name)
-            } else {
-                StandardListViewItem::from(SharedString::from(format!("{}\n{}", row.name, detail)))
-            }
-        }))
+    window.on_vpn_title(|choices, id| {
+        let choices = choices.iter().collect::<Vec<_>>();
+        vpn_title(
+            choices
+                .iter()
+                .map(|vpn| (vpn.id.as_str(), vpn.name.as_str(), vpn.parent.as_str())),
+            &id,
+        )
         .into()
     });
+    window.on_vpn_options_for(|top, current, choices| model(vpn_options(&top, &current, &choices)));
+    window.on_choice_labels(|choices| {
+        model(choices.iter().map(|vpn| -> SharedString {
+            if vpn.detail.is_empty() {
+                vpn.name
+            } else {
+                format!("{} · {}", vpn.name, vpn.detail).into()
+            }
+        }))
+    });
+    window
+        .on_route_drag(|index| DataTransfer::from(SharedString::from(format!("{DRAGGED}{index}"))));
+    window.on_route_dragged(|data| {
+        data.plain_text()
+            .ok()
+            .and_then(|text| text.strip_prefix(DRAGGED)?.parse().ok())
+            .unwrap_or(-1)
+    });
+    window.on_clean_rules(|old, new| view::clean_rules(&old, &new).into());
+    window.on_rules_note(|rules, count| view::rules_note(&rules, count.max(0) as usize).into());
     window.on_choice_index(|choices, id| {
         choices
             .iter()
@@ -1096,10 +1421,6 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
     action!(
         on_refresh_vpn,
         |id| json!({"op":"refresh_subscription","id":id.as_str()})
-    );
-    action!(
-        on_server_rules,
-        |id| json!({"op":"server_rules","id":id.as_str()})
     );
     action!(
         on_edit_credentials,
@@ -1173,16 +1494,12 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         let tx = tx.clone();
         move || {
             if let Some(window) = weak.upgrade() {
-                let routes = window
-                    .get_routes()
-                    .iter()
-                    .map(RouteData::from)
-                    .collect::<Vec<_>>();
-                dispatch(
-                    &window,
-                    &tx,
-                    json!({"op":operation,"routes":routes,"fallback":window.get_fallback().as_str()}),
+                let request = draft_request(
+                    operation,
+                    window.get_routes().iter(),
+                    &window.get_fallback(),
                 );
+                dispatch(&window, &tx, request);
             }
         }
     };
@@ -1199,47 +1516,44 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         });
     }
     {
-        let weak = window.as_weak();
-        let draft = draft.clone();
+        let (weak, adding) = (window.as_weak(), shell.clone());
         window.on_add_route(move || {
             if let Some(window) = weak.upgrade() {
-                let base = "Новое направление";
-                let name = (1..)
-                    .map(|i| {
-                        if i == 1 {
-                            base.to_owned()
-                        } else {
-                            format!("{base} {i}")
-                        }
-                    })
-                    .find(|name| !draft.iter().any(|row| row.name.as_str() == name))
-                    .unwrap();
-                let id = uuid::Uuid::new_v4().to_string();
-                if draft.row_count() == 0 && window.get_fallback_required() {
-                    window.set_fallback(id.as_str().into());
-                }
-                draft.push(Route {
-                    id: id.into(),
-                    name: name.into(),
-                    block: true,
-                    ..Route::default()
-                });
-                window.set_selected(draft.row_count() as i32 - 1);
-                window.set_dirty(true);
+                adding.add_direction(&window);
             }
         });
     }
     {
-        let weak = window.as_weak();
-        let draft = draft.clone();
-        window.on_remove_route_at(move |index| {
+        let (weak, moving) = (window.as_weak(), shell.clone());
+        window.on_move_route(move |from, to| {
             if let Some(window) = weak.upgrade() {
-                draft.remove(index as usize);
-                window.set_selected(index.min(draft.row_count() as i32 - 1));
+                moving.move_direction(&window, from, to);
+            }
+        });
+    }
+    {
+        let (weak, deleting, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_request_delete(move |id| {
+            if let Some(window) = weak.upgrade() {
+                follow(deleting.request_delete(&window, &id), &window, &commands);
+            }
+        });
+    }
+    {
+        let (weak, opening, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_open_page(move |page| {
+            if let Some(window) = weak.upgrade() {
+                follow(opening.open_page(&window, page), &window, &commands);
             }
         });
     }
 }
+
+/// What a dragged direction carries, before its place in the list.
+const DRAGGED: &str = "commutator-direction:";
+
+/// The rules are written in the system's monospaced font, as in the SwiftUI editor.
+const MONO_FONT: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
 
 pub fn run(
     backend: impl Backend,
@@ -1247,6 +1561,7 @@ pub fn run(
 ) -> Result<(), slint::PlatformError> {
     let window = DesktopWindow::new()?;
     window.set_windows_updates(cfg!(windows));
+    window.set_mono_font(MONO_FONT.into());
     let tray = Tray::new()?;
     let about = AboutWindow::new()?;
     let shell = Shell::new(&window, true);
@@ -1333,6 +1648,7 @@ fn diagnostic_request(window: &DesktopWindow, operation: &str) -> Value {
 mod tests {
     use super::*;
     use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+    use slint::platform::{Key, WindowEvent};
 
     /// Each test runs on its own thread, and Slint keeps one platform per thread.
     fn init() {
@@ -1355,6 +1671,15 @@ mod tests {
     /// The event loop runs change handlers between events; tests have no loop, so they do it here.
     fn settle() {
         slint::platform::update_timers_and_animations();
+    }
+
+    fn exists(window: &DesktopWindow, label: &str, role: AccessibleRole) -> bool {
+        ElementQuery::from_root(window)
+            .match_descendants()
+            .match_accessible_label(label)
+            .match_accessible_role(role)
+            .find_first()
+            .is_some()
     }
 
     fn switch(window: &DesktopWindow, label: &str) -> ElementHandle {
@@ -1412,7 +1737,6 @@ mod tests {
             harness
         }
 
-        /// The service's answer to an operation, shown as the event loop would show it.
         /// The service's answer to an operation, shown as the event loop would show it. What the
         /// window does next is returned instead of done, so tests can see it.
         fn reply(&self, operation: &str, reply: Value) -> Next {
@@ -1426,14 +1750,30 @@ mod tests {
             next
         }
 
+        /// The user's answer to the question the window asked.
+        fn answer(&self, choice: i32) -> Next {
+            self.reply("ask", json!({ "choice": choice }))
+        }
+
+        fn open_routes(&self, selected: i32) {
+            self.window.set_page(1);
+            self.window.set_selected(selected);
+            settle();
+        }
+
         fn sync(&self) {
             settle();
             self.shell.sync_tray(&self.window, &self.tray);
         }
 
+        /// The request sent last, without the window it came from.
         fn next_request(&self) -> Value {
             settle();
-            self.sent.try_recv().expect("a request was sent")
+            let mut request = self.sent.try_recv().expect("a request was sent");
+            if let Some(fields) = request.as_object_mut() {
+                fields.remove("owner");
+            }
+            request
         }
 
         fn draft(&self) -> Vec<Route> {
@@ -1756,7 +2096,7 @@ mod tests {
         window.set_selected(1);
         settle();
 
-        button(window, "↑ Выше").invoke_accessible_default_action();
+        window.invoke_move_route(1, 0);
         settle();
         assert_eq!(window.get_selected(), 0);
         button(window, "Применить").invoke_accessible_default_action();
@@ -2020,18 +2360,25 @@ mod tests {
         let harness = Harness::new(state(true, json!([])));
 
         harness.tray.invoke_exit_app();
-        assert_eq!(harness.next_request()["op"], "confirm_quit");
+        let question = harness.next_request();
         assert_eq!(
-            harness.reply("confirm_quit", json!({"confirmed": false})),
+            (&question["op"], &question["title"], &question["buttons"]),
+            (
+                &json!("ask"),
+                &json!("Выйти из Коммутатора?"),
+                &json!(["Выключить VPN и выйти", "Отмена"])
+            )
+        );
+        assert_eq!(
+            harness.answer(1),
             Next::Nothing,
             "«Отмена» keeps everything as it was"
         );
 
         harness.tray.invoke_exit_app();
         harness.next_request();
-        let off = harness.reply("confirm_quit", json!({"confirmed": true}));
         assert_eq!(
-            off,
+            harness.answer(0),
             Next::Send(json!({"op": "set_routing", "enabled": false}))
         );
         assert_eq!(
@@ -2043,7 +2390,9 @@ mod tests {
     #[test]
     fn quitting_stops_when_vpn_does_not_go_off() {
         let harness = Harness::new(state(true, json!([])));
-        harness.reply("confirm_quit", json!({"confirmed": true}));
+        harness.tray.invoke_exit_app();
+        harness.next_request();
+        harness.answer(0);
         let next = harness.reply(
             "set_routing",
             json!({"state": state(true, json!([])), "error": "Служба не ответила"}),
@@ -2055,7 +2404,9 @@ mod tests {
             )
         );
 
-        harness.reply("confirm_quit", json!({"confirmed": true}));
+        harness.tray.invoke_exit_app();
+        harness.next_request();
+        harness.answer(0);
         let next = harness.reply("set_routing", json!({"unavailable": true}));
         assert_eq!(
             next,
@@ -2071,14 +2422,562 @@ mod tests {
     }
 
     #[test]
-    fn quitting_with_unapplied_routes_shows_them_first() {
-        let harness = Harness::new(state(true, json!([])));
-        harness.window.set_dirty(true);
-        assert_eq!(harness.shell.request_exit(&harness.window), Next::Nothing);
-        assert_eq!(harness.window.get_page(), 1);
+    fn quitting_with_unapplied_routes_asks_to_apply_them() {
+        let routes = json!([route("work", "Работа", true, "work.example")]);
+        let harness = Harness::new(state(false, routes.clone()));
+        let window = &harness.window;
+        harness.open_routes(0);
+        field(window, "Правила").set_accessible_value("edited.example");
+        settle();
+
+        window.set_page(0);
+        harness.tray.invoke_exit_app();
+        let question = harness.next_request();
+        assert_eq!(question, ask_about_edits());
+        assert_eq!(window.get_page(), 1, "the edits are in view while asked");
+        assert_eq!(harness.answer(2), Next::Nothing, "«Отмена» stays");
+        assert!(window.get_dirty());
+
+        harness.tray.invoke_exit_app();
+        harness.next_request();
+        assert_eq!(harness.answer(1), Next::Quit, "«Не применять» drops them");
+        assert!(!window.get_dirty());
+        assert_eq!(harness.draft()[0].rules, "work.example");
+
+        field(window, "Правила").set_accessible_value("edited.example");
+        settle();
+        harness.tray.invoke_exit_app();
+        harness.next_request();
+        let Next::Send(save) = harness.answer(0) else {
+            panic!("«Применить» applies first")
+        };
         assert_eq!(
-            harness.window.get_error(),
-            "Примените или отмените правки перед выходом."
+            (&save["op"], &save["routes"][0]["rules"]),
+            (&json!("save_routes"), &json!("edited.example"))
+        );
+        assert_eq!(
+            harness.reply(
+                "save_routes",
+                json!({"state": state(false, routes.clone()), "error": "Отказ"})
+            ),
+            Next::Nothing,
+            "a refused apply keeps the app open with the edits"
+        );
+        assert!(window.get_dirty());
+
+        harness.tray.invoke_exit_app();
+        harness.next_request();
+        harness.answer(0);
+        let applied = json!([route("work", "Работа", true, "edited.example")]);
+        assert_eq!(
+            harness.reply("save_routes", json!({"state": state(false, applied)})),
+            Next::Quit
+        );
+    }
+
+    #[test]
+    fn the_direction_list_reads_like_the_mac() {
+        let mut snapshot = state(
+            false,
+            json!([
+                route("work", "Работа", true, ""),
+                route("off", "Выкл", false, ""),
+                {"id":"rest","name":"Остальное","vpn":"direct","enabled":true,"block":true,"rules":""}
+            ]),
+        );
+        snapshot["fallback"] = json!("rest");
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        harness.open_routes(0);
+        let item = |label| element(window, label, AccessibleRole::ListItem);
+
+        assert_eq!(item("Работа").accessible_description().unwrap(), "Профиль");
+        assert_eq!(
+            item("Выкл").accessible_description().unwrap(),
+            "Профиль, Выключено"
+        );
+        assert_eq!(
+            item("Остальное").accessible_description().unwrap(),
+            "Без VPN, Остальной трафик"
+        );
+        assert_eq!(item("Работа").accessible_item_selected(), Some(true));
+
+        item("Выкл").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_selected(), 1);
+
+        window.set_selected(-1);
+        settle();
+        element(window, "Выберите направление", AccessibleRole::Text);
+        element(
+            window,
+            "Или добавьте новое кнопкой «+».",
+            AccessibleRole::Text,
+        );
+    }
+
+    #[test]
+    fn the_editor_shows_what_the_direction_runs() {
+        let mut snapshot = state(
+            false,
+            json!([
+                route("work", "Работа", true, ""),
+                {"id":"home","name":"Дом","vpn":"direct","enabled":true,"block":true,"rules":""},
+                {"id":"sub","name":"Подписка","vpn":"paris","enabled":true,"block":true,"rules":""},
+                {"id":"rest","name":"Остальное","vpn":"profile","enabled":true,"block":true,"rules":""}
+            ]),
+        );
+        snapshot["fallback"] = json!("rest");
+        snapshot["choices"] = json!([
+            {"id":"profile","name":"Профиль","detail":"OpenVPN"},
+            {"id":"xray","name":"Xray","detail":"Подписка Xray","subscription":true,"default_target":"amsterdam"},
+            {"id":"amsterdam","name":"Амстердам","detail":"VLESS","parent":"xray"},
+            {"id":"paris","name":"Париж","detail":"VLESS","parent":"xray"}
+        ]);
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        let block = "Блокировать, если VPN отключился";
+
+        harness.open_routes(0);
+        assert_eq!(
+            element(window, "VPN", AccessibleRole::Combobox)
+                .accessible_value()
+                .unwrap(),
+            "Профиль · OpenVPN"
+        );
+        assert!(exists(window, block, AccessibleRole::Switch));
+        element(
+            window,
+            "Пока VPN не подключён, сайты направления не открываются. Выключено — идут напрямую",
+            AccessibleRole::Text,
+        );
+        assert!(exists(
+            window,
+            "Добавить новый VPN…",
+            AccessibleRole::Button
+        ));
+        assert!(exists(window, "Правила", AccessibleRole::TextInput));
+        assert!(!exists(window, "Сервер VPN", AccessibleRole::Combobox));
+
+        harness.open_routes(1);
+        assert!(
+            !exists(window, block, AccessibleRole::Switch),
+            "«Без VPN» has nothing to block"
+        );
+        assert!(
+            !exists(window, "Добавить новый VPN…", AccessibleRole::Button),
+            "«Без VPN» is a choice made, not a VPN missing"
+        );
+
+        harness.open_routes(2);
+        assert_eq!(
+            element(window, "Сервер VPN", AccessibleRole::Combobox)
+                .accessible_value()
+                .unwrap(),
+            "Париж · VLESS"
+        );
+
+        harness.open_routes(3);
+        assert_eq!(
+            switch(window, "Для остального трафика").accessible_checked(),
+            Some(true)
+        );
+        assert!(
+            !exists(window, "Правила", AccessibleRole::TextInput),
+            "the rest comes here anyway"
+        );
+    }
+
+    #[test]
+    fn the_vpn_picker_offers_none_only_without_a_vpn_and_picking_one_turns_it_on() {
+        let harness = Harness::new(state(
+            false,
+            json!([{"id":"work","name":"Работа","vpn":"","enabled":false,"block":true,"rules":""}]),
+        ));
+        let window = &harness.window;
+        let options = |current: &str| -> Vec<String> {
+            window
+                .invoke_vpn_options_for(
+                    window.get_vpn_choices(),
+                    current.into(),
+                    window.get_choices(),
+                )
+                .iter()
+                .map(|vpn| vpn.name.to_string())
+                .collect()
+        };
+        assert_eq!(options("profile"), ["Без VPN", "Профиль"]);
+        assert_eq!(options("direct"), ["Без VPN", "Профиль"]);
+        assert_eq!(options(""), ["Без VPN", "Профиль", "Не выбран"]);
+        assert_eq!(options("deleted"), ["Без VPN", "Профиль", "Не выбран"]);
+
+        harness.open_routes(0);
+        window.invoke_pick_vpn(1);
+        settle();
+        let work = &harness.draft()[0];
+        assert_eq!((work.vpn.as_str(), work.enabled), ("profile", true));
+
+        window.invoke_pick_vpn(0);
+        settle();
+        let work = &harness.draft()[0];
+        assert_eq!((work.vpn.as_str(), work.enabled), ("direct", true));
+    }
+
+    #[test]
+    fn directions_move_by_dragging_and_from_the_keyboard() {
+        let harness = Harness::new(state(
+            false,
+            json!([
+                route("work", "Работа", true, ""),
+                route("home", "Личный", true, ""),
+                route("rest", "Остальное", true, "")
+            ]),
+        ));
+        let window = &harness.window;
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1100.0, 760.0));
+        harness.open_routes(0);
+        let item = |label| element(window, label, AccessibleRole::ListItem);
+        let order = || -> Vec<String> {
+            harness
+                .draft()
+                .iter()
+                .map(|row| row.id.to_string())
+                .collect()
+        };
+
+        let target = item("Работа").absolute_position();
+        item("Личный").mock_drag(
+            slint::LogicalPosition::new(target.x + 20.0, target.y + 10.0),
+            slint::platform::PointerEventButton::Left,
+        );
+        settle();
+        assert_eq!(order(), ["home", "work", "rest"]);
+        assert_eq!(
+            window.get_selected(),
+            0,
+            "the moved direction stays selected"
+        );
+        assert!(window.get_dirty());
+
+        item("Личный").mock_single_click(slint::platform::PointerEventButton::Left);
+        for key in [Key::Alt, Key::DownArrow] {
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        }
+        for key in [Key::DownArrow, Key::Alt] {
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        }
+        settle();
+        assert_eq!(order(), ["work", "home", "rest"]);
+        assert_eq!(window.get_selected(), 1);
+
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::DownArrow.into(),
+        });
+        window.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::DownArrow.into(),
+        });
+        settle();
+        assert_eq!(window.get_selected(), 2, "an arrow alone only selects");
+        assert_eq!(order(), ["work", "home", "rest"]);
+    }
+
+    #[test]
+    fn deleting_a_direction_asks_and_applies_it_at_once_keeping_other_edits() {
+        let applied = json!([
+            route("work", "Работа", true, "work.example"),
+            route("home", "Личный", true, "home.example")
+        ]);
+        let harness = Harness::new(state(false, applied.clone()));
+        let window = &harness.window;
+        harness.open_routes(1);
+        field(window, "Название направления").set_accessible_value("Личный 2");
+        settle();
+        harness.open_routes(0);
+
+        button(window, "Удалить направление").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({
+                "op": "ask", "title": "Удалить направление «Работа»?",
+                "text": "Его сайты пойдут туда же, куда остальной трафик. Правила направления удалятся.",
+                "buttons": ["Удалить", "Отмена"], "destructive": true,
+            })
+        );
+        assert_eq!(harness.answer(1), Next::Nothing);
+        assert_eq!(harness.draft().len(), 2, "«Отмена» keeps it");
+
+        button(window, "Удалить направление").invoke_accessible_default_action();
+        harness.next_request();
+        let Next::Send(save) = harness.answer(0) else {
+            panic!("a deleted direction is applied at once")
+        };
+        assert_eq!(save["op"], "save_routes");
+        assert_eq!(save["routes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            save["routes"][0]["name"], "Личный",
+            "only the deletion is applied, not the other edits"
+        );
+        assert_eq!(harness.draft().len(), 1);
+
+        harness.reply(
+            "save_routes",
+            json!({"state": state(false, json!([route("home", "Личный", true, "home.example")]))}),
+        );
+        assert_eq!(harness.draft()[0].name, "Личный 2", "the other edit waits");
+        assert!(window.get_dirty());
+
+        // A direction never applied goes from the draft alone.
+        button(window, "Отменить").invoke_accessible_default_action();
+        settle();
+        button(window, "Добавить направление").invoke_accessible_default_action();
+        settle();
+        button(window, "Удалить направление").invoke_accessible_default_action();
+        harness.next_request();
+        assert_eq!(harness.answer(0), Next::Nothing);
+        assert_eq!(harness.draft().len(), 1);
+        assert!(!window.get_dirty());
+    }
+
+    #[test]
+    fn deleting_the_only_edit_leaves_nothing_to_apply() {
+        let harness = Harness::new(state(
+            false,
+            json!([
+                route("work", "Работа", true, ""),
+                route("home", "Личный", true, "")
+            ]),
+        ));
+        let window = &harness.window;
+        harness.open_routes(0);
+        assert_eq!(
+            harness.shell.request_delete(window, "work"),
+            Next::Send(json!({
+                "op": "ask", "title": "Удалить направление «Работа»?",
+                "text": "Его сайты пойдут туда же, куда остальной трафик. Правила направления удалятся.",
+                "buttons": ["Удалить", "Отмена"], "destructive": true,
+            }))
+        );
+        harness.answer(0);
+        harness.reply(
+            "save_routes",
+            json!({"state": state(false, json!([route("home", "Личный", true, "")]))}),
+        );
+        assert!(!window.get_dirty());
+        assert_eq!(window.get_selected(), 0);
+    }
+
+    #[test]
+    fn a_new_direction_gets_a_name_of_its_own_and_the_first_vpn() {
+        let harness = Harness::new(state(
+            false,
+            json!([route("old", "новое направление", true, "")]),
+        ));
+        let window = &harness.window;
+        harness.open_routes(0);
+
+        button(window, "Добавить направление").invoke_accessible_default_action();
+        settle();
+        let added = harness.draft()[1].clone();
+        assert_eq!(
+            (
+                added.name.as_str(),
+                added.vpn.as_str(),
+                added.enabled,
+                added.block
+            ),
+            ("Новое направление 2", "profile", true, true)
+        );
+        assert_eq!(window.get_selected(), 1);
+        assert!(window.get_dirty());
+
+        let mut none = state(false, json!([]));
+        none["choices"] = json!([]);
+        none["profiles"] = json!([]);
+        let harness = Harness::new(none);
+        harness.open_routes(-1);
+        button(&harness.window, "Добавить направление").invoke_accessible_default_action();
+        settle();
+        let added = harness.draft()[0].clone();
+        assert_eq!(
+            (added.name.as_str(), added.vpn.as_str()),
+            ("Новое направление", "direct")
+        );
+    }
+
+    #[test]
+    fn rules_show_their_count_their_help_and_what_the_server_sent() {
+        let mut snapshot = state(
+            true,
+            json!([
+                route("work", "Работа", true, "a.example\nb.example"),
+                route("home", "Личный", true, "")
+            ]),
+        );
+        snapshot["choices"] = json!([{"id":"profile","name":"Профиль","detail":"OpenVPN"}]);
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        // Tall enough that the whole editor is in view: hidden elements are not found.
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1100.0, 1400.0));
+        harness.open_routes(0);
+
+        assert_eq!(
+            field(window, "Правила").accessible_value().unwrap(),
+            "a.example\nb.example"
+        );
+        element(
+            window,
+            &view::rules_note("a.example\nb.example", 2),
+            AccessibleRole::Text,
+        );
+        assert!(
+            button(window, "Как записывать")
+                .accessible_enabled()
+                .unwrap()
+        );
+        element(
+            window,
+            "Появится после первого подключения",
+            AccessibleRole::Text,
+        );
+
+        snapshot["choices"][0]["server_rules"] =
+            json!({"networks": ["10.8.0.0/16"], "domains": ["corp.example"], "dns": []});
+        snapshot["choices"][0]["profile_networks"] = json!(["192.168.10.0/24"]);
+        harness.reply("poll", json!({ "state": snapshot }));
+        element(window, "10.8.0.0/16", AccessibleRole::Text);
+        element(window, "corp.example", AccessibleRole::Text);
+        element(window, "192.168.10.0/24", AccessibleRole::Text);
+        element(window, "От сервера", AccessibleRole::Text);
+        assert!(!exists(
+            window,
+            "Появится после первого подключения",
+            AccessibleRole::Text
+        ));
+
+        field(window, "Правила")
+            .set_accessible_value("a.example\nb.example\nhttps://www.site.org/page");
+        settle();
+        assert_eq!(
+            harness.draft()[0].rules,
+            "a.example\nb.example\nwww.site.org"
+        );
+    }
+
+    #[test]
+    fn routes_are_copied_and_pasted_as_a_draft_to_look_over() {
+        let applied = json!([route("work", "Работа", true, "work.example")]);
+        let harness = Harness::new(state(false, applied));
+        let window = &harness.window;
+        harness.open_routes(0);
+
+        button(window, "Скопировать маршруты").invoke_accessible_default_action();
+        let request = harness.next_request();
+        assert_eq!(
+            (&request["op"], &request["routes"][0]["rules"]),
+            (&json!("copy_routes"), &json!("work.example"))
+        );
+        harness.reply("copy_routes", json!({}));
+        assert!(
+            window.get_routes_copied(),
+            "«Скопировано в буфер обмена» for a moment"
+        );
+
+        button(window, "Вставить маршруты").invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["op"], "paste_routes");
+        harness.reply(
+            "paste_routes",
+            json!({"draft": {"routes": [
+                {"id":"work","name":"Работа","vpn":"profile","enabled":true,"block":true,"rules":"pasted.example"}
+            ], "fallback": ""}}),
+        );
+        assert!(window.get_dirty(), "pasted routes wait for «Применить»");
+        assert_eq!(harness.draft()[0].rules, "pasted.example");
+
+        button(window, "Отменить").invoke_accessible_default_action();
+        settle();
+        assert!(!window.get_dirty());
+        assert_eq!(harness.draft()[0].rules, "work.example");
+    }
+
+    #[test]
+    fn leaving_routes_with_edits_asks_to_apply_or_drop_them() {
+        let routes = json!([route("work", "Работа", true, "work.example")]);
+        let harness = Harness::new(state(false, routes.clone()));
+        let window = &harness.window;
+        harness.open_routes(0);
+        field(window, "Правила").set_accessible_value("edited.example");
+        settle();
+
+        button(window, "Обзор").invoke_accessible_default_action();
+        assert_eq!(harness.next_request(), ask_about_edits());
+        assert_eq!(harness.answer(2), Next::Nothing);
+        assert_eq!(window.get_page(), 1, "«Отмена» stays");
+
+        button(window, "Обзор").invoke_accessible_default_action();
+        harness.next_request();
+        let Next::Send(save) = harness.answer(0) else {
+            panic!("«Применить» applies first")
+        };
+        assert_eq!(save["routes"][0]["rules"], "edited.example");
+        harness.reply(
+            "save_routes",
+            json!({"state": state(false, routes.clone()), "error": "Отказ"}),
+        );
+        assert_eq!(window.get_page(), 1, "a refused apply stays with the edits");
+
+        button(window, "Обзор").invoke_accessible_default_action();
+        harness.next_request();
+        harness.answer(1);
+        assert_eq!(window.get_page(), 0, "«Не применять» leaves");
+        assert!(!window.get_dirty());
+
+        harness.open_routes(0);
+        button(window, "VPN").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_page(), 2, "nothing to ask without edits");
+    }
+
+    #[test]
+    fn control_s_applies_the_routes() {
+        let harness = Harness::new(state(false, json!([route("work", "Работа", true, "")])));
+        let window = &harness.window;
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1100.0, 760.0));
+        harness.open_routes(0);
+        field(window, "Правила").set_accessible_value("site.example");
+        settle();
+        field(window, "Правила").mock_single_click(slint::platform::PointerEventButton::Left);
+
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Control.into(),
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: "s".into() });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: "s".into() });
+        window.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Control.into(),
+        });
+        let request = harness.next_request();
+        assert_eq!(
+            (&request["op"], &request["routes"][0]["rules"]),
+            (&json!("save_routes"), &json!("site.example"))
+        );
+        assert_eq!(
+            harness.draft()[0].rules,
+            "site.example",
+            "the shortcut types nothing"
         );
     }
 

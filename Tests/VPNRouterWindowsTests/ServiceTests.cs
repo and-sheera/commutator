@@ -22,6 +22,9 @@ namespace Commutator
             Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
             AnswersPollsWhileAnotherRequestWaits();
             Console.WriteLine("OK: the desktop client answers polls during a dialog or a site check and numbers its replies.");
+            SendsOpenVpnServerRulesWhileRoutingRuns();
+            AnswersQuestionsByButtonPlace();
+            Console.WriteLine("OK: the window gets what the OpenVPN server sent and the answers to its questions.");
             if (args.SequenceEqual(new[] { "--overview" }))
                 return 0;
             string catalog = Path.Combine(Path.GetTempPath(), "commutator-test-" + Guid.NewGuid().ToString("N"));
@@ -81,6 +84,48 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }
+        }
+
+        private static void SendsOpenVpnServerRulesWhileRoutingRuns()
+        {
+            bool running = false;
+            var client = new DesktopClient(fields =>
+            {
+                switch (fields[0])
+                {
+                    case "directions.desktop-status":
+                        return running ? new[] { "active", "VPN включён", "Connected", "0" } :
+                            new[] { "off", "VPN выключен", "Offline", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles", "office.ovpn", "Офис", "1" };
+                    case "directions.server-rules":
+                        Equal("office.ovpn", fields[1]);
+                        return new[] { "server-rules", "corp.example", "10.8.0.0/16" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => null);
+            var json = new JavaScriptSerializer();
+            Func<Dictionary<string, object>> office = () =>
+            {
+                var state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
+                    client.Reply("{\"op\":\"snapshot\"}"))["state"];
+                return (Dictionary<string, object>)((System.Collections.ArrayList)state["choices"])[0];
+            };
+            if (office()["server_rules"] != null)
+                throw new Exception("Server rules must wait for the connection.");
+            running = true;
+            var rules = (Dictionary<string, object>)office()["server_rules"];
+            Equal("10.8.0.0/16", string.Join(",", ((System.Collections.ArrayList)rules["networks"]).Cast<string>()));
+            Equal("corp.example", string.Join(",", ((System.Collections.ArrayList)rules["domains"]).Cast<string>()));
+        }
+
+        private static void AnswersQuestionsByButtonPlace()
+        {
+            Equal("0", DesktopClient.Answer(System.Windows.Forms.DialogResult.OK, 2).ToString());
+            Equal("1", DesktopClient.Answer(System.Windows.Forms.DialogResult.Cancel, 2).ToString());
+            Equal("0", DesktopClient.Answer(System.Windows.Forms.DialogResult.Yes, 3).ToString());
+            Equal("1", DesktopClient.Answer(System.Windows.Forms.DialogResult.No, 3).ToString());
+            Equal("2", DesktopClient.Answer(System.Windows.Forms.DialogResult.Cancel, 3).ToString());
         }
 
         private static void RefreshesDesktopOverviewChecks()

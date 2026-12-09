@@ -127,7 +127,7 @@ impl Clock {
     }
 
     /// «14:05» today, «9 дек., 14:05» before.
-    fn time(self, time: i64) -> String {
+    pub fn time(self, time: i64) -> String {
         let (year, month, day, hour, minute) = self.local(time);
         let today = self.local(self.now);
         if (year, month, day) == (today.0, today.1, today.2) {
@@ -383,8 +383,62 @@ impl Errors {
     }
 }
 
+/// Under a direction's rules: how to write them, how many there are and, with more than one
+/// direction, which wins.
+pub fn rules_note(rules: &str, directions: usize) -> String {
+    let entries = rules.lines().filter(|line| !line.trim().is_empty()).count();
+    let mut note = format!("Сайты, IP-адреса и диапазоны, по одному в строке. Записей: {entries}.");
+    if directions > 1 {
+        note.push_str(
+            " Если сайт есть в правилах нескольких направлений, он пойдёт через то, что выше в \
+             списке, даже если ниже правило точнее. Порядок меняется перетаскиванием.",
+        );
+    }
+    note
+}
+
+/// A link pasted into the rules becomes its site as it lands. Only a paste: typed one key at a
+/// time, a half-written https://… would jump about.
+pub fn clean_rules(old: &str, new: &str) -> String {
+    if new.chars().count() <= old.chars().count() + 1 || !new.contains("://") {
+        return new.into();
+    }
+    new.split('\n')
+        .map(|line| {
+            if line.contains("://") {
+                commutator_routing::rules::site(line.trim())
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_rules_note_counts_entries_and_names_the_order_with_several_directions() {
+        assert_eq!(
+            rules_note("a.example\n\n  \n10.0.0.0/8\n", 1),
+            "Сайты, IP-адреса и диапазоны, по одному в строке. Записей: 2."
+        );
+        assert!(rules_note("", 2).ends_with("Порядок меняется перетаскиванием."));
+    }
+
+    #[test]
+    fn a_pasted_link_becomes_its_site_but_typing_one_is_left_alone() {
+        assert_eq!(
+            clean_rules("a.example", "a.example\nhttps://www.site.org/path?q=1"),
+            "a.example\nwww.site.org"
+        );
+        assert_eq!(clean_rules("https:/", "https://"), "https://");
+        assert_eq!(
+            clean_rules("", "site.org\nother.org"),
+            "site.org\nother.org"
+        );
+    }
+
     use super::*;
 
     const NOW: i64 = 1_765_288_800; // 2025-12-09 14:00:00 UTC

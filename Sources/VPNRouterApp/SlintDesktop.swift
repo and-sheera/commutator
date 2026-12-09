@@ -79,16 +79,19 @@ private final class DesktopBridge {
         case "manage":
             await manage(request.task)
             return stateReply(error: model.errorMessage)
-        // The shell's «Выйти» asks as AppDelegate does: quitting takes VPN down too.
-        case "confirm_quit":
+        // The shell's questions, as AppDelegate and AppModel ask them: quitting, deleting a
+        // direction, edits left behind. The answer is the button's place; the last one cancels.
+        case "ask":
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
-            alert.messageText = "Выйти из Коммутатора?"
-            alert.informativeText = "VPN тоже выключится: весь трафик пойдёт напрямую, без туннелей."
-            alert.addButton(withTitle: "Выключить VPN и выйти")
-            alert.addButton(withTitle: "Отмена")
+            alert.messageText = request.title ?? ""
+            alert.informativeText = request.text ?? ""
+            for (index, title) in (request.buttons ?? []).enumerated() {
+                let button = alert.addButton(withTitle: title)
+                if index == 0, request.destructive == true { button.hasDestructiveAction = true }
+            }
             var reply = Reply()
-            reply.confirmed = alert.runModal() == .alertFirstButtonReturn
+            reply.choice = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
             return reply
         case "alert":
             let alert = NSAlert()
@@ -165,14 +168,6 @@ private final class DesktopBridge {
         case "refresh_subscription":
             let id = try connection(request.id).id
             model.updateXray(.init(connection: id, refresh: true))
-        case "server_rules":
-            let item = try connection(request.id)
-            let alert = NSAlert()
-            alert.messageText = "От сервера"
-            let rules = (item.profileRoutes ?? []) + (item.pushed?.routes ?? []) + (item.pushed?.domains ?? [])
-            alert.informativeText = rules.isEmpty ? "Появятся после подключения OpenVPN." : rules.joined(separator: "\n")
-            alert.runModal()
-            return Reply()
         case "set_login":
             model.settings.launchAtLogin = request.enabled == true
             model.updateGeneralSettings()
@@ -234,10 +229,17 @@ private final class DesktopBridge {
                 guard xray.servers.count > 1, xray.servers.indices.contains(xray.selected) else { return nil }
                 return vpnID(item.id, server: .init(xray.servers[xray.selected]))
             }
+            // What the OpenVPN server sent, kept from its last connection, as ServerSentSection shows it.
+            let pushed = item.pushed.map { pushed in
+                ServerRules(networks: pushed.routes, domains: pushed.domains, dns: pushed.dns,
+                            received_at: pushed.receivedAt.map { Int($0.timeIntervalSince1970) })
+            }
             return Choice(id: item.id.uuidString, name: item.title,
                    detail: item.kind.title, editable: true,
                    subscription: item.xray?.fromSubscription == true, credentials: item.needsLogin,
-                   default_target: defaultTarget ?? "")
+                   default_target: defaultTarget ?? "",
+                   server_rules: item.kind == .openVPN ? pushed : nil,
+                   profile_networks: item.kind == .openVPN ? item.profileRoutes ?? [] : [])
         }
         var choices = profiles
         for item in model.connections {
@@ -413,6 +415,8 @@ private struct Request: Decodable {
     var log_count: Int?
     var query: String?
     var title: String?
+    var buttons: [String]?
+    var destructive: Bool?
 }
 
 private struct Reply: Encodable {
@@ -423,7 +427,7 @@ private struct Reply: Encodable {
     var assignment: Assignment?
     var site_rule: SiteRule?
     var unavailable = false
-    var confirmed = false
+    var choice: Int?
 }
 
 private struct Snapshot: Encodable {
@@ -513,5 +517,14 @@ private struct Choice: Encodable {
     var credentials = false
     var parent = ""
     var default_target = ""
+    var server_rules: ServerRules?
+    var profile_networks: [String] = []
+}
+
+private struct ServerRules: Encodable {
+    var networks: [String]
+    var domains: [String]
+    var dns: [String]
+    var received_at: Int?
 }
 #endif

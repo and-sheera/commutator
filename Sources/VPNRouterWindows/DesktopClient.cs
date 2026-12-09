@@ -177,12 +177,9 @@ namespace Commutator
                 case "set_routing":
                     Send(request.enabled ? "directions.start" : "directions.stop");
                     break;
-                // The window asks before quitting takes VPN down, as the macOS app does.
-                case "confirm_quit":
-                    return new ClientReply { confirmed = MessageBox.Show(owner,
-                        "Выйти из Коммутатора?\n\nVPN тоже выключится: весь трафик пойдёт напрямую, без туннелей.",
-                        "Коммутатор", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) ==
-                        DialogResult.OK };
+                // The window's questions: quitting, deleting a direction, edits left behind.
+                case "ask":
+                    return new ClientReply { choice = Ask(owner, request) };
                 case "alert":
                     MessageBox.Show(owner, request.title + "\n\n" + request.text, "Коммутатор",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -225,11 +222,6 @@ namespace Commutator
                 case "refresh_subscription":
                     Send("subscription.refresh", request.id);
                     break;
-                case "server_rules":
-                    var rules = Send("directions.server-rules", request.id);
-                    MessageBox.Show(owner, rules.Length < 2 ? "Появятся после подключения OpenVPN." :
-                        String.Join(Environment.NewLine, rules.Skip(1)), "От сервера");
-                    return new ClientReply();
                 case "diagnostics":
                     return new ClientReply { diagnostics = Diagnostics(request) };
                 case "check_direction":
@@ -252,6 +244,45 @@ namespace Commutator
             }
             return new ClientReply { state = Snapshot(), assignment = imported != null && !String.IsNullOrEmpty(request.direction)
                 ? new { direction = request.direction, vpn = imported } : null };
+        }
+
+        // MessageBox cannot name its buttons, so two choices read as OK/Cancel and three as
+        // Yes/No/Cancel, the last one cancelling as in the macOS alert. The answer is the button's place.
+        internal static int Ask(IWin32Window owner, Request request)
+        {
+            int count = request.buttons == null ? 0 : request.buttons.Length;
+            var buttons = count >= 3 ? MessageBoxButtons.YesNoCancel : MessageBoxButtons.OKCancel;
+            var answer = MessageBox.Show(owner, request.title + "\n\n" + request.text, "Коммутатор", buttons,
+                request.destructive ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
+                request.destructive ? MessageBoxDefaultButton.Button2 : MessageBoxDefaultButton.Button1);
+            return Answer(answer, count);
+        }
+
+        internal static int Answer(DialogResult answer, int buttons)
+        {
+            switch (answer)
+            {
+                case DialogResult.OK:
+                case DialogResult.Yes:
+                    return 0;
+                case DialogResult.No:
+                    return 1;
+                default:
+                    return Math.Max(buttons - 1, 1);
+            }
+        }
+
+        // What an OpenVPN server sent: the service keeps it only while routing runs.
+        private object ServerRules(string id)
+        {
+            var lines = Send("directions.server-rules", id);
+            if (lines.Length < 2)
+                return null;
+            var networks = new List<string>();
+            var domains = new List<string>();
+            foreach (var line in lines.Skip(1))
+                (line.Contains("/") ? networks : domains).Add(line);
+            return new { networks, domains, dns = new string[0] };
         }
 
         private ClientReply Update(string operation, IWin32Window owner)
@@ -528,6 +559,8 @@ namespace Commutator
                     VpnProfiles.IsXray(id) ? "Xray" : "OpenVPN";
                 var profile = new Choice { id = id, name = name, detail = protocol, editable = editable,
                     subscription = subscription, credentials = editable && !subscription };
+                if (protocol == "OpenVPN" && status[0] != RoutingController.Off)
+                    profile.server_rules = ServerRules(id);
                 catalog.Add(profile);
                 if (subscription)
                 {
@@ -616,7 +649,7 @@ namespace Commutator
             public object site_rule { get; set; }
             public WindowsUpdater.Status update { get; set; }
             public bool quit { get; set; }
-            public bool confirmed { get; set; }
+            public int? choice { get; set; }
             public string direction_check { get; set; }
         }
 
@@ -638,6 +671,8 @@ namespace Commutator
             public int log_count { get; set; }
             public string query { get; set; }
             public string title { get; set; }
+            public string[] buttons { get; set; }
+            public bool destructive { get; set; }
         }
 
         public sealed class Route
@@ -662,6 +697,7 @@ namespace Commutator
             public string parent { get; set; }
             public string default_target { get; set; }
             public bool unavailable { get; set; }
+            public object server_rules { get; set; }
         }
     }
 }

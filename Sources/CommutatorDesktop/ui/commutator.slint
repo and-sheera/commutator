@@ -1,4 +1,4 @@
-import { AboutSlint, Button, ComboBox, LineEdit, Palette, ScrollView, StandardListView, Switch, TextEdit } from "std-widgets.slint";
+import { AboutSlint, Button, ComboBox, LineEdit, Palette, ListView, ScrollView, Switch, TextEdit } from "std-widgets.slint";
 
 export struct Route {
     id: string,
@@ -15,6 +15,16 @@ export struct Route {
     warning: string,
 }
 
+/// What an OpenVPN server routes by itself, kept from its last connection.
+export struct ServerRules {
+    pushed: bool,
+    networks: string,
+    domains: string,
+    dns: string,
+    profile-networks: string,
+    received: string,
+}
+
 export struct Vpn {
     id: string,
     name: string,
@@ -24,6 +34,7 @@ export struct Vpn {
     credentials: bool,
     parent: string,
     default-target: string,
+    server-rules: ServerRules,
 }
 
 export struct ConnectionCheck {
@@ -105,6 +116,21 @@ component FormPage inherits ScrollView {
         alignment: start;
         spacing: 10px;
         @children
+    }
+}
+
+component ServerRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+
+    spacing: 12px;
+    Hint { text: root.label; min-width: 110px; vertical-alignment: top; }
+    Text {
+        text: root.value;
+        horizontal-stretch: 1;
+        horizontal-alignment: right;
+        wrap: word-wrap;
+        color: Palette.foreground.with-alpha(0.75);
     }
 }
 
@@ -303,8 +329,22 @@ export component DesktopWindow inherits Window {
     private property <bool> shows-custom-rules: current.id != fallback;
     private property <int> target-index: root.choice-index(root.choices, current.vpn);
     private property <string> parent-id: target-index >= 0 && root.choices[target-index].parent != "" ? root.choices[target-index].parent : current.vpn;
-    private property <int> route-vpn: root.choice-index(root.vpn-choices, parent-id);
-    private property <bool> has-server-rules: route-vpn >= 0 && vpn-choices[route-vpn].detail == "OpenVPN";
+    // The VPN picker: «Без VPN», each VPN with its protocol, and «Не выбран» only while there is none.
+    private property <[Vpn]> vpn-options: root.vpn-options-for(root.vpn-choices, root.current.vpn, root.choices);
+    private property <int> route-vpn: root.choice-index(root.vpn-options, parent-id);
+    private property <bool> has-server-rules: route-vpn >= 0 && vpn-options[route-vpn].detail == "OpenVPN";
+    private property <ServerRules> no-server-rules;
+    private property <ServerRules> server-rules: has-server-rules ? vpn-options[route-vpn].server-rules : no-server-rules;
+    private property <bool> can-edit: online && !busy;
+    private property <bool> can-apply: online && dirty && !busy && rules-error == "";
+    private property <length> list-width: 240px;
+    // A dragged direction carries its place in the list, so a drop knows what moves and nothing
+    // from outside the list is taken for it.
+    pure callback route-drag(int) -> data-transfer;
+    pure callback route-dragged(data-transfer) -> int;
+    in property <string> mono-font;
+    // «Скопировано в буфер обмена» for a moment after copying the routes.
+    in-out property <bool> routes-copied;
     private property <[Vpn]> server-choices: root.servers-for(root.choices, parent-id);
     private property <int> explicit-server: root.choice-index(root.server-choices, root.current.vpn);
     private property <bool> adding-vpn;
@@ -323,7 +363,6 @@ export component DesktopWindow inherits Window {
     callback import-link(string, string, bool, string);
     callback remove-vpn(string);
     callback refresh-vpn(string);
-    callback server-rules(string);
     callback edit-credentials(string);
     callback set-login(bool);
     callback set-tray(bool);
@@ -346,7 +385,14 @@ export component DesktopWindow inherits Window {
     pure callback choice-index([Vpn], string) -> int;
     pure callback servers-for([Vpn], string) -> [Vpn];
     pure callback choice-names([Vpn]) -> [string];
-    pure callback route-items([Route], string, [Vpn]) -> [StandardListViewItem];
+    pure callback vpn-options-for([Vpn], string, [Vpn]) -> [Vpn];
+    pure callback vpn-title([Vpn], string) -> string;
+    pure callback choice-labels([Vpn]) -> [string];
+    pure callback clean-rules(string, string) -> string;
+    pure callback rules-note(string, int) -> string;
+    callback open-page(int);
+    callback request-delete(string);
+    callback move-route(int, int);
     pure callback check-rules([Route], string) -> string;
     callback dismiss-error();
     // Why «Применить» would fail, said while the lists are still being typed.
@@ -359,24 +405,23 @@ export component DesktopWindow inherits Window {
         root.import-direction = "";
     }
 
-    function move-route(target: int) {
-        let row = routes[selected];
-        routes[selected] = routes[target];
-        routes[target] = row;
-        selected = target;
-        dirty = true;
-    }
-
-    function remove-route() {
-        let old-id = current.id;
-        root.remove-route-at(selected);
-        if fallback == old-id {
-            fallback = fallback-required && routes.length > 0 ? routes[routes.length - 1].id : "";
+    // A VPN picked for the selected direction. A direction waiting for its VPN is off for want of
+    // one, so picking one turns it on.
+    public function pick-vpn(index: int) {
+        if index < 0 || index >= root.vpn-options.length || root.vpn-options[index].id == root.parent-id { return; }
+        let target = root.vpn-options[index];
+        if root.current.vpn == "" && target.id != "direct" {
+            root.routes[root.selected].enabled = true;
         }
-        dirty = true;
+        root.routes[root.selected].vpn = target.default-target == "" ? target.id : target.default-target;
+        root.dirty = true;
     }
 
-    callback remove-route-at(int);
+    Timer {
+        interval: 1.5s;
+        running: root.routes-copied;
+        triggered => { root.routes-copied = false; }
+    }
 
     MenuBar {
         Menu {
@@ -413,7 +458,7 @@ export component DesktopWindow inherits Window {
                     min-height: 34px;
                     text: label;
                     primary: root.page == index;
-                    clicked => { root.page = index; }
+                    clicked => { root.open-page(index); }
                 }
                 Rectangle { vertical-stretch: 1; }
                 Divider {}
@@ -443,7 +488,13 @@ export component DesktopWindow inherits Window {
                 padding-bottom: 10px;
                 spacing: 8px;
                 Heading { text: root.pages[root.page]; font-size: 19px; horizontal-stretch: 1; }
-                if root.page == 1 && root.online: Button { text: "Скопировать маршруты"; enabled: !root.busy; clicked => { root.copy-routes(); } }
+                if root.page == 1 && root.online: Button {
+                    // Words, not an icon, as in the SwiftUI toolbar.
+                    text: root.routes-copied ? "Скопировано в буфер обмена" : "Скопировать маршруты";
+                    accessible-label: "Скопировать маршруты";
+                    enabled: !root.busy;
+                    clicked => { root.copy-routes(); }
+                }
                 if root.page == 1 && root.online: Button { text: "Вставить маршруты"; enabled: !root.busy; clicked => { root.paste-routes(); } }
                 if root.page == 2 && root.online: Button {
                     text: root.adding-vpn ? "Закрыть форму добавления" : "Добавить VPN…";
@@ -601,177 +652,335 @@ export component DesktopWindow inherits Window {
                     if root.site-rule-notice != "": Hint { text: root.site-rule-notice; }
                 }
             }
-            if root.page == 1 && !root.waiting-for-data: VerticalLayout {
+            if root.page == 1 && !root.waiting-for-data: routes-keys := FocusScope {
                 vertical-stretch: 1;
-                HorizontalLayout {
-                    vertical-stretch: 1;
-                    Rectangle {
-                        min-width: 190px;
-                        preferred-width: 223px;
-                        max-width: 223px;
-                        horizontal-stretch: 0;
-                        background: Palette.control-background;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
-                            Hint { text: "Порядок направлений"; }
-                            StandardListView {
-                                model: root.route-items(root.routes, root.fallback, root.choices);
-                                current-item <=> root.selected;
-                                vertical-stretch: 1;
-                            }
-                            Hint { text: "Верхнее направление имеет приоритет."; }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Button { text: "↑ Выше"; enabled: root.online && !root.busy && root.selected > 0; clicked => { root.move-route(root.selected - 1); } }
-                                Button { text: "↓ Ниже"; enabled: root.online && !root.busy && root.has-route && root.selected < root.routes.length - 1; clicked => { root.move-route(root.selected + 1); } }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Button { text: "+"; accessible-label: "Добавить направление"; enabled: root.online && !root.busy; clicked => { root.add-route(); } }
-                                Button { text: "−"; accessible-label: "Удалить направление"; enabled: root.online && !root.busy && root.has-route; clicked => { root.remove-route(); } }
-                            }
-                        }
+                // «Применить» from the keyboard, as ⌘S in the SwiftUI window, wherever the focus is on
+                // the page.
+                capture-key-pressed(event) => {
+                    if (event.modifiers.control || event.modifiers.meta) && (event.text == "s" || event.text == "S") {
+                        if root.can-apply { root.save-routes(); }
+                        return accept;
                     }
-                    Rectangle { width: 1px; background: Palette.border; }
-                    if root.has-route: ScrollView {
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            width: parent.width - 2 * root.content-inset;
-                            x: root.content-inset;
-                            padding-top: 16px;
-                            padding-bottom: 18px;
-                            spacing: 10px;
-                            if root.rules-error != "": Text {
-                                text: root.rules-error;
-                                accessible-label: "Ошибка в правилах: " + root.rules-error;
-                                color: #ff3b30;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                Heading { text: root.current.name == "" ? "Направление" : root.current.name; wrap: word-wrap; horizontal-stretch: 1; }
-                                DraftSwitch {
-                                    accessible-label: "Направление включено";
-                                    value: root.current.enabled;
-                                    enabled: root.online && !root.busy && root.current.vpn != "";
-                                    toggled => { root.routes[root.selected].enabled = self.checked; root.dirty = true; }
-                                }
-                            }
-                            SectionBox {
-                                GridLayout {
-                                    spacing: 8px;
-                                    Row {
-                                        Hint { text: "Название"; min-width: 78px; }
-                                        DraftLineEdit {
-                                            value: root.current.name;
-                                            enabled: root.online && !root.busy;
-                                            accessible-label: "Название направления";
-                                            horizontal-stretch: 1;
-                                            edited(value) => { root.routes[root.selected].name = value; root.dirty = true; }
+                    reject
+                }
+                VerticalLayout {
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        Rectangle {
+                            width: root.list-width;
+                            background: Palette.control-background;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                route-list := FocusScope {
+                                    vertical-stretch: 1;
+                                    accessible-role: list;
+                                    accessible-label: "Направления";
+                                    key-pressed(event) => {
+                                        if root.routes.length == 0 { return reject; }
+                                        let step = event.text == Key.UpArrow ? -1 : event.text == Key.DownArrow ? 1 : 0;
+                                        if step == 0 { return reject; }
+                                        let target = max(0, min(root.routes.length - 1, (root.has-route ? root.selected : 0) + step));
+                                        // Alt with an arrow moves the direction, for those who do not drag.
+                                        if event.modifiers.alt {
+                                            if root.has-route && root.can-edit && target != root.selected { root.move-route(root.selected, target); }
+                                        } else {
+                                            root.selected = target;
                                         }
+                                        accept
                                     }
-                                    Row {
-                                        Hint { text: "VPN"; }
-                                        DraftComboBox {
-                                            model: root.choice-names(root.vpn-choices);
-                                            value: root.route-vpn;
-                                            enabled: root.online && !root.busy;
-                                            accessible-label: "VPN";
-                                            selected => {
-                                                if self.current-index >= 0 {
-                                                    let target = root.vpn-choices[self.current-index];
-                                                    if target.id != "" && target.id != "direct" && root.current.vpn == "" {
-                                                        root.routes[root.selected].enabled = true;
+                                    ListView {
+                                        for row[index] in root.routes: item := Rectangle {
+                                            private property <bool> picked: index == root.selected;
+                                            private property <string> notes: (row.enabled ? "" : "Выключено")
+                                                + (!row.enabled && row.id == root.fallback ? " · " : "")
+                                                + (row.id == root.fallback ? "Остальной трафик" : "");
+                                            height: row-text.preferred-height;
+                                            border-radius: 5px;
+                                            background: self.picked ? Palette.selection-background
+                                                : drop.has-drag ? Palette.border : transparent;
+                                            accessible-role: list-item;
+                                            accessible-label: row.name;
+                                            accessible-description: root.vpn-title(root.choices, row.vpn) + (self.notes == "" ? "" : ", " + self.notes);
+                                            accessible-item-selected: self.picked;
+                                            accessible-item-index: index;
+                                            accessible-action-default => { root.selected = index; }
+                                            drop := DropArea {
+                                                enabled: root.can-edit;
+                                                can-drop(event) => {
+                                                    let from = root.route-dragged(event.data);
+                                                    from >= 0 && from != index ? DragAction.move : DragAction.none
+                                                }
+                                                dropped(event) => {
+                                                    root.move-route(root.route-dragged(event.data), index);
+                                                    return event.proposed-action;
+                                                }
+                                            }
+                                            DragArea {
+                                                enabled: root.can-edit;
+                                                allow-move: true;
+                                                data: root.route-drag(index);
+                                                ContextMenuArea {
+                                                    Menu {
+                                                        MenuItem {
+                                                            title: "Удалить направление…";
+                                                            enabled: root.can-edit;
+                                                            activated => { root.request-delete(row.id); }
+                                                        }
                                                     }
-                                                    root.routes[root.selected].vpn = target.default-target == "" ? target.id : target.default-target;
-                                                    if self.current-index == 0 { root.routes[root.selected].enabled = false; }
-                                                    root.dirty = true;
+                                                    TouchArea {
+                                                        clicked => {
+                                                            root.selected = index;
+                                                            route-list.focus();
+                                                        }
+                                                    }
                                                 }
                                             }
-                                        }
-                                    }
-                                    if root.server-choices.length > 0: Row {
-                                        Hint { text: "Сервер"; }
-                                        DraftComboBox {
-                                            model: root.choice-names(root.server-choices);
-                                            value: root.explicit-server >= 0 ? root.explicit-server :
-                                                root.route-vpn >= 0 ? root.choice-index(root.server-choices, root.vpn-choices[root.route-vpn].default-target) : -1;
-                                            accessible-label: "Сервер VPN";
-                                            enabled: root.online && !root.busy;
-                                            selected => {
-                                                if self.current-index >= 0 {
-                                                    root.routes[root.selected].vpn = root.server-choices[self.current-index].id;
-                                                    root.dirty = true;
+                                            // A line each, not side by side: in a narrow list they were cut short.
+                                            row-text := VerticalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                padding-top: 4px;
+                                                padding-bottom: 4px;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: row.name;
+                                                    overflow: elide;
+                                                    color: item.picked ? Palette.selection-foreground
+                                                        : row.enabled ? Palette.foreground : Palette.foreground.with-alpha(0.55);
+                                                }
+                                                Text {
+                                                    text: root.vpn-title(root.choices, row.vpn);
+                                                    font-size: 12px;
+                                                    overflow: elide;
+                                                    color: item.picked ? Palette.selection-foreground.with-alpha(0.8) : Palette.foreground.with-alpha(0.65);
+                                                }
+                                                if item.notes != "": Text {
+                                                    text: item.notes;
+                                                    font-size: 12px;
+                                                    color: item.picked ? Palette.selection-foreground.with-alpha(0.65) : Palette.foreground.with-alpha(0.45);
                                                 }
                                             }
                                         }
                                     }
                                 }
+                                // The list's own add and remove, under it as in System Settings.
                                 HorizontalLayout {
                                     alignment: start;
-                                    Button {
-                                        text: "Добавить новый VPN…";
-                                        enabled: root.online && root.can-edit-profiles && !root.busy;
-                                        clicked => {
-                                            root.import-direction = root.current.id;
-                                            root.page = 2;
-                                            root.adding-vpn = true;
+                                    spacing: 6px;
+                                    Button { text: "+"; accessible-label: "Добавить направление"; enabled: root.can-edit; clicked => { root.add-route(); } }
+                                    Button { text: "−"; accessible-label: "Удалить направление"; enabled: root.can-edit && root.has-route; clicked => { root.request-delete(root.current.id); } }
+                                }
+                            }
+                        }
+                        // The list's edge moves, as the split view's divider on the Mac.
+                        Rectangle {
+                            width: 1px;
+                            background: Palette.border;
+                            TouchArea {
+                                width: 7px;
+                                mouse-cursor: col-resize;
+                                moved => {
+                                    if self.pressed {
+                                        root.list-width = max(180px, min(400px, root.list-width + self.mouse-x - self.pressed-x));
+                                    }
+                                }
+                            }
+                        }
+                        if root.has-route: ScrollView {
+                            horizontal-stretch: 1;
+                            min-width: 360px;
+                            VerticalLayout {
+                                width: parent.width - 2 * root.content-inset;
+                                x: root.content-inset;
+                                padding-top: 16px;
+                                padding-bottom: 18px;
+                                spacing: 10px;
+                                if root.rules-error != "": Text {
+                                    text: root.rules-error;
+                                    accessible-label: "Ошибка в правилах: " + root.rules-error;
+                                    color: #ff3b30;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    Heading { text: root.current.name == "" ? "Направление" : root.current.name; wrap: word-wrap; horizontal-stretch: 1; }
+                                    // On/off belongs to the whole direction, so it sits by its name.
+                                    DraftSwitch {
+                                        accessible-label: "Направление включено";
+                                        accessible-description: root.current.enabled ? "Включено. Выключено — его сайты идут туда же, куда остальной трафик"
+                                            : "Выключено: его сайты идут туда же, куда остальной трафик";
+                                        value: root.current.enabled;
+                                        enabled: root.can-edit;
+                                        toggled => { root.routes[root.selected].enabled = self.checked; root.dirty = true; }
+                                    }
+                                }
+                                SectionBox {
+                                    GridLayout {
+                                        spacing: 8px;
+                                        Row {
+                                            Hint { text: "Название"; min-width: 78px; }
+                                            DraftLineEdit {
+                                                value: root.current.name;
+                                                enabled: root.can-edit;
+                                                accessible-label: "Название направления";
+                                                horizontal-stretch: 1;
+                                                edited(value) => { root.routes[root.selected].name = value; root.dirty = true; }
+                                            }
+                                        }
+                                        Row {
+                                            Hint { text: "VPN"; }
+                                            DraftComboBox {
+                                                model: root.choice-names(root.vpn-options);
+                                                value: root.route-vpn;
+                                                enabled: root.can-edit;
+                                                accessible-label: "VPN";
+                                                selected => { root.pick-vpn(self.current-index); }
+                                            }
+                                        }
+                                        if root.server-choices.length > 1: Row {
+                                            Hint { text: "Сервер"; }
+                                            DraftComboBox {
+                                                model: root.choice-labels(root.server-choices);
+                                                value: root.explicit-server >= 0 ? root.explicit-server :
+                                                    root.route-vpn >= 0 ? root.choice-index(root.server-choices, root.vpn-options[root.route-vpn].default-target) : -1;
+                                                accessible-label: "Сервер VPN";
+                                                enabled: root.can-edit;
+                                                selected => {
+                                                    if self.current-index >= 0 {
+                                                        root.routes[root.selected].vpn = root.server-choices[self.current-index].id;
+                                                        root.dirty = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // «Без VPN» is a choice made, not a VPN missing.
+                                    if root.current.vpn != "direct": HorizontalLayout {
+                                        alignment: end;
+                                        Button {
+                                            text: "Добавить новый VPN…";
+                                            enabled: root.online && root.can-edit-profiles && !root.busy;
+                                            clicked => {
+                                                root.import-direction = root.current.id;
+                                                root.page = 2;
+                                                root.adding-vpn = true;
+                                            }
+                                        }
+                                    }
+                                    Divider {}
+                                    RouteOption {
+                                        label: "Для остального трафика";
+                                        detail: "Сюда пойдёт всё, чего нет в правилах других направлений, поэтому своих правил ему не нужно";
+                                        checked: root.current.id == root.fallback;
+                                        enabled: root.can-edit && (!self.checked || !root.fallback-required);
+                                        toggled(checked) => { root.fallback = checked ? root.current.id : ""; root.dirty = true; }
+                                    }
+                                    if root.current.vpn != "direct": VerticalLayout {
+                                        spacing: 8px;
+                                        Divider {}
+                                        RouteOption {
+                                            label: "Блокировать, если VPN отключился";
+                                            detail: "Пока VPN не подключён, сайты направления не открываются. Выключено — идут напрямую";
+                                            checked: root.current.block;
+                                            enabled: root.can-edit;
+                                            toggled(checked) => { root.routes[root.selected].block = checked; root.dirty = true; }
                                         }
                                     }
                                 }
-                                Divider {}
-                                RouteOption {
-                                    label: "Для остального трафика";
-                                    detail: "Сюда пойдёт всё, чего нет в правилах других направлений.";
-                                    checked: root.current.id == root.fallback;
-                                    enabled: root.online && !root.busy && (!self.checked || !root.fallback-required);
-                                    toggled(checked) => { root.fallback = checked ? root.current.id : ""; root.dirty = true; }
-                                }
-                                if root.current.vpn != "" && root.current.vpn != "direct": VerticalLayout {
-                                    spacing: 8px;
-                                    Divider {}
-                                    RouteOption {
-                                        label: "Блокировать, если VPN отключился";
-                                        detail: "При обрыве VPN сайты этого направления будут недоступны.";
-                                        checked: root.current.block;
-                                        enabled: root.online && !root.busy;
-                                        toggled(checked) => { root.routes[root.selected].block = checked; root.dirty = true; }
+                                // The rest comes here anyway: rules of its own would change nothing.
+                                if root.shows-custom-rules: HorizontalLayout {
+                                    Heading { text: "Правила"; horizontal-stretch: 1; }
+                                    Button {
+                                        text: "?";
+                                        accessible-label: "Как записывать";
+                                        clicked => { format-help.show(); }
                                     }
                                 }
-                            }
-                            if root.shows-custom-rules || root.has-server-rules: HorizontalLayout {
-                                if root.shows-custom-rules: Heading { text: "Правила"; horizontal-stretch: 1; }
-                                if root.has-server-rules: Button {
-                                    text: "От сервера…";
-                                    enabled: root.online && !root.busy;
-                                    clicked => { root.server-rules(root.current.vpn); }
+                                if root.shows-custom-rules: DraftTextEdit {
+                                    value: root.current.rules;
+                                    enabled: root.can-edit;
+                                    min-height: 126px;
+                                    font-family: root.mono-font;
+                                    placeholder-text: "site.org\n10.0.0.0/8";
+                                    accessible-label: "Правила";
+                                    edited(value) => {
+                                        // A pasted link becomes its site as it lands.
+                                        let cleaned = root.clean-rules(root.current.rules, value);
+                                        root.routes[root.selected].rules = cleaned;
+                                        if cleaned != value { self.text = cleaned; }
+                                        root.dirty = true;
+                                    }
+                                }
+                                if root.shows-custom-rules: Hint { text: root.rules-note(root.current.rules, root.routes.length); }
+                                if root.has-server-rules: Heading {
+                                    text: "От сервера" + (root.server-rules.received == "" ? "" : " · получено " + root.server-rules.received);
+                                }
+                                if root.has-server-rules: SectionBox {
+                                    if root.server-rules.profile-networks != "": ServerRow { label: "Сети из профиля"; value: root.server-rules.profile-networks; }
+                                    if root.server-rules.pushed: ServerRow { label: "Сети"; value: root.server-rules.networks == "" ? "—" : root.server-rules.networks; }
+                                    if root.server-rules.pushed: ServerRow { label: "Домены"; value: root.server-rules.domains == "" ? "—" : root.server-rules.domains; }
+                                    if root.server-rules.pushed: ServerRow { label: "DNS"; value: root.server-rules.dns == "" ? "—" : root.server-rules.dns; }
+                                    if !root.server-rules.pushed: Hint { text: "Появится после первого подключения"; }
+                                }
+                                if root.has-server-rules: Hint {
+                                    text: "Эти сети и домены сервер присылает сам — вписывать их в правила не нужно. Рабочие сайты с обычными интернет-адресами сервер не присылает: их впишите в правила.";
                                 }
                             }
-                            if root.shows-custom-rules: DraftTextEdit {
-                                value: root.current.rules;
-                                enabled: root.online && !root.busy;
-                                min-height: 126px;
-                                accessible-label: "Правила";
-                                edited(value) => { root.routes[root.selected].rules = value; root.dirty = true; }
-                            }
-                            if root.shows-custom-rules: Hint { text: "Сайты, IP-адреса и диапазоны, по одному в строке."; }
+                        }
+                        if !root.has-route: VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 360px;
+                            alignment: center;
+                            spacing: 6px;
+                            Heading { text: "Выберите направление"; horizontal-alignment: center; }
+                            Hint { text: "Или добавьте новое кнопкой «+»."; horizontal-alignment: center; }
                         }
                     }
-                    if !root.has-route: Rectangle { horizontal-stretch: 1; }
-                }
-                Divider {}
-                HorizontalLayout {
-                    padding: 12px;
-                    spacing: 8px;
-                    if root.rules-error != "": Text {
-                        text: "Ошибка в правилах";
-                        color: #ff3b30;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
+                    Divider {}
+                    // At the foot of the page: always in place, active once there is something to apply.
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        if root.rules-error != "": Text {
+                            text: "Ошибка в правилах";
+                            color: #ff3b30;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if root.rules-error == "" && root.dirty: Text {
+                            text: "Есть неприменённые изменения";
+                            color: #ff9500;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if root.rules-error == "" && !root.dirty: Hint { text: root.online ? "Маршруты применены" : root.status; horizontal-stretch: 1; }
+                        Button { text: "Отменить"; enabled: root.dirty && !root.busy; clicked => { root.discard-routes(); } }
+                        Button { text: "Применить"; primary: true; enabled: root.can-apply; clicked => { root.save-routes(); } }
                     }
-                    if root.rules-error == "": Hint { text: root.dirty ? "Есть неприменённые изменения" : root.online ? "Маршруты применены" : root.status; horizontal-stretch: 1; }
-                    Button { text: "Отменить"; enabled: root.dirty && !root.busy; clicked => { root.discard-routes(); } }
-                    Button { text: "Применить"; primary: true; enabled: root.online && root.dirty && !root.busy && root.rules-error == ""; clicked => { root.save-routes(); } }
+                }
+                format-help := PopupWindow {
+                    x: parent.width - 380px;
+                    y: 60px;
+                    width: 340px;
+                    Rectangle {
+                        background: Palette.background;
+                        border-color: Palette.border;
+                        border-width: 1px;
+                        border-radius: 6px;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            Heading { text: "Одна запись в строке"; }
+                            GridLayout {
+                                spacing-horizontal: 16px;
+                                spacing-vertical: 6px;
+                                Row { Text { text: "site.org"; font-family: root.mono-font; } Hint { text: "сайт и все его поддомены: www.site.org, mail.site.org…"; } }
+                                Row { Text { text: "192.168.1.10"; font-family: root.mono-font; } Hint { text: "один IP-адрес"; } }
+                                Row { Text { text: "10.0.0.0/8"; font-family: root.mono-font; } Hint { text: "диапазон адресов"; } }
+                            }
+                            Hint { text: "Ссылку из браузера можно вставить целиком — останется только сайт."; }
+                        }
+                    }
                 }
             }
             if root.page == 2 && !root.waiting-for-data: FormPage {
