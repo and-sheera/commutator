@@ -41,6 +41,8 @@ foreach ($key in 'OpenVPN', 'AmneziaWG', 'Xray', 'TAP') {
 
 $application = & (Join-Path $PSScriptRoot 'build-windows.ps1') -Target $DesktopTarget
 $desktop = & (Join-Path $PSScriptRoot 'build-desktop-windows.ps1') -Target $DesktopTarget
+# The package ships the license text of every Rust crate the core and the window link.
+& (Join-Path $PSScriptRoot 'third-party-licenses.ps1') -Check -Target $DesktopTarget
 $build = Split-Path -Parent $application
 $packageName = 'Commutator-Setup-x64.exe'
 $output = Join-Path $build $packageName
@@ -77,6 +79,7 @@ $files = @{
     'AppInfo.plist' = Join-Path $project 'Config\AppInfo.plist'
     'LICENSE' = Join-Path $project 'LICENSE'
     'THIRD_PARTY_NOTICES.md' = Join-Path $project 'THIRD_PARTY_NOTICES.md'
+    'THIRD_PARTY_LICENSES.txt' = Join-Path $project 'THIRD_PARTY_LICENSES.txt'
     'LICENSE-Slint.md' = Join-Path $project 'Sources\CommutatorDesktop\LICENSE-Slint.md'
 }
 try {

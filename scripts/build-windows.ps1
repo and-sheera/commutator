@@ -120,6 +120,7 @@ if ($Test) {
 }
 
 if ($Package) {
+    & (Join-Path $PSScriptRoot 'third-party-licenses.ps1') -Check -Target $Target
     $archive = Join-Path $outputDirectory 'Commutator-Windows-x64.zip'
     $packageFiles = @(
         $output
@@ -127,6 +128,7 @@ if ($Package) {
         (Join-Path $PSScriptRoot 'setup-windows.ps1')
         (Join-Path $projectRoot 'LICENSE')
         (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md')
+        (Join-Path $projectRoot 'THIRD_PARTY_LICENSES.txt')
     )
     Compress-Archive -LiteralPath $packageFiles -DestinationPath $archive -Force
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash

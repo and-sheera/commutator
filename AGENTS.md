@@ -17,6 +17,7 @@ Windows — единый установщик собирает `scripts/build-wi
 make release публикует релиз — агенту не запускать.
 make app требует полный Xcode: actool собирает Config/Symbols.xcassets (свои SF Symbols: kommutator.bar.* — строка меню, kommutator.off — «Обзор»).
 После замены Config/IconArtwork.png или правки scripts/make-icon.swift — make icon, результат коммитится. Значок и картинки мастера для Windows scripts/windows-branding.ps1 делает при каждой сборке.
+После изменения Cargo.lock ядра или оболочки — `pwsh -File scripts/third-party-licenses.ps1`, THIRD_PARTY_LICENSES.txt коммитится. Сборки пакетов падают, если крейта в нём нет.
 
 # Conventions
 - Имя в интерфейсе и текстах — «Коммутатор» (склоняется), его задаёт Config/ru.lproj/InfoPlist.strings. Латиницей — Commutator: файл .app, pkg, репозиторий. CFBundleDisplayName в AppInfo.plist совпадает с именем файла, иначе Finder не подставит русское имя.

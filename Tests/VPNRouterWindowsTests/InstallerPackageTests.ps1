@@ -34,7 +34,7 @@ if ($info.FileDescription.TrimEnd() -cne 'Установка Коммутато�
 $payloadFiles = @(
     'EngineFiles.zip', 'Xray.zip', 'Commutator.exe', 'commutator_routing.dll', 'CommutatorDesktop.exe',
     'windows-package-dependencies.psd1', 'setup-windows.ps1', 'windows-package.ps1', 'AppInfo.plist', 'LICENSE',
-    'THIRD_PARTY_NOTICES.md', 'LICENSE-Slint.md'
+    'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt', 'LICENSE-Slint.md'
 )
 $staged = @(Get-ChildItem -LiteralPath $PayloadDirectory -File | Where-Object Length -gt 0)
 if (Compare-Object -ReferenceObject $payloadFiles -DifferenceObject $staged.Name -CaseSensitive) {

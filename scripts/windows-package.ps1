@@ -177,7 +177,7 @@ if ($ApplyUpdate) {
 
 function Remove-Package([bool]$PreserveMaintenance = $false) {
     Assert-InstalledDirectory $maintenance
-    $licenses = 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md'
+    $licenses = 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt'
     if (Get-ChildItem -LiteralPath $maintenance -Force | Where-Object { $_.Name -notin ($licenses + 'windows-package.ps1') }) {
         throw 'В каталоге обслуживания остались дополнительные файлы. Проверьте их и повторите удаление.'
     }
@@ -313,6 +313,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         'LICENSE' = Join-Path $maintenance 'LICENSE'
         'LICENSE-Slint.md' = Join-Path $maintenance 'LICENSE-Slint.md'
         'THIRD_PARTY_NOTICES.md' = Join-Path $maintenance 'THIRD_PARTY_NOTICES.md'
+        'THIRD_PARTY_LICENSES.txt' = Join-Path $maintenance 'THIRD_PARTY_LICENSES.txt'
     }
     foreach ($name in $updates.Keys) {
         $path = $updates[$name]
@@ -462,7 +463,7 @@ function Install-Package {
     $permissions.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)')
     $null = [IO.Directory]::CreateDirectory($maintenance, $permissions)
     try {
-        foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
+        foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt', 'windows-package.ps1') {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $maintenance
         }
         $null = New-Item -Path $packageKey
@@ -494,7 +495,7 @@ function Install-Package {
                 Remove-Package
             }
             else {
-                foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'windows-package.ps1') {
+                foreach ($file in 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt', 'windows-package.ps1') {
                     [IO.File]::Delete((Join-Path $maintenance $file))
                 }
                 if (Test-Path -LiteralPath $packageKey) { Remove-Item -LiteralPath $packageKey }

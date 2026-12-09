@@ -2,7 +2,7 @@
 
 The shared Windows and macOS desktop shell includes Slint 1.19.1 from SixtyFPS GmbH under the [Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0](Sources/CommutatorDesktop/LICENSE-Slint.md). Both packages include the license text. The standard Slint attribution widget is available from **Коммутатор → О программе** and from the system tray menu.
 
-The shared routing core links the Rust crates serde, serde_json, base64, idna, idna_adapter, smallvec, utf8_iter, displaydoc, stable_deref_trait, utf_types, itoa and memchr (MIT or Apache-2.0, memchr also Unlicense), zmij (MIT), miniz_oxide (MIT, Zlib or Apache-2.0), adler2 (0BSD, MIT or Apache-2.0) and the ICU4X crates icu_normalizer, icu_properties, icu_collections, icu_provider, icu_locale_core, zerovec, zerotrie, zerofrom, yoke, tinystr, writeable, litemap and potential_utf (Unicode License v3). Exact versions are pinned in `Sources/CommutatorRouting/Cargo.lock`.
+The shared routing core and the desktop shell link Rust crates under MIT, Apache-2.0, Unicode-3.0, BSD, Zlib, BSL-1.0, ISC and similar permissive licenses. [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) lists every crate, its version and platforms, and carries their license texts; both packages include it. `scripts/third-party-licenses.ps1` builds it from `Sources/CommutatorRouting/Cargo.lock` and `Sources/CommutatorDesktop/Cargo.lock`. Crates published without a license text take theirs from their repositories, kept in [Config/ThirdPartyLicenses](Config/ThirdPartyLicenses/README.md).
 
 Commutator запускает следующие независимые исполняемые компоненты. Их исходные архивы и контрольные суммы добавляются в release bundle скриптом `build-vpn-tools.sh`.
 

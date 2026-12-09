@@ -43,6 +43,22 @@ export SWIFT_MODULECACHE_PATH="$ROOT/.build/module-cache"
 /bin/zsh "$ROOT/scripts/build-desktop-macos.sh"
 BIN_DIR="$(swift build --disable-sandbox -c release --arch arm64 --show-bin-path)"
 
+# Every Rust crate linked into the core and the shell ships with its license text: the committed
+# THIRD_PARTY_LICENSES.txt has to list it. The tree is read as scripts/third-party-licenses.ps1
+# reads it: normal dependencies, proc macros and Commutator's own path crates aside.
+LINKED="$(for manifest in CommutatorRouting CommutatorDesktop; do
+    cargo tree --locked --manifest-path "$ROOT/Sources/$manifest/Cargo.toml" --target aarch64-apple-darwin \
+        -e normal --prefix none --format '{p}'
+done | awk 'NF == 2 || (NF == 3 && $3 == "(*)") { sub(/^v/, "", $2); print $1 " " $2 }' | LC_ALL=C sort -u)"
+LISTED="$(awk '/^crate / { print $2 " " $3 }' "$ROOT/THIRD_PARTY_LICENSES.txt" | LC_ALL=C sort -u)"
+MISSING="$(LC_ALL=C comm -23 <(print -r -- "$LINKED") <(print -r -- "$LISTED"))"
+if [[ -n "$MISSING" ]]; then
+    print -u2 "В THIRD_PARTY_LICENSES.txt нет лицензий крейтов:"
+    print -u2 -r -- "$MISSING"
+    print -u2 "Выполните pwsh -File scripts/third-party-licenses.ps1 и закоммитьте результат."
+    exit 1
+fi
+
 [[ "$OUTPUT" == "$ROOT/Build/$APP_NAME.app" ]] || { print -u2 "Некорректный путь сборки"; exit 1; }
 rm -rf -- "$OUTPUT"
 mkdir -p "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Frameworks" "$OUTPUT/Contents/Resources/VPNTools" "$OUTPUT/Contents/Library/LaunchDaemons"
@@ -65,7 +81,7 @@ cp "$BIN_DIR/VPNRouterApp" "$BIN_DIR/VPNRouterDaemon" "$OUTPUT/Contents/MacOS/"
 cp "$ROOT/Build/Slint/aarch64-apple-darwin/release/libcommutator_desktop.dylib" "$OUTPUT/Contents/Frameworks/"
 cp "$ROOT/Sources/CommutatorDesktop/LICENSE-Slint.md" "$OUTPUT/Contents/Resources/"
 cp "$TOOLS/openvpn" "$TOOLS/amneziawg-go" "$TOOLS/awg" "$TOOLS/xray" "$OUTPUT/Contents/Resources/VPNTools/"
-cp "$ROOT/THIRD_PARTY_NOTICES.md" "$OUTPUT/Contents/Resources/"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/THIRD_PARTY_LICENSES.txt" "$OUTPUT/Contents/Resources/"
 if [[ -f "$ROOT/Vendor/SHA256SUMS" ]]; then cp "$ROOT/Vendor/SHA256SUMS" "$OUTPUT/Contents/Resources/"; fi
 SOURCE_ARCHIVES=("$ROOT"/Vendor/sources/*.tar.gz(N))
 if (( ${#SOURCE_ARCHIVES} )); then
