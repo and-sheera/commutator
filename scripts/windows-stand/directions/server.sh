@@ -41,8 +41,8 @@ setup)
     done
     ip -4 addr show dev tun2 | grep -q 10.86.0.1
     for last in 22 23 25 33 34 35; do ip address add "198.51.100.$last/32" dev lo; done
-    ip -6 address add fd84:0:0:88::1/64 dev stand0 nodad
-    ip -6 address add fd84:0:0:88::20/64 dev stand0 nodad
+    ip -6 address add 2001:db8:88::1/64 dev stand0 nodad
+    ip -6 address add 2001:db8:88::20/64 dev stand0 nodad
     printf '%s\n' 'keyUsage=digitalSignature,keyEncipherment' 'extendedKeyUsage=serverAuth' \
         'subjectAltName=DNS:*.site.commutator.test,DNS:site.commutator.test,DNS:*.direct.commutator.test,DNS:direct.commutator.test,DNS:*.work.direct.commutator.test,DNS:work.direct.commutator.test,DNS:*.third.commutator.test,DNS:third.commutator.test,DNS:*.server.commutator.test' >"$temp/tls.ext"
     openssl x509 -req -sha256 -days 7 -in "$lab/website.csr" -CA "$lab/ca.crt" -CAkey "$lab/ca.key" \
@@ -82,8 +82,8 @@ finish)
     systemctl kill --signal=CONT "$vpn" || true
     systemctl stop "$site" "$vpn" "$third" || true
     for last in 22 23 25 33 34 35; do ip address del "198.51.100.$last/32" dev lo || true; done
-    ip -6 address del fd84:0:0:88::20/64 dev stand0 || true
-    ip -6 address del fd84:0:0:88::1/64 dev stand0 || true
+    ip -6 address del 2001:db8:88::20/64 dev stand0 || true
+    ip -6 address del 2001:db8:88::1/64 dev stand0 || true
     systemctl start commutator-stand-site.service
     if [[ -d "$temp" ]]; then
         rm -f "$temp/third.conf" "$temp/work.conf" "$temp/tls.ext" "$temp/tls.crt" "$temp/website.crt" "$temp/website.key" "$temp/services.py"

@@ -352,15 +352,22 @@ internal static class DirectionsButtons
         Log(host + " DNS SERVFAIL");
     }
 
+    // While routing runs, DNS reaches only the service's proxy, so a direct query is refused even
+    // when IPv6 itself goes out directly with the rest of the traffic, as on the Mac.
     private static void ProbeIPv6(string label, bool allowed)
+    {
+        ProbeIPv6(label, allowed, allowed);
+    }
+
+    private static void ProbeIPv6(string label, bool allowed, bool dnsAllowed)
     {
         string host = label + "-ipv6-" + runId + ".site.commutator.test";
         int code;
         string result = Run(Path.Combine(Environment.SystemDirectory, "nslookup.exe"),
-            "-timeout=2 -retry=1 -type=A " + host + " fd84:0:0:88::1", 12000, out code);
-        if (result.Contains("198.51.100.20") != allowed)
+            "-timeout=2 -retry=1 -type=A " + host + " 2001:db8:88::1", 12000, out code);
+        if (result.Contains("198.51.100.20") != dnsAllowed)
             throw new InvalidOperationException("Unexpected IPv6 DNS result for " + host + ": " + result);
-        ProbeHttps(host, "-6 --resolve " + host + ":443:[fd84:0:0:88::20]", allowed ? "outer" : "blocked");
+        ProbeHttps(host, "-6 --resolve " + host + ":443:[2001:db8:88::20]", allowed ? "outer" : "blocked");
     }
 
     private static void ProbeHttps(string host, string path, string expectedInterface)

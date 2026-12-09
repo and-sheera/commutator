@@ -12,7 +12,7 @@ $settings = Join-Path $catalog 'directions.v1'
 $backup = Join-Path $catalog "directions.v1.qa-backup-$RunId"
 $legacyBackup = Join-Path $catalog 'directions.v1.qa-backup'
 $marker = Join-Path $catalog 'directions.v1.qa-active'
-$ipv6 = 'fd84:0:0:88::3'
+$ipv6 = '2001:db8:88::3'
 if ($Mode -eq 'Restart') {
     Restart-Service CommutatorRouting
     return

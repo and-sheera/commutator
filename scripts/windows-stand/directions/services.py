@@ -98,7 +98,7 @@ class Echo(StreamRequestHandler):
 
 if __name__ == "__main__":
     servers = [UDPServer((address, 53), DnsHandler) for address in ("172.23.88.1", "10.84.0.1", "10.85.0.1", "10.86.0.1")]
-    servers.append(IPv6Dns(("fd84:0:0:88::1", 53), DnsHandler))
+    servers.append(IPv6Dns(("2001:db8:88::1", 53), DnsHandler))
     servers.append(TcpDnsServer(("172.23.88.1", 53), TcpDns))
     for server in servers:
         Thread(target=server.serve_forever, daemon=True).start()
@@ -107,7 +107,7 @@ if __name__ == "__main__":
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain("website.crt", "website.key")
     sites = [ThreadingHTTPServer(("198.51.100." + str(last), 443), SiteHandler) for last in (20, 21, 22, 23, 25, 33, 34, 35)]
-    sites.append(IPv6Site(("fd84:0:0:88::20", 443), SiteHandler))
+    sites.append(IPv6Site(("2001:db8:88::20", 443), SiteHandler))
     for site in sites:
         site.socket = tls.wrap_socket(site.socket, server_side=True)
     for site in sites[:-1]:
