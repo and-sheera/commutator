@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$Executable,
     [switch]$ExpectMenuPanic
 )
@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 public static class CommutatorStartupWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint threadId);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr processId);
+    [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint parameter, ref IntPtr layout, uint flags);
 }
 '@
 }
@@ -18,7 +19,18 @@ public static class CommutatorStartupWindow {
 $russianLanguageId = 0x0419
 $launcherLanguageId = [CommutatorStartupWindow]::GetKeyboardLayout(0).ToInt64() -band 0xffff
 if ($launcherLanguageId -ne $russianLanguageId) {
-    throw ('Activate the Russian keyboard layout before launching the test. Launcher layout: {0:X4}.' -f $launcherLanguageId)
+    throw ('Включите русскую раскладку в окне PowerShell. Текущая раскладка: {0:X4}.' -f $launcherLanguageId)
+}
+if ($ExpectMenuPanic) {
+    $getDefaultInputLanguage = 0x0059
+    $defaultLayout = [IntPtr]::Zero
+    if (![CommutatorStartupWindow]::SystemParametersInfo($getDefaultInputLanguage, 0, [ref]$defaultLayout, 0)) {
+        throw 'Не удалось определить раскладку по умолчанию.'
+    }
+    $defaultLanguageId = $defaultLayout.ToInt64() -band 0xffff
+    if ($defaultLanguageId -ne $russianLanguageId) {
+        throw ('Для проверки старого EXE выберите русскую раскладку по умолчанию. Сейчас выбрана {0:X4}.' -f $defaultLanguageId)
+    }
 }
 
 $info = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Executable).ProviderPath)
@@ -28,29 +40,31 @@ $info.RedirectStandardError = $true
 $info.EnvironmentVariables.Remove('SLINT_NO_MUDA')
 $process = [Diagnostics.Process]::Start($info)
 try {
+    $stderrReader = $process.StandardError.ReadToEndAsync()
     if ($process.WaitForExit(5000)) {
-        $stderr = $process.StandardError.ReadToEnd()
-        $menuPanic = $stderr.Contains('insertion index (is 1) should be <= len (is 0)')
+        $stderr = $stderrReader.GetAwaiter().GetResult()
+        $menuPanic = $stderr.Contains('insertion index (is 1) should be <= len (is 0)') -and
+            $stderr -match 'muda-[^\\/]+[\\/]src[\\/]platform_impl[\\/]windows[\\/]mod\.rs'
         if ($ExpectMenuPanic -and $process.ExitCode -eq 101 -and $menuPanic) {
-            'Reproduced the native menu panic (exit 101) from a launcher on layout 0419.'
+            'На раскладке 0419 воспроизведена паника системного меню (код 101).'
             return
         }
-        throw "The application exited with code $($process.ExitCode); menu panic: $menuPanic."
+        throw "Приложение завершилось с кодом $($process.ExitCode). Паника системного меню: $menuPanic."
     }
 
     $process.Refresh()
     $window = $process.MainWindowHandle
-    if ($ExpectMenuPanic) { throw 'The old executable did not reproduce the native menu panic.' }
-    if ($window -eq [IntPtr]::Zero) { throw 'The application did not open its main window.' }
+    if ($ExpectMenuPanic) { throw 'Старый EXE не воспроизвёл панику системного меню.' }
+    if ($window -eq [IntPtr]::Zero) { throw 'Приложение не открыло главное окно.' }
 
     # A new process can start with a different layout from the launcher.
-    $thread = [CommutatorStartupWindow]::GetWindowThreadProcessId($window, [IntPtr]::Zero)
-    if ($thread -eq 0) { throw 'Cannot identify the main window thread.' }
-    $languageId = [CommutatorStartupWindow]::GetKeyboardLayout($thread).ToInt64() -band 0xffff
+    $windowThreadId = [CommutatorStartupWindow]::GetWindowThreadProcessId($window, [IntPtr]::Zero)
+    if ($windowThreadId -eq 0) { throw 'Не удалось определить поток главного окна.' }
+    $languageId = [CommutatorStartupWindow]::GetKeyboardLayout($windowThreadId).ToInt64() -band 0xffff
     if ($languageId -ne $russianLanguageId) {
-        throw ('The main window used layout {0:X4}. Set Russian as the default input method for this test session.' -f $languageId)
+        throw ('Главное окно открылось с раскладкой {0:X4}. Выберите русскую раскладку по умолчанию в тестовом сеансе.' -f $languageId)
     }
-    'The main window opened on layout 0419 without an inherited SLINT_NO_MUDA.'
+    'Главное окно открылось на раскладке 0419 без унаследованной SLINT_NO_MUDA.'
 }
 finally {
     if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
