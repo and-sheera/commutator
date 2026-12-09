@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
@@ -105,7 +106,7 @@ fn rules_error(routes: &ModelRc<Route>, fallback: &str) -> String {
     settings::apply(&draft).err().unwrap_or_default()
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct ProfileData {
     id: String,
@@ -117,8 +118,6 @@ struct ProfileData {
     #[serde(default)]
     subscription: bool,
     #[serde(default)]
-    credentials: bool,
-    #[serde(default)]
     parent: String,
     #[serde(default)]
     default_target: String,
@@ -129,9 +128,90 @@ struct ProfileData {
     server_rules: Option<ServerRulesData>,
     /// The networks the OpenVPN profile routes by itself.
     profile_networks: Vec<String>,
+    /// openvpn, amneziawg or xray; a subscription is xray too.
+    kind: String,
+    /// OpenVPN's servers in the profile's order, titled, and the one tried first.
+    remotes: Vec<String>,
+    remote: i32,
+    needs_login: bool,
+    /// Windows: a key protected by a password of its own.
+    needs_key_password: bool,
+    /// The Mac gives the stored login back; Windows says only whether one is stored.
+    username: String,
+    has_username: bool,
+    has_password: bool,
+    has_key_password: bool,
+    /// Where the VPN's own «Ping» row pings: its first server, or the subscription server.
+    ping: Option<PingTarget>,
+    /// Xray's servers: one for a link, the list of a subscription.
+    servers: Vec<ServerData>,
+    /// A subscription refreshing, or the VPN busy with an action of the client's own.
+    busy: bool,
+    error: String,
+    /// The provider's announcement; its first line may carry the subscription's status.
+    announce: String,
+    #[serde(flatten)]
+    quota: Quota,
+    support_url: String,
+    web_url: String,
+    updated_at: Option<i64>,
 }
 
-#[derive(Default, Deserialize)]
+/// What a ping goes to: ICMP to a host, or a TCP connect to a server's port.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+struct PingTarget {
+    key: String,
+    host: String,
+    port: i64,
+    udp: bool,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct ServerData {
+    name: String,
+    protocol: String,
+    ping: Option<PingTarget>,
+}
+
+/// Pings the client keeps: each answer by its target's key, those still running, and the list
+/// checked as a whole.
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct Pings {
+    pings: HashMap<String, Option<i64>>,
+    pinging: HashSet<String>,
+    ping_batch: Option<PingBatch>,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct PingBatch {
+    id: String,
+    done: i64,
+    total: i64,
+}
+
+impl Pings {
+    fn view(&self, target: Option<&PingTarget>) -> PingView {
+        let Some(target) = target.filter(|target| !target.key.is_empty()) else {
+            return PingView::default();
+        };
+        let answer = self.pings.get(&target.key);
+        PingView {
+            shown: true,
+            text: answer
+                .map(|ms| view::ping_text(*ms))
+                .unwrap_or_else(|| "—".into())
+                .into(),
+            good: answer.is_some_and(|ms| view::ping_good(*ms)),
+            checking: self.pinging.contains(&target.key),
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct ServerRulesData {
     networks: Vec<String>,
@@ -227,10 +307,11 @@ impl From<ProfileData> for Vpn {
             detail: vpn.detail.into(),
             editable: vpn.editable,
             subscription: vpn.subscription,
-            credentials: vpn.credentials,
+            kind: vpn.kind.into(),
             parent: vpn.parent.into(),
             default_target: vpn.default_target.into(),
             server_rules: ServerRules::default(),
+            ..Vpn::default()
         }
     }
 }
@@ -285,7 +366,8 @@ struct Snapshot {
     fallback_required: bool,
     profiles: Vec<ProfileData>,
     choices: Vec<ProfileData>,
-    can_edit_profiles: bool,
+    #[serde(flatten)]
+    pings: Pings,
     #[serde(default)]
     login_supported: bool,
     #[serde(default)]
@@ -299,8 +381,6 @@ struct Snapshot {
     subscription_agent: String,
     #[serde(default)]
     checks_supported: bool,
-    #[serde(default)]
-    profile_name_supported: bool,
     #[serde(default)]
     checked_at: String,
     #[serde(default)]
@@ -360,10 +440,11 @@ struct Draft {
     fallback: String,
 }
 
-#[derive(Deserialize)]
-struct Assignment {
-    direction: String,
-    vpn: String,
+/// A VPN the client has just stored; the window decides which direction gets it.
+#[derive(Clone, Deserialize)]
+struct Imported {
+    id: String,
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -405,7 +486,7 @@ pub struct Reply {
     site_rule_host: Option<String>,
     site_rule: Option<SiteRule>,
     draft: Option<Draft>,
-    assignment: Option<Assignment>,
+    imported: Option<Imported>,
     update: Option<UpdateStatus>,
     #[serde(default)]
     quit: bool,
@@ -552,6 +633,14 @@ struct Shell {
     after_save: Cell<Option<AfterSave>>,
     /// A direction was deleted while other edits wait: they stay after it is applied.
     keep_draft: Cell<bool>,
+    /// The saved VPNs and every choice of a direction, as the client last sent them.
+    vpns: RefCell<Vec<ProfileData>>,
+    choice_data: RefCell<Vec<ProfileData>>,
+    pings: RefCell<Pings>,
+    clock: Cell<Clock>,
+    /// An action on one VPN in flight, and the errors shown in each VPN's section.
+    vpn_action: RefCell<Option<(String, String)>>,
+    vpn_errors: RefCell<HashMap<String, String>>,
 }
 
 /// A question the window puts to the user through the system's dialog.
@@ -563,12 +652,20 @@ enum Question {
     LeaveRoutes(i32),
     /// «Выйти» with edits not applied.
     ExitWithEdits,
+    /// «Удалить VPN…».
+    DeleteVpn(String),
+    /// The VPN a direction ran before a new one was added for it, now used nowhere.
+    Retire(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum AfterSave {
     Page(i32),
     Exit,
+    /// Offer to delete the VPN the direction ran before.
+    Retire(String),
+    /// The VPN is out of every direction: now it can go.
+    DeleteVpn(String),
 }
 
 fn ask(title: &str, text: &str, buttons: &[&str], destructive: bool) -> Value {
@@ -643,6 +740,12 @@ impl Shell {
             question: RefCell::default(),
             after_save: Cell::default(),
             keep_draft: Cell::default(),
+            vpns: RefCell::default(),
+            choice_data: RefCell::default(),
+            pings: RefCell::default(),
+            clock: Cell::default(),
+            vpn_action: RefCell::default(),
+            vpn_errors: RefCell::default(),
         });
         window.set_routes(shell.draft.clone().into());
         let weak = window.as_weak();
@@ -744,6 +847,427 @@ impl Shell {
         Next::Send(json!({"op": "set_direction", "id": id, "enabled": enabled}))
     }
 
+    /// The VPN a direction's choice belongs to: a subscription for one of its servers.
+    fn connection_of(&self, vpn: &str) -> String {
+        self.choice_data
+            .borrow()
+            .iter()
+            .find(|choice| choice.id == vpn && !choice.parent.is_empty())
+            .map_or_else(|| vpn.to_owned(), |choice| choice.parent.clone())
+    }
+
+    /// The saved directions that run this VPN, by name.
+    fn users_of(&self, window: &DesktopWindow, id: &str) -> Vec<SharedString> {
+        window
+            .get_live_routes()
+            .iter()
+            .filter(|row| !row.vpn.is_empty() && self.connection_of(&row.vpn) == id)
+            .map(|row| row.name)
+            .collect()
+    }
+
+    /// The «VPN» page from what the client sent, the pings it keeps and the errors of actions.
+    fn show_vpns(&self, window: &DesktopWindow) {
+        let clock = self.clock.get();
+        let pings = self.pings.borrow();
+        let errors = self.vpn_errors.borrow();
+        let acting = self.vpn_action.borrow().as_ref().map(|(_, id)| id.clone());
+        let batch = pings.ping_batch.as_ref();
+        let vpns = self
+            .vpns
+            .borrow()
+            .iter()
+            .map(|data| {
+                let users = self.users_of(window, &data.id);
+                let names = users.iter().map(SharedString::as_str).collect::<Vec<_>>();
+                let subscription = view::Subscription::new(&data.quota, &data.announce, clock);
+                let servers = data
+                    .servers
+                    .iter()
+                    .map(|server| ServerLine {
+                        name: server.name.clone().into(),
+                        value: format!(
+                            "{} · {}",
+                            server.protocol,
+                            pings.view(server.ping.as_ref()).text
+                        )
+                        .trim_start_matches(" · ")
+                        .into(),
+                    })
+                    .collect::<Vec<_>>();
+                Vpn {
+                    users: view::users(&names).into(),
+                    remotes: model(data.remotes.iter().map(SharedString::from)),
+                    remote: data.remote,
+                    needs_login: data.needs_login,
+                    needs_key_password: data.needs_key_password,
+                    username: data.username.clone().into(),
+                    has_username: data.has_username || !data.username.is_empty(),
+                    has_password: data.has_password,
+                    has_key_password: data.has_key_password,
+                    ping: pings.view(data.ping.as_ref()),
+                    servers_title: if data.servers.len() == 1 {
+                        "Сервер".into()
+                    } else {
+                        format!("Серверы: {}", data.servers.len()).into()
+                    },
+                    checked: batch
+                        .filter(|batch| batch.id == data.id)
+                        .map(|batch| format!("Проверено {} из {}", batch.done, batch.total))
+                        .unwrap_or_default()
+                        .into(),
+                    servers: model(servers),
+                    sub_status: subscription.status.into(),
+                    sub_expiry: subscription.expiry.into(),
+                    sub_expiry_soon: subscription.expiry_soon,
+                    sub_traffic: subscription.traffic.into(),
+                    announce: subscription.details.into(),
+                    warning: data.quota.warning(clock).unwrap_or_default().into(),
+                    support_url: data.support_url.clone().into(),
+                    web_url: data.web_url.clone().into(),
+                    updated: data
+                        .updated_at
+                        .map(|at| format!("Обновлена {}", clock.time(at)))
+                        .unwrap_or_default()
+                        .into(),
+                    busy: data.busy || acting.as_deref() == Some(data.id.as_str()),
+                    error: errors
+                        .get(&data.id)
+                        .cloned()
+                        .unwrap_or_else(|| data.error.clone())
+                        .into(),
+                    ..data.clone().into_vpn(clock)
+                }
+            })
+            .collect::<Vec<_>>();
+        if !window.get_profiles().iter().eq(vpns.iter().cloned()) {
+            window.set_profiles(model(vpns));
+        }
+        window.set_pinging_batch(batch.is_some());
+    }
+
+    /// Where a VPN or a server of a subscription is pinged. A client may give it with the saved
+    /// VPN or with the choice of a direction, so both are looked at.
+    fn ping_target(&self, id: &str) -> Option<PingTarget> {
+        let choices = self.choice_data.borrow();
+        let vpns = self.vpns.borrow();
+        choices
+            .iter()
+            .chain(vpns.iter())
+            .filter(|vpn| vpn.id == id)
+            .find_map(|vpn| vpn.ping.clone())
+    }
+
+    /// The «Ping» row of whatever a direction runs, in «Маршруты».
+    fn ping_of(&self, id: &str) -> PingView {
+        self.pings.borrow().view(self.ping_target(id).as_ref())
+    }
+
+    /// «Проверить» of one ping row.
+    fn ping(&self, id: &str) -> Next {
+        match self.ping_target(id) {
+            Some(target) => Next::Send(json!({"op": "ping", "targets": [target], "batch": ""})),
+            None => Next::Nothing,
+        }
+    }
+
+    /// «Проверить ping» of a VPN's servers, a few at a time in the client.
+    fn ping_servers(&self, id: &str) -> Next {
+        let vpns = self.vpns.borrow();
+        let Some(vpn) = vpns.iter().find(|vpn| vpn.id == id) else {
+            return Next::Nothing;
+        };
+        let targets = vpn
+            .servers
+            .iter()
+            .filter_map(|server| server.ping.clone())
+            .collect::<Vec<_>>();
+        if targets.is_empty() || self.pings.borrow().ping_batch.is_some() {
+            return Next::Nothing;
+        }
+        Next::Send(json!({"op": "ping", "targets": targets, "batch": id}))
+    }
+
+    /// An action on one VPN: its section shows that it runs and how it ended.
+    fn act_on_vpn(&self, window: &DesktopWindow, id: &str, request: Value) -> Next {
+        let operation = request["op"].as_str().unwrap_or_default().to_owned();
+        self.vpn_errors.borrow_mut().remove(id);
+        self.vpn_action.replace(Some((operation, id.to_owned())));
+        self.show_vpns(window);
+        Next::Send(request)
+    }
+
+    /// «Удалить VPN…»: what stops working is said first, as AppModel.deleteConnection does.
+    fn request_delete_vpn(&self, window: &DesktopWindow, id: &str) -> Next {
+        let Some(name) = self
+            .vpns
+            .borrow()
+            .iter()
+            .find(|vpn| vpn.id == id)
+            .map(|vpn| vpn.name.clone())
+        else {
+            return Next::Nothing;
+        };
+        let users = self.users_of(window, id);
+        let names = users.iter().map(SharedString::as_str).collect::<Vec<_>>();
+        let using = if names.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Через него идут: {}. Они выключатся, пока вы не выберете им другой VPN. ",
+                view::users(&names)
+            )
+        };
+        self.put(
+            Question::DeleteVpn(id.into()),
+            ask(
+                &format!("Удалить VPN «{name}»?"),
+                &format!("{using}Вернуть профиль можно, только добавив заново."),
+                &["Удалить", "Отмена"],
+                true,
+            ),
+        )
+    }
+
+    /// The directions that ran the VPN wait, off, for another one; then it is deleted.
+    fn take_out_and_delete(&self, window: &DesktopWindow, id: &str) -> Next {
+        if self.users_of(window, id).is_empty() {
+            return self.delete_vpn(id);
+        }
+        self.after_save.set(Some(AfterSave::DeleteVpn(id.into())));
+        let owner = id.to_owned();
+        self.apply_now(
+            window,
+            |row| {
+                if row.vpn.is_empty() || self.connection_of(&row.vpn) != owner {
+                    return false;
+                }
+                row.vpn = "".into();
+                row.enabled = false;
+                true
+            },
+            None,
+        )
+    }
+
+    fn delete_vpn(&self, id: &str) -> Next {
+        self.vpn_errors.borrow_mut().remove(id);
+        self.vpn_action
+            .replace(Some(("delete_profile".into(), id.to_owned())));
+        Next::Send(json!({"op": "delete_profile", "id": id}))
+    }
+
+    /// Saved directions changed and applied at once, as AppModel.applySettings: edits waiting for
+    /// «Применить» stay, with the same change made in them.
+    fn apply_now(
+        &self,
+        window: &DesktopWindow,
+        change: impl Fn(&mut Route) -> bool,
+        insert: Option<Route>,
+    ) -> Next {
+        let mut saved = window.get_live_routes().iter().collect::<Vec<_>>();
+        for row in &mut saved {
+            change(row);
+        }
+        if let Some(row) = &insert {
+            saved.insert(0, row.clone());
+        }
+        if window.get_dirty() {
+            let draft = &*self.draft;
+            for index in 0..draft.row_count() {
+                if let Some(mut row) = draft.row_data(index)
+                    && change(&mut row)
+                {
+                    draft.set_row_data(index, row);
+                }
+            }
+            if let Some(row) = insert {
+                draft.insert(0, row);
+                if window.get_selected() >= 0 {
+                    window.set_selected(window.get_selected() + 1);
+                }
+            }
+            self.keep_draft.set(true);
+        }
+        let fallback = self.saved_fallback.borrow().clone();
+        Next::Send(draft_request("save_routes", saved.into_iter(), &fallback))
+    }
+
+    /// A VPN the client has stored: its login asked for next, then a direction for it.
+    fn imported(&self, window: &DesktopWindow, imported: &Imported) -> Next {
+        let slot = if window.get_sheet() == "add" {
+            window.get_sheet_direction().to_string()
+        } else {
+            String::new()
+        };
+        let data = self
+            .vpns
+            .borrow()
+            .iter()
+            .find(|vpn| vpn.id == imported.id)
+            .cloned();
+        let login = data.as_ref().filter(|vpn| {
+            (vpn.needs_login && !vpn.has_password)
+                || (vpn.needs_key_password && !vpn.has_key_password)
+        });
+        if let Some(vpn) = login {
+            window.set_login_id(vpn.id.clone().into());
+            window.set_login_needs_login(vpn.needs_login && !vpn.has_password);
+            window.set_login_needs_key(vpn.needs_key_password && !vpn.has_key_password);
+            window.set_sheet_error("".into());
+            window.set_sheet("login".into());
+        } else if window.get_sheet() == "add" {
+            window.set_sheet("".into());
+        }
+        self.adopt(window, imported, data.as_ref(), &slot)
+    }
+
+    /// AppModel.adopt: a new VPN goes where one is missing, or it would sit unused until someone
+    /// found the direction waiting for it. A personal one takes the rest if that has none; a work
+    /// one gets a direction of its own on top. One added for a direction goes to that direction.
+    fn adopt(
+        &self,
+        window: &DesktopWindow,
+        imported: &Imported,
+        data: Option<&ProfileData>,
+        slot: &str,
+    ) -> Next {
+        // A subscription is run through one of its servers, known once it has been read.
+        let target = match data {
+            Some(vpn) if vpn.subscription => vpn.default_target.clone(),
+            _ => imported.id.clone(),
+        };
+        if target.is_empty() {
+            return Next::Nothing;
+        }
+        let live = window.get_live_routes().iter().collect::<Vec<_>>();
+        let set = |row: &mut Route| {
+            row.vpn = target.as_str().into();
+            row.enabled = true;
+        };
+        if !slot.is_empty() {
+            let Some(old) = live
+                .iter()
+                .find(|row| row.id == slot)
+                .map(|row| row.vpn.clone())
+            else {
+                // A direction not applied yet: the VPN waits in the draft with it.
+                let draft = &*self.draft;
+                if let Some(index) = draft.iter().position(|row| row.id == slot)
+                    && let Some(mut row) = draft.row_data(index)
+                {
+                    set(&mut row);
+                    draft.set_row_data(index, row);
+                    window.set_dirty(true);
+                }
+                return Next::Nothing;
+            };
+            let old = self.connection_of(&old);
+            if !old.is_empty() && old != "direct" && old != imported.id {
+                self.after_save.set(Some(AfterSave::Retire(old)));
+            }
+            return self.apply_now(
+                window,
+                |row| {
+                    if row.id != slot {
+                        return false;
+                    }
+                    set(row);
+                    true
+                },
+                None,
+            );
+        }
+        let fallback = self.saved_fallback.borrow().clone();
+        let openvpn = imported.kind == "openvpn";
+        let waiting = if openvpn {
+            live.iter()
+                .find(|row| row.vpn.is_empty() && row.id != fallback)
+        } else {
+            live.iter()
+                .find(|row| row.vpn.is_empty() && row.id == fallback)
+                .or_else(|| live.iter().find(|row| row.vpn.is_empty()))
+        };
+        if let Some(waiting) = waiting.map(|row| row.id.clone()) {
+            return self.apply_now(
+                window,
+                |row| {
+                    if row.id != waiting {
+                        return false;
+                    }
+                    set(row);
+                    true
+                },
+                None,
+            );
+        }
+        let vpns = self.vpns.borrow();
+        let runs_openvpn = live.iter().any(|row| {
+            let owner = self.connection_of(&row.vpn);
+            row.id.as_str() != ""
+                && vpns
+                    .iter()
+                    .any(|vpn| vpn.id == owner && vpn.kind == "openvpn")
+                && owner != imported.id
+        });
+        if openvpn && !runs_openvpn {
+            let work = Route {
+                id: uuid::Uuid::new_v4().to_string().into(),
+                name: "Работа".into(),
+                vpn: target.as_str().into(),
+                enabled: true,
+                block: true,
+                ..Route::default()
+            };
+            drop(vpns);
+            return self.apply_now(window, |_| false, Some(work));
+        }
+        Next::Nothing
+    }
+
+    /// AppModel.retire: the VPN a direction ran before goes only when asked, as its profile and
+    /// login cannot be brought back.
+    fn retire(&self, window: &DesktopWindow, old: &str) -> Next {
+        let Some(name) = self
+            .vpns
+            .borrow()
+            .iter()
+            .find(|vpn| vpn.id == old)
+            .map(|vpn| vpn.name.clone())
+        else {
+            return Next::Nothing;
+        };
+        if !self.users_of(window, old).is_empty() {
+            return Next::Nothing;
+        }
+        self.put(
+            Question::Retire(old.into()),
+            ask(
+                &format!("Удалить прежний VPN «{name}»?"),
+                "Он больше нигде не используется. Профиль и сохранённый пароль вернуть нельзя, \
+                 только добавив VPN заново. Если оставить, его можно удалить на странице «VPN».",
+                &["Удалить", "Оставить"],
+                true,
+            ),
+        )
+    }
+
+    /// A file dropped on the window: into the sheet when it is open, else onto the «VPN» page.
+    fn drop_file(&self, window: &DesktopWindow, path: &str) -> Next {
+        let sheet = window.get_sheet();
+        if sheet == "login" || (sheet.is_empty() && window.get_page() != 2) {
+            return Next::Nothing;
+        }
+        let direction = if sheet == "add" {
+            window.set_sheet_error("".into());
+            window.get_sheet_direction()
+        } else {
+            window.set_drop_error("".into());
+            SharedString::default()
+        };
+        Next::Send(json!({"op": "import_path", "text": path, "direction": direction.as_str()}))
+    }
+
     /// «Удалить направление…»: confirmed first, as on the Mac.
     fn request_delete(&self, window: &DesktopWindow, id: &str) -> Next {
         let Some(row) = self.draft.iter().find(|row| row.id == id) else {
@@ -835,6 +1359,8 @@ impl Shell {
                 self.restore_draft(window);
                 self.continue_exit(window)
             }
+            (Question::DeleteVpn(id), Some(0)) => self.take_out_and_delete(window, &id),
+            (Question::Retire(id), Some(0)) => self.delete_vpn(&id),
             _ => Next::Nothing,
         }
     }
@@ -974,6 +1500,7 @@ impl Shell {
         let draft = &*self.draft;
         let failure = reply.error.clone();
         let (quit, choice) = (reply.quit, reply.choice);
+        let imported = reply.imported.clone();
         let keep_draft = operation == "save_routes" && self.keep_draft.replace(false);
         if let Some(state) = reply.state {
             let clock = Clock {
@@ -996,14 +1523,12 @@ impl Shell {
             window.set_running(state.running);
             window.set_can_toggle(state.can_toggle);
             window.set_fallback_required(state.fallback_required);
-            window.set_can_edit_profiles(state.can_edit_profiles);
             window.set_login_supported(state.login_supported);
             window.set_launch_at_login(state.launch_at_login);
             window.set_management_supported(state.management_supported);
             window.set_subscription_agent_supported(state.subscription_agent_supported);
             window.set_subscription_agent(state.subscription_agent.into());
             window.set_checks_supported(state.checks_supported);
-            window.set_profile_name_supported(state.profile_name_supported);
             window.set_checked_at(state.checked_at.into());
             window.set_foreign_check(state.foreign_check.into());
             window.set_domestic_check(state.domestic_check.into());
@@ -1052,13 +1577,12 @@ impl Shell {
                 self.restore_draft(window);
             }
 
-            let profiles: Vec<Vpn> = state
-                .profiles
-                .into_iter()
-                .map(|vpn| vpn.into_vpn(clock))
-                .collect();
-            if !window.get_profiles().iter().eq(profiles.iter().cloned()) {
-                window.set_profiles(model(profiles));
+            self.clock.set(clock);
+            self.vpns.replace(state.profiles);
+            self.choice_data.replace(state.choices.clone());
+            if *self.pings.borrow() != state.pings {
+                self.pings.replace(state.pings);
+                window.set_ping_version(window.get_ping_version() + 1);
             }
             let choices = state
                 .choices
@@ -1091,19 +1615,40 @@ impl Shell {
             );
             window.set_dirty(true);
         }
-        if let Some(assignment) = reply.assignment
-            && let Some(index) = draft
-                .iter()
-                .position(|row| row.id == assignment.direction.as_str())
-            && let Some(mut row) = draft.row_data(index)
-        {
-            row.vpn = assignment.vpn.into();
-            row.enabled = true;
-            draft.set_row_data(index, row);
-            window.set_selected(index as i32);
-            window.set_dirty(true);
-            window.set_page(1);
+        // A failed import or action on a VPN is said where it was asked for: in the sheet, under
+        // the dropped files or in the VPN's own section.
+        let importing = matches!(operation, "import_file" | "import_path" | "import_link");
+        let acting = self
+            .vpn_action
+            .borrow()
+            .as_ref()
+            .is_some_and(|(sent, _)| sent == operation);
+        let acted_on = acting
+            .then(|| self.vpn_action.take().map(|(_, id)| id))
+            .flatten();
+        let mut reply_error = reply.error.clone();
+        if !reply.unavailable && (importing || acted_on.is_some()) {
+            let sheet = window.get_sheet();
+            match reply_error.take() {
+                Some(error) if importing && sheet == "add" => window.set_sheet_error(error.into()),
+                Some(error) if importing => window.set_drop_error(error.into()),
+                Some(error) if sheet == "login" => window.set_sheet_error(error.into()),
+                Some(error) => {
+                    if let Some(id) = &acted_on {
+                        self.vpn_errors.borrow_mut().insert(id.clone(), error);
+                    }
+                }
+                None => {
+                    if let Some(id) = &acted_on {
+                        self.vpn_errors.borrow_mut().remove(id);
+                    }
+                    if sheet == "login" && acted_on.is_some() {
+                        window.set_sheet("".into());
+                    }
+                }
+            }
         }
+        self.show_vpns(window);
         if reply.unavailable {
             window.set_online(false);
             window.set_status("Служба недоступна".into());
@@ -1115,7 +1660,7 @@ impl Shell {
         } else {
             // Polls run unasked, so they never clear an error the user has yet to read.
             if operation != "poll" {
-                match reply.error {
+                match reply_error {
                     Some(error) => self.errors.borrow_mut().failed(error),
                     None => self.errors.borrow_mut().succeeded(),
                 }
@@ -1159,7 +1704,13 @@ impl Shell {
                     Next::Nothing
                 }
                 Some(AfterSave::Exit) if failure.is_none() => self.continue_exit(window),
+                Some(AfterSave::Retire(old)) if failure.is_none() => self.retire(window, &old),
+                Some(AfterSave::DeleteVpn(id)) if failure.is_none() => self.delete_vpn(&id),
                 _ => Next::Nothing,
+            },
+            "import_file" | "import_path" | "import_link" if failure.is_none() => match imported {
+                Some(imported) => self.imported(window, &imported),
+                None => Next::Nothing,
             },
             "set_routing" if self.quitting.replace(false) => {
                 if failure.is_none() && window.get_online() && !window.get_running() {
@@ -1243,6 +1794,9 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
 fn lane(operation: &str) -> Option<&'static str> {
     match operation {
         "check_connection" => Some("checking"),
+        // A ping returns at once; the answers come with later polls.
+        "ping" => Some("pinging"),
+        "open_url" => Some("opening"),
         "check_site" => Some("checking-site"),
         "diagnostics" => Some("loading-log"),
         "update_check" | "update_download" => Some("checking-update"),
@@ -1436,24 +1990,12 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         on_import_file,
         |direction| json!({"op":"import_file","direction":direction.as_str()})
     );
+    action!(on_import_link, |source, direction| json!({
+        "op":"import_link", "source":source.trim(), "direction":direction.as_str()
+    }));
     action!(
-        on_import_link,
-        |name, source, subscription, direction| json!({
-            "op":"import_link", "name":name.as_str(), "source":source.as_str(),
-            "subscription":subscription, "direction":direction.as_str()
-        })
-    );
-    action!(
-        on_remove_vpn,
-        |id| json!({"op":"delete_profile","id":id.as_str()})
-    );
-    action!(
-        on_refresh_vpn,
-        |id| json!({"op":"refresh_subscription","id":id.as_str()})
-    );
-    action!(
-        on_edit_credentials,
-        |id| json!({"op":"credentials","id":id.as_str()})
+        on_open_url,
+        |url| json!({"op":"open_url","text":url.as_str()})
     );
     action!(
         on_set_login,
@@ -1573,6 +2115,77 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         });
     }
     {
+        let (weak, acting, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_remove_vpn(move |id| {
+            if let Some(window) = weak.upgrade() {
+                follow(acting.request_delete_vpn(&window, &id), &window, &commands);
+            }
+        });
+    }
+    {
+        let (weak, acting, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_refresh_vpn(move |id| {
+            if let Some(window) = weak.upgrade() {
+                let request = json!({"op":"refresh_subscription","id":id.as_str()});
+                follow(acting.act_on_vpn(&window, &id, request), &window, &commands);
+            }
+        });
+    }
+    {
+        let (weak, acting, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_save_credentials(move |id, username, password, key| {
+            if let Some(window) = weak.upgrade() {
+                let request = json!({
+                    "op":"save_credentials", "id":id.as_str(), "username":username.trim(),
+                    "password":password.as_str(), "key_password":key.as_str()
+                });
+                follow(acting.act_on_vpn(&window, &id, request), &window, &commands);
+            }
+        });
+    }
+    {
+        let (weak, acting, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_prefer_remote(move |id, index| {
+            if let Some(window) = weak.upgrade() {
+                let request = json!({"op":"prefer_remote","id":id.as_str(),"index":index});
+                follow(acting.act_on_vpn(&window, &id, request), &window, &commands);
+            }
+        });
+    }
+    {
+        let (weak, pinging, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_ping_vpn(move |id| {
+            if let Some(window) = weak.upgrade() {
+                follow(pinging.ping(&id), &window, &commands);
+            }
+        });
+    }
+    {
+        let (weak, pinging, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_ping_servers(move |id| {
+            if let Some(window) = weak.upgrade() {
+                follow(pinging.ping_servers(&id), &window, &commands);
+            }
+        });
+    }
+    {
+        let showing = Rc::downgrade(shell);
+        window.on_ping_of(move |id, _version| {
+            showing
+                .upgrade()
+                .map(|shell| shell.ping_of(&id))
+                .unwrap_or_default()
+        });
+    }
+    {
+        let (weak, dropping, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_drop_file(move |path| {
+            if let Some(window) = weak.upgrade() {
+                follow(dropping.drop_file(&window, &path), &window, &commands);
+            }
+        });
+    }
+    {
         let (weak, opening, commands) = (window.as_weak(), shell.clone(), tx.clone());
         window.on_open_page(move |page| {
             if let Some(window) = weak.upgrade() {
@@ -1595,6 +2208,25 @@ pub fn run(
     let window = DesktopWindow::new()?;
     window.set_windows_updates(cfg!(windows));
     window.set_mono_font(MONO_FONT.into());
+    {
+        use slint::winit_030::EventResult;
+        use slint::winit_030::winit::event::WindowEvent as Winit;
+        let weak = window.as_weak();
+        window.window().on_winit_window_event(move |_, event| {
+            if let Some(window) = weak.upgrade() {
+                match event {
+                    Winit::HoveredFile(_) => window.set_drop_targeted(true),
+                    Winit::HoveredFileCancelled => window.set_drop_targeted(false),
+                    Winit::DroppedFile(path) => {
+                        window.set_drop_targeted(false);
+                        window.invoke_drop_file(path.to_string_lossy().as_ref().into());
+                    }
+                    _ => {}
+                }
+            }
+            EventResult::Propagate
+        });
+    }
     let tray = Tray::new()?;
     let about = AboutWindow::new()?;
     let shell = Shell::new(&window, true);
@@ -1732,12 +2364,23 @@ mod tests {
             "phase": if running { "protected" } else { "off" },
             "running": running, "can_toggle": true, "routes": routes, "fallback": "",
             "profiles": [{"id":"profile","name":"Профиль"}],
-            "choices": [{"id":"profile","name":"Профиль"}], "can_edit_profiles": true,
+            "choices": [{"id":"profile","name":"Профиль"}],
         })
     }
 
     fn button(window: &DesktopWindow, label: &str) -> ElementHandle {
         element(window, label, AccessibleRole::Button)
+    }
+
+    /// The sheet comes last in the window, over a page that may have the same controls.
+    fn in_sheet(window: &DesktopWindow, label: &str, role: AccessibleRole) -> ElementHandle {
+        ElementQuery::from_root(window)
+            .match_descendants()
+            .match_accessible_label(label)
+            .match_accessible_role(role)
+            .find_all()
+            .pop()
+            .unwrap_or_else(|| panic!("no {role:?} labelled {label}"))
     }
 
     /// The window with its controls bound as in `run`, the service replaced by a channel.
@@ -2082,42 +2725,391 @@ mod tests {
         );
     }
 
+    /// The state after a VPN was stored: the routes as they were, the new VPN among the saved.
+    fn with_vpn(routes: Value, vpn: Value) -> Value {
+        let mut snapshot = state(false, routes);
+        snapshot["profiles"] =
+            json!([{"id":"profile","name":"Профиль","editable":true}, vpn.clone()]);
+        snapshot["choices"] = json!([{"id":"profile","name":"Профиль"}, vpn]);
+        snapshot
+    }
+
     #[test]
-    fn importing_a_profile_for_a_direction_assigns_it_in_the_draft() {
-        let harness = Harness::new(state(
-            false,
-            json!([{"id":"work","name":"Работа","vpn":"","enabled":false,"block":true,"rules":""}]),
-        ));
+    fn a_vpn_added_for_a_direction_goes_to_it_at_once_and_the_old_one_may_go() {
+        let only_work = json!([{"id":"work","name":"Работа","vpn":"profile","enabled":true,"block":true,"rules":"w.example"}]);
+        let harness = Harness::new(state(false, only_work.clone()));
         let window = &harness.window;
-        window.set_page(1);
-        window.set_selected(0);
-        settle();
+        harness.open_routes(0);
 
         button(window, "Добавить новый VPN…").invoke_accessible_default_action();
         settle();
-        assert_eq!(window.get_page(), 2);
-        button(window, "Импортировать файл…").invoke_accessible_default_action();
+        assert_eq!(window.get_page(), 1, "the sheet opens over the routes");
+        assert!(exists(window, "Новый VPN", AccessibleRole::Text));
+        field(window, "Ссылка").set_accessible_value(" vpn://abc ");
+        settle();
+        button(window, "Добавить").invoke_accessible_default_action();
         let request = harness.next_request();
         assert_eq!(
-            (&request["op"], &request["direction"]),
-            (&json!("import_file"), &json!("work"))
+            request,
+            json!({"op":"import_link","source":"vpn://abc","direction":"work"})
         );
 
-        let mut imported = state(
-            false,
-            json!([{"id":"work","name":"Работа","vpn":"","enabled":false,"block":true,"rules":""}]),
+        let new = json!({"id":"new","name":"Дом","kind":"amneziawg","detail":"AmneziaWG","editable":true});
+        let next = harness.reply(
+            "import_link",
+            json!({"state": with_vpn(only_work.clone(), new.clone()), "imported": {"id":"new","kind":"amneziawg"}}),
         );
-        imported["profiles"] = json!([{"id":"new","name":"Новый"}]);
-        imported["choices"] = json!([{"id":"new","name":"Новый"}]);
-        harness.reply(
+        assert_eq!(window.get_sheet(), "", "nothing more to ask");
+        let Next::Send(save) = next else {
+            panic!("the direction must be applied at once")
+        };
+        assert_eq!(save["op"], "save_routes");
+        assert_eq!(
+            (
+                &save["routes"][0]["vpn"],
+                &save["routes"][0]["enabled"],
+                &save["routes"][0]["rules"]
+            ),
+            (&json!("new"), &json!(true), &json!("w.example"))
+        );
+        assert!(!window.get_dirty(), "nothing waits for «Применить»");
+
+        let saved = json!([{"id":"work","name":"Работа","vpn":"new","enabled":true,"block":true,"rules":"w.example"}]);
+        let Next::Send(question) =
+            harness.reply("save_routes", json!({"state": with_vpn(saved, new)}))
+        else {
+            panic!("the old VPN, now used nowhere, is offered for deletion");
+        };
+        assert_eq!(question["title"], "Удалить прежний VPN «Профиль»?");
+        assert_eq!(question["buttons"], json!(["Удалить", "Оставить"]));
+        assert_eq!(question["destructive"], true);
+        assert_eq!(
+            harness.answer(0),
+            Next::Send(json!({"op":"delete_profile","id":"profile"}))
+        );
+    }
+
+    #[test]
+    fn a_direction_waiting_for_its_vpn_keeps_other_edits_when_one_is_added() {
+        let routes = json!([
+            {"id":"work","name":"Работа","vpn":"","enabled":false,"block":true,"rules":""},
+            route("home", "Личный", true, "")
+        ]);
+        let harness = Harness::new(state(false, routes.clone()));
+        let window = &harness.window;
+        harness.open_routes(1);
+        // An edit waiting for «Применить»: the name of «Личный».
+        let mut draft = harness.shell.draft.row_data(1).unwrap();
+        draft.name = "Дом".into();
+        harness.shell.draft.set_row_data(1, draft);
+        window.set_dirty(true);
+        while harness.sent.try_recv().is_ok() {}
+
+        window.set_selected(0);
+        settle();
+        button(window, "Добавить новый VPN…").invoke_accessible_default_action();
+        button(window, "Выбрать файл…").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"import_file","direction":"work"})
+        );
+        let new =
+            json!({"id":"new","name":"Офис","kind":"openvpn","detail":"OpenVPN","editable":true});
+        let Next::Send(save) = harness.reply(
             "import_file",
-            json!({"state": imported, "assignment": {"direction":"work","vpn":"new"}}),
+            json!({"state": with_vpn(routes, new), "imported": {"id":"new","kind":"openvpn"}}),
+        ) else {
+            panic!("the direction must be applied at once");
+        };
+        assert_eq!(save["routes"][0]["vpn"], "new");
+        assert_eq!(
+            save["routes"][1]["name"], "Личный",
+            "only the saved routes are applied"
         );
-        let work = &harness.draft()[0];
-        assert_eq!((work.vpn.as_str(), work.enabled), ("new", true));
-        assert_eq!(window.get_page(), 1, "back to the direction to apply it");
+        let draft = harness.draft();
+        assert_eq!((draft[0].vpn.as_str(), draft[0].enabled), ("new", true));
+        assert_eq!(draft[1].name, "Дом", "the waiting edit stays");
         assert!(window.get_dirty());
-        assert!(!window.get_busy());
+    }
+
+    #[test]
+    fn an_openvpn_that_asks_for_a_login_asks_for_it_next_and_gets_a_direction_of_its_own() {
+        let routes = json!([route("home", "Личный", true, "")]);
+        let harness = Harness::new(state(false, routes.clone()));
+        let window = &harness.window;
+        harness.tray.invoke_add_vpn_clicked();
+        settle();
+        assert_eq!((window.get_page(), window.get_sheet().as_str()), (2, "add"));
+        button(window, "Выбрать файл…").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"import_file","direction":""})
+        );
+
+        let new = json!({"id":"office","name":"Офис","kind":"openvpn","detail":"OpenVPN",
+            "editable":true,"needs_login":true});
+        let Next::Send(save) = harness.reply(
+            "import_file",
+            json!({"state": with_vpn(routes, new), "imported": {"id":"office","kind":"openvpn"}}),
+        ) else {
+            panic!("a work VPN gets a direction of its own");
+        };
+        let first = &save["routes"][0];
+        assert_eq!(
+            (&first["name"], &first["vpn"], &first["enabled"]),
+            (&json!("Работа"), &json!("office"), &json!(true))
+        );
+        assert_eq!(save["routes"][1]["id"], "home");
+
+        assert_eq!(window.get_sheet(), "login");
+        assert!(exists(window, "Логин и пароль", AccessibleRole::Text));
+        in_sheet(window, "Логин", AccessibleRole::TextInput).set_accessible_value(" user ");
+        in_sheet(window, "Пароль", AccessibleRole::TextInput).set_accessible_value("secret");
+        settle();
+        in_sheet(window, "Сохранить", AccessibleRole::Button).invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"save_credentials","id":"office","username":"user","password":"secret","key_password":""})
+        );
+        harness.reply("save_credentials", json!({"error": "Служба не ответила"}));
+        assert_eq!(
+            window.get_sheet(),
+            "login",
+            "a failed login stays to be fixed"
+        );
+        assert_eq!(window.get_sheet_error(), "Служба не ответила");
+        assert_eq!(
+            window.get_error(),
+            "",
+            "said in the sheet, not over the page"
+        );
+        in_sheet(window, "Сохранить", AccessibleRole::Button).invoke_accessible_default_action();
+        harness.next_request();
+        harness.reply("save_credentials", json!({}));
+        assert_eq!(window.get_sheet(), "");
+    }
+
+    #[test]
+    fn a_refused_link_stays_in_the_sheet_with_the_reason() {
+        let harness = Harness::new(state(false, json!([])));
+        let window = &harness.window;
+        window.set_page(2);
+        settle();
+        button(window, "Добавить VPN…").invoke_accessible_default_action();
+        settle();
+        field(window, "Ссылка").set_accessible_value("happ://crypt/x");
+        settle();
+        button(window, "Добавить").invoke_accessible_default_action();
+        harness.next_request();
+        harness.reply("import_link", json!({"error": "Ссылка не подходит"}));
+        assert_eq!(window.get_sheet(), "add");
+        assert!(exists(
+            window,
+            "⛔ Ссылка не подходит",
+            AccessibleRole::Text
+        ));
+        assert_eq!(window.get_error(), "");
+        button(window, "Отмена").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_sheet(), "");
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_vpn_page_is_added_and_a_refused_one_said_there() {
+        let harness = Harness::new(state(false, json!([])));
+        let window = &harness.window;
+        window.invoke_drop_file("C:\\profile.ovpn".into());
+        settle();
+        assert!(
+            harness.sent.try_recv().is_err(),
+            "only «VPN» and the sheet take files"
+        );
+        window.set_page(2);
+        settle();
+        window.invoke_drop_file("C:\\profile.txt".into());
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"import_path","text":"C:\\profile.txt","direction":""})
+        );
+        harness.reply(
+            "import_path",
+            json!({"error": "Подходят файлы .ovpn и .conf"}),
+        );
+        assert!(exists(
+            window,
+            "⛔ Подходят файлы .ovpn и .conf",
+            AccessibleRole::Text
+        ));
+        assert_eq!(window.get_error(), "");
+    }
+
+    #[test]
+    fn deleting_a_vpn_says_what_stops_and_takes_it_out_of_its_directions_first() {
+        let routes = json!([
+            {"id":"work","name":"Работа","vpn":"profile","enabled":true,"block":true,"rules":""},
+            {"id":"home","name":"Личный","vpn":"direct","enabled":true,"block":true,"rules":""}
+        ]);
+        let mut snapshot = state(false, routes);
+        snapshot["profiles"] = json!([{"id":"profile","name":"Профиль","editable":true}]);
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        window.set_page(2);
+        settle();
+        assert!(exists(window, "«Работа»", AccessibleRole::Text));
+        button(window, "Удалить VPN «Профиль»").invoke_accessible_default_action();
+        let question = harness.next_request();
+        assert_eq!(question["title"], "Удалить VPN «Профиль»?");
+        assert_eq!(
+            question["text"],
+            "Через него идут: «Работа». Они выключатся, пока вы не выберете им другой VPN. Вернуть профиль можно, только добавив заново."
+        );
+        assert_eq!(question["destructive"], true);
+        let Next::Send(save) = harness.answer(0) else {
+            panic!("its directions go first")
+        };
+        assert_eq!(save["op"], "save_routes");
+        assert_eq!(
+            (&save["routes"][0]["vpn"], &save["routes"][0]["enabled"]),
+            (&json!(""), &json!(false))
+        );
+        assert_eq!(save["routes"][1]["vpn"], "direct");
+        assert_eq!(
+            harness.reply("save_routes", json!({})),
+            Next::Send(json!({"op":"delete_profile","id":"profile"}))
+        );
+        harness.reply(
+            "delete_profile",
+            json!({"error": "Дождитесь выключения текущей маршрутизации."}),
+        );
+        assert!(exists(
+            window,
+            "⛔ Дождитесь выключения текущей маршрутизации.",
+            AccessibleRole::Text
+        ));
+        assert_eq!(window.get_error(), "", "said in the VPN's own section");
+    }
+
+    #[test]
+    fn deleting_an_unused_vpn_asks_only_that() {
+        let mut snapshot = state(false, json!([]));
+        snapshot["profiles"] = json!([{"id":"profile","name":"Профиль","editable":true}]);
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        window.set_page(2);
+        settle();
+        assert!(exists(window, "не используется", AccessibleRole::Text));
+        button(window, "Удалить VPN «Профиль»").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request()["text"],
+            "Вернуть профиль можно, только добавив заново."
+        );
+        assert_eq!(
+            harness.answer(0),
+            Next::Send(json!({"op":"delete_profile","id":"profile"}))
+        );
+    }
+
+    #[test]
+    fn the_vpn_page_shows_each_connection_as_the_mac_does() {
+        // 9 December 2026, 14:00 at UTC+3.
+        let now = 1_796_814_000;
+        let mut snapshot = state(
+            false,
+            json!([{"id":"work","name":"Работа","vpn":"office","enabled":true,"block":true,"rules":""}]),
+        );
+        snapshot["now"] = json!(now);
+        snapshot["utc_offset"] = json!(10_800);
+        snapshot["profiles"] = json!([
+            {"id":"office","name":"Офис","detail":"OpenVPN","kind":"openvpn","editable":true,
+             "remotes":["a.example:1194 · UDP","b.example:443 · TCP"],"remote":1,"needs_login":true,
+             "has_username":true,"ping":{"key":"b.example","host":"b.example"}},
+            {"id":"sub","name":"Провайдер","detail":"Xray","kind":"xray","subscription":true,"editable":true,
+             "announce":"Подписка: active\nНовости","expires_at": now + 2 * 86_400,
+             "used": 1_070_000_000_u64, "total": 10_740_000_000_u64, "support_url":"https://support.example",
+             "servers":[
+                {"name":"Германия","protocol":"Hysteria2","ping":{"key":"h:1","host":"h","port":1,"udp":true}},
+                {"name":"Нидерланды","protocol":"VLESS","ping":{"key":"n:443","host":"n","port":443}}]}
+        ]);
+        snapshot["choices"] = json!([{"id":"office","name":"Офис"}]);
+        snapshot["pings"] = json!({"h:1": 42, "b.example": null});
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1050.0, 2000.0));
+        window.set_page(2);
+        settle();
+        for text in [
+            "«Работа»",
+            "не используется",
+            "нет ответа",
+            "Активна",
+            "до 11 дек. 2026 г.",
+            "1,07 ГБ из 10,74 ГБ",
+            "Новости",
+            "Серверы: 2",
+            "Германия",
+            "Hysteria2 · 42 мс",
+            "VLESS · —",
+            "Если выбранный сервер не ответит, OpenVPN попробует остальные по порядку из профиля.",
+        ] {
+            assert!(exists(window, text, AccessibleRole::Text), "{text}");
+        }
+        assert!(exists(
+            window,
+            "Сначала подключаться к",
+            AccessibleRole::Combobox
+        ));
+
+        button(window, "Проверить ping серверов «Провайдер»").invoke_accessible_default_action();
+        let request = harness.next_request();
+        assert_eq!(
+            (&request["op"], &request["batch"]),
+            (&json!("ping"), &json!("sub"))
+        );
+        assert_eq!(request["targets"].as_array().unwrap().len(), 2);
+        snapshot["ping_batch"] = json!({"id":"sub","done":1,"total":2});
+        snapshot["pinging"] = json!(["n:443"]);
+        harness.reply("poll", json!({"state": snapshot}));
+        assert!(exists(window, "Проверено 1 из 2", AccessibleRole::Text));
+
+        button(window, "Проверить ping").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"ping","targets":[{"key":"b.example","host":"b.example","port":0,"udp":false}],"batch":""})
+        );
+
+        window.invoke_prefer_remote("office".into(), 0);
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"prefer_remote","id":"office","index":0})
+        );
+        assert!(exists(
+            window,
+            "Выполняется",
+            AccessibleRole::ProgressIndicator
+        ));
+        harness.reply("prefer_remote", json!({"error": "Профиль не найден"}));
+        assert!(exists(window, "⛔ Профиль не найден", AccessibleRole::Text));
+        assert!(!exists(
+            window,
+            "Выполняется",
+            AccessibleRole::ProgressIndicator
+        ));
+    }
+
+    #[test]
+    fn the_routes_editor_pings_what_the_direction_runs() {
+        let mut snapshot = state(false, json!([route("work", "Работа", true, "")]));
+        snapshot["choices"] =
+            json!([{"id":"profile","name":"Профиль","ping":{"key":"p","host":"p.example"}}]);
+        snapshot["pings"] = json!({"p": 12});
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        harness.open_routes(0);
+        assert!(exists(window, "12 мс", AccessibleRole::Text));
+        button(window, "Проверить ping").invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["targets"][0]["host"], "p.example");
     }
 
     #[test]
@@ -2319,7 +3311,12 @@ mod tests {
         harness.tray.invoke_add_vpn_clicked();
         settle();
         assert_eq!(harness.window.get_page(), 2);
-        button(&harness.window, "Закрыть форму добавления");
+        assert!(exists(&harness.window, "Новый VPN", AccessibleRole::Text));
+        assert!(exists(
+            &harness.window,
+            "VPN не добавлены",
+            AccessibleRole::Text
+        ));
     }
 
     #[test]
@@ -3182,9 +4179,10 @@ mod tests {
         button(window, "Добавить VPN…").invoke_accessible_default_action();
         settle();
         assert_eq!(window.get_page(), 2);
-        assert!(
-            exists(window, "Закрыть форму добавления", AccessibleRole::Button),
-            "the page opens with the form to add one"
+        assert_eq!(
+            window.get_sheet(),
+            "add",
+            "the page opens with the sheet to add one"
         );
     }
 

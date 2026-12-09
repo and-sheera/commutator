@@ -223,6 +223,8 @@ namespace Commutator
                     return VpnProfiles.Inspect(request[1]);
                 if (request.Length == 2 && request[0] == "profile.details")
                     return savedProfiles.Details(request[1]);
+                if (request.Length == 2 && request[0] == "profile.login")
+                    return savedProfiles.LoginState(request[1]);
                 if (request.Length == 7 && (request[0] == "profile.import" || request[0] == "profile.update"))
                 {
                     RequireOff();

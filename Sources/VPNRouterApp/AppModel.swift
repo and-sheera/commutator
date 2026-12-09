@@ -1320,6 +1320,15 @@ final class AppModel: ObservableObject {
 
     var desktopServiceReady: Bool { syncedToDaemon && !installingUpdate }
 
+    /// The shared window has confirmed it and taken the VPN out of its directions already.
+    func deleteDesktopConnection(_ id: UUID) async -> String? {
+        do {
+            status = try await client.request(.deleteConnection, payload: id, as: RouterStatus.self)
+            connectionErrors[id] = nil
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
     func waitForDesktopAction() async {
         while settingsPushPending || settingsPushRunning || pendingEnabled != nil || busyConnection != nil {
             try? await Task.sleep(for: .milliseconds(50))

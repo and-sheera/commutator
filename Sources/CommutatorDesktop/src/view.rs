@@ -133,24 +133,31 @@ impl Clock {
         if (year, month, day) == (today.0, today.1, today.2) {
             format!("{hour}:{minute:02}")
         } else {
-            const MONTHS: [&str; 12] = [
-                "янв.",
-                "февр.",
-                "мар.",
-                "апр.",
-                "мая",
-                "июн.",
-                "июл.",
-                "авг.",
-                "сент.",
-                "окт.",
-                "нояб.",
-                "дек.",
-            ];
             format!("{day} {}, {hour}:{minute:02}", MONTHS[month as usize - 1])
         }
     }
+
+    /// «12 дек. 2026 г.», as SwiftUI's abbreviated date.
+    pub fn date(self, time: i64) -> String {
+        let (year, month, day, ..) = self.local(time);
+        format!("{day} {} {year} г.", MONTHS[month as usize - 1])
+    }
 }
+
+const MONTHS: [&str; 12] = [
+    "янв.",
+    "февр.",
+    "мар.",
+    "апр.",
+    "мая",
+    "июн.",
+    "июл.",
+    "авг.",
+    "сент.",
+    "окт.",
+    "нояб.",
+    "дек.",
+];
 
 /// Year, month and day of a day count from 1970-01-01 (Howard Hinnant's algorithm).
 fn civil(days: i64) -> (i64, u32, u32) {
@@ -400,6 +407,96 @@ impl Errors {
     }
 }
 
+/// A ping as PingRow shows it: the time, or that nothing answered.
+pub fn ping_text(milliseconds: Option<i64>) -> String {
+    match milliseconds {
+        Some(value) if value < 1 => "<1 мс".into(),
+        Some(value) => format!("{value} мс"),
+        None => "нет ответа".into(),
+    }
+}
+
+/// Green on the Mac below 150 ms.
+pub fn ping_good(milliseconds: Option<i64>) -> bool {
+    milliseconds.is_some_and(|value| value < 150)
+}
+
+/// «Направления» of a VPN: the directions that run it, or that none does.
+pub fn users(names: &[&str]) -> String {
+    if names.is_empty() {
+        "не используется".into()
+    } else {
+        names
+            .iter()
+            .map(|name| format!("«{name}»"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// A subscription as CompactSubscriptionStatus and SubscriptionAnnouncement put it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Subscription {
+    /// «Активна» from the provider's first announcement line «Подписка: active».
+    pub status: String,
+    /// «до 12 дек. 2026 г.» or «истекла».
+    pub expiry: String,
+    /// Under three days left: the expiry turns orange.
+    pub expiry_soon: bool,
+    /// «1,07 ГБ из 10,74 ГБ» or «1,07 ГБ, без лимита».
+    pub traffic: String,
+    /// The rest of the announcement.
+    pub details: String,
+}
+
+impl Subscription {
+    pub fn new(quota: &Quota, announce: &str, clock: Clock) -> Self {
+        let mut lines = announce.lines().map(str::to_owned).collect::<Vec<_>>();
+        let mut status = String::new();
+        if let Some(first) = lines.first() {
+            let lower = first.to_lowercase();
+            for marker in ["подписка:", "subscription:"] {
+                let Some(at) = lower.find(marker) else {
+                    continue;
+                };
+                // The marker is ASCII or Cyrillic of the same length in either case.
+                let value = first[at + marker.len()..].trim().to_owned();
+                if !value.is_empty() {
+                    status = match value.to_lowercase().as_str() {
+                        "active" => "Активна".into(),
+                        "inactive" => "Неактивна".into(),
+                        "expired" => "Истекла".into(),
+                        _ => value,
+                    };
+                    lines.remove(0);
+                }
+                break;
+            }
+        }
+        let (expiry, expiry_soon) = quota.expires_at.map_or((String::new(), false), |at| {
+            (
+                if at < clock.now {
+                    "истекла".into()
+                } else {
+                    format!("до {}", clock.date(at))
+                },
+                at - clock.now < 3 * 86_400,
+            )
+        });
+        let traffic = quota.used.map_or(String::new(), |used| match quota.total {
+            Some(total) if total > 0 => format!("{} из {}", bytes(used), bytes(total)),
+            _ => format!("{}, без лимита", bytes(used)),
+        });
+        Self {
+            status,
+            expiry,
+            expiry_soon,
+            traffic,
+            details: lines.join("\n").trim().to_owned(),
+        }
+    }
+}
+
 /// «Проверить сайт»: a real connection to the site's port 443 and the way it went.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -489,6 +586,55 @@ pub fn clean_rules(old: &str, new: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vpn_page_lines_read_like_the_mac() {
+        assert_eq!(ping_text(Some(0)), "<1 мс");
+        assert_eq!(ping_text(Some(42)), "42 мс");
+        assert_eq!(ping_text(None), "нет ответа");
+        assert!(ping_good(Some(149)) && !ping_good(Some(150)) && !ping_good(None));
+        assert_eq!(users(&[]), "не используется");
+        assert_eq!(users(&["Работа", "Личный"]), "«Работа», «Личный»");
+
+        // 9 December 2026, 14:00 at UTC+3.
+        let clock = Clock {
+            now: 1_796_814_000,
+            offset: 3 * 3600,
+        };
+        let quota = Quota {
+            expires_at: Some(clock.now + 2 * 86_400),
+            used: Some(1_070_000_000),
+            total: Some(10_740_000_000),
+        };
+        let lines = Subscription::new(&quota, "Подписка: active\nНовости провайдера", clock);
+        assert_eq!(lines.status, "Активна");
+        assert_eq!(lines.expiry, "до 11 дек. 2026 г.");
+        assert!(lines.expiry_soon);
+        assert_eq!(lines.traffic, "1,07 ГБ из 10,74 ГБ");
+        assert_eq!(lines.details, "Новости провайдера");
+        let lines = Subscription::new(
+            &Quota {
+                expires_at: Some(clock.now - 1),
+                used: Some(5_000_000),
+                total: None,
+            },
+            "Subscription: paused",
+            clock,
+        );
+        assert_eq!(
+            (
+                lines.status.as_str(),
+                lines.expiry.as_str(),
+                lines.traffic.as_str()
+            ),
+            ("paused", "истекла", "5 МБ, без лимита")
+        );
+        assert_eq!(lines.details, "");
+        assert_eq!(
+            Subscription::new(&Quota::default(), "Просто текст", clock).details,
+            "Просто текст"
+        );
+    }
+
     #[test]
     fn a_site_check_reads_like_the_mac() {
         let mut check = SiteCheck {

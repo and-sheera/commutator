@@ -115,7 +115,6 @@ private final class DesktopBridge {
         model.errorMessage = nil
         var error: String?
         var imported: UUID?
-        let target = request.direction.flatMap { UUID(uuidString: $0) }
         switch request.op {
         case "set_routing":
             model.setRouting(request.enabled == true)
@@ -146,25 +145,43 @@ private final class DesktopBridge {
             return Reply(draft: Draft(routes: imported.directions.map { direction in
                 route(direction, in: imported)
             }, fallback: imported.defaultDirection?.uuidString ?? ""))
+        // The window picks the direction and asks for the login itself, as AppModel.adopt and
+        // CredentialsStep do, so the VPN is only stored here.
         case "import_file":
             if let url = model.chooseProfileFile(nil) {
-                error = await model.addProfile(at: url, adoptAutomatically: target == nil)
-                if error == nil, let id = model.lastAdded {
-                    imported = id
-                    if model.needsCredentials(id) { error = await editCredentials(id) }
-                }
+                error = await model.addProfile(at: url, adoptAutomatically: false)
+                if error == nil { imported = model.lastAdded }
             }
+        case "import_path":
+            error = await model.addProfile(at: URL(fileURLWithPath: request.text ?? ""), adoptAutomatically: false)
+            if error == nil { imported = model.lastAdded }
         case "import_link":
             let source = (request.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if request.subscription == true, URLComponents(string: source)?.scheme?.lowercased() != "https" {
-                throw invalid("Укажите HTTPS-адрес подписки Xray.")
-            }
-            error = await model.addLink(source, adoptAutomatically: target == nil)
+            error = await model.addLink(source, adoptAutomatically: false)
             if error == nil { imported = model.lastAdded }
         case "delete_profile":
-            model.deleteConnection(try connection(request.id))
-        case "credentials":
-            error = await editCredentials(try connection(request.id).id)
+            // Asked and taken out of its directions by the window already.
+            error = await model.deleteDesktopConnection(try connection(request.id).id)
+        case "save_credentials":
+            let id = try connection(request.id).id
+            if let username = request.username { model.usernames[id] = username }
+            model.passwords[id] = request.password ?? ""
+            error = await model.storeCredentials(id)
+        case "prefer_remote":
+            let item = try connection(request.id)
+            guard let remotes = item.remotes, let index = request.index, remotes.indices.contains(index) else {
+                throw invalid("Сервер профиля больше недоступен.")
+            }
+            model.preferRemote(remotes[index], for: item.id)
+        case "ping":
+            ping(request)
+            return stateReply()
+        case "open_url":
+            guard let url = URL(string: request.text ?? ""), url.scheme?.lowercased() == "https" else {
+                throw invalid("Открываются только адреса https://.")
+            }
+            NSWorkspace.shared.open(url)
+            return Reply()
         case "refresh_subscription":
             let id = try connection(request.id).id
             model.updateXray(.init(connection: id, refresh: true))
@@ -190,8 +207,8 @@ private final class DesktopBridge {
         await model.waitForDesktopAction()
         let id = request.id.flatMap { UUID(uuidString: $0) }
         var reply = stateReply(error: error ?? model.errorMessage ?? id.flatMap { model.connectionErrors[$0] })
-        if target != nil, let direction = request.direction, let imported {
-            reply.assignment = Assignment(direction: direction, vpn: imported.uuidString)
+        if let imported, let item = model.connection(imported) {
+            reply.imported = Imported(id: imported.uuidString, kind: kind(item.kind))
         }
         return reply
     }
@@ -234,19 +251,46 @@ private final class DesktopBridge {
                 ServerRules(networks: pushed.routes, domains: pushed.domains, dns: pushed.dns,
                             received_at: pushed.receivedAt.map { Int($0.timeIntervalSince1970) })
             }
-            return Choice(id: item.id.uuidString, name: item.title,
-                   detail: item.kind.title, editable: true,
-                   subscription: item.xray?.fromSubscription == true, credentials: item.needsLogin,
+            var choice = Choice(id: item.id.uuidString, name: item.title,
+                   detail: item.protocolTitle ?? item.kind.title, editable: true,
+                   subscription: item.xray?.fromSubscription == true,
                    default_target: defaultTarget ?? "",
                    server_rules: item.kind == .openVPN ? pushed : nil,
                    profile_networks: item.kind == .openVPN ? item.profileRoutes ?? [] : [])
+            choice.kind = kind(item.kind)
+            if item.kind == .openVPN {
+                let remotes = item.remotes ?? []
+                choice.remotes = remotes.map(\.title)
+                choice.remote = item.preferredRemote.flatMap { remotes.firstIndex(of: $0) } ?? 0
+                // Only a profile with auth-user-pass gets the login rows; see 19-vpn-parity.
+                choice.needs_login = item.needsLogin
+                choice.username = item.username ?? ""
+                choice.has_username = item.username != nil
+                choice.has_password = item.hasPassword
+            }
+            choice.ping = pingTarget(item)
+            if let xray = item.xray {
+                choice.servers = xray.servers.map { Server(name: $0.name, protocol: $0.protocolTitle, ping: pingTarget($0)) }
+                choice.announce = xray.announce ?? ""
+                choice.expires_at = xray.expiresAt.map { Int($0.timeIntervalSince1970) }
+                choice.used = xray.usedBytes
+                choice.total = xray.totalBytes
+                choice.support_url = xray.supportURL?.absoluteString ?? ""
+                choice.web_url = xray.webPageURL?.absoluteString ?? ""
+                choice.updated_at = xray.updatedAt.map { Int($0.timeIntervalSince1970) }
+            }
+            choice.busy = model.busyConnection == item.id
+            choice.error = model.connectionErrors[item.id] ?? ""
+            return choice
         }
         var choices = profiles
         for item in model.connections {
             guard let xray = item.xray, xray.servers.count > 1 else { continue }
             for server in xray.servers {
                 let id = vpnID(item.id, server: .init(server))
-                choices.append(Choice(id: id, name: "\(server.name) · \(server.protocolTitle)", parent: item.id.uuidString))
+                var choice = Choice(id: id, name: "\(server.name) · \(server.protocolTitle)", parent: item.id.uuidString)
+                choice.ping = pingTarget(server)
+                choices.append(choice)
             }
         }
         let routes = model.routing.directions.map { direction in
@@ -260,6 +304,14 @@ private final class DesktopBridge {
                         running: model.displayedEnabled, can_toggle: model.pendingEnabled == nil,
                         now: Int(Date().timeIntervalSince1970), utc_offset: TimeZone.current.secondsFromGMT(),
                         routes: routes, fallback: model.routing.defaultDirection?.uuidString ?? "", profiles: profiles, choices: choices,
+                        pings: model.pings.mapValues { state -> Int? in
+                            if case .milliseconds(let value) = state { return Int(value.rounded()) }
+                            return nil
+                        },
+                        pinging: Array(model.pinging),
+                        ping_batch: model.pingingServers.map {
+                            PingBatch(id: $0.uuidString, done: model.pingedServerCount, total: model.pingableServerCount)
+                        },
                         launch_at_login: model.settings.launchAtLogin,
                         tray_visible: UserDefaults.standard.object(forKey: "showsMenuBarExtra") as? Bool ?? true,
                         subscription_agent: model.settings.subscriptionUserAgent ?? "",
@@ -343,25 +395,48 @@ private final class DesktopBridge {
         return draft
     }
 
-    private func editCredentials(_ id: UUID) async -> String? {
-        let alert = NSAlert()
-        alert.messageText = "Данные входа OpenVPN"
-        let username = NSTextField(string: model.connection(id)?.username ?? "")
-        username.placeholderString = "Логин"
-        let password = NSSecureTextField(string: "")
-        password.placeholderString = "Пароль"
-        let stack = NSStackView(views: [username, password])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        for field in [username, password] { field.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true }
-        alert.accessoryView = stack
-        alert.addButton(withTitle: "Сохранить")
-        alert.addButton(withTitle: "Отмена")
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        model.usernames[id] = username.stringValue
-        model.passwords[id] = password.stringValue
-        defer { model.usernames[id] = nil; model.passwords[id] = nil }
-        return await model.storeCredentials(id)
+    private func kind(_ kind: ConnectionSummary.Kind) -> String {
+        switch kind {
+        case .openVPN: "openvpn"
+        case .amneziaWG: "amneziawg"
+        case .xray: "xray"
+        }
+    }
+
+    /// «Проверить» of a ping row, or «Проверить ping» of a VPN's servers, as ConnectionSection
+    /// and the route editor do it.
+    private func ping(_ request: Request) {
+        if let batch = request.batch, let id = UUID(uuidString: batch) {
+            model.pingServers(id)
+            return
+        }
+        for target in request.targets ?? [] {
+            if target.port > 0 {
+                let servers = model.connections.flatMap { $0.xray?.servers ?? [] }
+                if let server = servers.first(where: { $0.endpoint == target.key }) { model.pingServer(server) }
+            } else {
+                let owner = model.connections.first { pingTarget($0)?.key == target.key }
+                model.pingHost(target.host, through: owner.flatMap { model.connectedInterface(of: $0.id) })
+            }
+        }
+    }
+
+    /// Where a VPN's own «Ping» row pings: the OpenVPN server tried first, or the AmneziaWG one.
+    private func pingTarget(_ item: ConnectionSummary) -> PingTarget? {
+        switch item.kind {
+        case .openVPN:
+            return (item.preferredRemote ?? item.remotes?.first).map { PingTarget(key: $0.host, host: $0.host) }
+        case .amneziaWG:
+            return PingTarget(key: item.title, host: item.title)
+        case .xray:
+            guard let xray = item.xray, xray.servers.count == 1 else { return nil }
+            return pingTarget(xray.servers[0])
+        }
+    }
+
+    private func pingTarget(_ server: XraySummary.Server) -> PingTarget? {
+        guard let endpoint = server.endpoint, let host = server.host, let port = server.port else { return nil }
+        return PingTarget(key: endpoint, host: host, port: port, udp: server.protocolName == "hysteria")
     }
 
     private func manage(_ task: String?) async {
@@ -407,8 +482,13 @@ private struct Request: Decodable {
     var routes: [Route]?
     var id: String?
     var source: String?
-    var subscription: Bool?
     var text: String?
+    var username: String?
+    var password: String?
+    var key_password: String?
+    var index: Int?
+    var targets: [PingTarget]?
+    var batch: String?
     var task: String?
     var direction: String?
     var view_log: Bool?
@@ -424,7 +504,7 @@ private struct Reply: Encodable {
     var error: String?
     var diagnostics: String?
     var draft: Draft?
-    var assignment: Assignment?
+    var imported: Imported?
     var site_rule: SiteRule?
     var unavailable = false
     var choice: Int?
@@ -442,7 +522,9 @@ private struct Snapshot: Encodable {
     var fallback: String
     var profiles: [Choice]
     var choices: [Choice]
-    var can_edit_profiles = true
+    var pings: [String: Int?]
+    var pinging: [String]
+    var ping_batch: PingBatch?
     var login_supported = true
     var launch_at_login: Bool
     var management_supported = true
@@ -485,9 +567,28 @@ private struct Draft: Encodable {
     var fallback: String
 }
 
-private struct Assignment: Encodable {
-    var direction: String
-    var vpn: String
+private struct Imported: Encodable {
+    var id: String
+    var kind: String
+}
+
+private struct PingTarget: Codable {
+    var key: String
+    var host: String
+    var port = 0
+    var udp = false
+}
+
+private struct PingBatch: Encodable {
+    var id: String
+    var done: Int
+    var total: Int
+}
+
+private struct Server: Encodable {
+    var name: String
+    var `protocol`: String
+    var ping: PingTarget?
 }
 
 private struct SiteRule: Encodable {
@@ -525,11 +626,29 @@ private struct Choice: Encodable {
     var detail = ""
     var editable = false
     var subscription = false
-    var credentials = false
     var parent = ""
     var default_target = ""
     var server_rules: ServerRules?
     var profile_networks: [String] = []
+    // The «VPN» page: what ConnectionSection shows of a saved VPN.
+    var kind = ""
+    var remotes: [String] = []
+    var remote = 0
+    var needs_login = false
+    var username = ""
+    var has_username = false
+    var has_password = false
+    var ping: PingTarget?
+    var servers: [Server] = []
+    var announce = ""
+    var expires_at: Int?
+    var used: Int64?
+    var total: Int64?
+    var support_url = ""
+    var web_url = ""
+    var updated_at: Int?
+    var busy = false
+    var error = ""
 }
 
 private struct ServerRules: Encodable {

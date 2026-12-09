@@ -21,6 +21,10 @@ namespace Commutator
             AddsOnlyTheCheckedDomainThroughTheDesktopClient();
             Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
             ReportsACheckedSiteToTheWindow();
+            DescribesSavedVpnsAndTheirActions();
+            Console.WriteLine("OK: the VPN page gets servers, login state, subscription and pings, and its actions reach the service.");
+            PingsAListOneServerAtATime();
+            Console.WriteLine("OK: a list of servers is pinged a few at a time and counted.");
             Console.WriteLine("OK: a checked site comes to the window as its address, answer, way and shared address.");
             AnswersPollsWhileAnotherRequestWaits();
             Console.WriteLine("OK: the desktop client answers polls during a dialog or a site check and numbers its replies.");
@@ -100,6 +104,8 @@ namespace Commutator
                             new[] { "off", "VPN выключен", "Offline", "0" };
                     case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
                     case "profiles.list": return new[] { "profiles", "office.ovpn", "Офис", "1" };
+                    case "profile.details": return new[] { "profile", "0", "0", "Офис", "office.example 1194", "0" };
+                    case "profile.login": return new[] { "login", "0", "0", "0" };
                     case "directions.server-rules":
                         Equal("office.ovpn", fields[1]);
                         return new[] { "server-rules", "corp.example", "10.8.0.0/16" };
@@ -165,6 +171,129 @@ namespace Commutator
                 client.Reply("{\"op\":\"check_site\",\"text\":\"2001:db8::1\"}"));
             if (reply.ContainsKey("site") && reply["site"] != null || !((string)reply["error"]).Contains("IPv4"))
                 throw new Exception("An IPv6 address must be refused: " + json.Serialize(reply));
+        }
+
+        private static void DescribesSavedVpnsAndTheirActions()
+        {
+            string ovpn = "managed-" + new string('a', 32) + ".ovpn", wg = "managed-" + new string('b', 32) + ".conf",
+                xray = "managed-" + new string('c', 32) + ".xray", sub = "managed-" + new string('d', 32) + ".xsub",
+                server = "managed-" + new string('d', 32) + "-" + new string('e', 32) + ".xray";
+            var sent = new List<string>();
+            var client = new DesktopClient(fields =>
+            {
+                lock (sent)
+                    sent.Add(string.Join("|", fields));
+                switch (fields[0])
+                {
+                    case "directions.desktop-status": return new[] { "off", "VPN выключен", "Offline", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles", ovpn, "Работа", "1", wg, "Дом", "1", xray, "Ссылка", "1", sub, "Провайдер", "2" };
+                    case "profile.details":
+                        if (fields[1] == ovpn)
+                            return new[] { "profile", "1", "0", "Работа", "first.example 1194 udp", "second.example 443 tcp4-client", "1" };
+                        if (fields[1] == wg)
+                            return new[] { "wireguard-profile", "0", "0", "Дом", "AmneziaWG", "wg.example:51820" };
+                        return new[] { "xray-profile", "0", "0", "Ссылка", "VLESS", "x.example:443" };
+                    case "profile.login": return new[] { "login", "1", "0", "0" };
+                    case "subscription.details":
+                        return new[] { "subscription", "Провайдер", "1", "", "Title", "Подписка: active\nНовости", "1073741824", "10737418240",
+                            "1798000000", "12", "https://support.example", "https://provider.example", "",
+                            server, "Германия · Hysteria2 · h.example:8443", "0" };
+                    case "subscription.choices": return new[] { "servers", server, "Германия · Hysteria2 · h.example:8443", "0" };
+                    case "profile.inspect": return new[] { "wireguard-profile", "0", "0", "", "AmneziaWG", "n.example:1" };
+                    case "profile.import": return new[] { "saved", wg };
+                    case "subscription.import": return new[] { "saved", sub };
+                    case "profile.update":
+                    case "profile.delete":
+                        return new[] { "saved", fields[1] };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => { throw new IOException("offline"); }, target => target.port == 0 ? 12 : 34);
+            var json = new JavaScriptSerializer();
+            Func<string, Dictionary<string, object>> reply = request =>
+                json.Deserialize<Dictionary<string, object>>(client.Reply(request));
+            Func<Dictionary<string, object>, string, Dictionary<string, object>> profile = (state, id) =>
+                ((System.Collections.ArrayList)state["profiles"]).Cast<Dictionary<string, object>>().Single(item => (string)item["id"] == id);
+
+            var snapshot = (Dictionary<string, object>)reply("{\"op\":\"snapshot\"}")["state"];
+            var work = profile(snapshot, ovpn);
+            Equal("openvpn", (string)work["kind"]);
+            Equal("first.example:1194 · UDP|second.example:443 · TCP", string.Join("|", ((System.Collections.ArrayList)work["remotes"]).Cast<string>()));
+            Equal("1", work["remote"].ToString());
+            Equal("True|True|False", work["needs_login"] + "|" + work["has_username"] + "|" + work["has_password"]);
+            Equal("second.example", (string)((Dictionary<string, object>)work["ping"])["host"]);
+            var home = profile(snapshot, wg);
+            Equal("AmneziaWG", (string)home["detail"]);
+            Equal("wg.example", (string)((Dictionary<string, object>)home["ping"])["key"]);
+            var link = profile(snapshot, xray);
+            var linkServer = (Dictionary<string, object>)((System.Collections.ArrayList)link["servers"])[0];
+            Equal("x.example:443", (string)((Dictionary<string, object>)linkServer["ping"])["key"]);
+            Equal("443", ((Dictionary<string, object>)linkServer["ping"])["port"].ToString());
+            var provider = profile(snapshot, sub);
+            Equal("True", provider["busy"].ToString());
+            Equal("1073741824|10737418240|1798000000", provider["used"] + "|" + provider["total"] + "|" + provider["expires_at"]);
+            Equal("https://support.example", (string)provider["support_url"]);
+            var hysteria = (Dictionary<string, object>)((System.Collections.ArrayList)provider["servers"])[0];
+            Equal("Германия|Hysteria2", hysteria["name"] + "|" + hysteria["protocol"]);
+            Equal("True", ((Dictionary<string, object>)hysteria["ping"])["udp"].ToString());
+            int detailCalls = sent.Count(line => line.StartsWith("profile.details|", StringComparison.Ordinal));
+            reply("{\"op\":\"poll\"}");
+            Equal(detailCalls.ToString(), sent.Count(line => line.StartsWith("profile.details|", StringComparison.Ordinal)).ToString());
+
+            reply("{\"op\":\"save_credentials\",\"id\":\"" + ovpn + "\",\"username\":\"user\",\"password\":\"secret\"}");
+            Equal("profile.update|" + ovpn + "|Работа|1|user|secret|", sent.Last(line => line.StartsWith("profile.update", StringComparison.Ordinal)));
+            reply("{\"op\":\"prefer_remote\",\"id\":\"" + ovpn + "\",\"index\":0}");
+            Equal("profile.update|" + ovpn + "|Работа|0|||", sent.Last(line => line.StartsWith("profile.update", StringComparison.Ordinal)));
+            reply("{\"op\":\"snapshot\"}");
+            if (sent.Count(line => line.StartsWith("profile.details|" + ovpn, StringComparison.Ordinal)) < 4)
+                throw new Exception("A changed profile must be read again.");
+
+            var added = (Dictionary<string, object>)reply("{\"op\":\"import_link\",\"source\":\" https://sub.example/x \"}")["imported"];
+            Equal(sub + "|xray", added["id"] + "|" + added["kind"]);
+            Equal("subscription.import|Подписка Xray|https://sub.example/x|", sent.Last(line => line.StartsWith("subscription.import", StringComparison.Ordinal)));
+            added = (Dictionary<string, object>)reply("{\"op\":\"import_link\",\"source\":\"vpn://abc\"}")["imported"];
+            Equal(wg + "|amneziawg", added["id"] + "|" + added["kind"]);
+            Equal("profile.import|Новый VPN|vpn://abc|0|||", sent.Last(line => line.StartsWith("profile.import", StringComparison.Ordinal)));
+            var refused = reply("{\"op\":\"import_path\",\"text\":\"C:\\\\profile.txt\"}");
+            Equal("Подходят файлы .ovpn и .conf", (string)refused["error"]);
+            refused = reply("{\"op\":\"open_url\",\"text\":\"http://provider.example\"}");
+            if (!((string)refused["error"]).Contains("https://"))
+                throw new Exception("Only https pages may open.");
+            reply("{\"op\":\"delete_profile\",\"id\":\"" + wg + "\"}");
+            Equal("profile.delete|" + wg, sent.Last(line => line.StartsWith("profile.delete", StringComparison.Ordinal)));
+        }
+
+        private static void PingsAListOneServerAtATime()
+        {
+            var gate = new ManualResetEventSlim();
+            int running = 0, most = 0;
+            var pings = new DesktopPings(target =>
+            {
+                int now = Interlocked.Increment(ref running);
+                lock (gate)
+                    most = Math.Max(most, now);
+                gate.Wait(5000);
+                Interlocked.Decrement(ref running);
+                return target.key == "silent" ? (long?)null : 40;
+            });
+            var targets = Enumerable.Range(0, 7).Select(i => new DesktopPings.Target { key = "s" + i, host = "s" + i + ".example", port = 443 })
+                .Concat(new[] { new DesktopPings.Target { key = "silent", host = "silent.example" } }).ToArray();
+            pings.Start(targets, "sub");
+            pings.Start(new[] { new DesktopPings.Target { key = "other", host = "other.example" } }, "sub2");
+            SpinWait.SpinUntil(() => Volatile.Read(ref running) == 5, 3000);
+            var batch = new JavaScriptSerializer().Serialize(pings.Batch());
+            Equal("{\"id\":\"sub\",\"done\":0,\"total\":8}", batch);
+            Equal("8", pings.Running().Length.ToString());
+            gate.Set();
+            if (!SpinWait.SpinUntil(() => pings.Batch() == null, 5000))
+                throw new Exception("The batch must end.");
+            Equal("5", most.ToString());
+            var results = pings.Results();
+            Equal("8", results.Count.ToString());
+            Equal("40", results["s3"].ToString());
+            Equal("True", (!results["silent"].HasValue).ToString());
+            if (results.ContainsKey("other"))
+                throw new Exception("A second list waits for the first.");
         }
 
         private static void RefreshesDesktopOverviewChecks()
@@ -974,6 +1103,32 @@ namespace Commutator
             }
             Reject(() => new RoutingController(catalog, run).Dispatch(new[] { "profile.details", id }));
             Equal("0", Directory.GetFiles(catalog, "*.profile").Length.ToString());
+
+            // A login given later, as on the Mac: kept without one, refused at start, then completed.
+            id = service.Dispatch(new[] { "profile.import", "Без пароля", config, "0", "", "", "" })[1];
+            try
+            {
+                Equal("login|0|0|0", string.Join("|", service.Dispatch(new[] { "profile.login", id })));
+                var files = new List<string>();
+                try
+                {
+                    new VpnProfiles(catalog).Prepare(id, files, host => new[] { IPAddress.Parse("192.0.2.1") });
+                    throw new InvalidOperationException("A profile without its login must not start.");
+                }
+                catch (OpenVpnSessionException refused)
+                {
+                    if (!refused.Message.Contains("«Без пароля»") || !refused.Message.Contains("«VPN»"))
+                        throw;
+                }
+                Equal("0", files.Count.ToString());
+                service.Dispatch(new[] { "profile.update", id, "Без пароля", "0", "login", "password", "" });
+                Equal("login|1|1|0", string.Join("|", service.Dispatch(new[] { "profile.login", id })));
+                service.Dispatch(new[] { "profile.update", id, "Без пароля", "0", "", "", "key" });
+                Equal("login|1|1|1", string.Join("|", service.Dispatch(new[] { "profile.login", id })));
+                if (string.Join("|", service.Dispatch(new[] { "profile.login", id })).Contains("password"))
+                    throw new InvalidOperationException("The login state disclosed a credential.");
+            }
+            finally { service.Dispatch(new[] { "profile.delete", id }); }
         }
 
         private static void SavesWireGuardProfilesAcrossServiceRestarts(string catalog)

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -24,6 +25,9 @@ namespace Commutator
         private readonly object pipeGate = new object();
         private readonly object snapshotGate = new object();
         private readonly Dictionary<string, Choice[]> subscriptionChoices = new Dictionary<string, Choice[]>();
+        // What the page shows of a saved VPN, read once until a profile changes.
+        private readonly Dictionary<string, Choice> profileDetails = new Dictionary<string, Choice>(StringComparer.Ordinal);
+        private readonly DesktopPings pings;
         private readonly WindowsUpdater updater = new WindowsUpdater();
         private readonly int parentId;
         private readonly Func<string[], string[]> pipe;
@@ -33,15 +37,17 @@ namespace Commutator
         private static readonly string LoginCommand = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CommutatorDesktop.exe") + "\"";
         private string catalogVersion;
 
-        internal DesktopClient(Func<string[], string[]> pipe, Func<Uri, OverviewChecks.Response> fetch)
-            : this(0, pipe, fetch) { }
+        internal DesktopClient(Func<string[], string[]> pipe, Func<Uri, OverviewChecks.Response> fetch,
+            Func<DesktopPings.Target, long?> probe = null)
+            : this(0, pipe, fetch, probe) { }
 
         private DesktopClient(int parentId = 0, Func<string[], string[]> pipe = null,
-            Func<Uri, OverviewChecks.Response> fetch = null)
+            Func<Uri, OverviewChecks.Response> fetch = null, Func<DesktopPings.Target, long?> probe = null)
         {
             this.parentId = parentId;
             this.pipe = pipe ?? (fields => RoutingService.SendAsync(fields).GetAwaiter().GetResult());
             overview = new OverviewChecks(fetch, DescribeSiteRoute);
+            pings = new DesktopPings(probe);
         }
 
         public static void Run(int? parentId = null)
@@ -163,7 +169,7 @@ namespace Commutator
         private ClientReply Dispatch(Request request)
         {
             var owner = new DialogOwner(new IntPtr(request.owner));
-            string imported = null;
+            object imported = null;
             switch (request.op)
             {
                 case "update_check":
@@ -200,24 +206,34 @@ namespace Commutator
                     var pasted = Draft(request).ImportRoutes(Clipboard.GetText());
                     return new ClientReply { draft = new { fallback = pasted.Fallback,
                         routes = pasted.Items.Select(route => RouteFields(route, null)).ToArray() } };
+                // The kind is read from what was given, as in the macOS sheet; the window then
+                // decides which direction the new VPN goes to.
                 case "import_file":
                     imported = ImportFile(owner);
                     break;
+                case "import_path":
+                    imported = ImportPath(request.text);
+                    break;
                 case "import_link":
-                    if (request.subscription)
-                        Send("subscription.import", NameOrDefault(request.name, "Подписка Xray"), request.source.Trim(), "");
-                    else
-                        imported = ImportProfile(owner, request.source.Trim(), request.name);
+                    imported = ImportLink(request.source);
                     break;
-                case "credentials":
-                    var details = Send("profile.details", request.id);
-                    using (var editor = new ProfileEditor(details, details[3], null, request.id))
-                        editor.ShowDialog(owner);
+                // An empty field keeps what the service has: it never gives a login back.
+                case "save_credentials":
+                    UpdateProfile(request.id, null, request.username ?? "", request.password ?? "", request.key_password ?? "");
                     break;
+                case "prefer_remote":
+                    UpdateProfile(request.id, request.index.ToString(CultureInfo.InvariantCulture), "", "", "");
+                    break;
+                // The window has asked already and taken the VPN out of its directions.
                 case "delete_profile":
-                    if (MessageBox.Show(owner, "Удалить выбранный профиль VPN?", "Коммутатор",
-                        MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
-                        Send(VpnProfiles.IsSubscription(request.id) ? "subscription.delete" : "profile.delete", request.id);
+                    Send(VpnProfiles.IsSubscription(request.id) ? "subscription.delete" : "profile.delete", request.id);
+                    ForgetDetails();
+                    break;
+                case "open_url":
+                    OpenPage(request.text);
+                    return new ClientReply();
+                case "ping":
+                    pings.Start(request.targets, request.batch);
                     break;
                 case "refresh_subscription":
                     Send("subscription.refresh", request.id);
@@ -238,8 +254,7 @@ namespace Commutator
                 default:
                     throw new OpenVpnSessionException("Действие недоступно в этой версии Коммутатора.");
             }
-            return new ClientReply { state = Snapshot(), assignment = imported != null && !String.IsNullOrEmpty(request.direction)
-                ? new { direction = request.direction, vpn = imported } : null };
+            return new ClientReply { state = Snapshot(), imported = imported };
         }
 
         // MessageBox cannot name its buttons, so two choices read as OK/Cancel and three as
@@ -494,7 +509,7 @@ namespace Commutator
             }
         }
 
-        private string ImportFile(IWin32Window owner)
+        private object ImportFile(IWin32Window owner)
         {
             using (var picker = new OpenFileDialog { Filter = "Профили VPN (*.ovpn;*.conf)|*.ovpn;*.conf",
                 Title = "Импортировать профиль VPN", RestoreDirectory = true })
@@ -506,15 +521,213 @@ namespace Commutator
                 catch (DecoderFallbackException) { throw new OpenVpnSessionException("Сохраните файл профиля в кодировке UTF-8."); }
                 catch (IOException) { throw new OpenVpnSessionException("Не удалось прочитать файл профиля."); }
                 catch (UnauthorizedAccessException) { throw new OpenVpnSessionException("Нет доступа к файлу профиля."); }
-                return ImportProfile(owner, source, Path.GetFileNameWithoutExtension(picker.FileName));
+                return ImportSource(source, Path.GetFileNameWithoutExtension(picker.FileName));
             }
         }
 
-        private string ImportProfile(IWin32Window owner, string source, string name)
+        // A file dropped on the window, read here in the user's session like a picked one.
+        private object ImportPath(string path)
+        {
+            string extension = Path.GetExtension(path ?? "").ToLowerInvariant();
+            if (extension != ".ovpn" && extension != ".conf")
+                throw new OpenVpnSessionException("Подходят файлы .ovpn и .conf");
+            string source;
+            try { source = OpenVpnProfile.ReadSource(path); }
+            catch (DecoderFallbackException) { throw new OpenVpnSessionException("Сохраните файл профиля в кодировке UTF-8."); }
+            catch (IOException) { throw new OpenVpnSessionException("Не удалось прочитать файл профиля."); }
+            catch (UnauthorizedAccessException) { throw new OpenVpnSessionException("Нет доступа к файлу профиля."); }
+            return ImportSource(source, Path.GetFileNameWithoutExtension(path));
+        }
+
+        // A subscription is an https address; anything else is a profile or a share link the
+        // service recognises by itself.
+        private object ImportLink(string link)
+        {
+            string source = (link ?? "").Trim();
+            Uri address;
+            if (Uri.TryCreate(source, UriKind.Absolute, out address) && address.Scheme == Uri.UriSchemeHttps)
+            {
+                string id = Send("subscription.import", "Подписка Xray", source, "")[1];
+                ForgetDetails();
+                return Imported(id);
+            }
+            return ImportSource(source, "");
+        }
+
+        // Stored as given; a login the profile asks for is asked next, or later on the page.
+        private object ImportSource(string source, string name)
         {
             var details = Send("profile.inspect", source);
-            using (var editor = new ProfileEditor(details, NameOrDefault(name, NameOrDefault(details[3], "Новый VPN")), source, null))
-                return editor.ShowDialog(owner) == DialogResult.OK ? editor.SavedId : null;
+            string id = Send("profile.import", NameOrDefault(name, NameOrDefault(details[3], "Новый VPN")), source, "0", "", "", "")[1];
+            ForgetDetails();
+            return Imported(id);
+        }
+
+        private static object Imported(string id)
+        {
+            return new { id, kind = Kind(id, VpnProfiles.IsSubscription(id)) };
+        }
+
+        private static string Kind(string id, bool subscription)
+        {
+            return subscription || VpnProfiles.IsXray(id) ? "xray" : VpnProfiles.IsWireGuard(id) ? "amneziawg" : "openvpn";
+        }
+
+        private void UpdateProfile(string id, string server, string username, string password, string keyPassword)
+        {
+            var details = Send("profile.details", id);
+            if (details.Length < 5 || details[0] != "profile")
+                throw new OpenVpnSessionException("Логин и сервер есть только у OpenVPN.");
+            Send("profile.update", id, details[3], server ?? details[details.Length - 1], username, password, keyPassword);
+            ForgetDetails();
+        }
+
+        private void ForgetDetails()
+        {
+            lock (snapshotGate)
+                profileDetails.Clear();
+        }
+
+        // A provider's own pages, from its subscription: only https leaves for the browser.
+        private static void OpenPage(string text)
+        {
+            Uri page;
+            if (!Uri.TryCreate(text ?? "", UriKind.Absolute, out page) || page.Scheme != Uri.UriSchemeHttps)
+                throw new OpenVpnSessionException("Страница подписки должна начинаться с https://.");
+            Process.Start(new ProcessStartInfo(page.AbsoluteUri) { UseShellExecute = true });
+        }
+
+        // «vpn.corp.com:1194 · UDP», as the macOS window titles an OpenVPN remote.
+        private static string RemoteTitle(string remote)
+        {
+            var parts = remote.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            string title = parts[0] + (parts.Length > 1 ? ":" + parts[1] : "");
+            if (parts.Length > 2)
+                title += " · " + (parts[2].StartsWith("tcp", StringComparison.OrdinalIgnoreCase) ? "TCP" :
+                    parts[2].StartsWith("udp", StringComparison.OrdinalIgnoreCase) ? "UDP" : parts[2].ToUpperInvariant());
+            return title;
+        }
+
+        private static DesktopPings.Target HostTarget(string host)
+        {
+            return String.IsNullOrEmpty(host) ? null : new DesktopPings.Target { key = host, host = host };
+        }
+
+        // «host:port» or «[v6]:port»; Hysteria answers no TCP, so it is pinged by ICMP.
+        private static DesktopPings.Target EndpointTarget(string endpoint, string protocol)
+        {
+            if (String.IsNullOrEmpty(endpoint))
+                return null;
+            int colon = endpoint.LastIndexOf(':');
+            string host = colon > 0 ? endpoint.Substring(0, colon).Trim('[', ']') : endpoint;
+            int port;
+            if (colon < 0 || !int.TryParse(endpoint.Substring(colon + 1), NumberStyles.None, CultureInfo.InvariantCulture, out port))
+                port = 0;
+            return new DesktopPings.Target { key = endpoint, host = host, port = port,
+                udp = (protocol ?? "").IndexOf("hysteria", StringComparison.OrdinalIgnoreCase) >= 0 };
+        }
+
+        private static string EndpointHost(string endpoint)
+        {
+            var target = EndpointTarget(endpoint, "");
+            return target == null ? "" : target.host;
+        }
+
+        // A subscription names its servers «Name · Protocol · Endpoint».
+        private static Server ServerOf(string title)
+        {
+            var parts = title.Split(new[] { " · " }, StringSplitOptions.None);
+            if (parts.Length < 3)
+                return new Server { name = title, protocol = "" };
+            string endpoint = parts[parts.Length - 1], protocol = parts[parts.Length - 2];
+            return new Server { name = String.Join(" · ", parts.Take(parts.Length - 2)), protocol = protocol,
+                ping = EndpointTarget(endpoint, protocol) };
+        }
+
+        // What the page shows of a VPN: its protocol, servers, whether a login is stored and where
+        // to ping it. Never a secret: the service gives none.
+        private void Describe(Choice profile)
+        {
+            if (profile.subscription)
+            {
+                DescribeSubscription(profile);
+                return;
+            }
+            Choice known;
+            if (!profileDetails.TryGetValue(profile.id, out known))
+            {
+                known = new Choice { detail = profile.detail };
+                try
+                {
+                    var details = Send("profile.details", profile.id);
+                    if (details[0] == "profile" && details.Length >= 5)
+                    {
+                        var remotes = details.Skip(4).Take(details.Length - 5).ToArray();
+                        int index;
+                        int.TryParse(details[details.Length - 1], NumberStyles.None, CultureInfo.InvariantCulture, out index);
+                        known.remotes = remotes.Select(RemoteTitle).ToArray();
+                        known.remote = index;
+                        known.needs_login = details[1] == "1";
+                        known.needs_key_password = details[2] == "1";
+                        if (index < remotes.Length)
+                            known.ping = HostTarget(remotes[index].Split(' ')[0]);
+                        var login = Send("profile.login", profile.id);
+                        known.has_username = login.Length > 3 && login[1] == "1";
+                        known.has_password = login.Length > 3 && login[2] == "1";
+                        known.has_key_password = login.Length > 3 && login[3] == "1";
+                    }
+                    else if (details.Length >= 6)
+                    {
+                        known.detail = details[4];
+                        if (details[0] == "xray-profile")
+                        {
+                            var server = new Server { name = details[3], protocol = details[4], ping = EndpointTarget(details[5], details[4]) };
+                            known.servers = new[] { server };
+                            known.ping = server.ping;
+                        }
+                        else
+                            known.ping = HostTarget(EndpointHost(details[5]));
+                    }
+                }
+                catch (OpenVpnSessionException) { }
+                profileDetails[profile.id] = known;
+            }
+            profile.detail = known.detail;
+            profile.remotes = known.remotes;
+            profile.remote = known.remote;
+            profile.needs_login = known.needs_login;
+            profile.needs_key_password = known.needs_key_password;
+            profile.has_username = known.has_username;
+            profile.has_password = known.has_password;
+            profile.has_key_password = known.has_key_password;
+            profile.ping = known.ping;
+            profile.servers = known.servers;
+        }
+
+        // Read on every poll: a refresh runs in the service and may end at any time.
+        private void DescribeSubscription(Choice profile)
+        {
+            string[] details;
+            try { details = Send("subscription.details", profile.id); }
+            catch (OpenVpnSessionException) { return; }
+            if (details.Length < 13 || (details.Length - 13) % 3 != 0)
+                return;
+            profile.busy = details[2] == "1";
+            profile.error = details[3];
+            profile.announce = details[5];
+            profile.used = Number(details[6]);
+            profile.total = Number(details[7]);
+            profile.expires_at = Number(details[8]);
+            profile.support_url = details[10];
+            profile.web_url = details[11];
+            profile.servers = Enumerable.Range(0, (details.Length - 13) / 3).Select(i => ServerOf(details[14 + i * 3])).ToArray();
+        }
+
+        private static long? Number(string text)
+        {
+            decimal value;
+            return decimal.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out value) && value >= 0
+                ? (long?)decimal.Truncate(value) : null;
         }
 
         private static string NameOrDefault(string name, string fallback)
@@ -559,10 +772,11 @@ namespace Commutator
             {
                 string id = profiles[i], name = profiles[i + 1];
                 bool subscription = profiles[i + 2] == "2", editable = profiles[i + 2] != "0";
-                string protocol = subscription ? "Подписка Xray" : VpnProfiles.IsWireGuard(id) ? "AmneziaWG / WireGuard" :
+                string protocol = subscription ? "Xray" : VpnProfiles.IsWireGuard(id) ? "AmneziaWG / WireGuard" :
                     VpnProfiles.IsXray(id) ? "Xray" : "OpenVPN";
                 var profile = new Choice { id = id, name = name, detail = protocol, editable = editable,
-                    subscription = subscription, credentials = editable && !subscription };
+                    subscription = subscription, kind = Kind(id, subscription) };
+                Describe(profile);
                 if (protocol == "OpenVPN" && status[0] != RoutingController.Off)
                     profile.server_rules = ServerRules(id);
                 catalog.Add(profile);
@@ -593,12 +807,13 @@ namespace Commutator
                 checked_at = checks.Time,
                 foreign_check = checks.Foreign,
                 domestic_check = checks.Domestic,
-                can_edit_profiles = status[0] == RoutingController.Off,
+                pings = pings.Results(),
+                pinging = pings.Running(),
+                ping_batch = pings.Batch(),
                 fallback = saved.Fallback,
                 fallback_required = true,
                 profiles = catalog,
                 choices,
-                profile_name_supported = true,
                 routes = saved.Items.Select(route =>
                 {
                     DirectionState state;
@@ -620,7 +835,8 @@ namespace Commutator
                 id = reply[1 + i * 3],
                 name = reply[2 + i * 3],
                 parent = id,
-                unavailable = reply[3 + i * 3] == "1"
+                unavailable = reply[3 + i * 3] == "1",
+                ping = ServerOf(reply[2 + i * 3]).ping
             }).ToArray();
             subscriptionChoices[id] = result;
             return result;
@@ -643,7 +859,7 @@ namespace Commutator
             public long seq { get; set; }
             public object state { get; set; }
             public object draft { get; set; }
-            public object assignment { get; set; }
+            public object imported { get; set; }
             public bool unavailable { get; set; }
             public string error { get; set; }
             public string diagnostics { get; set; }
@@ -675,6 +891,12 @@ namespace Commutator
             public string title { get; set; }
             public string[] buttons { get; set; }
             public bool destructive { get; set; }
+            public string username { get; set; }
+            public string password { get; set; }
+            public string key_password { get; set; }
+            public int index { get; set; }
+            public DesktopPings.Target[] targets { get; set; }
+            public string batch { get; set; }
         }
 
         public sealed class Route
@@ -695,11 +917,35 @@ namespace Commutator
             public string detail { get; set; }
             public bool editable { get; set; }
             public bool subscription { get; set; }
-            public bool credentials { get; set; }
+            public string kind { get; set; }
             public string parent { get; set; }
             public string default_target { get; set; }
             public bool unavailable { get; set; }
             public object server_rules { get; set; }
+            public string[] remotes { get; set; }
+            public int remote { get; set; }
+            public bool needs_login { get; set; }
+            public bool needs_key_password { get; set; }
+            public bool has_username { get; set; }
+            public bool has_password { get; set; }
+            public bool has_key_password { get; set; }
+            public DesktopPings.Target ping { get; set; }
+            public Server[] servers { get; set; }
+            public bool busy { get; set; }
+            public string error { get; set; }
+            public string announce { get; set; }
+            public long? used { get; set; }
+            public long? total { get; set; }
+            public long? expires_at { get; set; }
+            public string support_url { get; set; }
+            public string web_url { get; set; }
+        }
+
+        public sealed class Server
+        {
+            public string name { get; set; }
+            public string protocol { get; set; }
+            public DesktopPings.Target ping { get; set; }
         }
     }
 }

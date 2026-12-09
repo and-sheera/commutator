@@ -112,6 +112,16 @@ namespace Commutator
                 Describe(OpenVpnProfile.Parse(profile.Source), profile.Name, profile.Server);
         }
 
+        // Whether a login is stored, never the login itself: the operator learns only what to ask for.
+        public string[] LoginState(string id)
+        {
+            if (IsSubscription(id) || IsXray(id) || IsWireGuard(id))
+                return new[] { "login", "0", "0", "0" };
+            var saved = Read(id);
+            return new[] { "login", saved.Username.Length > 0 ? "1" : "0", saved.Password.Length > 0 ? "1" : "0",
+                saved.KeyPassword.Length > 0 ? "1" : "0" };
+        }
+
         public string Import(string name, string source, string server, string username, string password, string keyPassword)
         {
             CheckCapacity();
@@ -224,6 +234,11 @@ namespace Commutator
             var saved = Read(id);
             var profile = OpenVpnProfile.Parse(saved.Source);
             networks = profile.Networks;
+            // A login left for later stops this profile alone, with words that say where to give it.
+            if (profile.NeedsLogin && (saved.Username.Length == 0 || saved.Password.Length == 0))
+                throw new OpenVpnSessionException("Укажите логин и пароль OpenVPN «" + saved.Name + "» на странице «VPN».");
+            if (profile.NeedsKeyPassword && saved.KeyPassword.Length == 0)
+                throw new OpenVpnSessionException("Укажите пароль ключа OpenVPN «" + saved.Name + "» на странице «VPN».");
             var endpoints = resolve(profile.Servers[saved.Server].Split(' ')[0]);
             string directory = CreateRuntimeDirectory(runtimeDirectories);
             string path = Path.Combine(directory, RuntimeConfigFile);
@@ -416,8 +431,11 @@ namespace Commutator
 
         private static string Credential(string input, string previous, string label)
         {
-            string value = input.Length == 0 ? previous : input;
-            if (string.IsNullOrEmpty(value) || value.Any(char.IsControl) || OpenVpnProfile.Utf8.GetByteCount(value) > MaxCredentialBytes)
+            string value = input.Length == 0 ? previous ?? "" : input;
+            // As on the Mac, a login may be given later: the profile is kept, and it does not start until then.
+            if (value.Length == 0)
+                return "";
+            if (value.Any(char.IsControl) || OpenVpnProfile.Utf8.GetByteCount(value) > MaxCredentialBytes)
                 throw new OpenVpnSessionException("Введите " + label + " OpenVPN (до " + MaxCredentialBytes + " байт, без управляющих символов).");
             return value;
         }
