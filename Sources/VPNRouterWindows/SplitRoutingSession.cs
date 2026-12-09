@@ -311,8 +311,8 @@ namespace Commutator
                 if ((host.Length > 0 && IsEndpoint(host)) || (address != null && endpoints.ContainsKey(address)))
                     return new[] { "Служебный адрес VPN.", "" };
                 RoutingDirection direction;
-                Binding binding;
-                bool named;
+                Binding binding = null;
+                bool named = false;
                 if (address == null)
                     direction = policy.ForName(host);
                 else if (bindings.TryGetValue(address, out binding))
@@ -331,6 +331,9 @@ namespace Commutator
                         ? "Прямой выход при обрыве VPN." : "Прямой выход.";
                 if (direction != null)
                     description = direction.Name + " · " + description;
+                if (host.Length != 0 && named && binding.Dns.HasOtherLiveName(host) &&
+                    direction != policy.ForAddress(IPv4Network.Number(address), new[] { host }))
+                    description += " Общий IPv4 уже используется другим доменом.";
                 uint index = PathIndex(direction);
                 return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture) };
             }

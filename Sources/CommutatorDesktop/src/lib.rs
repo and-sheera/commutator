@@ -28,6 +28,10 @@ struct RouteData {
     detail: String,
     #[serde(default, skip_serializing)]
     server_check_supported: bool,
+    #[serde(default, skip_serializing)]
+    fix_profile: bool,
+    #[serde(default, skip_serializing)]
+    show_log: bool,
 }
 
 impl From<RouteData> for Route {
@@ -41,6 +45,8 @@ impl From<RouteData> for Route {
             rules: row.rules.into(),
             detail: row.detail.into(),
             server_check_supported: row.server_check_supported,
+            fix_profile: row.fix_profile,
+            show_log: row.show_log,
         }
     }
 }
@@ -56,6 +62,8 @@ impl From<Route> for RouteData {
             rules: row.rules.into(),
             detail: String::new(),
             server_check_supported: false,
+            fix_profile: false,
+            show_log: false,
         }
     }
 }
@@ -127,17 +135,44 @@ struct Snapshot {
     #[serde(default)]
     profile_name_supported: bool,
     #[serde(default)]
-    foreign_check: String,
+    checked_at: String,
     #[serde(default)]
-    domestic_check: String,
+    foreign_check: ConnectionCheckData,
+    #[serde(default)]
+    domestic_check: ConnectionCheckData,
     #[serde(default)]
     site_check: String,
+    site_rule_host: Option<String>,
     #[serde(default)]
     traffic_supported: bool,
     #[serde(default)]
     watching_traffic: bool,
     #[serde(default)]
     traffic: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ConnectionCheckData {
+    status: String,
+    address: String,
+    location: String,
+    provider: String,
+    route: String,
+    duration: String,
+}
+
+impl From<ConnectionCheckData> for ConnectionCheck {
+    fn from(check: ConnectionCheckData) -> Self {
+        Self {
+            status: check.status.into(),
+            address: check.address.into(),
+            location: check.location.into(),
+            provider: check.provider.into(),
+            route: check.route.into(),
+            duration: check.duration.into(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -152,6 +187,36 @@ struct Assignment {
     vpn: String,
 }
 
+#[derive(Deserialize)]
+struct SiteRule {
+    id: String,
+    host: String,
+}
+
+impl SiteRule {
+    fn merge_into(&self, draft: &VecModel<Route>) {
+        let Some((index, mut row)) = draft.iter().enumerate().find(|(_, row)| row.id == self.id)
+        else {
+            return;
+        };
+        let exists = row.rules.lines().any(|line| {
+            line.trim()
+                .trim_start_matches("*.")
+                .trim_matches('.')
+                .eq_ignore_ascii_case(&self.host)
+        });
+        if !exists {
+            let separator = if row.rules.is_empty() || row.rules.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            row.rules = format!("{}{separator}{}", row.rules, self.host).into();
+            draft.set_row_data(index, row);
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub struct Reply {
     state: Option<Snapshot>,
@@ -159,6 +224,8 @@ pub struct Reply {
     diagnostics: Option<String>,
     direction_check: Option<String>,
     site_result: Option<String>,
+    site_rule_host: Option<String>,
+    site_rule: Option<SiteRule>,
     tray_action: Option<TrayAction>,
     draft: Option<Draft>,
     assignment: Option<Assignment>,
@@ -239,9 +306,13 @@ fn apply_reply(
         window.set_checks_supported(state.checks_supported);
         window.set_direction_checks_supported(state.direction_checks_supported);
         window.set_profile_name_supported(state.profile_name_supported);
+        window.set_checked_at(state.checked_at.into());
         window.set_foreign_check(state.foreign_check.into());
         window.set_domestic_check(state.domestic_check.into());
         window.set_site_check(state.site_check.into());
+        if let Some(host) = state.site_rule_host {
+            window.set_site_rule_host(host.into());
+        }
         window.set_traffic_supported(state.traffic_supported);
         window.set_watching_traffic(state.watching_traffic);
         window.set_traffic(state.traffic.into());
@@ -260,6 +331,21 @@ fn apply_reply(
         let routes: Vec<Route> = state.routes.into_iter().map(Route::from).collect();
         if !window.get_live_routes().iter().eq(routes.iter().cloned()) {
             window.set_live_routes(model(routes));
+        }
+        let rule_directions = window
+            .get_live_routes()
+            .iter()
+            .filter(|row| row.id != state.fallback)
+            .collect::<Vec<_>>();
+        if !window
+            .get_rule_directions()
+            .iter()
+            .eq(rule_directions.iter().cloned())
+        {
+            window.set_rule_direction_names(model(
+                rule_directions.iter().map(|row| row.name.clone()),
+            ));
+            window.set_rule_directions(model(rule_directions));
         }
         saved_fallback.replace(state.fallback.into());
         if (operation == "save_routes" && reply.error.is_none())
@@ -352,6 +438,15 @@ fn apply_reply(
     if let Some(result) = reply.site_result {
         window.set_site_result(result.into());
     }
+    if let Some(host) = reply.site_rule_host {
+        window.set_site_rule_host(host.into());
+    }
+    if let Some(rule) = reply.site_rule {
+        if window.get_dirty() {
+            rule.merge_into(draft);
+        }
+        window.set_site_rule_notice("Правило добавлено.".into());
+    }
     if let Some(update) = reply.update {
         window.set_update_message(update.message.into());
         window.set_update_can_download(update.can_download);
@@ -377,6 +472,23 @@ fn dispatch(window: &DesktopWindow, tx: &Sender<Value>, mut request: Value) {
             window.set_error("Не удалось связаться с клиентом службы.".into());
         }
     }
+}
+
+fn bind_site_rule(window: &DesktopWindow, tx: Sender<Value>) {
+    let weak = window.as_weak();
+    window.on_add_site_rule(move |id| {
+        if let Some(window) = weak.upgrade() {
+            let host = window.get_site_rule_host();
+            if !host.is_empty() {
+                window.set_site_rule_notice("".into());
+                dispatch(
+                    &window,
+                    &tx,
+                    json!({"op":"add_site_rule","id":id.as_str(),"text":host.as_str()}),
+                );
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -554,6 +666,19 @@ pub fn run(
         on_check_site,
         |site| json!({"op":"check_site","text":site.as_str()})
     );
+    bind_site_rule(&window, tx.clone());
+    {
+        let weak = window.as_weak();
+        let draft = draft.clone();
+        window.on_open_route(move |id| {
+            if let Some(window) = weak.upgrade() {
+                window.set_page(1);
+                if let Some(index) = draft.iter().position(|row| row.id == id) {
+                    window.set_selected(index as i32);
+                }
+            }
+        });
+    }
 
     let send_draft = |operation: &'static str| {
         let weak = window.as_weak();
@@ -740,4 +865,57 @@ fn diagnostic_request(window: &DesktopWindow, operation: &str) -> Value {
         "op": operation, "view_log": window.get_page() == 4 && !window.get_show_traffic(),
         "log_count": count, "query": window.get_log_query().as_str(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, WindowAdapter};
+
+    struct OverviewTestPlatform;
+
+    impl Platform for OverviewTestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    #[test]
+    fn adding_checked_site_keeps_other_draft_edits_and_skips_duplicate_rules() {
+        slint::platform::set_platform(Box::new(OverviewTestPlatform)).unwrap();
+        let window = DesktopWindow::new().unwrap();
+        let draft = VecModel::from(vec![
+            Route {
+                id: "work".into(),
+                name: "Черновик".into(),
+                rules: "# Правка\nold.example".into(),
+                ..Route::default()
+            },
+            Route {
+                id: "direct".into(),
+                rules: "other.example".into(),
+                ..Route::default()
+            },
+        ]);
+        let (sender, receiver) = mpsc::channel();
+        bind_site_rule(&window, sender);
+        window.set_site_rule_host("check.example".into());
+        window.invoke_add_site_rule("work".into());
+        let request = receiver.try_recv().unwrap();
+        assert_eq!(request["op"], "add_site_rule");
+        assert_eq!(request["id"], "work");
+        assert_eq!(request["text"], "check.example");
+        assert!(request.get("routes").is_none());
+        let saved = SiteRule {
+            id: "work".into(),
+            host: "check.example".into(),
+        };
+        saved.merge_into(&draft);
+        saved.merge_into(&draft);
+        let work = draft.row_data(0).unwrap();
+        assert_eq!(work.name, "Черновик");
+        assert_eq!(work.rules, "# Правка\nold.example\ncheck.example");
+        assert_eq!(draft.row_data(1).unwrap().rules, "other.example");
+    }
 }

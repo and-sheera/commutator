@@ -9,13 +9,19 @@ using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 
 namespace Commutator
 {
     internal static class ServiceTests
     {
-        private static int Main()
+        private static int Main(string[] args)
         {
+            RefreshesDesktopOverviewChecks();
+            AddsOnlyTheCheckedDomainThroughTheDesktopClient();
+            Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
+            if (args.SequenceEqual(new[] { "--overview" }))
+                return 0;
             string catalog = Path.Combine(Path.GetTempPath(), "commutator-test-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(catalog);
             try
@@ -68,6 +74,99 @@ namespace Commutator
                 File.Delete(Path.Combine(catalog, "personal.ovpn"));
                 File.Delete(Path.Combine(catalog, "work.ovpn"));
                 File.Delete(Path.Combine(catalog, "third.ovpn"));
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+                Directory.Delete(catalog);
+            }
+        }
+
+        private static void RefreshesDesktopOverviewChecks()
+        {
+            bool running = false;
+            int foreignCalls = 0;
+            var client = new DesktopClient(fields =>
+            {
+                switch (fields[0])
+                {
+                    case "directions.desktop-status":
+                        return running ? new[] { "active", "VPN включён", "Connected", "0" } :
+                            new[] { "off", "VPN выключен", "Offline", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri =>
+            {
+                if (uri.Host == "cloudflare.com")
+                    return "ip=203.0.113." + Interlocked.Increment(ref foreignCalls) + "\nloc=DE\n";
+                if (uri.Host == "yandex.ru")
+                    return "\"198.51.100.8\"";
+                return "{\"country\":\"RU\",\"city\":\"Москва\",\"org\":\"Example Network\"}";
+            });
+            var json = new JavaScriptSerializer();
+            Func<string, Dictionary<string, object>> state = operation =>
+            {
+                string reply = client.Reply("{\"op\":\"" + operation + "\"}");
+                var snapshot = json.Deserialize<Dictionary<string, object>>(reply)["state"] as Dictionary<string, object>;
+                if (snapshot == null)
+                    throw new Exception("Missing state for " + operation + ": " + reply);
+                return snapshot;
+            };
+            Func<string, Dictionary<string, object>> wait = address =>
+            {
+                Dictionary<string, object> result = null;
+                bool received = SpinWait.SpinUntil(() =>
+                {
+                    result = state("poll");
+                    return (string)((Dictionary<string, object>)result["foreign_check"])["address"] == address;
+                }, 3000);
+                if (!received)
+                    throw new Exception("Expected overview result for " + address);
+                return result;
+            };
+            Equal("True", state("snapshot")["checks_supported"].ToString());
+            var first = wait("203.0.113.1");
+            var domestic = (Dictionary<string, object>)first["domestic_check"];
+            Equal("198.51.100.8", (string)domestic["address"]);
+            Equal("RU, Москва", (string)domestic["location"]);
+            Equal("Example Network", (string)domestic["provider"]);
+            if (!((string)domestic["duration"]).EndsWith(" мс") || String.IsNullOrEmpty((string)first["checked_at"]))
+                throw new Exception("The displayed probe time was missing.");
+            state("check_connection");
+            wait("203.0.113.2");
+            running = true;
+            wait("203.0.113.3");
+            Equal("3", foreignCalls.ToString());
+        }
+
+        private static void AddsOnlyTheCheckedDomainThroughTheDesktopClient()
+        {
+            string catalog = Path.Combine(Path.GetTempPath(), "commutator-overview-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(catalog);
+            try
+            {
+                var service = new RoutingController(catalog, (updates, stop, report) =>
+                {
+                    throw new Exception("The overview rule must not start routing.");
+                });
+                service.Dispatch(new[] { "directions.apply.v2", "personal",
+                    "work", "Работа", "0", "", "1", "existing.example",
+                    "personal", "Личный", "0", "", "1", "" });
+                var client = new DesktopClient(service.Dispatch, uri => null);
+                var json = new JavaScriptSerializer();
+                Func<string, Dictionary<string, object>> add = id => json.Deserialize<Dictionary<string, object>>(
+                    client.Reply("{\"op\":\"add_site_rule\",\"id\":\"" + id + "\",\"text\":\"Check.Example.\"}"));
+
+                var added = add("work");
+                Equal("check.example", (string)((Dictionary<string, object>)added["site_rule"])["host"]);
+                Equal("work", (string)((Dictionary<string, object>)added["site_rule"])["id"]);
+                if (add("work")["error"] != null || add("personal")["error"] == null)
+                    throw new Exception("Repeated or ineligible overview rule request was handled incorrectly.");
+                var saved = RoutingDirections.Parse(service.Dispatch(new[] { "directions.get.v2" }), id => id);
+                Equal("existing.example\ncheck.example", saved.Items[0].RuleText);
+                Equal("", saved.Items[1].RuleText);
+            }
+            finally
+            {
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
                 Directory.Delete(catalog);
             }

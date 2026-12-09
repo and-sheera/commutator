@@ -25,16 +25,24 @@ namespace Commutator
         private readonly Control trayDispatcher;
         private readonly WindowsUpdater updater = new WindowsUpdater();
         private readonly int parentId;
+        private readonly Func<string[], string[]> pipe;
+        private readonly OverviewChecks overview;
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValue = "Commutator";
         private static readonly string LoginCommand = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CommutatorDesktop.exe") + "\"";
         private string catalogVersion;
 
-        private DesktopClient(WindowsTray tray = null, Control trayDispatcher = null, int parentId = 0)
+        internal DesktopClient(Func<string[], string[]> pipe, Func<Uri, string> fetch)
+            : this(pipe: pipe, overview: new OverviewChecks(fetch)) { }
+
+        private DesktopClient(WindowsTray tray = null, Control trayDispatcher = null, int parentId = 0,
+            Func<string[], string[]> pipe = null, OverviewChecks overview = null)
         {
             this.tray = tray;
             this.trayDispatcher = trayDispatcher;
             this.parentId = parentId;
+            this.pipe = pipe ?? (fields => RoutingService.SendAsync(fields).GetAwaiter().GetResult());
+            this.overview = overview ?? new OverviewChecks();
         }
 
         public static void Run(int? parentId = null)
@@ -96,7 +104,7 @@ namespace Commutator
             }
         }
 
-        private string Reply(string line)
+        internal string Reply(string line)
         {
             Request request = null;
             ClientReply response;
@@ -107,6 +115,7 @@ namespace Commutator
             }
             catch (UnauthorizedAccessException)
             {
+                overview.Invalidate();
                 UpdateTray("Нет доступа к службе", RoutingHealth.Offline, false, false, Array.Empty<TrayDirection>());
                 response = new ClientReply { unavailable = true, error = "Нет доступа к службе. Войдите в сеанс оператора Коммутатора." };
             }
@@ -115,7 +124,10 @@ namespace Commutator
                 bool connectionFailed = error is TimeoutException || error is IOException || error is OperationCanceledException;
                 bool unavailable = connectionFailed || request != null && (request.op == "poll" || request.op == "snapshot");
                 if (unavailable)
+                {
+                    overview.Invalidate();
                     UpdateTray("Служба недоступна", RoutingHealth.Offline, false, false, Array.Empty<TrayDirection>());
+                }
                 response = new ClientReply
                 {
                     unavailable = unavailable,
@@ -200,8 +212,13 @@ namespace Commutator
                     return new ClientReply { direction_check = Send("directions.check-connection", request.id)[0] };
                 case "check_server":
                     return new ClientReply { direction_check = Send("directions.check-server", request.id)[0] };
+                case "check_connection":
+                    return new ClientReply { state = Snapshot(true) };
                 case "check_site":
-                    return new ClientReply { site_result = CheckSite(request.text) };
+                    return CheckSite(request.text);
+                case "add_site_rule":
+                    var added = Send("directions.add-site-rule.v2", request.id, request.text);
+                    return new ClientReply { state = Snapshot(), site_rule = new { id = request.id, host = added[0] } };
                 case "copy":
                     if (!String.IsNullOrEmpty(request.text))
                         Clipboard.SetText(request.text);
@@ -241,14 +258,14 @@ namespace Commutator
             }
         }
 
-        private static string[] Send(params string[] fields)
+        private string[] Send(params string[] fields)
         {
             if (fields.Any(field => field == null || field.IndexOf('\0') >= 0))
                 throw new OpenVpnSessionException("Введён недопустимый символ.");
-            return RoutingService.SendAsync(fields).GetAwaiter().GetResult();
+            return pipe(fields);
         }
 
-        private static string Diagnostics(Request request)
+        private string Diagnostics(Request request)
         {
             var diagnostics = Send("directions.diagnostic-report");
             if (diagnostics.Length < 3 || diagnostics[0] != "diagnostic-report")
@@ -299,9 +316,12 @@ namespace Commutator
             catch (SocketException) { return Array.Empty<IPAddress>(); }
         }
 
-        private static string CheckSite(string input)
+        private ClientReply CheckSite(string input)
         {
             string host = (input ?? "").Trim();
+            Uri url;
+            if (host.Contains("://") && Uri.TryCreate(host, UriKind.Absolute, out url))
+                host = url.IdnHost;
             IPAddress literal;
             if (IPAddress.TryParse(host, out literal))
             {
@@ -316,8 +336,9 @@ namespace Commutator
                     throw new OpenVpnSessionException("Укажите полное имя сайта или IPv4-адрес.");
             }
             var addresses = literal == null ? ResolveSite(host) : new[] { literal };
+            string label = literal == null ? host : literal.ToString();
             if (addresses.Length == 0)
-                return Send("directions.site-route", host, "")[0] + " DNS не вернул адрес IPv4.";
+                return SiteResult(host, label, null, Send("directions.site-route", host, "")[0], "DNS не вернул адрес IPv4.");
 
             IPAddress tested = addresses[0], source = null;
             foreach (var address in addresses.Distinct().Take(3))
@@ -342,15 +363,22 @@ namespace Commutator
             }
             var result = Send("directions.site-route", host, tested.ToString());
             if (source == null)
-                return result[0] + " TCP-порт 443 не ответил.";
+                return SiteResult(host, label, tested, result[0], "TCP-порт 443 не ответил.");
             uint expected;
             if (UInt32.TryParse(result[1], out expected) && !NetworkInterface.GetAllNetworkInterfaces()
                 .Where(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4))
                 .Select(adapter => adapter.GetIPProperties())
                 .Any(properties => properties.GetIPv4Properties().Index == expected &&
                     properties.UnicastAddresses.Any(entry => entry.Address.Equals(source))))
-                return "По правилам: " + result[0] + " TCP-порт 443 фактически ответил через другой сетевой интерфейс.";
-            return result[0] + " TCP-порт 443 ответил.";
+                return SiteResult(host, label, tested, "По правилам: " + result[0],
+                    "TCP-порт 443 фактически ответил через другой сетевой интерфейс.");
+            return SiteResult(host, label, tested, result[0], "TCP-порт 443 ответил.");
+        }
+
+        private static ClientReply SiteResult(string host, string label, IPAddress address, string route, string availability)
+        {
+            string destination = address == null || address.ToString() == label ? label : label + " · " + address;
+            return new ClientReply { site_rule_host = host, site_result = destination + " · " + route + " " + availability };
         }
 
         private static RoutingDirections Draft(Request request)
@@ -359,14 +387,15 @@ namespace Commutator
                 new RoutingDirection(route.id, route.name, route.enabled, route.vpn, route.rules, route.block)).ToArray());
         }
 
-        private static object RouteFields(RoutingDirection route, string detail)
+        private static object RouteFields(RoutingDirection route, string detail, bool fixProfile = false, bool showLog = false)
         {
             return new { id = route.Id, name = route.Name, vpn = route.Profile, enabled = route.Enabled,
                 block = route.BlockWhenDown, rules = route.RuleText, detail,
-                server_check_supported = VpnProfiles.IsXray(route.Profile) || VpnProfiles.IsSubscription(route.Profile) };
+                server_check_supported = VpnProfiles.IsXray(route.Profile) || VpnProfiles.IsSubscription(route.Profile),
+                fix_profile = fixProfile, show_log = showLog };
         }
 
-        private static string ImportFile(IWin32Window owner)
+        private string ImportFile(IWin32Window owner)
         {
             using (var picker = new OpenFileDialog { Filter = "Профили VPN (*.ovpn;*.conf)|*.ovpn;*.conf",
                 Title = "Импортировать профиль VPN", RestoreDirectory = true })
@@ -382,7 +411,7 @@ namespace Commutator
             }
         }
 
-        private static string ImportProfile(IWin32Window owner, string source, string name)
+        private string ImportProfile(IWin32Window owner, string source, string name)
         {
             var details = Send("profile.inspect", source);
             using (var editor = new ProfileEditor(details, NameOrDefault(name, NameOrDefault(details[3], "Новый VPN")), source, null))
@@ -394,7 +423,7 @@ namespace Commutator
             return String.IsNullOrWhiteSpace(name) ? fallback : name.Trim();
         }
 
-        private object Snapshot()
+        private object Snapshot(bool refreshChecks = false)
         {
             var status = Send("directions.desktop-status");
             RoutingHealth health;
@@ -454,15 +483,22 @@ namespace Commutator
                 return state;
             }).ToArray();
             UpdateTray(status[1], health, running, canToggle, directions);
+            var checks = overview.Observe(String.Join("\0", status.Where((value, index) => index != 3)), refreshChecks);
             return new
             {
                 status = status[1],
                 summary = status[0] == RoutingController.Off ? "Трафик идёт без VPN" : "",
                 running,
                 can_toggle = canToggle,
+                degraded = health == RoutingHealth.Partial || health == RoutingHealth.Disconnected ||
+                    health == RoutingHealth.Cleanup || health == RoutingHealth.Failed,
                 login_supported = true,
                 launch_at_login = LaunchAtLogin(),
                 direction_checks_supported = true,
+                checks_supported = true,
+                checked_at = checks.Time,
+                foreign_check = checks.Foreign,
+                domestic_check = checks.Domestic,
                 can_edit_profiles = status[0] == RoutingController.Off,
                 fallback = saved.Fallback,
                 fallback_required = true,
@@ -472,10 +508,16 @@ namespace Commutator
                 routes = saved.Items.Select((route, index) =>
                 {
                     string title;
-                    if (!titles.TryGetValue(route.Profile, out title))
-                        title = route.Profile == RoutingDirections.Direct ? "Без VPN" : "VPN не выбран";
+                    bool direct = route.Profile == RoutingDirections.Direct;
+                    bool known = titles.TryGetValue(route.Profile, out title);
+                    bool fixProfile = !direct && (!known || choices.Any(choice => choice.id == route.Profile && choice.Unavailable));
+                    if (!known)
+                        title = direct ? "Без VPN" : route.Profile == "" ? "VPN не выбран" : "Профиль недоступен";
+                    string state = directions[index].Health;
+                    bool showLog = !fixProfile && route.Enabled && (state == "Failed" || state == "Blocked" ||
+                        state == "DnsUnavailable" || state == "DirectFallback");
                     return RouteFields(route, title + " · " + directions[index].Detail +
-                        (route.Id == saved.Fallback ? " · Остальной трафик" : ""));
+                        (route.Id == saved.Fallback ? " · Остальной трафик" : ""), fixProfile, showLog);
                 }).ToArray()
             };
         }
@@ -514,6 +556,8 @@ namespace Commutator
             public string error { get; set; }
             public string diagnostics { get; set; }
             public string site_result { get; set; }
+            public string site_rule_host { get; set; }
+            public object site_rule { get; set; }
             public WindowsUpdater.Status update { get; set; }
             public bool quit { get; set; }
             public string direction_check { get; set; }

@@ -11,6 +11,11 @@ namespace Commutator
 
         public bool IsEmpty { get { return names.Count == 0; } }
         public bool HasLiveNames { get { return names.Values.Any(expiry => expiry != DateTime.MinValue); } }
+        public bool HasOtherLiveName(string host)
+        {
+            return names.Any(entry => entry.Value != DateTime.MinValue &&
+                !String.Equals(entry.Key, host, StringComparison.OrdinalIgnoreCase));
+        }
 
         public void Observe(string name, DateTime now)
         {

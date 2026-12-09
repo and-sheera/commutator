@@ -180,6 +180,8 @@ namespace Commutator
                 }
                 if (request.Length != 0 && request[0] == "directions.apply.v2")
                     return SaveDirections(request).Fields("directions.v2");
+                if (request.Length == 3 && request[0] == "directions.add-site-rule.v2")
+                    return new[] { AddSiteRule(request[1], request[2]) };
                 if (request.Length == 3 && request[0] == "directions.set-enabled.v2")
                 {
                     if (request[2] != "0" && request[2] != "1")
@@ -696,6 +698,24 @@ namespace Commutator
             if (token.IsCancellationRequested)
                 return new[] { "Маршрутизация сейчас меняется." };
             return new[] { direction.Name + (reachable ? " · Сервер Xray ответил." : " · Сервер Xray не ответил на тестовый запрос.") };
+        }
+
+        private string AddSiteRule(string id, string host)
+        {
+            string domain = DomainRules.Normalize(host);
+            if (!domain.Contains("."))
+                throw new OpenVpnSessionException("Укажите полное имя сайта.");
+            var settings = LoadDirections();
+            int index = Array.FindIndex(settings.Items, candidate => candidate.Id == id && candidate.Id != settings.Fallback);
+            if (index < 0)
+                throw new OpenVpnSessionException("В это направление нельзя добавить правило сайта.");
+            var item = settings.Items[index];
+            if (DirectionRules.Parse(item.RuleText).Domains.Contains(domain))
+                return domain;
+            var rules = item.RuleText.Length == 0 ? domain : item.RuleText + "\n" + domain;
+            settings.Items[index] = new RoutingDirection(item.Id, item.Name, item.Enabled, item.Profile, rules, item.BlockWhenDown);
+            SaveDirections(settings.Fields("directions.apply.v2"));
+            return domain;
         }
 
         private string[] DescribeSite(string host, string ip)

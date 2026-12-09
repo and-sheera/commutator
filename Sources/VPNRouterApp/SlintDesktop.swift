@@ -105,6 +105,14 @@ private final class DesktopBridge {
             model.setDirection(id, enabled: request.enabled == true)
         case "save_routes":
             try await model.applyDesktopRoutes(try draft(for: request))
+        case "add_site_rule":
+            guard let id = request.id, let direction = UUID(uuidString: id) else {
+                throw invalid("Направление больше недоступно.")
+            }
+            let host = try await model.applyDesktopSiteRule(request.text ?? "", to: direction)
+            var reply = stateReply()
+            reply.site_rule = SiteRule(id: id, host: host)
+            return reply
         case "copy_routes":
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(try draft(for: request).exported, forType: .string)
@@ -234,10 +242,15 @@ private final class DesktopBridge {
                         launch_at_login: model.settings.launchAtLogin,
                         tray_visible: UserDefaults.standard.object(forKey: "showsMenuBarExtra") as? Bool ?? true,
                         subscription_agent: model.settings.subscriptionUserAgent ?? "",
+                        checked_at: model.checking ? "" : model.report?.checkedAt.formatted(date: .omitted, time: .shortened) ?? "",
                         foreign_check: echo(model.report?.cloudflare), domestic_check: echo(model.report?.yandex),
                         site_check: model.checkingRoute ? "Проверка…" : model.routeCheck.map { check in
                             "\(check.host) · \(check.address) · \(model.via(check.interface)) · "
                                 + (check.milliseconds.map { "\($0) мс" } ?? "Нет ответа")
+                                + (check.sharedWith.map { " · Общий адрес с \($0)" } ?? "")
+                        } ?? "",
+                        site_rule_host: model.routeCheck.flatMap { check in
+                            IPAddress(check.host) == nil ? RuleSet.normalizeDomain(check.host) : nil
                         } ?? "",
                         watching_traffic: model.settings.watchTraffic,
                         traffic: model.traffic.entries.prefix(200).map { entry in
@@ -246,12 +259,14 @@ private final class DesktopBridge {
                         }.joined(separator: "\n"))
     }
 
-    private func echo(_ result: EchoResult?) -> String {
-        if model.checking { return "Проверка…" }
-        guard model.report != nil else { return "Ожидает проверки" }
-        guard let result else { return "Нет ответа" }
-        return [result.ip, result.city, result.org, model.via(result.interface), "\(result.milliseconds) мс"]
-            .compactMap { $0 }.joined(separator: " · ")
+    private func echo(_ result: EchoResult?) -> ConnectionCheck {
+        if model.checking { return ConnectionCheck(status: "Проверка…") }
+        guard model.report != nil else { return ConnectionCheck(status: "Ожидает проверки") }
+        guard let result else { return ConnectionCheck(status: "Нет ответа") }
+        return ConnectionCheck(status: "Проверено", address: result.ip ?? "",
+                               location: [result.country, result.city].compactMap { $0 }.joined(separator: ", "),
+                               provider: result.org ?? "", route: model.via(result.interface),
+                               duration: "\(result.milliseconds) мс")
     }
 
     private func route(_ direction: Direction, in draft: RoutingDraft) -> Route {
@@ -267,7 +282,9 @@ private final class DesktopBridge {
         }
         return Route(id: direction.id.uuidString, name: direction.name, vpn: vpn, enabled: direction.enabled,
                      block: direction.blockWhenDown, rules: draft.texts[direction.id] ?? "",
-                     detail: "\(model.vpnTitle(direction)) · \(state)\(remainder)")
+                     detail: "\(model.vpnTitle(direction)) · \(state)\(remainder)",
+                     fix_profile: model.isBroken(direction),
+                     show_log: direction.enabled && !model.isBroken(direction) && status.tunnels[direction.id]?.phase == .error)
     }
 
     private func vpnID(_ id: UUID, server: ServerChoice?) -> String {
@@ -384,6 +401,7 @@ private struct Reply: Encodable {
     var diagnostics: String?
     var draft: Draft?
     var assignment: Assignment?
+    var site_rule: SiteRule?
     var unavailable = false
 }
 
@@ -405,12 +423,23 @@ private struct Snapshot: Encodable {
     var subscription_agent_supported = true
     var subscription_agent: String
     var checks_supported = true
-    var foreign_check: String
-    var domestic_check: String
+    var checked_at: String
+    var foreign_check: ConnectionCheck
+    var domestic_check: ConnectionCheck
     var site_check: String
+    var site_rule_host: String
     var traffic_supported = true
     var watching_traffic: Bool
     var traffic: String
+}
+
+private struct ConnectionCheck: Encodable {
+    var status: String
+    var address = ""
+    var location = ""
+    var provider = ""
+    var route = ""
+    var duration = ""
 }
 
 private struct Draft: Encodable {
@@ -423,6 +452,11 @@ private struct Assignment: Encodable {
     var vpn: String
 }
 
+private struct SiteRule: Encodable {
+    var id: String
+    var host: String
+}
+
 private struct Route: Codable {
     var id: String
     var name: String
@@ -431,6 +465,8 @@ private struct Route: Codable {
     var block: Bool
     var rules: String
     var detail: String?
+    var fix_profile: Bool?
+    var show_log: Bool?
 }
 
 private struct Choice: Encodable {

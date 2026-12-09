@@ -900,6 +900,7 @@ final class AppModel: ObservableObject {
     func checkRoute(_ input: String) {
         let host = RoutingDraft.site(input.trimmingCharacters(in: .whitespaces))
         guard !host.isEmpty, !checkingRoute else { return }
+        routeCheck = nil
         checkingRoute = true
         Task {
             defer { checkingRoute = false }
@@ -1325,6 +1326,26 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func applyDesktopSiteRule(_ host: String, to id: UUID) async throws -> String {
+        guard let domain = RuleSet.normalizeDomain(host), domain.contains("."), IPAddress(domain) == nil,
+              id != settings.defaultDirection, let index = settings.directions.firstIndex(where: { $0.id == id })
+        else {
+            throw RouterErrorInfo(.invalidConfiguration, "В это направление нельзя добавить правило сайта.")
+        }
+        var proposed = settings
+        if let existing = proposed.directions[index].rules.firstIndex(where: {
+            $0.kind == .domain && RuleSet.normalizeDomain($0.value) == domain
+        }) {
+            guard !proposed.directions[index].rules[existing].enabled else { return domain }
+            proposed.directions[index].rules[existing].enabled = true
+        } else {
+            proposed.directions[index].rules.append(.init(kind: .domain, value: domain))
+        }
+        _ = try RuleSet(lists: proposed.directions.map { ($0.id, $0.rules) })
+        try await commitDesktopRoutes(proposed, from: freshDraft())
+        return domain
+    }
+
     func applyDesktopRoutes(_ draft: RoutingDraft) async throws {
         var proposed = try draft.applied(to: settings)
         // Preserve IDs and disabled flags for lists the editor did not change.
@@ -1336,6 +1357,10 @@ final class AppModel: ObservableObject {
                 proposed.directions[index].rules = existing.rules
             }
         }
+        try await commitDesktopRoutes(proposed, from: draft)
+    }
+
+    private func commitDesktopRoutes(_ proposed: RouterSettings, from draft: RoutingDraft) async throws {
         status = try await client.request(.updateRules, payload: proposed, as: RouterStatus.self)
         acceptRoutes(proposed, from: draft)
         errorMessage = nil
