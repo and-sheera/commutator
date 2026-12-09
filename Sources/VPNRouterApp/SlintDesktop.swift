@@ -10,7 +10,8 @@ enum SlintDesktop {
     fileprivate static var bridge: DesktopBridge?
 
     static func main() {
-        if XPCClient.isDemo || ProcessInfo.processInfo.environment["VPNROUTER_SWIFTUI"] == "1" {
+        // SwiftUI stays the default until the Slint window passes the macOS acceptance.
+        if XPCClient.isDemo || ProcessInfo.processInfo.environment["VPNROUTER_SLINT"] != "1" {
             VPNRouterApp.main()
             return
         }
