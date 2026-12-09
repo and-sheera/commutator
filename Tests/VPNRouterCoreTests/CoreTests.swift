@@ -1006,12 +1006,16 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     #expect(dig(proxy, "streamSettings", "network") as? String == "raw")
     #expect(dig(proxy, "streamSettings", "realitySettings", "publicKey") as? String == "PUBLICKEY")
 
-    let xhttp = try XrayProfileParser.server(fromLink: "vless://\(testUUID)@203.0.113.5:443?type=xhttp&security=tls&sni=cdn.example&path=%2Fup&mode=packet-up&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A4%7D%2C%22downloadSettings%22%3A%7B%22sockopt%22%3A%7B%22interface%22%3A%22en9%22%7D%7D%7D")
+    let xhttp = try XrayProfileParser.server(fromLink: "vless://\(testUUID)@203.0.113.5:443?type=xhttp&security=tls&sni=cdn.example&path=%2Fup&mode=packet-up&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A4%7D%2C%22sockopt%22%3A%7B%22interface%22%3A%22en9%22%7D%7D")
     let x = try outbounds(xhttp)[0]
     #expect(dig(x, "streamSettings", "xhttpSettings", "path") as? String == "/up")
     #expect(dig(x, "streamSettings", "xhttpSettings", "extra", "xmux", "maxConcurrency") as? Int == 4)
-    // extra is the server's to shape, but not to bind root's sockets.
-    #expect(dig(x, "streamSettings", "xhttpSettings", "extra", "downloadSettings", "sockopt", "interface") == nil)
+    // extra may tune the framing, but not bind root's sockets.
+    #expect(dig(x, "streamSettings", "xhttpSettings", "extra", "sockopt") == nil)
+    // A download server that names no server, only root's sockets, refuses the link.
+    #expect(throws: RouterErrorInfo.self) {
+        try XrayProfileParser.server(fromLink: "vless://\(testUUID)@203.0.113.5:443?type=xhttp&extra=%7B%22downloadSettings%22%3A%7B%22sockopt%22%3A%7B%22interface%22%3A%22en9%22%7D%7D%7D")
+    }
 
     let trojan = try outbounds(XrayProfileParser.server(fromLink: "trojan://p%40ss@tr.example:443?type=ws&path=%2Fws&host=tr.example#T"))[0]
     #expect(dig(trojan, "settings", "password") as? String == "p@ss")
@@ -1062,7 +1066,7 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
         "profile-update-interval": "6",
     ])
     #expect(plain.servers.map(\.name) == ["A", "C"])
-    #expect(plain.skipped == ["Протокол tuic не поддерживается"])
+    #expect(plain.skipped == ["Протокол tuic не поддерживается: нужна ссылка VLESS, VMess, Trojan, Shadowsocks или Hysteria2."])
     #expect(plain.title == "Мой VPN" && plain.usedBytes == 1000 && plain.totalBytes == 10000)
     #expect(plain.updateInterval == 21_600)
 
@@ -1086,8 +1090,8 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     let server = fromJSON.servers[0]
     #expect(server.host == "j.example" && server.port == 443)
     let hops = try outbounds(server)
-    #expect(hops.map { $0["tag"] as? String } == ["proxy", "frag"])
-    #expect(dig(hops[0], "streamSettings", "sockopt", "dialerProxy") as? String == "frag")
+    #expect(hops.map { $0["tag"] as? String } == ["proxy", "fragment"])
+    #expect(dig(hops[0], "streamSettings", "sockopt", "dialerProxy") as? String == "fragment")
     #expect(dig(hops[0], "streamSettings", "sockopt", "interface") == nil)
     #expect(dig(hops[0], "streamSettings", "tlsSettings", "masterKeyLog") == nil)
     #expect(dig(hops[0], "streamSettings", "tlsSettings", "certificates") == nil)
@@ -1101,6 +1105,18 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     #expect(rules.classify(domain: "mail.corp.example") == .direction(work))
     #expect(rules.classify(domain: "a.vpn.corp.example") == .direction(work))
     #expect(rules.domainSuffixes.contains("vpn.corp.example"))
+}
+
+@Test func aRefreshKeepsTheServersRoutesPicked() throws {
+    let first = try XrayProfileParser.server(fromLink: "trojan://pw@first.example:443#First")
+    let second = try XrayProfileParser.server(fromLink: "trojan://pw@second.example:443#Second")
+    let rotated = try XrayProfileParser.server(fromLink: "trojan://new@second.example:443#Second")
+    // Reordered and rotated: the same servers. Gone and picked: kept with its last config.
+    let refreshed = try XrayProfileParser.refresh(previous: [first, second], current: [rotated], assigned: [0])
+    #expect(refreshed.matches == [1])
+    #expect(refreshed.retained == [0])
+    let unpicked = try XrayProfileParser.refresh(previous: [first, second], current: [rotated], assigned: [])
+    #expect(unpicked.retained.isEmpty)
 }
 
 @Test func subscriptionHeadersCarryTheProvidersWordsButOnlyWebLinks() throws {

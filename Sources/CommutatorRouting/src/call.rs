@@ -1,12 +1,14 @@
 //! One entry point for every platform: an operation name and JSON in, JSON out. Each reply is
 //! `{"ok": …}` or `{"error": "text for the user"}`.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::network::{Network, layout};
 use crate::settings::Settings;
-use crate::{legacy, openvpn, rules, settings, transfer, version, wireguard};
+use crate::{legacy, openvpn, rules, settings, transfer, version, wireguard, xray};
 
 #[derive(Deserialize)]
 struct Text {
@@ -24,6 +26,13 @@ struct Layout {
     #[serde(default)]
     exceptions: Vec<String>,
     lanes: Vec<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Fetched {
+    body: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +87,13 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
         "openvpn_push" => json!(openvpn::pushed(&input::<Text>(value)?.text)),
         "parse_wireguard" => json!(wireguard::parse(&input::<Text>(value)?.text)?),
         "unpack_vpn_link" => json!(wireguard::unpack_link(&input::<Text>(value)?.text)?),
+        "parse_xray_link" => json!(xray::link(&input::<Text>(value)?.text)?),
+        "parse_xray" => json!(xray::servers(&input::<Text>(value)?.text)?),
+        "xray_subscription" => {
+            let fetched: Fetched = input(value)?;
+            json!(xray::subscription(&fetched.body, &fetched.headers)?)
+        }
+        "match_xray_servers" => json!(xray::match_servers(&input(value)?)),
         _ => return Err(MALFORMED.into()),
     })
 }

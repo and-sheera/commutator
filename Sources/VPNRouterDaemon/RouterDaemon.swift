@@ -374,7 +374,7 @@ actor RouterCoordinator {
         }
         if update.refresh, let source = state.subscriptionURL {
             let fetched = try await fetchSubscription(source, userAgent: userAgent(state))
-            state.apply(fetched, keeping: state.server)
+            state.apply(fetched, keeping: state.server, picked: picks(id))
         }
         guard !state.servers.isEmpty else { throw RouterErrorInfo(.invalidConfiguration, "Нет серверов Xray") }
         // Re-read after the fetch: the list may have changed while it ran.
@@ -388,6 +388,11 @@ actor RouterCoordinator {
         }
         try store(updated)
         await reconcileIfRunning()
+    }
+
+    /// The servers routes picked on this connection: a refresh keeps them.
+    private func picks(_ connection: UUID) -> [ServerChoice] {
+        settings.directions.filter { $0.connection == connection }.compactMap(\.server)
     }
 
     /// Checked every ten minutes and fetched once the subscription's own interval
@@ -421,7 +426,7 @@ actor RouterCoordinator {
                 guard let index = connections.firstIndex(where: { $0.id == candidate.id }),
                       var current = connections[index].xray, current.subscriptionURL == source
                 else { continue }
-                current.apply(fetched, keeping: current.server)
+                current.apply(fetched, keeping: current.server, picked: picks(candidate.id))
                 var updated = connections
                 updated[index].xray = current
                 try store(updated)
@@ -430,7 +435,7 @@ actor RouterCoordinator {
                 record("Подписка Xray не обновилась: \((error as? RouterErrorInfo)?.message ?? error.localizedDescription)")
             }
         }
-        // A server that left the list moves its routes to the subscription's first.
+        // A picked server that left the list stays, unavailable, with its last config.
         if changed { await reconcileIfRunning() }
     }
 
@@ -1585,10 +1590,22 @@ struct XrayState: Codable {
         return "Подписка" + (title.map { " «\($0)»" } ?? URL(string: subscriptionURL)?.host.map { " · \($0)" } ?? "")
     }
 
-    /// A refreshed list keeps the chosen server if it is still in it.
-    mutating func apply(_ fetched: XraySubscription, keeping current: XrayServer?) {
-        servers = fetched.servers
-        selected = current.flatMap { current in servers.firstIndex { $0.name == current.name && $0.host == current.host } } ?? 0
+    /// A refreshed list keeps the chosen server if it is still in it, and a server a route
+    /// picked that has left stays, unavailable, with its last config, as on Windows.
+    mutating func apply(_ fetched: XraySubscription, keeping current: XrayServer?, picked: [ServerChoice] = []) {
+        let previous = servers
+        let assigned = previous.indices.filter { index in
+            let old = previous[index]
+            return picked.contains { $0.matches(name: old.name, host: old.host, port: old.port, protocolName: old.protocolName) }
+        }
+        let refreshed = (try? XrayProfileParser.refresh(previous: previous, current: fetched.servers, assigned: assigned))
+            ?? (matches: fetched.servers.map { _ -> Int? in nil }, retained: [])
+        servers = fetched.servers + refreshed.retained.map { index in
+            var kept = previous[index]
+            kept.unavailable = true
+            return kept
+        }
+        selected = current.flatMap { previous.firstIndex(of: $0) }.flatMap { refreshed.matches.firstIndex(of: $0) } ?? 0
         title = fetched.title
         usedBytes = fetched.usedBytes
         totalBytes = fetched.totalBytes
@@ -1603,7 +1620,7 @@ struct XrayState: Codable {
     var summary: XraySummary? {
         guard !servers.isEmpty else { return nil }
         return .init(
-            servers: servers.map { .init(name: $0.name, protocolName: $0.protocolName, host: $0.host, port: $0.port) },
+            servers: servers.map { .init(name: $0.name, protocolName: $0.protocolName, host: $0.host, port: $0.port, unavailable: $0.unavailable) },
             selected: selected, title: title, fromSubscription: subscriptionURL != nil,
             updatedAt: updatedAt, usedBytes: usedBytes, totalBytes: totalBytes, expiresAt: expiresAt, userAgent: userAgent,
             announce: announce, supportURL: supportURL, webPageURL: webPageURL

@@ -78,7 +78,6 @@ $arguments = @(
     (Join-Path $sources 'WireGuardTunnel.cs')
     (Join-Path $sources 'XrayProfile.cs')
     (Join-Path $sources 'XraySubscription.cs')
-    (Join-Path $sources 'XraySubscriptionConfig.cs')
     (Join-Path $sources 'XrayTunnel.cs')
     (Join-Path $sources 'VpnProcess.cs')
     (Join-Path $sources 'RoutingTunnel.cs')

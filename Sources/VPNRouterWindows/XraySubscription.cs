@@ -122,8 +122,6 @@ namespace Commutator
     internal sealed class XraySubscriptionSnapshot
     {
         public const int MaxBytes = 512 * 1024;
-        private const int MaxServerBytes = 8192;
-        private const int MaxServers = 128;
         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
         public string Title { get; set; }
         public string Announcement { get; set; }
@@ -150,141 +148,71 @@ namespace Commutator
 
         public static XraySubscriptionSnapshot Parse(string body, WebHeaderCollection headers)
         {
-            if (OpenVpnProfile.Utf8.GetByteCount(body) > MaxBytes)
-                throw new OpenVpnSessionException("Список серверов подписки слишком большой.");
-            body = body.Trim().TrimStart('\ufeff').Trim();
-            if (body.IndexOf("://", StringComparison.Ordinal) < 0 && !IsJson(body))
-                body = (XrayProfile.DecodeBase64(string.Concat(body.Where(c => !char.IsWhiteSpace(c)))) ?? "").Trim().TrimStart('\ufeff').Trim();
-
-            var servers = new List<XraySubscriptionServer>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            bool json = IsJson(body);
-            foreach (string source in json ? Configs(body) : body.Split('\n'))
-            {
-                string entry = source.Trim();
-                if (entry.Length == 0 || OpenVpnProfile.Utf8.GetByteCount(entry) > MaxServerBytes)
-                    continue;
-                try
-                {
-                    var profile = json ? XrayProfile.ParseSubscriptionConfig(entry) : XrayProfile.Parse(entry);
-                    string fingerprint = profile.Fingerprint;
-                    if (!seen.Add(profile.Name + "\n" + fingerprint))
-                        continue;
-                    servers.Add(new XraySubscriptionServer
-                    {
-                        Source = entry, Json = json, Name = profile.Name, Endpoint = profile.Endpoint,
-                        Protocol = profile.Protocol, Fingerprint = fingerprint
-                    });
-                }
-                catch (OpenVpnSessionException) { /* Mixed subscriptions can contain unsupported entries. */ }
-                if (servers.Count > MaxServers)
-                    throw new OpenVpnSessionException("В подписке больше 128 поддерживаемых серверов.");
-            }
-            if (servers.Count == 0)
-                throw new OpenVpnSessionException("В подписке Xray нет поддерживаемых серверов.");
-
+            // The shared core reads the list and the provider's headers, as the Mac does.
+            var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string name in headers.AllKeys)
+                names[name.ToLowerInvariant()] = headers[name];
+            var parsed = (Dictionary<string, object>)RoutingCore.Call("xray_subscription", new { body = body, headers = names });
             var result = new XraySubscriptionSnapshot
             {
-                Servers = servers.ToArray(),
-                Title = HeaderText(headers["profile-title"], 80),
-                Announcement = HeaderText(headers["announce"], 500),
-                SupportPage = WebPage(headers["support-url"]),
-                ProviderPage = WebPage(headers["profile-web-page-url"])
+                Servers = ((object[])parsed["servers"]).Cast<Dictionary<string, object>>().Select(server =>
+                {
+                    var profile = new XrayProfile(server);
+                    return new XraySubscriptionServer
+                    {
+                        Source = profile.Source, Json = profile.Source.StartsWith("{", StringComparison.Ordinal),
+                        Name = profile.Name, Endpoint = profile.Endpoint, Protocol = profile.Protocol,
+                        Fingerprint = profile.Fingerprint
+                    };
+                }).ToArray(),
+                Title = Text(parsed, "title"),
+                Announcement = Text(parsed, "announce"),
+                SupportPage = Text(parsed, "support_url"),
+                ProviderPage = Text(parsed, "web_page_url"),
+                Used = Number(parsed, "used"),
+                Total = Number(parsed, "total"),
+                Expires = Number(parsed, "expires")
             };
-            double hours;
-            if (double.TryParse(headers["profile-update-interval"], NumberStyles.Float, Invariant, out hours) &&
-                hours > 0 && !double.IsInfinity(hours))
-                result.Hours = Math.Max(1, Math.Min(hours, 24 * 365));
-            var traffic = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-            foreach (string part in (headers["subscription-userinfo"] ?? "").Split(';'))
-            {
-                var pair = part.Split('=');
-                long value;
-                if (pair.Length == 2 && long.TryParse(pair[1], NumberStyles.Integer, Invariant, out value) && value >= 0)
-                    traffic[pair[0].Trim()] = value;
-            }
-            long upload, download, total, expires;
-            bool hasUpload = traffic.TryGetValue("upload", out upload);
-            bool hasDownload = traffic.TryGetValue("download", out download);
-            if (hasUpload || hasDownload)
-                result.Used = ((decimal)upload + download).ToString(Invariant);
-            if (traffic.TryGetValue("total", out total))
-                result.Total = total.ToString(Invariant);
-            if (traffic.TryGetValue("expire", out expires) && expires > 0 && expires <= 253402300799)
-                result.Expires = expires.ToString(Invariant);
+            object hours;
+            if (parsed.TryGetValue("hours", out hours) && hours != null)
+                result.Hours = Convert.ToDouble(hours, Invariant);
             return result;
         }
 
         public void PreserveSelections(XraySubscriptionSnapshot previous, Func<string, bool> assigned)
         {
-            var unmatched = previous.Servers.ToList();
-            // Match the exact outbound and label first to tell apart several credentials at the same endpoint.
-            foreach (var server in Servers)
+            // The core decides which refreshed server a route's pick is, as on the Mac.
+            Func<XraySubscriptionServer, object> known = server =>
+                new { name = server.Name, fingerprint = server.Fingerprint, identity = server.Identity };
+            var picked = previous.Servers.Select((server, index) => new { server, index })
+                .Where(item => assigned(item.server.Key)).Select(item => item.index).ToArray();
+            var matched = (Dictionary<string, object>)RoutingCore.Call("match_xray_servers", new
             {
-                var match = unmatched.FirstOrDefault(old => old.Fingerprint == server.Fingerprint && old.Name == server.Name);
-                if (match != null)
-                {
-                    server.Key = match.Key;
-                    unmatched.Remove(match);
-                }
-            }
-            MatchUnique(unmatched, server => server.Fingerprint);
-            // A provider can rotate credentials while retaining a uniquely named server at the same endpoint.
-            MatchUnique(unmatched, server => server.Identity);
-            foreach (var server in Servers.Where(server => server.Key == null))
-                server.Key = Guid.NewGuid().ToString("N");
+                previous = previous.Servers.Select(known).ToArray(),
+                current = Servers.Select(known).ToArray(),
+                assigned = picked
+            });
+            var matches = (object[])matched["matches"];
+            for (int index = 0; index < Servers.Length; index++)
+                Servers[index].Key = matches[index] == null ? Guid.NewGuid().ToString("N") : previous.Servers[(int)matches[index]].Key;
 
             // Retain a selected server's last config if it disappears. Never silently replace its tunnel.
-            var retained = unmatched.Where(server => assigned(server.Key)).ToArray();
+            var retained = ((object[])matched["retained"]).Select(index => previous.Servers[(int)index]).ToArray();
             foreach (var server in retained)
                 server.Unavailable = true;
             Servers = Servers.Concat(retained).ToArray();
         }
 
-        private void MatchUnique(List<XraySubscriptionServer> unmatched, Func<XraySubscriptionServer, string> key)
+        private static string Text(Dictionary<string, object> source, string key)
         {
-            var newGroups = Servers.Where(server => server.Key == null).ToLookup(key, StringComparer.Ordinal);
-            var oldGroups = unmatched.ToLookup(key, StringComparer.Ordinal);
-            foreach (var group in newGroups)
-            {
-                var old = oldGroups[group.Key].ToArray();
-                if (old.Length == 1 && group.Count() == 1)
-                {
-                    group.First().Key = old[0].Key;
-                    unmatched.Remove(old[0]);
-                }
-            }
+            object value;
+            return source.TryGetValue(key, out value) ? value as string ?? "" : "";
         }
 
-        private static bool IsJson(string body) { return body.StartsWith("[") || body.StartsWith("{"); }
-
-        private static IEnumerable<string> Configs(string body)
+        private static string Number(Dictionary<string, object> source, string key)
         {
-            var serializer = Serializer();
-            object root;
-            try { root = serializer.DeserializeObject(body); }
-            catch (ArgumentException) { throw new OpenVpnSessionException("Некорректный JSON подписки Xray."); }
-            catch (InvalidOperationException) { throw new OpenVpnSessionException("Некорректный JSON подписки Xray."); }
-            var configs = root as object[] ?? new[] { root };
-            return configs.OfType<Dictionary<string, object>>().Select(config => serializer.Serialize(config));
-        }
-
-        private static string HeaderText(string value, int limit)
-        {
-            value = value ?? "";
-            if (value.StartsWith("base64:", StringComparison.OrdinalIgnoreCase))
-                value = XrayProfile.DecodeBase64(value.Substring(7)) ?? "";
-            return string.Concat(value.Where(c => !char.IsControl(c)).Take(limit)).Trim();
-        }
-
-        private static string WebPage(string value)
-        {
-            Uri uri;
-            if (value == null || value.Length > 512 || value.Any(char.IsControl) ||
-                !Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.UserInfo.Length != 0 ||
-                (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
-                return "";
-            return value;
+            object value;
+            return source.TryGetValue(key, out value) && value != null ? Convert.ToString(value, Invariant) : "";
         }
     }
 

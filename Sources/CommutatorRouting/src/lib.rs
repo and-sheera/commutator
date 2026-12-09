@@ -13,6 +13,7 @@ pub mod settings;
 pub mod transfer;
 pub mod version;
 pub mod wireguard;
+pub mod xray;
 
 pub use call::call;
 use network::Network;

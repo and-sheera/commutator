@@ -336,6 +336,8 @@ private final class DesktopBridge {
                 let id = vpnID(item.id, server: .init(server))
                 var choice = Choice(id: id, name: "\(server.name) · \(server.protocolTitle)", parent: item.id.uuidString)
                 choice.ping = pingTarget(server)
+                // The shell marks it «Недоступен», as for a Windows subscription.
+                choice.unavailable = server.unavailable == true
                 choices.append(choice)
             }
         }
@@ -726,6 +728,7 @@ private struct Choice: Encodable {
     var subscription = false
     var parent = ""
     var default_target = ""
+    var unavailable = false
     var server_rules: ServerRules?
     var profile_networks: [String] = []
     // The «VPN» page: what ConnectionSection shows of a saved VPN.
