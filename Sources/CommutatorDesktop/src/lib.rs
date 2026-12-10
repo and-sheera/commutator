@@ -524,8 +524,6 @@ pub struct Reply {
     quit: bool,
     #[serde(default)]
     unavailable: bool,
-    /// The button the user pressed in the system's question, from 0; the last one cancels.
-    choice: Option<i32>,
 }
 
 /// The log page's data: the lines over the log, and every log line the client keeps.
@@ -713,13 +711,13 @@ struct Shell {
     log_shown: RefCell<Option<Vec<String>>>,
     /// The connections the client recorded, newest first.
     traffic: RefCell<Vec<view::TrafficEntry>>,
-    /// The error shown in the system's alert, until it is closed.
-    alerting: RefCell<Option<String>>,
+    /// An error is shown until the user closes the dialog.
+    alerting: Cell<bool>,
     /// The system component's message asked about last: asked once per message, as on the Mac.
     component_asked: RefCell<Option<String>>,
 }
 
-/// A question the window puts to the user through the system's dialog.
+/// What to do when the user answers a confirmation.
 #[derive(Clone, Debug, PartialEq)]
 enum Question {
     Quit,
@@ -754,12 +752,25 @@ enum AfterSave {
     DeleteVpn(String),
 }
 
-fn ask(title: &str, text: &str, buttons: &[&str], destructive: bool) -> Value {
-    json!({"op": "ask", "title": title, "text": text, "buttons": buttons, "destructive": destructive})
+#[derive(Clone, Debug, PartialEq)]
+struct Dialog {
+    title: String,
+    text: String,
+    buttons: &'static [&'static str],
+    destructive: bool,
+}
+
+fn ask(title: &str, text: &str, buttons: &'static [&str], destructive: bool) -> Dialog {
+    Dialog {
+        title: title.into(),
+        text: text.into(),
+        buttons,
+        destructive,
+    }
 }
 
 /// Edits about to be left behind are applied or dropped, as a document asks on close.
-fn ask_about_edits() -> Value {
+fn ask_about_edits() -> Dialog {
     ask(
         "Применить изменения маршрутов?",
         "Пока они не применены, трафик идёт по-старому. Если не применить, правки пропадут.",
@@ -779,6 +790,7 @@ fn draft_request(operation: &str, routes: impl Iterator<Item = Route>, fallback:
 enum Next {
     Nothing,
     Send(Value),
+    Dialog(Dialog),
     Quit,
 }
 
@@ -786,6 +798,16 @@ fn follow(next: Next, window: &DesktopWindow, commands: &Commands) {
     match next {
         Next::Nothing => {}
         Next::Send(request) => dispatch(window, commands, request),
+        Next::Dialog(dialog) => {
+            if !window.window().is_visible() {
+                show_window(window);
+            }
+            window.set_dialog_title(dialog.title.into());
+            window.set_dialog_text(dialog.text.into());
+            window.set_dialog_buttons(model(dialog.buttons.iter().map(|&label| label.into())));
+            window.set_dialog_destructive(dialog.destructive);
+            window.invoke_show_dialog();
+        }
         Next::Quit => {
             let _ = slint::quit_event_loop();
         }
@@ -835,19 +857,12 @@ impl Shell {
             log_lines: RefCell::default(),
             log_shown: RefCell::default(),
             traffic: RefCell::default(),
-            alerting: RefCell::default(),
+            alerting: Cell::default(),
             component_asked: RefCell::default(),
         });
         window.set_routes(shell.draft.clone().into());
         window.set_on_windows(cfg!(windows));
         window.on_trimmed(|text| text.trim().into());
-        let weak = window.as_weak();
-        let errors = Rc::downgrade(&shell);
-        window.on_dismiss_error(move || {
-            if let (Some(window), Some(shell)) = (weak.upgrade(), errors.upgrade()) {
-                shell.dismiss_error(&window);
-            }
-        });
         window.on_check_rules(|routes, fallback| rules_error(&routes, &fallback).into());
         shell
     }
@@ -863,11 +878,9 @@ impl Shell {
         self.show_error(window);
     }
 
-    /// A failed action as the SwiftUI window shows it: the system's alert «Ошибка», read and
-    /// closed. One at a time, never over a question, and not for a lost service, which stays
-    /// over the page until it is back.
+    /// A failed action gets an «Ошибка» dialog. A lost service stays over the page.
     fn alert_error(&self, window: &DesktopWindow) -> Next {
-        if self.alerting.borrow().is_some()
+        if self.alerting.get()
             || self.question.borrow().is_some()
             || !window.get_error_dismissable()
         {
@@ -876,8 +889,24 @@ impl Shell {
         let Some(error) = self.errors.borrow().visible().cloned() else {
             return Next::Nothing;
         };
-        self.alerting.replace(Some(error.clone()));
-        Next::Send(json!({"op": "alert", "title": "Ошибка", "text": error}))
+        self.alert("Ошибка", &error)
+    }
+
+    fn alert(&self, title: &str, text: &str) -> Next {
+        self.alerting.set(true);
+        Next::Dialog(ask(title, text, &["OK"], false))
+    }
+
+    fn dialog_chosen(&self, window: &DesktopWindow, choice: i32) -> Next {
+        window.invoke_close_dialog();
+        if self.alerting.replace(false) {
+            self.errors.borrow_mut().dismiss();
+            if window.get_error_dismissable() {
+                self.show_error(window);
+            }
+            return Next::Nothing;
+        }
+        self.answer(window, choice)
     }
 
     /// «Системный компонент», as MainWindow asks it: once per message, with the fix if there is
@@ -886,32 +915,34 @@ impl Shell {
         if message.is_empty()
             || self.component_asked.borrow().as_deref() == Some(message)
             || self.question.borrow().is_some()
-            || self.alerting.borrow().is_some()
+            || self.alerting.get()
         {
             return Next::Nothing;
         }
         self.component_asked.replace(Some(message.into()));
-        let buttons = match fix {
-            "install" => vec!["Установить…", "Позже"],
-            "settings" => vec!["Открыть настройки", "Позже"],
-            _ => vec!["OK"],
+        let buttons: &[_] = match fix {
+            "install" => &["Установить…", "Позже"],
+            "settings" => &["Открыть настройки", "Позже"],
+            _ => &["OK"],
         };
         self.put(
             Question::Component(buttons.len() == 2),
-            json!({"op": "ask", "title": "Системный компонент", "text": message, "buttons": buttons}),
+            ask("Системный компонент", message, buttons, false),
         )
     }
 
-    fn put(&self, question: Question, request: Value) -> Next {
+    fn put(&self, question: Question, dialog: Dialog) -> Next {
+        if self.question.borrow().is_some() || self.alerting.get() {
+            return Next::Nothing;
+        }
         self.question.replace(Some(question));
-        Next::Send(request)
+        Next::Dialog(dialog)
     }
 
     /// «Выйти», from the tray. Edits are applied or dropped first, and quitting takes VPN down
     /// too, so it is confirmed while VPN is on, as the SwiftUI app does.
     fn request_exit(&self, window: &DesktopWindow) -> Next {
-        if window.get_busy() {
-            // A command still runs; its result decides what quitting would leave behind.
+        if window.get_busy() || window.get_dialog_open() {
             show_window(window);
             return Next::Nothing;
         }
@@ -924,8 +955,6 @@ impl Shell {
         if !window.get_dirty() && !window.get_running() {
             return Next::Quit;
         }
-        // The client's dialog is owned by the window, and Windows may leave a dialog of a window
-        // that is not in front behind the others.
         show_window(window);
         if window.get_dirty() {
             window.set_page(1);
@@ -965,11 +994,14 @@ impl Shell {
                 })
             })
             .unwrap_or("Системный компонент не ответил");
-        Next::Send(json!({"op": "alert", "title": "VPN не выключился", "text": detail}))
+        self.alert("VPN не выключился", detail)
     }
 
     /// Another page, from the sidebar or a link. Leaving «Маршруты» with edits asks first.
     fn open_page(&self, window: &DesktopWindow, page: i32) -> Next {
+        if window.get_dialog_open() {
+            return Next::Nothing;
+        }
         if window.get_page() == 1 && page != 1 && window.get_dirty() {
             return self.put(Question::LeaveRoutes(page), ask_about_edits());
         }
@@ -1412,6 +1444,9 @@ impl Shell {
 
     /// A file dropped on the window: into the sheet when it is open, else onto the «VPN» page.
     fn drop_file(&self, window: &DesktopWindow, path: &str) -> Next {
+        if window.get_dialog_open() {
+            return Next::Nothing;
+        }
         let sheet = window.get_sheet();
         if sheet == "replace" {
             window.set_sheet_error("".into());
@@ -1558,7 +1593,7 @@ impl Shell {
     }
 
     /// The user's answer to the question put last.
-    fn answer(&self, window: &DesktopWindow, choice: Option<i32>) -> Next {
+    fn answer(&self, window: &DesktopWindow, choice: i32) -> Next {
         let Some(question) = self.question.take() else {
             return Next::Nothing;
         };
@@ -1571,26 +1606,26 @@ impl Shell {
             ))
         };
         match (question, choice) {
-            (Question::Quit, Some(0)) => {
+            (Question::Quit, 0) => {
                 self.exit_progress.set(ExitProgress::AwaitingReply);
                 window.set_exit_pending(true);
                 Next::Send(json!({"op": "set_routing", "enabled": false}))
             }
-            (Question::Delete(id), Some(0)) => self.delete_direction(window, &id),
-            (Question::LeaveRoutes(page), Some(0)) => save(AfterSave::Page(page)),
-            (Question::LeaveRoutes(page), Some(1)) => {
+            (Question::Delete(id), 0) => self.delete_direction(window, &id),
+            (Question::LeaveRoutes(page), 0) => save(AfterSave::Page(page)),
+            (Question::LeaveRoutes(page), 1) => {
                 self.restore_draft(window);
                 window.set_page(page);
                 Next::Nothing
             }
-            (Question::ExitWithEdits, Some(0)) => save(AfterSave::Exit),
-            (Question::ExitWithEdits, Some(1)) => {
+            (Question::ExitWithEdits, 0) => save(AfterSave::Exit),
+            (Question::ExitWithEdits, 1) => {
                 self.restore_draft(window);
                 self.continue_exit(window)
             }
-            (Question::DeleteVpn(id), Some(0)) => self.take_out_and_delete(window, &id),
-            (Question::Retire(id), Some(0)) => self.delete_vpn(&id),
-            (Question::Component(true), Some(0)) => {
+            (Question::DeleteVpn(id), 0) => self.take_out_and_delete(window, &id),
+            (Question::Retire(id), 0) => self.delete_vpn(&id),
+            (Question::Component(true), 0) => {
                 Next::Send(json!({"op": "manage", "task": "component"}))
             }
             _ => Next::Nothing,
@@ -1664,7 +1699,7 @@ impl Shell {
             }};
         }
         let online = window.get_online();
-        let free = online && !window.get_busy() && !window.get_dirty();
+        let free = online && !window.get_busy() && !window.get_dirty() && !window.get_dialog_open();
         sync!(get_status, set_status, window.get_status());
         sync!(get_running, set_running, window.get_running());
         sync!(
@@ -1691,7 +1726,7 @@ impl Shell {
         sync!(
             get_add_vpn,
             set_add_vpn,
-            online && window.get_profiles().row_count() == 0
+            online && !window.get_dialog_open() && window.get_profiles().row_count() == 0
         );
         sync!(
             get_checks_supported,
@@ -1726,7 +1761,7 @@ impl Shell {
         };
         let draft = &*self.draft;
         let failure = reply.error.clone();
-        let (quit, choice) = (reply.quit, reply.choice);
+        let quit = reply.quit;
         let imported = reply.imported.clone();
         let keep_draft = operation == "save_routes" && self.keep_draft.replace(false);
         let mut component = None;
@@ -1752,7 +1787,7 @@ impl Shell {
             window.set_can_toggle(state.can_toggle);
             window.set_login_supported(state.login_supported);
             window.set_launch_at_login(state.launch_at_login);
-            window.set_starting(state.phase == Phase::Starting);
+            window.set_routing_transition(matches!(state.phase, Phase::Starting | Phase::Stopping));
             window.set_version(state.version.into());
             window.set_uninstall_supported(state.uninstall_supported);
             window.set_tray_supported(state.tray_visible.is_some());
@@ -1906,6 +1941,7 @@ impl Shell {
         self.show_vpns(window);
         if reply.unavailable {
             window.set_online(false);
+            window.set_routing_transition(false);
             window.set_status("Служба недоступна".into());
             tray.set_status(window.get_status());
             tray.set_state(2);
@@ -1968,13 +2004,6 @@ impl Shell {
             return next;
         }
         let next = match operation {
-            "ask" => self.answer(window, choice),
-            "alert" => {
-                if self.alerting.take().is_some() {
-                    self.dismiss_error(window);
-                }
-                Next::Nothing
-            }
             "save_routes" => match self.after_save.take() {
                 Some(AfterSave::Page(page)) if failure.is_none() => {
                     window.set_page(page);
@@ -2036,7 +2065,13 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
     let (weak, errors) = (window.as_weak(), shell.clone());
     tray.on_dismiss_error(move || {
         if let Some(window) = weak.upgrade() {
-            errors.dismiss_error(&window);
+            if window.get_dialog_open() {
+                if errors.alerting.get() {
+                    window.invoke_dialog_chosen(0);
+                }
+            } else {
+                errors.dismiss_error(&window);
+            }
         }
     });
     let (weak, opening, commands) = (window.as_weak(), shell.clone(), tx.clone());
@@ -2049,7 +2084,9 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
     let weak = window.as_weak();
     tray.on_add_vpn_clicked(move || {
         if let Some(window) = weak.upgrade() {
-            window.invoke_show_adding_vpn();
+            if !window.get_dialog_open() {
+                window.invoke_show_adding_vpn();
+            }
             show_window(&window);
         }
     });
@@ -2150,7 +2187,9 @@ impl Commands {
     }
 }
 fn dispatch(window: &DesktopWindow, commands: &Commands, request: Value) {
-    commands.send(window, request);
+    if !window.get_dialog_open() {
+        commands.send(window, request);
+    }
 }
 
 fn bind_site_rule(window: &DesktopWindow, tx: Commands) {
@@ -2202,6 +2241,16 @@ fn show_window(window: &DesktopWindow) {
 
 /// Connects the window's controls to the draft and to the commands they send.
 fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
+    {
+        let (weak, shell, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_dialog_chosen(move |choice| {
+            if let Some(window) = weak.upgrade()
+                && window.get_dialog_open()
+            {
+                follow(shell.dialog_chosen(&window, choice), &window, &commands);
+            }
+        });
+    }
     let draft = shell.draft.clone();
     window.on_vpn_title(|choices, id| {
         let choices = choices.iter().collect::<Vec<_>>();
@@ -2762,6 +2811,9 @@ mod tests {
             if operation != "poll" {
                 self.commands.finished(&self.window, operation);
             }
+            if let Next::Dialog(dialog) = &next {
+                follow(Next::Dialog(dialog.clone()), &self.window, &self.commands);
+            }
             self.shell.sync_tray(&self.window, &self.tray);
             settle();
             next
@@ -2769,7 +2821,18 @@ mod tests {
 
         /// The user's answer to the question the window asked.
         fn answer(&self, choice: i32) -> Next {
-            self.reply("ask", json!({ "choice": choice }))
+            self.shell.dialog_chosen(&self.window, choice)
+        }
+
+        fn assert_dialog(&self, dialog: Dialog) {
+            settle();
+            assert!(self.window.get_dialog_open());
+            assert_eq!(self.window.get_dialog_title(), dialog.title);
+            assert_eq!(self.window.get_dialog_text(), dialog.text);
+            assert_eq!(self.window.get_dialog_destructive(), dialog.destructive);
+            let buttons: Vec<_> = self.window.get_dialog_buttons().iter().collect();
+            assert_eq!(buttons, dialog.buttons);
+            assert!(self.sent.try_recv().is_err(), "the dialog stays in Slint");
         }
 
         fn open_routes(&self, selected: i32) {
@@ -2921,21 +2984,18 @@ mod tests {
     fn a_refused_command_shows_an_error_until_closed_or_a_later_success() {
         let harness = Harness::new(state(false, json!([])));
         let window = &harness.window;
-        let alert = json!({"op": "alert", "title": "Ошибка", "text": "Отказ"});
+        let alert = ask("Ошибка", "Отказ", &["OK"], false);
         assert_eq!(
             harness.reply(
                 "set_routing",
                 json!({"state": state(false, json!([])), "error": "Отказ"}),
             ),
-            Next::Send(alert.clone()),
-            "a failed action is the system's alert «Ошибка», as on the Mac"
+            Next::Dialog(alert.clone()),
         );
         assert_eq!(window.get_error(), "Отказ");
         assert!(window.get_error_dismissable());
-        assert!(
-            !exists(window, "Отказ", AccessibleRole::Text),
-            "not over the page as well"
-        );
+        harness.assert_dialog(alert.clone());
+        assert!(exists(window, "Отказ", AccessibleRole::Text));
 
         assert_eq!(
             harness.reply("poll", json!({"state": state(false, json!([]))})),
@@ -2944,15 +3004,17 @@ mod tests {
         );
         assert_eq!(window.get_error(), "Отказ", "a poll keeps the user's error");
 
-        harness.reply("alert", json!({}));
+        button(window, "OK").invoke_accessible_default_action();
+        assert!(!window.get_dialog_open());
         assert_eq!(window.get_error(), "", "«OK» closes it");
+        assert!(!exists(window, "Отказ", AccessibleRole::Text));
 
         assert_eq!(
             harness.reply(
                 "set_routing",
                 json!({"state": state(false, json!([])), "error": "Отказ"}),
             ),
-            Next::Send(alert),
+            Next::Dialog(alert),
             "the same failure again shows again"
         );
         assert_eq!(window.get_error(), "Отказ");
@@ -3128,14 +3190,14 @@ mod tests {
         assert!(!window.get_dirty(), "nothing waits for «Применить»");
 
         let saved = json!([{"id":"work","name":"Работа","vpn":"new","enabled":true,"block":true,"rules":"w.example"}]);
-        let Next::Send(question) =
+        let Next::Dialog(question) =
             harness.reply("save_routes", json!({"state": with_vpn(saved, new)}))
         else {
             panic!("the old VPN, now used nowhere, is offered for deletion");
         };
-        assert_eq!(question["title"], "Удалить прежний VPN «Профиль»?");
-        assert_eq!(question["buttons"], json!(["Удалить", "Оставить"]));
-        assert_eq!(question["destructive"], true);
+        assert_eq!(question.title, "Удалить прежний VPN «Профиль»?");
+        assert_eq!(question.buttons, ["Удалить", "Оставить"]);
+        assert!(question.destructive);
         assert_eq!(
             harness.answer(0),
             Next::Send(json!({"op":"delete_profile","id":"profile"}))
@@ -3198,6 +3260,11 @@ mod tests {
             harness.next_request(),
             json!({"op":"import_file","direction":""})
         );
+        assert!(exists(
+            window,
+            "Добавление",
+            AccessibleRole::ProgressIndicator
+        ));
 
         let new = json!({"id":"office","name":"Офис","kind":"openvpn","detail":"OpenVPN",
             "editable":true,"needs_login":true});
@@ -3215,6 +3282,11 @@ mod tests {
         assert_eq!(save["routes"][1]["id"], "home");
 
         assert_eq!(window.get_sheet(), "login");
+        assert!(!exists(
+            window,
+            "Добавление",
+            AccessibleRole::ProgressIndicator
+        ));
         assert!(exists(window, "Логин и пароль", AccessibleRole::Text));
         in_sheet(window, "Логин", AccessibleRole::TextInput).set_accessible_value(" user ");
         in_sheet(window, "Пароль", AccessibleRole::TextInput).set_accessible_value("secret");
@@ -3224,7 +3296,17 @@ mod tests {
             harness.next_request(),
             json!({"op":"save_credentials","id":"office","username":"user","password":"secret","key_password":""})
         );
+        assert!(exists(
+            window,
+            "Сохранение",
+            AccessibleRole::ProgressIndicator
+        ));
         harness.reply("save_credentials", json!({"error": "Служба не ответила"}));
+        assert!(!exists(
+            window,
+            "Сохранение",
+            AccessibleRole::ProgressIndicator
+        ));
         assert_eq!(
             window.get_sheet(),
             "login",
@@ -3310,13 +3392,12 @@ mod tests {
         settle();
         assert!(exists(window, "«Работа»", AccessibleRole::Text));
         button(window, "Удалить VPN «Профиль»").invoke_accessible_default_action();
-        let question = harness.next_request();
-        assert_eq!(question["title"], "Удалить VPN «Профиль»?");
-        assert_eq!(
-            question["text"],
-            "Через него идут: «Работа». Они выключатся, пока вы не выберете им другой VPN. Вернуть профиль можно, только добавив заново."
-        );
-        assert_eq!(question["destructive"], true);
+        harness.assert_dialog(ask(
+            "Удалить VPN «Профиль»?",
+            "Через него идут: «Работа». Они выключатся, пока вы не выберете им другой VPN. Вернуть профиль можно, только добавив заново.",
+            &["Удалить", "Отмена"],
+            true,
+        ));
         let Next::Send(save) = harness.answer(0) else {
             panic!("its directions go first")
         };
@@ -3352,10 +3433,12 @@ mod tests {
         settle();
         assert!(exists(window, "не используется", AccessibleRole::Text));
         button(window, "Удалить VPN «Профиль»").invoke_accessible_default_action();
-        assert_eq!(
-            harness.next_request()["text"],
-            "Вернуть профиль можно, только добавив заново."
-        );
+        harness.assert_dialog(ask(
+            "Удалить VPN «Профиль»?",
+            "Вернуть профиль можно, только добавив заново.",
+            &["Удалить", "Отмена"],
+            true,
+        ));
         assert_eq!(
             harness.answer(0),
             Next::Send(json!({"op":"delete_profile","id":"profile"}))
@@ -3784,7 +3867,11 @@ mod tests {
 
         window.invoke_update_download();
         assert_eq!(harness.next_request(), json!({"op":"update_download"}));
-        assert!(exists(window, "Скачивается 2.0…", AccessibleRole::Text));
+        assert!(exists(
+            window,
+            "Скачивается 2.0…",
+            AccessibleRole::ProgressIndicator
+        ));
 
         settings["update"] = json!({"phase": "ready", "version": "2.0", "notes": true});
         harness.reply("update_download", json!({ "state": settings }));
@@ -3798,7 +3885,11 @@ mod tests {
         harness.reply("release_notes", json!({}));
         window.invoke_update_install();
         assert_eq!(harness.next_request(), json!({"op":"update_install"}));
-        assert!(exists(window, "Устанавливается 2.0…", AccessibleRole::Text));
+        assert!(exists(
+            window,
+            "Устанавливается 2.0…",
+            AccessibleRole::ProgressIndicator
+        ));
 
         // The Windows client says what can be done next instead of a phase.
         harness.reply(
@@ -3851,6 +3942,28 @@ mod tests {
         );
         harness.reply("set_routing", json!({"state": state(false, json!([]))}));
         assert!(!window.get_running());
+    }
+
+    #[test]
+    fn the_sidebar_spinner_is_centered_on_the_switch() {
+        let mut starting = state(true, json!([]));
+        starting["phase"] = json!("starting");
+        let harness = Harness::new(starting);
+        let window = &harness.window;
+        let spinner = element(
+            window,
+            "Переключение VPN",
+            AccessibleRole::ProgressIndicator,
+        );
+        let vpn = switch(window, "Маршрутизация VPN");
+        let center = |item: &ElementHandle| item.absolute_position().y + item.size().height / 2.0;
+        assert_eq!(spinner.size(), slint::LogicalSize::new(16., 16.));
+        assert!(
+            (center(&spinner) - center(&vpn)).abs() <= 1.,
+            "spinner center {}, switch center {}",
+            center(&spinner),
+            center(&vpn)
+        );
     }
 
     #[test]
@@ -3920,9 +4033,12 @@ mod tests {
         let asked = harness.reply("poll", json!({ "state": settings.clone() }));
         assert_eq!(
             asked,
-            Next::Send(json!({"op": "ask", "title": "Системный компонент",
-                              "text": "Разрешите системный компонент в настройках",
-                              "buttons": ["Открыть настройки", "Позже"]}))
+            Next::Dialog(ask(
+                "Системный компонент",
+                "Разрешите системный компонент в настройках",
+                &["Открыть настройки", "Позже"],
+                false
+            ))
         );
         assert_eq!(
             harness.answer(0),
@@ -3937,8 +4053,12 @@ mod tests {
         settings["component_fix"] = json!("");
         assert_eq!(
             harness.reply("poll", json!({ "state": settings })),
-            Next::Send(json!({"op": "ask", "title": "Системный компонент",
-                              "text": "Обновление ждёт перезагрузки", "buttons": ["OK"]}))
+            Next::Dialog(ask(
+                "Системный компонент",
+                "Обновление ждёт перезагрузки",
+                &["OK"],
+                false
+            ))
         );
         assert_eq!(harness.answer(0), Next::Nothing, "nothing to fix");
     }
@@ -4115,10 +4235,20 @@ mod tests {
             harness.next_request(),
             json!({"op":"replace_profile","id":"office","text":"client\ndev tun\n"})
         );
+        assert!(exists(
+            window,
+            "Сохранение",
+            AccessibleRole::ProgressIndicator
+        ));
         harness.reply(
             "replace_profile",
             json!({"error": "Вставьте профиль OpenVPN: файл .ovpn."}),
         );
+        assert!(!exists(
+            window,
+            "Сохранение",
+            AccessibleRole::ProgressIndicator
+        ));
         assert_eq!(
             window.get_sheet(),
             "replace",
@@ -4176,12 +4306,26 @@ mod tests {
         snapshot["choices"] =
             json!([{"id":"profile","name":"Профиль","ping":{"key":"p","host":"p.example"}}]);
         snapshot["pings"] = json!({"p": 12});
-        let harness = Harness::new(snapshot);
+        let harness = Harness::new(snapshot.clone());
         let window = &harness.window;
         harness.open_routes(0);
         assert!(exists(window, "12 мс", AccessibleRole::Text));
         button(window, "Проверить ping").invoke_accessible_default_action();
         assert_eq!(harness.next_request()["targets"][0]["host"], "p.example");
+        snapshot["pinging"] = json!(["p"]);
+        harness.reply("ping", json!({"state": snapshot.clone()}));
+        assert!(exists(
+            window,
+            "Проверка ping",
+            AccessibleRole::ProgressIndicator
+        ));
+        snapshot["pinging"] = json!([]);
+        harness.reply("poll", json!({"state": snapshot}));
+        assert!(!exists(
+            window,
+            "Проверка ping",
+            AccessibleRole::ProgressIndicator
+        ));
     }
 
     #[test]
@@ -4259,6 +4403,7 @@ mod tests {
         assert!(window.get_dirty(), "the edit waits for another try");
         assert_eq!(harness.draft()[0].rules, "work.example\nnew.example");
         assert_eq!(window.get_error(), "Отказ");
+        button(window, "OK").invoke_accessible_default_action();
 
         button(window, "Применить").invoke_accessible_default_action();
         harness.next_request();
@@ -4305,11 +4450,21 @@ mod tests {
         assert_eq!(harness.next_request()["op"], "check_connection");
         settle();
         assert!(window.get_checking());
+        assert!(exists(
+            window,
+            "Проверка подключения",
+            AccessibleRole::ProgressIndicator
+        ));
         assert!(!window.get_busy());
         assert!(!button(window, "Проверить").accessible_enabled().unwrap());
         assert!(switch(window, "Работа").accessible_enabled().unwrap());
         harness.reply("check_connection", json!({}));
         assert!(!window.get_checking());
+        assert!(!exists(
+            window,
+            "Проверка подключения",
+            AccessibleRole::ProgressIndicator
+        ));
     }
 
     #[test]
@@ -4467,26 +4622,23 @@ mod tests {
         let harness = Harness::new(state(true, json!([])));
 
         harness.tray.invoke_exit_app();
-        let question = harness.next_request();
-        assert_eq!(
-            (&question["op"], &question["title"], &question["buttons"]),
-            (
-                &json!("ask"),
-                &json!("Выйти из Коммутатора?"),
-                &json!(["Выключить VPN и выйти", "Отмена"])
-            )
-        );
-        assert_eq!(
-            harness.answer(1),
-            Next::Nothing,
-            "«Отмена» keeps everything as it was"
-        );
+        harness.assert_dialog(ask(
+            "Выйти из Коммутатора?",
+            "VPN тоже выключится: весь трафик пойдёт напрямую, без туннелей.",
+            &["Выключить VPN и выйти", "Отмена"],
+            false,
+        ));
+        let window = &harness.window;
+        button(window, "Отмена").invoke_accessible_default_action();
+        assert!(!window.get_dialog_open());
+        assert!(harness.sent.try_recv().is_err());
 
         harness.tray.invoke_exit_app();
-        harness.next_request();
+        button(window, "Выключить VPN и выйти")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
         assert_eq!(
-            harness.answer(0),
-            Next::Send(json!({"op": "set_routing", "enabled": false}))
+            harness.next_request(),
+            json!({"op": "set_routing", "enabled": false})
         );
         assert_eq!(
             harness.reply("set_routing", json!({"state": state(false, json!([]))})),
@@ -4498,7 +4650,6 @@ mod tests {
     fn quitting_waits_for_the_service_to_finish_stopping() {
         let harness = Harness::new(state(true, json!([])));
         harness.tray.invoke_exit_app();
-        harness.next_request();
         assert_eq!(
             harness.answer(0),
             Next::Send(json!({"op": "set_routing", "enabled": false}))
@@ -4518,6 +4669,11 @@ mod tests {
             Next::Nothing
         );
         assert!(harness.window.get_busy());
+        assert!(exists(
+            &harness.window,
+            "Переключение VPN",
+            AccessibleRole::ProgressIndicator
+        ));
         harness.tray.invoke_exit_app();
         assert!(harness.sent.try_recv().is_err());
         assert_eq!(harness.reply("poll", stopping), Next::Nothing);
@@ -4525,13 +4681,17 @@ mod tests {
             harness.reply("poll", json!({"state": state(false, json!([]))})),
             Next::Quit
         );
+        assert!(!exists(
+            &harness.window,
+            "Переключение VPN",
+            AccessibleRole::ProgressIndicator
+        ));
     }
 
     #[test]
     fn quitting_reports_a_cleanup_failure_after_stopping() {
         let harness = Harness::new(state(true, json!([])));
         harness.tray.invoke_exit_app();
-        harness.next_request();
         harness.answer(0);
 
         let mut stopping = state(true, json!([]));
@@ -4542,10 +4702,12 @@ mod tests {
         cleanup["message"] = json!("Не удалось восстановить настройки сети");
         assert_eq!(
             harness.reply("poll", json!({"state": cleanup})),
-            Next::Send(json!({
-                "op": "alert", "title": "VPN не выключился",
-                "text": "Не удалось восстановить настройки сети",
-            }))
+            Next::Dialog(ask(
+                "VPN не выключился",
+                "Не удалось восстановить настройки сети",
+                &["OK"],
+                false
+            ))
         );
         assert!(!harness.window.get_busy());
         assert_eq!(
@@ -4558,7 +4720,6 @@ mod tests {
     fn quitting_stops_when_vpn_does_not_go_off() {
         let harness = Harness::new(state(true, json!([])));
         harness.tray.invoke_exit_app();
-        harness.next_request();
         harness.answer(0);
         let next = harness.reply(
             "set_routing",
@@ -4566,20 +4727,26 @@ mod tests {
         );
         assert_eq!(
             next,
-            Next::Send(
-                json!({"op": "alert", "title": "VPN не выключился", "text": "Служба не ответила"})
-            )
+            Next::Dialog(ask(
+                "VPN не выключился",
+                "Служба не ответила",
+                &["OK"],
+                false
+            ))
         );
+        harness.answer(0);
 
         harness.tray.invoke_exit_app();
-        harness.next_request();
         harness.answer(0);
         let next = harness.reply("set_routing", json!({"unavailable": true}));
         assert_eq!(
             next,
-            Next::Send(
-                json!({"op": "alert", "title": "VPN не выключился", "text": "Системный компонент не ответил"})
-            )
+            Next::Dialog(ask(
+                "VPN не выключился",
+                "Системный компонент не ответил",
+                &["OK"],
+                false
+            ))
         );
         assert_eq!(
             harness.reply("set_routing", json!({"state": state(false, json!([]))})),
@@ -4599,14 +4766,12 @@ mod tests {
 
         window.set_page(0);
         harness.tray.invoke_exit_app();
-        let question = harness.next_request();
-        assert_eq!(question, ask_about_edits());
+        harness.assert_dialog(ask_about_edits());
         assert_eq!(window.get_page(), 1, "the edits are in view while asked");
         assert_eq!(harness.answer(2), Next::Nothing, "«Отмена» stays");
         assert!(window.get_dirty());
 
         harness.tray.invoke_exit_app();
-        harness.next_request();
         assert_eq!(harness.answer(1), Next::Quit, "«Не применять» drops them");
         assert!(!window.get_dirty());
         assert_eq!(harness.draft()[0].rules, "work.example");
@@ -4614,7 +4779,6 @@ mod tests {
         field(window, "Правила").set_accessible_value("edited.example");
         settle();
         harness.tray.invoke_exit_app();
-        harness.next_request();
         let Next::Send(save) = harness.answer(0) else {
             panic!("«Применить» applies first")
         };
@@ -4627,14 +4791,13 @@ mod tests {
                 "save_routes",
                 json!({"state": state(false, routes.clone()), "error": "Отказ"})
             ),
-            Next::Send(json!({"op": "alert", "title": "Ошибка", "text": "Отказ"})),
+            Next::Dialog(ask("Ошибка", "Отказ", &["OK"], false)),
             "a refused apply keeps the app open with the edits and says why"
         );
-        harness.reply("alert", json!({}));
+        harness.answer(0);
         assert!(window.get_dirty());
 
         harness.tray.invoke_exit_app();
-        harness.next_request();
         harness.answer(0);
         let applied = json!([route("work", "Работа", true, "edited.example")]);
         assert_eq!(
@@ -4869,19 +5032,28 @@ mod tests {
         harness.open_routes(0);
 
         button(window, "Удалить направление").invoke_accessible_default_action();
-        assert_eq!(
-            harness.next_request(),
-            json!({
-                "op": "ask", "title": "Удалить направление «Работа»?",
-                "text": "Его сайты пойдут туда же, куда остальной трафик. Правила направления удалятся.",
-                "buttons": ["Удалить", "Отмена"], "destructive": true,
-            })
+        harness.assert_dialog(ask(
+            "Удалить направление «Работа»?",
+            "Его сайты пойдут туда же, куда остальной трафик. Правила направления удалятся.",
+            &["Удалить", "Отмена"],
+            true,
+        ));
+        button(window, "Обзор").mock_single_click(slint::platform::PointerEventButton::Left);
+        assert_eq!(window.get_page(), 1);
+        assert!(
+            window.get_dialog_open(),
+            "a click outside cannot dismiss the dialog"
         );
-        assert_eq!(harness.answer(1), Next::Nothing);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Escape.into(),
+        });
+        window.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Escape.into(),
+        });
+        assert!(!window.get_dialog_open(), "Escape cancels the deletion");
         assert_eq!(harness.draft().len(), 2, "«Отмена» keeps it");
 
         button(window, "Удалить направление").invoke_accessible_default_action();
-        harness.next_request();
         let Next::Send(save) = harness.answer(0) else {
             panic!("a deleted direction is applied at once")
         };
@@ -4906,7 +5078,6 @@ mod tests {
         button(window, "Добавить направление").invoke_accessible_default_action();
         settle();
         button(window, "Удалить направление").invoke_accessible_default_action();
-        harness.next_request();
         assert_eq!(harness.answer(0), Next::Nothing);
         assert_eq!(harness.draft().len(), 1);
         assert!(!window.get_dirty());
@@ -4937,7 +5108,6 @@ mod tests {
         settle();
         harness.open_routes(1);
         button(window, "Удалить направление").invoke_accessible_default_action();
-        harness.next_request();
         let Next::Send(save) = harness.answer(0) else {
             panic!("a deleted direction is applied at once")
         };
@@ -4958,11 +5128,12 @@ mod tests {
         harness.open_routes(0);
         assert_eq!(
             harness.shell.request_delete(window, "work"),
-            Next::Send(json!({
-                "op": "ask", "title": "Удалить направление «Работа»?",
-                "text": "Его сайты пойдут туда же, куда остальной трафик. Правила направления удалятся.",
-                "buttons": ["Удалить", "Отмена"], "destructive": true,
-            }))
+            Next::Dialog(ask(
+                "Удалить направление «Работа»?",
+                "Его сайты пойдут туда же, куда остальной трафик. Правила направления удалятся.",
+                &["Удалить", "Отмена"],
+                true,
+            ))
         );
         harness.answer(0);
         harness.reply(
@@ -5118,12 +5289,11 @@ mod tests {
         settle();
 
         button(window, "Обзор").invoke_accessible_default_action();
-        assert_eq!(harness.next_request(), ask_about_edits());
+        harness.assert_dialog(ask_about_edits());
         assert_eq!(harness.answer(2), Next::Nothing);
         assert_eq!(window.get_page(), 1, "«Отмена» stays");
 
         button(window, "Обзор").invoke_accessible_default_action();
-        harness.next_request();
         let Next::Send(save) = harness.answer(0) else {
             panic!("«Применить» applies first")
         };
@@ -5133,9 +5303,9 @@ mod tests {
             json!({"state": state(false, routes.clone()), "error": "Отказ"}),
         );
         assert_eq!(window.get_page(), 1, "a refused apply stays with the edits");
+        harness.answer(0);
 
         button(window, "Обзор").invoke_accessible_default_action();
-        harness.next_request();
         harness.answer(1);
         assert_eq!(window.get_page(), 0, "«Не применять» leaves");
         assert!(!window.get_dirty());
@@ -5417,17 +5587,17 @@ mod tests {
         let window = &harness.window;
         switch(window, "Работа").invoke_accessible_default_action();
         settle();
-        assert_eq!(
-            harness.next_request(),
-            json!({"op": "alert", "title": "Ошибка",
-                   "text": "Сначала выберите VPN для «Работа» на странице «Маршруты»"}),
-            "nothing goes to the service: the user is told why"
-        );
+        harness.assert_dialog(ask(
+            "Ошибка",
+            "Сначала выберите VPN для «Работа» на странице «Маршруты»",
+            &["OK"],
+            false,
+        ));
         assert_eq!(
             window.get_error(),
             "Сначала выберите VPN для «Работа» на странице «Маршруты»"
         );
-        harness.reply("alert", json!({}));
+        harness.answer(0);
         assert_eq!(switch(window, "Работа").accessible_checked(), Some(false));
 
         button(window, "Выбрать VPN…").invoke_accessible_default_action();
@@ -5557,6 +5727,11 @@ mod tests {
         );
         settle();
         assert!(window.get_checking_site());
+        assert!(exists(
+            window,
+            "Проверка сайта",
+            AccessibleRole::ProgressIndicator
+        ));
         assert!(
             !button(window, "Проверить сайт")
                 .accessible_enabled()
@@ -5571,6 +5746,11 @@ mod tests {
                 "site_rule_host": "site.org"
             }),
         );
+        assert!(!exists(
+            window,
+            "Проверка сайта",
+            AccessibleRole::ProgressIndicator
+        ));
         assert_eq!(
             window.get_site_line(),
             "site.org → 203.0.113.7 · через «Работа» (Работа) · 42 мс"

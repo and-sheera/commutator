@@ -244,13 +244,29 @@ component StatusMark inherits Text {
     accessible-label: root.ok ? "Ответ получен" : "Ответа нет";
 }
 
+component BusySpinner inherits Rectangle {
+    in property <length> diameter: 16px;
+    in property <string> label;
+
+    width: root.diameter;
+    min-height: root.diameter;
+    vertical-stretch: 1;
+    Spinner {
+        indeterminate: true;
+        width: root.diameter;
+        height: root.diameter;
+        y: (parent.height - self.height) / 2;
+        accessible-label: root.label;
+    }
+}
+
 component PingValue inherits HorizontalLayout {
     in property <PingView> ping;
     callback check();
 
     spacing: 8px;
     alignment: end;
-    if root.ping.checking: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Проверка ping"; }
+    if root.ping.checking: BusySpinner { label: "Проверка ping"; }
     if !root.ping.checking: Text {
         text: root.ping.text;
         color: root.ping.good ? #34c759 : Palette.foreground.with-alpha(0.75);
@@ -671,6 +687,11 @@ export component DesktopWindow inherits Window {
     in property <string> error;
     // A failed action the user may close; a lost service is not theirs to close.
     in property <bool> error-dismissable;
+    in property <string> dialog-title;
+    in property <string> dialog-text;
+    in property <[string]> dialog-buttons;
+    in property <bool> dialog-destructive;
+    out property <bool> dialog-open: message-dialog.is-open;
     in property <[Route]> live-routes;
     in-out property <[Route]> routes;
     in-out property <string> fallback;
@@ -700,7 +721,7 @@ export component DesktopWindow inherits Window {
     in property <string> default-agent;
     // The VPN switch is on its way: a command sent, or the service still connecting.
     in property <bool> switching;
-    in property <bool> starting;
+    in property <bool> routing-transition;
     // «Как записывать» from the «Маршруты» menu, shown once the page is open.
     in-out property <bool> format-help-requested;
     in-out property <bool> resolving-open;
@@ -850,7 +871,7 @@ export component DesktopWindow inherits Window {
     callback request-delete(string);
     callback move-route(int, int);
     pure callback check-rules([Route], string) -> string;
-    callback dismiss-error();
+    callback dialog-chosen(int);
     // Why «Применить» would fail, said while the lists are still being typed.
     out property <string> rules-error: dirty ? check-rules(routes, fallback) : "";
 
@@ -865,6 +886,9 @@ export component DesktopWindow inherits Window {
         root.sheet-error = "";
         root.sheet = "add";
     }
+
+    public function show-dialog() { message-dialog.show(); }
+    public function close-dialog() { message-dialog.close(); }
 
     // A VPN picked for the selected direction. A direction waiting for its VPN is off for want of
     // one, so picking one turns it on.
@@ -890,28 +914,30 @@ export component DesktopWindow inherits Window {
             MenuItem {
                 title: "Проверить подключение";
                 shortcut: root.on-windows ? @keys(Control + R) : @keys(Meta + R);
-                enabled: root.page == 0 && root.online && root.checks-supported && root.profiles.length > 0 && !root.checking;
+                enabled: !root.dialog-open && root.page == 0 && root.online && root.checks-supported && root.profiles.length > 0 && !root.checking;
                 activated => { root.check-connection(); }
             }
             MenuItem {
                 title: "Настройки…";
                 shortcut: root.on-windows ? @keys(Control + ",") : @keys(Meta + ",");
+                enabled: !root.dialog-open;
                 activated => { root.open-page(3); }
             }
-            MenuItem { title: "О программе"; activated => { root.about(); } }
+            MenuItem { title: "О программе"; enabled: !root.dialog-open; activated => { root.about(); } }
         }
         Menu {
             title: "Маршруты";
-            MenuItem { title: "Скопировать маршруты"; enabled: root.online && !root.busy; activated => { root.copy-routes(); } }
+            MenuItem { title: "Скопировать маршруты"; enabled: !root.dialog-open && root.online && !root.busy; activated => { root.copy-routes(); } }
             // The pasted lists fill the draft on «Маршруты»: shown there, or not at all.
             MenuItem {
                 title: "Вставить маршруты";
-                enabled: root.online && !root.busy;
+                enabled: !root.dialog-open && root.online && !root.busy;
                 activated => { root.open-page(1); if root.page == 1 { root.paste-routes(); } }
             }
             MenuSeparator {}
             MenuItem {
                 title: "Как записывать";
+                enabled: !root.dialog-open;
                 activated => { root.open-page(1); if root.page == 1 { root.format-help-requested = true; } }
             }
         }
@@ -953,7 +979,7 @@ export component DesktopWindow inherits Window {
                         Heading { text: "VPN"; }
                         Hint { text: root.status; }
                     }
-                    if root.switching || root.starting: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Переключение VPN"; }
+                    if root.switching || root.routing-transition: BusySpinner { label: "Переключение VPN"; }
                     // Unapplied routes do not hold it: routing runs what was applied, as on the Mac.
                     Switch {
                         accessible-label: "Маршрутизация VPN";
@@ -1005,7 +1031,7 @@ export component DesktopWindow inherits Window {
                 }
                 if root.update-phase == "downloading" || root.update-phase == "installing": HorizontalLayout {
                     spacing: 6px;
-                    Spinner { indeterminate: true; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
+                    BusySpinner { label: root.update-title; }
                     Hint { text: root.update-title; }
                 }
                 if !root.online && !root.waiting-for-data: Button { text: "Повторить"; enabled: !root.busy; clicked => { root.refresh(); } }
@@ -1024,15 +1050,7 @@ export component DesktopWindow inherits Window {
                 padding-left: root.content-inset;
                 padding-right: root.content-inset;
                 padding-top: 8px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Hint { text: root.error; horizontal-stretch: 1; }
-                    if root.error-dismissable: Button {
-                        text: "OK";
-                        accessible-label: "Закрыть ошибку";
-                        clicked => { root.dismiss-error(); }
-                    }
-                }
+                Hint { text: root.error; }
             }
             if root.page == 0 && root.online && root.profiles.length == 0: VerticalLayout {
                 alignment: center;
@@ -1118,7 +1136,7 @@ export component DesktopWindow inherits Window {
                         spacing: 10px;
                         Heading { text: "Проверка подключения"; }
                         Hint { text: root.checked-at == "" || root.checking ? "" : "· проверено в " + root.checked-at; horizontal-stretch: 1; }
-                        if root.checking: Spinner { indeterminate: true; width: 18px; height: 18px; accessible-label: "Проверка подключения"; }
+                        if root.checking: BusySpinner { diameter: 18px; label: "Проверка подключения"; }
                         Button { text: "Проверить"; enabled: root.online && !root.checking; clicked => { root.check-connection(); } }
                     }
                     if root.checks-supported: SectionBox {
@@ -1146,7 +1164,7 @@ export component DesktopWindow inherits Window {
                                     root.check-site(site.text);
                                 }
                             }
-                            if root.checking-site: Spinner { indeterminate: true; width: 18px; height: 18px; accessible-label: "Проверка сайта"; }
+                            if root.checking-site: BusySpinner { diameter: 18px; label: "Проверка сайта"; }
                         }
                         if root.site-line != "": HorizontalLayout {
                             spacing: 6px;
@@ -1536,7 +1554,7 @@ export component DesktopWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         Heading { text: profile.name; overflow: elide; horizontal-stretch: 1; }
-                        if profile.busy: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Выполняется"; }
+                        if profile.busy: BusySpinner { label: "Выполняется"; }
                     }
                     SectionBox {
                         GridLayout {
@@ -1781,7 +1799,7 @@ export component DesktopWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         Hint { text: root.update-phase != "" ? "Доступна версия " + root.update-version : root.update-message; horizontal-stretch: 1; }
-                        if root.checking-update: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Проверка обновлений"; }
+                        if root.checking-update: BusySpinner { label: "Проверка обновлений"; }
                         Button { text: "Проверить сейчас"; enabled: !root.checking-update; clicked => { root.update-check(); } }
                     }
                 }
@@ -1907,6 +1925,71 @@ export component DesktopWindow inherits Window {
         }
     }
 
+    message-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        forward-focus: dialog-keys;
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        dialog-keys := FocusScope {
+            forward-focus: cancel;
+            capture-key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.dialog-chosen(root.dialog-buttons.length - 1);
+                    return accept;
+                }
+                reject
+            }
+            Rectangle { background: #00000059; }
+            Rectangle {
+                width: min(500px, parent.width - 32px);
+                height: dialog-body.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Palette.background;
+                border-color: Palette.border;
+                border-width: 1px;
+                border-radius: 10px;
+                accessible-role: groupbox;
+                accessible-label: root.dialog-title;
+                dialog-body := VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Heading { text: root.dialog-title; wrap: word-wrap; }
+                    message-scroll := ScrollView {
+                        height: min(message.preferred-height, root.height / 2);
+                        content-width: self.visible-width;
+                        content-height: message.height;
+                        message := Text {
+                            text: root.dialog-text;
+                            color: Palette.foreground;
+                            wrap: word-wrap;
+                            x: 0;
+                            width: message-scroll.visible-width - 16px;
+                            height: self.preferred-height;
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        for index in root.dialog-buttons.length - 1: Button {
+                            text: root.dialog-buttons[index];
+                            primary: index == 0 && !root.dialog-destructive;
+                            clicked => { root.dialog-chosen(index); }
+                        }
+                        cancel := Button {
+                            text: root.dialog-buttons[root.dialog-buttons.length - 1];
+                            primary: root.dialog-buttons.length == 1;
+                            clicked => { root.dialog-chosen(root.dialog-buttons.length - 1); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if root.sheet != "": Rectangle {
         x: 0;
         y: 0;
@@ -1976,7 +2059,7 @@ export component DesktopWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: end;
-                            if root.busy: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Добавление"; }
+                            if root.busy: BusySpinner { label: "Добавление"; }
                             Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = ""; } }
                             Button {
                                 text: "Добавить";
@@ -2004,7 +2087,7 @@ export component DesktopWindow inherits Window {
                             spacing: 8px;
                             Button { text: "Выбрать файл…"; enabled: root.online && !root.busy; clicked => { root.sheet-error = ""; root.replace-file(root.replace-id); } }
                             Rectangle { horizontal-stretch: 1; }
-                            if root.busy: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Сохранение"; }
+                            if root.busy: BusySpinner { label: "Сохранение"; }
                             Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = ""; } }
                             Button {
                                 text: "Сохранить и применить";
@@ -2032,7 +2115,7 @@ export component DesktopWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: end;
-                            if root.busy: Spinner { indeterminate: true; width: 16px; height: 16px; accessible-label: "Сохранение"; }
+                            if root.busy: BusySpinner { label: "Сохранение"; }
                             Button { text: "Позже"; enabled: !root.busy; clicked => { root.sheet = ""; } }
                             Button {
                                 text: "Сохранить";
