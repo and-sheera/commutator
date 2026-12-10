@@ -3803,6 +3803,24 @@ mod tests {
     }
 
     #[test]
+    fn the_sidebar_switch_turns_off_vpn_when_cleanup_is_required() {
+        let mut cleanup = state(true, json!([]));
+        cleanup["phase"] = json!("cleanup");
+        let harness = Harness::new(cleanup);
+        let window = &harness.window;
+        assert_eq!(window.get_status(), "Нужно восстановление");
+        let vpn = switch(window, "Маршрутизация VPN");
+        assert_eq!(vpn.accessible_enabled(), Some(true));
+        vpn.invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_routing","enabled":false})
+        );
+        harness.reply("set_routing", json!({"state": state(false, json!([]))}));
+        assert!(!window.get_running());
+    }
+
+    #[test]
     fn the_sidebar_switch_says_what_it_does_and_ignores_unapplied_routes() {
         let routes = json!([route("work", "Работа", true, "work.example")]);
         let harness = Harness::new(state(true, routes.clone()));

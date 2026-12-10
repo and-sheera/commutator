@@ -82,7 +82,7 @@ namespace Commutator
                 ReportsRecordedTrafficToTheWindow();
                 Console.WriteLine("OK: «Трафик» records connections with their owner, name and route, in memory and out of the log.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
-                Console.WriteLine("OK: both tunnel states are visible and failed cleanup can be retried.");
+                Console.WriteLine("OK: both tunnel states are visible and the desktop can turn routing off after a cleanup failure.");
                 ReportsStartupErrorAfterRollback(catalog);
                 Console.WriteLine("OK: connection errors are reported after rollback.");
                 SavesProfilesAcrossServiceRestarts(catalog);
@@ -2648,6 +2648,8 @@ namespace Commutator
         private static void ReportsBothTunnelsAndRetriesCleanup(string catalog)
         {
             int retries = 0;
+            string network = "before sleep";
+            var baseline = new[] { new IPv4Route { InterfaceIndex = 7, NextHop = 0x0100000A, Metric1 = 25 } };
             var service = new RoutingController(catalog, async (updates, stop, status) =>
             {
                 Equal(Path.Combine(catalog, "personal.ovpn"), updates.Current.Classify("other.test"));
@@ -2660,26 +2662,39 @@ namespace Commutator
                 {
                     if (Interlocked.Increment(ref retries) == 1)
                         throw new OpenVpnSessionException("Still busy");
+                    OpenVpnSession.VerifyCleanup(baseline, baseline, Array.Empty<RoutingTunnel>(), Array.Empty<IPv4Route>());
                     return Task.FromResult(0);
                 });
-            });
+            }, networkIdentity: () => network);
+            var client = new DesktopClient(service.Dispatch, uri => null);
+            var json = new JavaScriptSerializer();
+            const string turnOff = "{\"op\":\"set_routing\",\"enabled\":false}";
             Equal("active", service.Dispatch(new[] { "start", "personal.ovpn", "work.ovpn", "Work.Test.", "Direct.Test" })[0]);
             WaitUntil(() => service.Dispatch(new[] { "status" })[1] == "Ready");
             var connected = service.Dispatch(new[] { "status" });
             Equal("Подключён", connected[2]);
             Equal("Подключён", connected[3]);
             Reject(() => service.Dispatch(new[] { "start", "personal.ovpn", "", "", "" }));
-            service.Dispatch(new[] { "stop" });
+            network = null;
+            service.NetworkChanged();
             WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "cleanup");
             Equal("Cleanup error", service.Dispatch(new[] { "status" })[1]);
             Reject(() => service.Dispatch(new[] { "start", "personal.ovpn", "", "", "" }));
-            service.Dispatch(new[] { "stop" });
+            var snapshot = json.Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"snapshot\"}"));
+            var state = (Dictionary<string, object>)snapshot["state"];
+            Equal("cleanup|True|True", string.Join("|", state["phase"], state["running"], state["can_toggle"]));
+
+            Equal(null, (string)json.Deserialize<Dictionary<string, object>>(client.Reply(turnOff))["error"]);
             WaitUntil(() => service.Dispatch(new[] { "status" })[0] != "stopping");
             Equal("cleanup", service.Dispatch(new[] { "status" })[0]);
             Equal("Still busy", service.Dispatch(new[] { "status" })[1]);
-            service.Dispatch(new[] { "stop" });
+            Equal(null, (string)json.Deserialize<Dictionary<string, object>>(client.Reply(turnOff))["error"]);
             WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
             Equal("2", retries.ToString());
+
+            network = "after wake";
+            service.NetworkChanged();
+            Equal("off", service.Dispatch(new[] { "status" })[0]);
         }
 
         private static void ReportsStartupErrorAfterRollback(string catalog)
