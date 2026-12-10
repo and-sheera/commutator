@@ -105,6 +105,8 @@ namespace Commutator
                 Console.WriteLine("OK: routing resumes after a restart, after a boot only with the window at login, and restarts on a new network.");
                 ResumesAfterWakeWithoutTheOldGateway(catalog);
                 Console.WriteLine("OK: routing resumes after wake when Windows removed the old gateway.");
+                ResumesAfterWakeWhenNetworkDnsIsLate(catalog);
+                Console.WriteLine("OK: routing resumes after wake when the ordinary network's DNS is late.");
                 TellsTheServiceAboutLaunchAtLogin();
                 Console.WriteLine("OK: the client tells the service both values of the window at login.");
                 Console.WriteLine("OK: Windows updates select newer stable releases with the expected asset and SHA-256.");
@@ -878,6 +880,64 @@ namespace Commutator
                 network = "after wake";
                 service.NetworkChanged();
                 WaitUntil(() => desktop()[2] == "Connected");
+            }
+            finally
+            {
+                service.Dispatch(new[] { "directions.stop" });
+                service.BeginShutdown().GetAwaiter().GetResult();
+            }
+        }
+
+        private static void ResumesAfterWakeWhenNetworkDnsIsLate(string catalog)
+        {
+            const string dnsError = "Не удалось разрешить имя сервера VPN через обычную сеть.";
+            string network = "before sleep";
+            int starts = 0;
+            bool dnsUnavailable = false;
+            var service = new RoutingController(catalog, async (updates, stop, status) =>
+            {
+                if (Interlocked.Increment(ref starts) == 2 || dnsUnavailable)
+                    SplitDnsProxy.ResolveEndpoints("vpn.example", 7, Array.Empty<IPAddress>(), stop);
+                status("Ready", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+            }, bootId: () => "same boot", networkIdentity: () => network);
+            Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
+            try
+            {
+                service.Dispatch(new[] { "directions.start" });
+                WaitUntil(() => desktop()[2] == "Connected");
+
+                network = null;
+                service.NetworkChanged();
+                WaitUntil(() => desktop()[2] == "Off");
+
+                network = "after wake";
+                service.NetworkChanged();
+                if (!SpinWait.SpinUntil(() => new[] { "Connected", "Failed" }.Contains(desktop()[2]), 10000))
+                    throw new TimeoutException("Routing did not complete after wake.");
+                var recovered = desktop();
+                Equal("Connected|Ready", recovered[2] + "|" + recovered[1]);
+                Equal("3", starts.ToString());
+
+                dnsUnavailable = true;
+                network = "DNS remains unavailable";
+                service.NetworkChanged();
+                if (!SpinWait.SpinUntil(() => desktop()[2] == "Failed", 10000))
+                    throw new TimeoutException("Routing did not report the persistent DNS failure.");
+                Equal(dnsError, desktop()[1]);
+                Equal("6", starts.ToString());
+                service.NetworkChanged();
+                Equal("Failed", desktop()[2]);
+
+                network = "new network without DNS";
+                service.NetworkChanged();
+                WaitUntil(() => Volatile.Read(ref starts) == 7);
+                service.Dispatch(new[] { "directions.stop" });
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Equal("Off", desktop()[2]);
+                Equal("7", starts.ToString());
             }
             finally
             {

@@ -17,7 +17,7 @@ using System.Threading.Tasks;
 
 namespace Commutator
 {
-    internal sealed class OpenVpnSessionException : Exception
+    internal class OpenVpnSessionException : Exception
     {
         public Func<Task> RetryCleanup { get; private set; }
 

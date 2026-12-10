@@ -14,6 +14,8 @@ namespace Commutator
         public const string Off = "off", Active = "active", Stopping = "stopping", CleanupRequired = "cleanup";
         private const string OffMessage = "Маршрутизация выключена";
         private const string StoppingMessage = "Выключение маршрутизации…";
+        private const int EndpointDnsRetries = 2;
+        private static readonly TimeSpan EndpointDnsRetryDelay = TimeSpan.FromSeconds(2);
         private static readonly Regex ProfileName = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.ovpn\z",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private readonly object gate = new object();
@@ -369,7 +371,7 @@ namespace Commutator
             var token = stop.Token;
             operation = Task.Run(async () =>
             {
-                await CompleteAsync(() => runDirections(updates, token, (text, states) =>
+                await CompleteAsync(() => RunWithEndpointDnsRetry(updates, token, (text, states) =>
                 {
                     lock (gate)
                     {
@@ -387,6 +389,32 @@ namespace Commutator
                 updates.InitialPolicy.TrySetResult(false);
             });
             return updates.InitialPolicy.Task;
+        }
+
+        private async Task RunWithEndpointDnsRetry(RoutingUpdates updates, CancellationToken token, Action<string, string[]> status)
+        {
+            try
+            {
+                for (int attempt = 0; ; attempt++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    try
+                    {
+                        await runDirections(updates, token, status);
+                        return;
+                    }
+                    catch (VpnEndpointDnsException)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (attempt == EndpointDnsRetries || updates.InitialPolicy.Task.IsCompleted)
+                            throw;
+                    }
+                    // After wake, the gateway can reappear before its DNS responds. The session has
+                    // finished cleanup, so the next attempt can take a fresh network snapshot.
+                    await Task.Delay(EndpointDnsRetryDelay, token);
+                }
+            }
+            catch (OperationCanceledException) { if (!token.IsCancellationRequested) throw; }
         }
 
         public string[] Dispatch(string[] request)

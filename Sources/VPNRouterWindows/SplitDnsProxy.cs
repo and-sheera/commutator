@@ -51,6 +51,11 @@ namespace Commutator
         }
     }
 
+    internal sealed class VpnEndpointDnsException : OpenVpnSessionException
+    {
+        public VpnEndpointDnsException() : base("Не удалось разрешить имя сервера VPN через обычную сеть.") { }
+    }
+
     internal sealed class SplitDnsProxy
     {
         internal enum ProbeResult { Answered, NoAnswer, Busy, Changed }
@@ -263,7 +268,8 @@ namespace Commutator
                 if (addresses.Length != 0)
                     return addresses;
             }
-            throw new OpenVpnSessionException("Не удалось разрешить имя сервера VPN через обычную сеть.");
+            stop.ThrowIfCancellationRequested();
+            throw new VpnEndpointDnsException();
         }
 
         public static ProbeResult CheckResolver(DnsUpstream upstream, CancellationToken stop)
