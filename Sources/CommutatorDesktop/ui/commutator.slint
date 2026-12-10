@@ -656,8 +656,10 @@ export component DesktopWindow inherits Window {
     in property <bool> online;
     in-out property <bool> running;
     in property <bool> can-toggle;
-    // A command that changes state runs; edits wait for it.
-    in property <bool> busy;
+    // Edits wait for state changes, including VPN cleanup after the stop command replies.
+    in property <bool> command-busy;
+    in property <bool> exit-pending;
+    out property <bool> busy: command-busy || exit-pending;
     // Checks and the log change nothing, so each holds up only its own buttons.
     in property <bool> checking;
     in property <bool> checking-site;

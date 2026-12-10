@@ -693,8 +693,7 @@ struct Shell {
     phase: Cell<Option<Phase>>,
     /// A notice for the system to show, taken by the event loop.
     notice: RefCell<Option<(String, String)>>,
-    /// «Выйти» is waiting for VPN to go off.
-    quitting: Cell<bool>,
+    exit_progress: Cell<ExitProgress>,
     /// The question put to the user, waiting for the answer.
     question: RefCell<Option<Question>>,
     /// What «Применить» from a question leads to once the routes are applied.
@@ -735,6 +734,14 @@ enum Question {
     Retire(String),
     /// «Системный компонент», with a button that fixes it or without one.
     Component(bool),
+}
+
+#[derive(Clone, Copy, Default)]
+enum ExitProgress {
+    #[default]
+    Idle,
+    AwaitingReply,
+    Stopping,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -815,7 +822,7 @@ impl Shell {
             errors: RefCell::default(),
             phase: Cell::default(),
             notice: RefCell::default(),
-            quitting: Cell::default(),
+            exit_progress: Cell::default(),
             question: RefCell::default(),
             after_save: Cell::default(),
             keep_draft: Cell::default(),
@@ -933,6 +940,32 @@ impl Shell {
                 false,
             ),
         )
+    }
+
+    fn finish_exit(&self, window: &DesktopWindow, reply: &Reply) -> Next {
+        let state = reply.state.as_ref();
+        let answered = !reply.unavailable && reply.error.is_none();
+        if answered && state.is_some_and(|state| state.phase == Phase::Stopping) {
+            // Windows reports the start of cleanup before the VPN and its routes are gone.
+            self.exit_progress.set(ExitProgress::Stopping);
+            return Next::Nothing;
+        }
+        self.exit_progress.set(ExitProgress::Idle);
+        window.set_exit_pending(false);
+        if answered && state.is_some_and(|state| !state.running) {
+            return Next::Quit;
+        }
+        let detail = reply
+            .error
+            .as_deref()
+            .or_else(|| {
+                state.and_then(|state| {
+                    (state.phase == Phase::Cleanup && !state.message.is_empty())
+                        .then_some(state.message.as_str())
+                })
+            })
+            .unwrap_or("Системный компонент не ответил");
+        Next::Send(json!({"op": "alert", "title": "VPN не выключился", "text": detail}))
     }
 
     /// Another page, from the sidebar or a link. Leaving «Маршруты» with edits asks first.
@@ -1539,7 +1572,8 @@ impl Shell {
         };
         match (question, choice) {
             (Question::Quit, Some(0)) => {
-                self.quitting.set(true);
+                self.exit_progress.set(ExitProgress::AwaitingReply);
+                window.set_exit_pending(true);
                 Next::Send(json!({"op": "set_routing", "enabled": false}))
             }
             (Question::Delete(id), Some(0)) => self.delete_direction(window, &id),
@@ -1684,6 +1718,12 @@ impl Shell {
     }
 
     fn apply(&self, window: &DesktopWindow, tray: &Tray, operation: &str, reply: Reply) -> Next {
+        let exit = match (self.exit_progress.get(), operation) {
+            (ExitProgress::AwaitingReply, "set_routing") | (ExitProgress::Stopping, "poll") => {
+                Some(self.finish_exit(window, &reply))
+            }
+            _ => None,
+        };
         let draft = &*self.draft;
         let failure = reply.error.clone();
         let (quit, choice) = (reply.quit, reply.choice);
@@ -1924,6 +1964,9 @@ impl Shell {
         if quit {
             return Next::Quit;
         }
+        if let Some(next) = exit {
+            return next;
+        }
         let next = match operation {
             "ask" => self.answer(window, choice),
             "alert" => {
@@ -1946,16 +1989,6 @@ impl Shell {
                 Some(imported) => self.imported(window, &imported),
                 None => Next::Nothing,
             },
-            "set_routing" if self.quitting.replace(false) => {
-                if failure.is_none() && window.get_online() && !window.get_running() {
-                    Next::Quit
-                } else {
-                    Next::Send(json!({
-                        "op": "alert", "title": "VPN не выключился",
-                        "text": failure.unwrap_or_else(|| "Системный компонент не ответил".into()),
-                    }))
-                }
-            }
             _ => Next::Nothing,
         };
         if !matches!(next, Next::Nothing) {
@@ -2098,7 +2131,7 @@ impl Commands {
     fn show(&self, window: &DesktopWindow) {
         let in_flight = self.in_flight.borrow();
         let running = |name| in_flight.iter().any(|sent| lane(sent) == name);
-        window.set_busy(running(None));
+        window.set_command_busy(running(None));
         window.set_checking(running(Some("checking")));
         window.set_checking_site(running(Some("checking-site")));
         window.set_loading_log(running(Some("loading-log")));
@@ -4458,6 +4491,66 @@ mod tests {
         assert_eq!(
             harness.reply("set_routing", json!({"state": state(false, json!([]))})),
             Next::Quit
+        );
+    }
+
+    #[test]
+    fn quitting_waits_for_the_service_to_finish_stopping() {
+        let harness = Harness::new(state(true, json!([])));
+        harness.tray.invoke_exit_app();
+        harness.next_request();
+        assert_eq!(
+            harness.answer(0),
+            Next::Send(json!({"op": "set_routing", "enabled": false}))
+        );
+        assert_eq!(
+            harness.reply("poll", json!({"state": state(true, json!([]))})),
+            Next::Nothing,
+            "a poll can arrive before the stop reply"
+        );
+
+        let mut stopping = state(true, json!([]));
+        stopping["phase"] = json!("stopping");
+        stopping["can_toggle"] = json!(false);
+        let stopping = json!({"state": stopping});
+        assert_eq!(
+            harness.reply("set_routing", stopping.clone()),
+            Next::Nothing
+        );
+        assert!(harness.window.get_busy());
+        harness.tray.invoke_exit_app();
+        assert!(harness.sent.try_recv().is_err());
+        assert_eq!(harness.reply("poll", stopping), Next::Nothing);
+        assert_eq!(
+            harness.reply("poll", json!({"state": state(false, json!([]))})),
+            Next::Quit
+        );
+    }
+
+    #[test]
+    fn quitting_reports_a_cleanup_failure_after_stopping() {
+        let harness = Harness::new(state(true, json!([])));
+        harness.tray.invoke_exit_app();
+        harness.next_request();
+        harness.answer(0);
+
+        let mut stopping = state(true, json!([]));
+        stopping["phase"] = json!("stopping");
+        harness.reply("set_routing", json!({"state": stopping}));
+        let mut cleanup = state(true, json!([]));
+        cleanup["phase"] = json!("cleanup");
+        cleanup["message"] = json!("Не удалось восстановить настройки сети");
+        assert_eq!(
+            harness.reply("poll", json!({"state": cleanup})),
+            Next::Send(json!({
+                "op": "alert", "title": "VPN не выключился",
+                "text": "Не удалось восстановить настройки сети",
+            }))
+        );
+        assert!(!harness.window.get_busy());
+        assert_eq!(
+            harness.reply("poll", json!({"state": state(false, json!([]))})),
+            Next::Nothing
         );
     }
 
