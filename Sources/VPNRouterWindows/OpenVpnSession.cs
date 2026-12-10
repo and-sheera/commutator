@@ -368,7 +368,8 @@ namespace Commutator
                 foreach (var tunnel in pendingCleanup.ToArray())
                     await stopTunnel(tunnel);
                 await routing.StopAsync();
-                VerifyCleanup(baseline, gateways, cleanedAdapters.Values.Where(tunnel => tunnel.WasRequested).ToArray());
+                VerifyCleanup(baseline, gateways, cleanedAdapters.Values.Where(tunnel => tunnel.WasRequested).ToArray(),
+                    WindowsIPv4.ReadRoutes());
                 routing.RemoveProtection();
             };
             try { await cleanup(); }
@@ -699,13 +700,12 @@ namespace Commutator
             return gateways;
         }
 
-        private static void VerifyCleanup(IPv4Route[] baseline, IPv4Route[] gateways, RoutingTunnel[] tunnels)
+        internal static void VerifyCleanup(IPv4Route[] baseline, IPv4Route[] gateways, RoutingTunnel[] tunnels, IPv4Route[] routes)
         {
-            var routes = WindowsIPv4.ReadRoutes();
-            bool gatewaysRestored = gateways.All(gateway => routes.Any(route => SameRoute(route, gateway)));
+            // Windows owns the physical default routes and may replace them while we stop the VPN.
             bool tunnelRoutesRemain = routes.Any(route => tunnels.Any(tunnel => tunnel.Index == route.InterfaceIndex) &&
                 !baseline.Any(previous => SameRoute(route, previous)));
-            if (!gatewaysRestored || HasTunnelRoutes(routes, gateways) || tunnelRoutesRemain || tunnels.Any(tunnel => !tunnel.IsRestored()))
+            if (HasTunnelRoutes(routes, gateways) || tunnelRoutesRemain || tunnels.Any(tunnel => !tunnel.IsRestored()))
                 throw new OpenVpnSessionException("Не удалось подтвердить восстановление маршрутов IPv4 и DNS.");
         }
 

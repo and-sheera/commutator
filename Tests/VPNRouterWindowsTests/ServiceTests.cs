@@ -103,6 +103,8 @@ namespace Commutator
                 ReportsFailedRoutingResume(catalog);
                 ResumesAndRestartsLikeTheMac(catalog);
                 Console.WriteLine("OK: routing resumes after a restart, after a boot only with the window at login, and restarts on a new network.");
+                ResumesAfterWakeWithoutTheOldGateway(catalog);
+                Console.WriteLine("OK: routing resumes after wake when Windows removed the old gateway.");
                 TellsTheServiceAboutLaunchAtLogin();
                 Console.WriteLine("OK: the client tells the service both values of the window at login.");
                 Console.WriteLine("OK: Windows updates select newer stable releases with the expected asset and SHA-256.");
@@ -836,6 +838,51 @@ namespace Commutator
                 File.Delete(enabled);
                 File.Delete(login);
                 File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+            }
+        }
+
+        private static void ResumesAfterWakeWithoutTheOldGateway(string catalog)
+        {
+            var oldGateway = new IPv4Route { InterfaceIndex = 7, NextHop = 0x0100000A, Metric1 = 25 };
+            var newGateway = new IPv4Route { InterfaceIndex = 8, NextHop = 0x0101A8C0, Metric1 = 25 };
+            var routes = new[] { oldGateway };
+            string network = "before sleep";
+            var service = new RoutingController(catalog, async (updates, stop, status) =>
+            {
+                var baseline = routes;
+                status("Ready", Array.Empty<string>());
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+
+                Func<Task> cleanup = () =>
+                {
+                    OpenVpnSession.VerifyCleanup(baseline, baseline, Array.Empty<RoutingTunnel>(), routes);
+                    return Task.FromResult(0);
+                };
+                try { await cleanup(); }
+                catch (OpenVpnSessionException error) { throw new OpenVpnSessionException(error.Message, cleanup); }
+            }, bootId: () => "same boot", networkIdentity: () => network);
+            Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
+            try
+            {
+                service.Dispatch(new[] { "directions.start" });
+                WaitUntil(() => desktop()[2] == "Connected");
+
+                routes = Array.Empty<IPv4Route>();
+                network = null;
+                service.NetworkChanged();
+                WaitUntil(() => desktop()[2] != "Stopping");
+                Equal("Off", desktop()[2]);
+
+                routes = new[] { newGateway };
+                network = "after wake";
+                service.NetworkChanged();
+                WaitUntil(() => desktop()[2] == "Connected");
+            }
+            finally
+            {
+                service.Dispatch(new[] { "directions.stop" });
+                service.BeginShutdown().GetAwaiter().GetResult();
             }
         }
 
