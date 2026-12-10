@@ -53,7 +53,7 @@ namespace Commutator
             this.parentId = parentId;
             this.pipe = pipe ?? (fields => RoutingService.SendAsync(fields).GetAwaiter().GetResult());
             overview = new OverviewChecks(fetch, DescribeSiteRoute);
-            pings = new DesktopPings(probe);
+            pings = new DesktopPings(probe, PingInterface);
         }
 
         public static void Run(int? parentId = null)
@@ -285,7 +285,7 @@ namespace Commutator
                     OpenPage(request.text);
                     return new ClientReply();
                 case "ping":
-                    pings.Start(request.targets, request.batch);
+                    pings.Start(request.targets, request.batch, request.id);
                     break;
                 case "refresh_subscription":
                     Send("subscription.refresh", request.id);
@@ -784,9 +784,21 @@ namespace Commutator
             return title;
         }
 
-        private static DesktopPings.Target HostTarget(string host)
+        private uint? PingInterface(string profile)
         {
-            return String.IsNullOrEmpty(host) ? null : new DesktopPings.Target { key = host, host = host };
+            if (!VpnProfiles.IsWireGuard(profile) && !profile.EndsWith(".ovpn", StringComparison.OrdinalIgnoreCase))
+                return null;
+            var result = Send("directions.ping-interface", profile);
+            if (result.Length == 1 && result[0] == "server")
+                return null;
+            uint index;
+            return result.Length == 1 && uint.TryParse(result[0], NumberStyles.None, CultureInfo.InvariantCulture, out index)
+                ? index : 0;
+        }
+
+        private static DesktopPings.Target HostTarget(string profile, string host)
+        {
+            return String.IsNullOrEmpty(host) ? null : new DesktopPings.Target { key = profile + "|" + host, host = host };
         }
 
         // «host:port» or «[v6]:port»; Hysteria answers no TCP, so it is pinged by ICMP.
@@ -846,7 +858,7 @@ namespace Commutator
                         known.needs_login = details[1] == "1";
                         known.needs_key_password = details[2] == "1";
                         if (index < remotes.Length)
-                            known.ping = HostTarget(remotes[index].Split(' ')[0]);
+                            known.ping = HostTarget(profile.id, remotes[index].Split(' ')[0]);
                         var login = Send("profile.login", profile.id);
                         known.has_username = login.Length > 3 && login[1] == "1";
                         known.has_password = login.Length > 3 && login[2] == "1";
@@ -862,7 +874,7 @@ namespace Commutator
                             known.ping = server.ping;
                         }
                         else
-                            known.ping = HostTarget(EndpointHost(details[5]));
+                            known.ping = HostTarget(profile.id, EndpointHost(details[5]));
                     }
                 }
                 catch (OpenVpnSessionException) { }
@@ -1009,6 +1021,7 @@ namespace Commutator
             bool running = status[0] != RoutingController.Off, canToggle = status[0] != RoutingController.Stopping;
             var checks = overview.Observe(String.Join("\0", status.Where((value, index) => index != 3)), refreshChecks);
             string agent = SubscriptionAgent();
+            var pingResults = pings.Results();
             return new
             {
                 phase = Phase(health),
@@ -1030,7 +1043,9 @@ namespace Commutator
                 checked_at = checks.Time,
                 foreign_check = checks.Foreign,
                 domestic_check = checks.Domestic,
-                pings = pings.Results(),
+                pings = pingResults.ToDictionary(pair => pair.Key, pair => pair.Value.Milliseconds),
+                ping_paths = pingResults.Where(pair => pair.Value.Path.Length != 0)
+                    .ToDictionary(pair => pair.Key, pair => pair.Value.Path),
                 pinging = pings.Running(),
                 ping_batch = pings.Batch(),
                 fallback = saved.Fallback,

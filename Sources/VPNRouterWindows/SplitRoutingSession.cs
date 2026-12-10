@@ -283,6 +283,26 @@ namespace Commutator
             return ipv6 && !upstream.SupportsIPv6 ? 0 : upstream.Index;
         }
 
+        // A connected profile must never fall back to a server ping when the address belongs
+        // to a different route or is reserved for infrastructure.
+        internal uint? PingInterface(string profile)
+        {
+            lock (gate)
+            {
+                if (!connected.Contains(profile))
+                    return null;
+                var target = DesktopPings.TunnelAddress;
+                var index = upstreams[profile].Index;
+                Binding binding;
+                if (!policyReady || endpoints.ContainsKey(target) ||
+                    (bindings.TryGetValue(target, out binding) && binding.Path != null &&
+                     (!binding.Path.Traffic || binding.Path.Index != index)) ||
+                    !system.UsesAdapter(target, index))
+                    return 0;
+                return index;
+            }
+        }
+
         public string CheckConnection(RoutingDirection direction, CancellationToken stop)
         {
             DnsUpstream upstream;

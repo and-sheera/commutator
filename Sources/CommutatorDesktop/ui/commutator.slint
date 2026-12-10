@@ -10,7 +10,6 @@ export struct Route {
     detail: string,
     // The tunnel's phase for the dot before the subtitle; empty without one.
     dot: string,
-    tunnel-status: string,
     fix-profile: bool,
     show-log: bool,
     // A subscription about to run out, said under the row.
@@ -263,19 +262,20 @@ component BusySpinner inherits Rectangle {
 
 component PingValue inherits HorizontalLayout {
     in property <PingView> ping;
-    in property <bool> unavailable;
     callback check();
 
     spacing: 8px;
     alignment: end;
-    if root.unavailable: Hint { text: "Доступен при отключённом VPN"; horizontal-alignment: right; }
-    if !root.unavailable && root.ping.checking: BusySpinner { label: "Проверка ping"; }
-    if !root.unavailable && !root.ping.checking: Text {
+    if root.ping.checking: BusySpinner { label: "Проверка ping"; }
+    if !root.ping.checking: Text {
         text: root.ping.text;
         color: root.ping.good ? #34c759 : Palette.foreground.with-alpha(0.75);
         vertical-alignment: center;
+        horizontal-alignment: right;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
     }
-    if !root.unavailable: Button { text: "Проверить"; accessible-label: "Проверить ping"; enabled: !root.ping.checking; clicked => { root.check(); } }
+    Button { text: "Проверить"; accessible-label: "Проверить ping"; enabled: !root.ping.checking; clicked => { root.check(); } }
 }
 
 // «Логин» and «Пароль» of an OpenVPN that asks for them, in one grid so «Сохранить» sees both.
@@ -815,10 +815,7 @@ export component DesktopWindow inherits Window {
     // Bumped when pings change, so the routes editor asks again.
     in property <int> ping-version;
     in property <bool> pinging-batch;
-    private property <PingView> route-ping: root.ping-of(root.current.vpn, root.ping-version, root.on-windows);
-    private property <string> route-tunnel-status: root.online ? root.tunnel-status-for(root.live-routes, root.current.id, root.current.vpn) : "";
-    private property <bool> route-ping-unavailable: root.route-vpn >= 0
-        && root.server-ping-unavailable(root.current.vpn, root.vpn-options[root.route-vpn].kind);
+    private property <PingView> route-ping: root.ping-of(root.current.vpn, root.ping-version);
     in-out property <bool> show-traffic;
 
     callback toggle-routing(bool);
@@ -837,9 +834,7 @@ export component DesktopWindow inherits Window {
     callback prefer-remote(string, int);
     callback ping-vpn(string);
     callback ping-servers(string);
-    pure callback ping-of(string, int, bool) -> PingView;
-    pure callback tunnel-status-for([Route], string, string) -> string;
-    pure callback vpn-in-use([Route], string) -> bool;
+    pure callback ping-of(string, int) -> PingView;
     callback drop-file(string);
     callback open-url(string);
     callback replace-profile(string, string);
@@ -893,12 +888,6 @@ export component DesktopWindow inherits Window {
         root.sheet-direction = direction;
         root.sheet-error = "";
         root.sheet = "add";
-    }
-
-    pure function server-ping-unavailable(vpn: string, kind: string) -> bool {
-        // Windows holds the server address for the WireGuard engine while the VPN runs.
-        return root.on-windows && (root.running || root.routing-transition || root.switching)
-            && (kind == "wireguard" || kind == "amneziawg") && root.vpn-in-use(root.live-routes, vpn);
     }
 
     public function show-dialog() { message-dialog.show(); }
@@ -1412,24 +1401,10 @@ export component DesktopWindow inherits Window {
                                                 }
                                             }
                                         }
-                                        if root.route-tunnel-status != "": Row {
-                                            Hint { text: "Состояние VPN"; }
-                                            HorizontalLayout {
-                                                spacing: 8px;
-                                                Text { text: root.route-tunnel-status; color: Palette.foreground; vertical-alignment: center; horizontal-stretch: 1; }
-                                                if root.route-ping-unavailable: Button {
-                                                    text: "Обновить";
-                                                    accessible-label: "Обновить состояние VPN";
-                                                    enabled: !root.busy;
-                                                    clicked => { root.refresh(); }
-                                                }
-                                            }
-                                        }
                                         if root.current.vpn != "direct" && root.route-ping.shown: Row {
-                                            Hint { text: root.on-windows ? "Ping сервера" : "Ping"; }
+                                            Hint { text: "Ping"; }
                                             PingValue {
                                                 ping: root.route-ping;
-                                                unavailable: root.route-ping-unavailable;
                                                 check => { root.ping-vpn(root.current.vpn); }
                                             }
                                         }
@@ -1609,18 +1584,14 @@ export component DesktopWindow inherits Window {
                                 Hint { colspan: 2; text: "Если выбранный сервер не ответит, OpenVPN попробует остальные по порядку из профиля."; }
                             }
                             if profile.kind != "xray" && profile.ping.shown: Row {
-                                Hint { text: root.on-windows ? "Ping сервера" : "Ping"; }
-                                PingValue {
-                                    ping: profile.ping;
-                                    unavailable: root.server-ping-unavailable(profile.id, profile.kind);
-                                    check => { root.ping-vpn(profile.id); }
-                                }
+                                Hint { text: "Ping"; }
+                                PingValue { ping: profile.ping; check => { root.ping-vpn(profile.id); } }
                             }
                             if profile.kind != "xray" && profile.ping.shown: Row {
                                 Hint {
                                     colspan: 2;
                                     text: root.on-windows
-                                        ? "ICMP до сервера. Сервер может пропускать трафик VPN и не отвечать на ICMP."
+                                        ? "При подключённом VPN измеряется задержка до 1.1.1.1 по маршруту через этот туннель. При отключённом VPN проверяется адрес сервера."
                                         : "ICMP до сервера. Многие серверы и хостинги не отвечают на ping, хотя VPN через них работает: тогда здесь будет «нет ответа». Когда VPN подключён, ping идёт через туннель — это точнее.";
                                 }
                             }

@@ -24,6 +24,7 @@ namespace Commutator
             DescribesSavedVpnsAndTheirActions();
             Console.WriteLine("OK: the VPN page gets servers, login state, subscription and pings, and its actions reach the service.");
             PingsAListOneServerAtATime();
+            PingsTheSelectedTunnelWithoutFallingBackToTheServer();
             Console.WriteLine("OK: a list of servers is pinged a few at a time and counted.");
             Console.WriteLine("OK: a checked site comes to the window as its address, answer, way and shared address.");
             AnswersPollsWhileAnotherRequestWaits();
@@ -476,7 +477,7 @@ namespace Commutator
             Equal("second.example", (string)((Dictionary<string, object>)work["ping"])["host"]);
             var home = profile(snapshot, wg);
             Equal("AmneziaWG", (string)home["detail"]);
-            Equal("wg.example", (string)((Dictionary<string, object>)home["ping"])["key"]);
+            Equal(wg + "|wg.example", (string)((Dictionary<string, object>)home["ping"])["key"]);
             var link = profile(snapshot, xray);
             var linkServer = (Dictionary<string, object>)((System.Collections.ArrayList)link["servers"])[0];
             Equal("x.example:443", (string)((Dictionary<string, object>)linkServer["ping"])["key"]);
@@ -549,10 +550,50 @@ namespace Commutator
             Equal("5", most.ToString());
             var results = pings.Results();
             Equal("8", results.Count.ToString());
-            Equal("40", results["s3"].ToString());
-            Equal("True", (!results["silent"].HasValue).ToString());
+            Equal("40", results["s3"].Milliseconds.ToString());
+            Equal("True", (!results["silent"].Milliseconds.HasValue).ToString());
             if (results.ContainsKey("other"))
                 throw new Exception("A second list waits for the first.");
+        }
+
+        private static void PingsTheSelectedTunnelWithoutFallingBackToTheServer()
+        {
+            uint? currentInterface = null;
+            int serverCalls = 0, tunnelCalls = 0;
+            var pings = new DesktopPings(
+                target => { serverCalls++; return 17; },
+                profile =>
+                {
+                    Equal("test.conf", profile);
+                    return currentInterface;
+                },
+                index =>
+                {
+                    Equal("23", index.ToString());
+                    tunnelCalls++;
+                    return 41;
+                });
+            var targets = new[] { new DesktopPings.Target { key = "test.conf|vpn.example", host = "vpn.example" } };
+            Func<DesktopPings.Result> check = () =>
+            {
+                pings.Start(targets, "", "test.conf");
+                WaitUntil(() => pings.Running().Length == 0);
+                return pings.Results()[targets[0].key];
+            };
+
+            var server = check();
+            Equal("17", server.Milliseconds.ToString());
+            Equal("", server.Path);
+            currentInterface = 23;
+            var tunnel = check();
+            Equal("41", tunnel.Milliseconds.ToString());
+            Equal("tunnel", tunnel.Path);
+            currentInterface = 0;
+            var unavailable = check();
+            Equal("unavailable", unavailable.Path);
+            Equal("False", unavailable.Milliseconds.HasValue.ToString());
+            Equal("1", serverCalls.ToString());
+            Equal("1", tunnelCalls.ToString());
         }
 
         private static void RefreshesDesktopOverviewChecks()
@@ -1651,6 +1692,12 @@ namespace Commutator
             Equal("12 0", system.Policy.Fallback + " " + system.Policy.Fallback6);
             Equal("", system.Route("::/1") + system.Route("8000::/1"));
             Equal("12 via 0.0.0.0", system.Route("0.0.0.0/1"));
+            Equal("12", session.PingInterface("home.ovpn").ToString());
+            Equal("0", session.PingInterface("work.ovpn").ToString());
+            Equal("False", session.PingInterface("office.ovpn").HasValue.ToString());
+            session.ReserveEndpoint(DesktopPings.TunnelAddress);
+            Equal("0", session.PingInterface("home.ovpn").ToString());
+            session.ReleaseEndpoint(DesktopPings.TunnelAddress);
             // Each direction's IPv6 goes where its VPN can carry it: into «Работа», out directly, or
             // nowhere for «Дом» and for «Офис» while it is down; «Мягкий» goes direct meanwhile.
             string laid = system.Networks6();

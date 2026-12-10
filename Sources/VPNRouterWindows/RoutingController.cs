@@ -423,6 +423,8 @@ namespace Commutator
                 return CheckConnection(request[1]);
             if (request.Length == 2 && request[0] == "directions.check-server")
                 return CheckServer(request[1]);
+            if (request.Length == 2 && request[0] == "directions.ping-interface")
+                return PingInterface(request[1]);
             if (request.Length == 1 && request[0] == "directions.dns-check")
                 return CheckDirectionsDns();
             lock (gate)
@@ -1025,6 +1027,19 @@ namespace Commutator
             }
             return new[] { direction == null ? "Направление выключено или недоступно." :
                 direction.Name + " · " + session.CheckConnection(direction, token) };
+        }
+
+        private string[] PingInterface(string profile)
+        {
+            SplitRoutingSession session;
+            lock (gate)
+            {
+                if (phase == Stopping || phase == CleanupRequired)
+                    return new[] { "0" };
+                session = directionUpdates == null ? null : directionUpdates.Session;
+            }
+            var index = session == null ? null : session.PingInterface(profile);
+            return new[] { index.HasValue ? index.Value.ToString(CultureInfo.InvariantCulture) : "server" };
         }
 
         // The direction's DNS check, which the overview no longer offers (decision №04), for the

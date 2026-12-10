@@ -197,6 +197,7 @@ struct ServerData {
 #[serde(default)]
 struct Pings {
     pings: HashMap<String, Option<i64>>,
+    ping_paths: HashMap<String, String>,
     pinging: HashSet<String>,
     ping_batch: Option<PingBatch>,
 }
@@ -210,18 +211,16 @@ struct PingBatch {
 }
 
 impl Pings {
-    fn view(&self, target: Option<&PingTarget>, on_windows: bool) -> PingView {
+    fn view(&self, target: Option<&PingTarget>) -> PingView {
         let Some(target) = target.filter(|target| !target.key.is_empty()) else {
             return PingView::default();
         };
         let answer = self.pings.get(&target.key);
-        let text = match answer {
-            Some(None) if on_windows && (target.udp || target.port <= 0) => {
-                "нет ответа ICMP".into()
-            }
-            Some(None) if on_windows => "нет соединения TCP".into(),
-            Some(ms) => view::ping_text(*ms),
-            None => "—".into(),
+        let value = answer.map_or_else(|| "—".into(), |ms| view::ping_text(*ms));
+        let text = match self.ping_paths.get(&target.key).map(String::as_str) {
+            Some("tunnel") => format!("{value} · через VPN"),
+            Some("unavailable") => "Нет маршрута через этот VPN".into(),
+            _ => value,
         };
         PingView {
             shown: true,
@@ -651,34 +650,25 @@ fn present(state: &Snapshot, clock: Clock) -> (Vec<Route>, String) {
         .routes
         .iter()
         .zip(&rows)
-        .map(|(data, row)| {
-            let dot = row.dot(state.running);
-            Route {
-                detail: row
-                    .subtitle(
-                        &ProfileData::title(&state.choices, &data.vpn),
-                        state.running,
-                        clock,
-                    )
-                    .into(),
-                dot: dot.into(),
-                tunnel_status: row
-                    .tunnel
-                    .filter(|_| !dot.is_empty())
-                    .map(|tunnel| tunnel.phase.title())
-                    .unwrap_or_default()
-                    .into(),
-                fix_profile: row.broken,
-                show_log: row.shows_log(),
-                warning: data
-                    .quota
-                    .as_ref()
-                    .filter(|_| data.enabled)
-                    .and_then(|quota| quota.warning(clock))
-                    .unwrap_or_default()
-                    .into(),
-                ..Route::from(data.clone())
-            }
+        .map(|(data, row)| Route {
+            detail: row
+                .subtitle(
+                    &ProfileData::title(&state.choices, &data.vpn),
+                    state.running,
+                    clock,
+                )
+                .into(),
+            dot: row.dot(state.running).into(),
+            fix_profile: row.broken,
+            show_log: row.shows_log(),
+            warning: data
+                .quota
+                .as_ref()
+                .filter(|_| data.enabled)
+                .and_then(|quota| quota.warning(clock))
+                .unwrap_or_default()
+                .into(),
+            ..Route::from(data.clone())
         })
         .collect();
     (
@@ -1073,7 +1063,6 @@ impl Shell {
     /// The «VPN» page from what the client sent, the pings it keeps and the errors of actions.
     fn show_vpns(&self, window: &DesktopWindow) {
         let clock = self.clock.get();
-        let on_windows = window.get_on_windows();
         let pings = self.pings.borrow();
         let errors = self.vpn_errors.borrow();
         let acting = self.vpn_action.borrow().as_ref().map(|(_, id)| id.clone());
@@ -1094,7 +1083,7 @@ impl Shell {
                         value: format!(
                             "{} · {}",
                             server.protocol,
-                            pings.view(server.ping.as_ref(), on_windows).text
+                            pings.view(server.ping.as_ref()).text
                         )
                         .trim_start_matches(" · ")
                         .into(),
@@ -1110,7 +1099,7 @@ impl Shell {
                     has_username: data.has_username || !data.username.is_empty(),
                     has_password: data.has_password,
                     has_key_password: data.has_key_password,
-                    ping: pings.view(data.ping.as_ref(), on_windows),
+                    ping: pings.view(data.ping.as_ref()),
                     servers_title: if data.servers.len() == 1 {
                         "Сервер".into()
                     } else {
@@ -1164,16 +1153,16 @@ impl Shell {
     }
 
     /// The «Ping» row of whatever a direction runs, in «Маршруты».
-    fn ping_of(&self, id: &str, on_windows: bool) -> PingView {
-        self.pings
-            .borrow()
-            .view(self.ping_target(id).as_ref(), on_windows)
+    fn ping_of(&self, id: &str) -> PingView {
+        self.pings.borrow().view(self.ping_target(id).as_ref())
     }
 
     /// «Проверить» of one ping row.
     fn ping(&self, id: &str) -> Next {
         match self.ping_target(id) {
-            Some(target) => Next::Send(json!({"op": "ping", "targets": [target], "batch": ""})),
+            Some(target) => {
+                Next::Send(json!({"op": "ping", "id": id, "targets": [target], "batch": ""}))
+            }
             None => Next::Nothing,
         }
     }
@@ -2305,14 +2294,6 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
             .position(|vpn| vpn.id == id)
             .map_or(-1, |i| i as i32)
     });
-    window.on_tunnel_status_for(|live, id, vpn| {
-        // A changed VPN in the draft does not inherit the applied VPN's state.
-        live.iter()
-            .find(|route| route.id == id && route.vpn == vpn)
-            .map(|route| route.tunnel_status)
-            .unwrap_or_default()
-    });
-    window.on_vpn_in_use(|live, vpn| live.iter().any(|route| route.enabled && route.vpn == vpn));
     window.on_servers_for(|choices, parent| {
         model(
             choices
@@ -2577,10 +2558,10 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
     }
     {
         let showing = Rc::downgrade(shell);
-        window.on_ping_of(move |id, _version, on_windows| {
+        window.on_ping_of(move |id, _version| {
             showing
                 .upgrade()
-                .map(|shell| shell.ping_of(&id, on_windows))
+                .map(|shell| shell.ping_of(&id))
                 .unwrap_or_default()
         });
     }
@@ -3492,7 +3473,7 @@ mod tests {
                 {"name":"Нидерланды","protocol":"VLESS","ping":{"key":"n:443","host":"n","port":443}}]}
         ]);
         snapshot["choices"] = json!([{"id":"office","name":"Офис"}]);
-        snapshot["pings"] = json!({"h:1": 42, "b.example": null, "n:443": null});
+        snapshot["pings"] = json!({"h:1": 42, "b.example": null});
         let harness = Harness::new(snapshot.clone());
         let window = &harness.window;
         window
@@ -3503,11 +3484,7 @@ mod tests {
         for text in [
             "«Работа»",
             "не используется",
-            if cfg!(windows) {
-                "нет ответа ICMP"
-            } else {
-                "нет ответа"
-            },
+            "нет ответа",
             "Активна",
             "до 11 дек. 2026 г.",
             "1,07 ГБ из 10,74 ГБ",
@@ -3515,11 +3492,7 @@ mod tests {
             "Серверы: 2",
             "Германия",
             "Hysteria2 · 42 мс",
-            if cfg!(windows) {
-                "VLESS · нет соединения TCP"
-            } else {
-                "VLESS · нет ответа"
-            },
+            "VLESS · —",
             "Если выбранный сервер не ответит, OpenVPN попробует остальные по порядку из профиля.",
         ] {
             assert!(exists(window, text, AccessibleRole::Text), "{text}");
@@ -3545,7 +3518,7 @@ mod tests {
         button(window, "Проверить ping").invoke_accessible_default_action();
         assert_eq!(
             harness.next_request(),
-            json!({"op":"ping","targets":[{"key":"b.example","host":"b.example","port":0,"udp":false}],"batch":""})
+            json!({"op":"ping","id":"office","targets":[{"key":"b.example","host":"b.example","port":0,"udp":false}],"batch":""})
         );
 
         window.invoke_prefer_remote("office".into(), 0);
@@ -4334,73 +4307,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wireguard_server_ping_is_available_when_the_main_vpn_is_off() {
-        let mut snapshot = state(
-            true,
-            json!([{"id":"personal","name":"Личный","vpn":"profile","enabled":true,
-                   "tunnel":{"phase":"connected"}}]),
-        );
-        snapshot["profiles"] = json!([
-            {"id":"profile","name":"Тестовый","detail":"WireGuard",
-             "kind":"amneziawg","ping":{"key":"vpn.example","host":"vpn.example"}},
-            {"id":"other","name":"Другой","detail":"OpenVPN","kind":"openvpn"},
-        ]);
-        snapshot["choices"] = snapshot["profiles"].clone();
-        let harness = Harness::new(snapshot.clone());
-        let window = &harness.window;
-        window.set_on_windows(true);
-        harness.open_routes(0);
-
-        snapshot["pings"] = json!({"vpn.example": null});
-        harness.reply("poll", json!({"state": snapshot.clone()}));
-        assert!(exists(window, "Ping сервера", AccessibleRole::Text));
-        assert!(exists(window, "Подключён", AccessibleRole::Text));
-        assert!(exists(
-            window,
-            "Доступен при отключённом VPN",
-            AccessibleRole::Text
-        ));
-        assert!(!exists(window, "нет ответа ICMP", AccessibleRole::Text));
-        assert!(!exists(window, "Проверить ping", AccessibleRole::Button));
-        button(window, "Обновить состояние VPN").invoke_accessible_default_action();
-        assert_eq!(harness.next_request(), json!({"op":"snapshot"}));
-
-        snapshot["routes"][0]["tunnel"]["phase"] = json!("reconnecting");
-        harness.reply("snapshot", json!({"state": snapshot.clone()}));
-        assert!(!exists(window, "Подключён", AccessibleRole::Text));
-        assert!(exists(window, "Переподключение", AccessibleRole::Text));
-
-        window.invoke_pick_vpn(2);
-        settle();
-        assert_eq!(harness.draft()[0].vpn, "other");
-        assert!(!exists(window, "Переподключение", AccessibleRole::Text));
-
-        window.set_page(2);
-        settle();
-        assert!(exists(
-            window,
-            "Доступен при отключённом VPN",
-            AccessibleRole::Text
-        ));
-        assert!(!exists(window, "Проверить ping", AccessibleRole::Button));
-
-        snapshot["phase"] = json!("off");
-        snapshot["running"] = json!(false);
-        snapshot["routes"][0]["tunnel"] = Value::Null;
-        harness.reply("poll", json!({"state": snapshot.clone()}));
-        assert!(!exists(
-            window,
-            "Доступен при отключённом VPN",
-            AccessibleRole::Text
-        ));
-        button(window, "Проверить ping").invoke_accessible_default_action();
-        assert_eq!(harness.next_request()["targets"][0]["host"], "vpn.example");
-        snapshot["pings"] = json!({"vpn.example": 21});
-        harness.reply("ping", json!({"state": snapshot}));
-        assert!(exists(window, "21 мс", AccessibleRole::Text));
-    }
-
-    #[test]
     fn the_routes_editor_pings_what_the_direction_runs() {
         let mut snapshot = state(false, json!([route("work", "Работа", true, "")]));
         snapshot["choices"] =
@@ -4411,7 +4317,12 @@ mod tests {
         harness.open_routes(0);
         assert!(exists(window, "12 мс", AccessibleRole::Text));
         button(window, "Проверить ping").invoke_accessible_default_action();
-        assert_eq!(harness.next_request()["targets"][0]["host"], "p.example");
+        let request = harness.next_request();
+        assert_eq!(request["targets"][0]["host"], "p.example");
+        assert_eq!(
+            request["id"], "profile",
+            "the client must identify the selected VPN"
+        );
         snapshot["pinging"] = json!(["p"]);
         harness.reply("ping", json!({"state": snapshot.clone()}));
         assert!(exists(
@@ -4420,11 +4331,22 @@ mod tests {
             AccessibleRole::ProgressIndicator
         ));
         snapshot["pinging"] = json!([]);
-        harness.reply("poll", json!({"state": snapshot}));
+        snapshot["pings"] = json!({"p": 24});
+        snapshot["ping_paths"] = json!({"p": "tunnel"});
+        harness.reply("poll", json!({"state": snapshot.clone()}));
+        assert!(exists(window, "24 мс · через VPN", AccessibleRole::Text));
         assert!(!exists(
             window,
             "Проверка ping",
             AccessibleRole::ProgressIndicator
+        ));
+        snapshot["pings"] = json!({"p": null});
+        snapshot["ping_paths"] = json!({"p": "unavailable"});
+        harness.reply("poll", json!({"state": snapshot}));
+        assert!(exists(
+            window,
+            "Нет маршрута через этот VPN",
+            AccessibleRole::Text
         ));
     }
 
