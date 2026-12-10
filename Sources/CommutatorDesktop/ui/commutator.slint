@@ -1343,6 +1343,7 @@ export component DesktopWindow inherits Window {
                                 x: root.content-inset;
                                 padding-top: 16px;
                                 padding-bottom: 18px;
+                                alignment: root.shows-custom-rules ? LayoutAlignment.stretch : LayoutAlignment.start;
                                 spacing: 10px;
                                 if root.rules-error != "": Text {
                                     text: root.rules-error;
