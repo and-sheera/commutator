@@ -114,3 +114,30 @@ if (-not $own -or @((Get-DnsClientNrptPolicy -Effective)).Count -ne 1) { throw '
 <restore>
 if ($own) { throw 'Catch-all was not removed' }
 '@
+
+Invoke-PolicyTest 'The catch-all may take a moment to become effective' @'
+$fixtureRule = $null
+$script:missingCatchAll = $true
+function Get-DnsClientNrptPolicy([switch]$Effective) {
+    if (-not $own) { return }
+    if ($script:missingCatchAll) {
+        $script:missingCatchAll = $false
+        return
+    }
+    $own
+}
+'@ @'
+<start>
+if (-not $own -or $script:missingCatchAll) { throw 'The rule was not verified' }
+<restore>
+'@
+
+Invoke-PolicyTest 'An effective rule that bypasses the DNS proxy still blocks startup' @'
+$fixtureRule = $null
+function Get-DnsClientNrptPolicy([switch]$Effective) {
+    if ($own) {
+        $own
+        [pscustomobject]@{ Namespace = 'managed.example.test'; NameServers = @([ipaddress]'1.1.1.1') }
+    }
+}
+'@ '<start>' 3

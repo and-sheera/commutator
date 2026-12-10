@@ -57,9 +57,15 @@ if ($effective.Count) {
 }
 
 Add-DnsClientNrptRule -Namespace '.' -NameServers $loopback -DisplayName $ownRule
-$effective = @(Get-DnsClientNrptPolicy -Effective)
-if (-not ($effective | Where-Object { $_.Namespace -eq '.' }) -or
-    ($effective | Where-Object { -not (Uses-DnsServer $_ $loopback) })) { exit 3 }
+# Windows can publish the effective policy after the local rule has been written.
+$applyTime = [Diagnostics.Stopwatch]::StartNew()
+while ($true) {
+    $effective = @(Get-DnsClientNrptPolicy -Effective)
+    if (($effective | Where-Object { $_.Namespace -eq '.' }) -and
+        -not ($effective | Where-Object { -not (Uses-DnsServer $_ $loopback) })) { break }
+    if ($applyTime.ElapsedMilliseconds -ge 2000) { exit 3 }
+    Start-Sleep -Milliseconds 100
+}
 Clear-DnsClientCache
 ";
 
