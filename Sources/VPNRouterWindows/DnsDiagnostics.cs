@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 
 namespace Commutator
 {
@@ -16,7 +17,9 @@ namespace Commutator
     internal sealed class DnsDiagnostics
     {
         private const int Capacity = 32;
+        private const int ResolverRouteCapacity = 8;
         private readonly Queue<Entry> failures = new Queue<Entry>();
+        private readonly Queue<Entry> resolverRoutes = new Queue<Entry>();
         private Entry latest;
 
         private sealed class Entry
@@ -60,6 +63,38 @@ namespace Commutator
                 minimumPrefix, selected.Index, selected.Prefix));
         }
 
+        public void RecordResolverRouteSnapshot(uint index, byte requestedPrefix, RouteSelection selected, RouteTableSnapshot snapshot)
+        {
+            var candidates = snapshot.Candidates.Select(row => string.Format(CultureInfo.InvariantCulture,
+                "if={0}/prefix={1}/metric={2}/protocol={3}/validSec={4}/onLink={5}/expectedHop={6}",
+                row.Index, row.Prefix, row.Metric, row.Protocol,
+                row.ValidLifetime == uint.MaxValue ? "infinite" : row.ValidLifetime.ToString(CultureInfo.InvariantCulture),
+                row.OnLink, row.ExpectedNextHop));
+            RecordResolverRouteEvent(string.Format(CultureInfo.InvariantCulture,
+                "ResolverRouteSnapshot interface={0} requestedPrefix={1} selectedInterface={2} selectedPrefix={3} lookupCode={4} " +
+                "exactRouteCode={5} boundCode={6} boundInterface={7} boundPrefix={8} tableCode={9} matchingRoutes={10} rows=[{11}]",
+                index, requestedPrefix, selected.Index, selected.Prefix, selected.Code,
+                snapshot.ExactRouteCode, snapshot.BoundRoute.Code, snapshot.BoundRoute.Index, snapshot.BoundRoute.Prefix,
+                snapshot.TableCode, snapshot.MatchingCount, string.Join("; ", candidates)));
+        }
+
+        public void RecordResolverRouteRecovered(RouteSelection selected)
+        {
+            RecordResolverRouteEvent(string.Format(CultureInfo.InvariantCulture,
+                "ResolverRouteRecovered interface={0} selectedPrefix={1}", selected.Index, selected.Prefix));
+        }
+
+        private void RecordResolverRouteEvent(string entry)
+        {
+            // Socket errors can fill the main queue while the operator opens the log.
+            lock (failures)
+            {
+                if (resolverRoutes.Count == ResolverRouteCapacity)
+                    resolverRoutes.Dequeue();
+                resolverRoutes.Enqueue(new Entry(entry, DateTime.UtcNow));
+            }
+        }
+
         private void Record(DnsFailure stage, uint index, long code, string details)
         {
             // Only stage identifiers, timestamps and non-address metadata can reach the operator's report.
@@ -83,7 +118,7 @@ namespace Commutator
         public string[] Snapshot()
         {
             lock (failures)
-                return Array.ConvertAll(failures.ToArray(), entry => entry.ToString());
+                return failures.Concat(resolverRoutes).Select(entry => entry.ToString()).ToArray();
         }
     }
 }

@@ -38,6 +38,7 @@ namespace Commutator
         private RoutingPolicy policy;
         private IReadOnlyDictionary<IPPrefix, uint> networks = new Dictionary<IPPrefix, uint>();
         private Dictionary<IPAddress, DnsUpstream> resolvers = new Dictionary<IPAddress, DnsUpstream>();
+        private readonly Dictionary<IPAddress, DateTime> resolverRouteSnapshots = new Dictionary<IPAddress, DateTime>();
         private readonly Dictionary<string, IPAddress[]> endpointNames = new Dictionary<string, IPAddress[]>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> connected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> ownDns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -222,6 +223,7 @@ namespace Commutator
                     diagnostics.Record(DnsFailure.NoIPv6Gateway, direct.Index);
                     reportedNoGateway6 = true;
                 }
+                var previousResolvers = resolvers;
                 resolvers = networkDns.ToDictionary(address => address, address => direct);
                 foreach (var direction in settings.Items.Where(item => item.Enabled))
                 {
@@ -232,6 +234,12 @@ namespace Commutator
                         if (!resolvers.ContainsKey(server) && !endpoints.ContainsKey(server) && IsUnicast4(server) &&
                             PathIndex(policy.ForAddress(server, Array.Empty<string>())) == upstream.Index)
                             resolvers.Add(server, upstream);
+                }
+                foreach (var address in resolverRouteSnapshots.Keys.ToArray())
+                {
+                    DnsUpstream owner;
+                    if (!resolvers.TryGetValue(address, out owner) || previousResolvers[address].Index != owner.Index)
+                        resolverRouteSnapshots.Remove(address);
                 }
 
                 var exceptions = new[] { new IPPrefix(IPAddress.Parse("127.0.0.0"), 8) }
@@ -256,12 +264,37 @@ namespace Commutator
                 {
                     DnsUpstream owner;
                     if (resolvers.TryGetValue(address, out owner) && bindings[address].Path.Resolver &&
-                        UsesExpectedRoute(address, owner.Index, DnsFailure.ResolverRouteNotSelected))
+                        ResolverRouteIsUsable(address, owner.Index))
                         servers.Add(new DnsServer(address, owner.Index));
                 }
                 if (!upstream.Servers.SequenceEqual(servers))
                     upstream.Servers = servers.ToArray();
             }
+        }
+
+        private bool ResolverRouteIsUsable(IPAddress address, uint index)
+        {
+            var selected = system.BestRoute(address);
+            if (selected.UsesAdapter(index))
+            {
+                if (resolverRouteSnapshots.Remove(address))
+                    diagnostics.RecordResolverRouteRecovered(selected);
+                return true;
+            }
+
+            diagnostics.RecordRoute(DnsFailure.ResolverRouteNotSelected, index, ipv6: false, minimumPrefix: 0, selected: selected);
+            // Capture the first failure and sample a persistent one without reading the whole table on every retry.
+            var now = system.Now;
+            DateTime last;
+            ManagedRoute expected;
+            if ((!resolverRouteSnapshots.TryGetValue(address, out last) || now - last >= TimeSpan.FromSeconds(5) || now < last) &&
+                TryRoute(address, index, IPPrefix.HostPrefix(address), out expected))
+            {
+                resolverRouteSnapshots[address] = now;
+                diagnostics.RecordResolverRouteSnapshot(expected.Index, expected.Prefix, selected,
+                    system.CaptureRouteTable(expected, selected));
+            }
+            return false;
         }
 
         private bool IsEndpoint(string name)

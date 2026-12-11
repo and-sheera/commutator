@@ -138,12 +138,50 @@ namespace Commutator
         }
     }
 
+    internal struct RouteCandidate
+    {
+        public readonly uint Index, Metric, Protocol, ValidLifetime;
+        public readonly byte Prefix;
+        public readonly bool OnLink, ExpectedNextHop;
+
+        public RouteCandidate(uint index, byte prefix, uint metric, uint protocol, uint validLifetime,
+            bool onLink, bool expectedNextHop)
+        {
+            Index = index;
+            Prefix = prefix;
+            Metric = metric;
+            Protocol = protocol;
+            ValidLifetime = validLifetime;
+            OnLink = onLink;
+            ExpectedNextHop = expectedNextHop;
+        }
+    }
+
+    internal sealed class RouteTableSnapshot
+    {
+        public readonly uint ExactRouteCode, TableCode;
+        public readonly RouteSelection BoundRoute;
+        public readonly int MatchingCount;
+        public readonly RouteCandidate[] Candidates;
+
+        public RouteTableSnapshot(uint exactRouteCode, RouteSelection boundRoute, uint tableCode,
+            int matchingCount, RouteCandidate[] candidates)
+        {
+            ExactRouteCode = exactRouteCode;
+            BoundRoute = boundRoute;
+            TableCode = tableCode;
+            MatchingCount = matchingCount;
+            Candidates = candidates;
+        }
+    }
+
     /// The Windows calls the routing session makes, so its decisions can be checked without
     /// changing the machine's routes and filters.
     internal interface IRoutingSystem
     {
         DateTime Now { get; }
         RouteSelection BestRoute(IPAddress address);
+        RouteTableSnapshot CaptureRouteTable(ManagedRoute expected, RouteSelection selected);
         /// A row for the same destination on another interface, which ours could not outrank.
         bool HasOtherRoute(IPPrefix destination, uint index);
         bool RouteExists(ManagedRoute route);
@@ -165,6 +203,11 @@ namespace Commutator
         public RouteSelection BestRoute(IPAddress address)
         {
             return WindowsIPv4.BestRoute(address);
+        }
+
+        public RouteTableSnapshot CaptureRouteTable(ManagedRoute expected, RouteSelection selected)
+        {
+            return WindowsIPv4.CaptureRouteTable(expected, selected);
         }
 
         public bool HasOtherRoute(IPPrefix destination, uint index)

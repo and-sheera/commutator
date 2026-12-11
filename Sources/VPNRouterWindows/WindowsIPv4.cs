@@ -75,14 +75,7 @@ namespace Commutator
         public static RouteSelection BestRoute(IPAddress address)
         {
             if (address.AddressFamily == AddressFamily.InterNetworkV6)
-            {
-                var destination = Socket(address);
-                ForwardRow best;
-                SocketAddress source;
-                uint result = GetBestRoute2(IntPtr.Zero, 0, IntPtr.Zero, ref destination, 0, out best, out source);
-                return result == 0 ? new RouteSelection(0, best.InterfaceIndex, best.Destination.Length) :
-                    new RouteSelection(result, 0, -1);
-            }
+                return BestRouteOnInterface(address, 0);
             IPv4Route route;
             uint target = BitConverter.ToUInt32(address.GetAddressBytes(), 0);
             uint code = GetBestRoute(target, 0, out route);
@@ -96,6 +89,48 @@ namespace Commutator
                 mask <<= 1;
             }
             return new RouteSelection(0, route.InterfaceIndex, prefix);
+        }
+
+        private static RouteSelection BestRouteOnInterface(IPAddress address, uint index)
+        {
+            var destination = Socket(address);
+            ForwardRow best;
+            SocketAddress source;
+            uint result = GetBestRoute2(IntPtr.Zero, index, IntPtr.Zero, ref destination, 0, out best, out source);
+            return result == 0 ? new RouteSelection(0, best.InterfaceIndex, best.Destination.Length) :
+                new RouteSelection(result, 0, -1);
+        }
+
+        public static RouteTableSnapshot CaptureRouteTable(ManagedRoute expected, RouteSelection selected)
+        {
+            // Compare the exact route key with the normal lookup and a lookup constrained to the expected interface.
+            var exact = Route(expected);
+            uint exactCode = GetIpForwardEntry2(ref exact);
+            var bound = BestRouteOnInterface(expected.Address, expected.Index);
+            try
+            {
+                var matching = ReadForwardRows(expected.IsIPv6 ? InterNetworkV6 : InterNetwork)
+                    .Where(row => new IPPrefix(Address(row.Destination.Address), row.Destination.Length).Contains(expected.Address))
+                    .Select(row =>
+                    {
+                        var nextHop = Address(row.NextHop);
+                        return new RouteCandidate(row.InterfaceIndex, row.Destination.Length, row.Metric, row.Protocol,
+                            row.ValidLifetime, nextHop.Equals(expected.IsIPv6 ? IPAddress.IPv6Any : IPAddress.Any),
+                            nextHop.Equals(expected.NextHop));
+                    }).ToArray();
+                // Keep both the expected row and the selected prefix in view even with many matching networks.
+                var candidates = matching.OrderByDescending(row => row.Index == expected.Index &&
+                        row.Prefix == expected.Prefix && row.ExpectedNextHop)
+                    .ThenByDescending(row => row.Index == selected.Index && row.Prefix == selected.Prefix)
+                    .ThenByDescending(row => row.Prefix).ThenBy(row => row.Metric).ThenBy(row => row.Index)
+                    .Take(6).ToArray();
+                return new RouteTableSnapshot(exactCode, bound, 0, matching.Length, candidates);
+            }
+            catch (Win32Exception error)
+            {
+                return new RouteTableSnapshot(exactCode, bound, unchecked((uint)error.NativeErrorCode), 0,
+                    Array.Empty<RouteCandidate>());
+            }
         }
 
         public static bool HasOtherRoute(IPPrefix destination, uint index)
@@ -147,8 +182,13 @@ namespace Commutator
 
         private static ForwardRow[] ReadRoutes6()
         {
+            return ReadForwardRows(InterNetworkV6);
+        }
+
+        private static ForwardRow[] ReadForwardRows(ushort family)
+        {
             IntPtr table;
-            uint result = GetIpForwardTable2(InterNetworkV6, out table);
+            uint result = GetIpForwardTable2(family, out table);
             if (result != 0)
                 throw new Win32Exception((int)result);
             try

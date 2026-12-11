@@ -1607,6 +1607,8 @@ namespace Commutator
             public FilterPolicy Policy;
             public uint Physical;
             public IPAddress RedirectedHost;
+            public bool DropRedirectedHostRoute;
+            public int CapturedRouteTables;
 
             public DateTime Now { get { return Clock; } }
 
@@ -1621,9 +1623,26 @@ namespace Commutator
                 return new RouteSelection(0, best.Value.Index, best.Value.Prefix);
             }
 
+            public RouteTableSnapshot CaptureRouteTable(ManagedRoute expected, RouteSelection selected)
+            {
+                CapturedRouteTables++;
+                var matching = Routes.Where(route => new IPPrefix(route.Address, route.Prefix).Contains(expected.Address))
+                    .OrderByDescending(route => route.Prefix).ToArray();
+                var bound = matching.Where(route => route.Index == expected.Index)
+                    .Select(route => new RouteSelection(0, route.Index, route.Prefix)).DefaultIfEmpty(new RouteSelection(1168, 0, -1)).First();
+                var candidates = matching.Select(route => new RouteCandidate(route.Index, route.Prefix, 2718, 3,
+                    uint.MaxValue, route.NextHop.Equals(IPAddress.Any), route.NextHop.Equals(expected.NextHop))).ToArray();
+                return new RouteTableSnapshot(Routes.Contains(expected) ? 0u : 1168u, bound, 0, matching.Length, candidates);
+            }
+
             public bool HasOtherRoute(IPPrefix destination, uint index) { return false; }
             public bool RouteExists(ManagedRoute route) { return Routes.Contains(route); }
-            public uint AddRoute(ManagedRoute route) { Routes.Add(route); return 0; }
+            public uint AddRoute(ManagedRoute route)
+            {
+                if (!DropRedirectedHostRoute || !route.Address.Equals(RedirectedHost))
+                    Routes.Add(route);
+                return 0;
+            }
             public uint RemoveOwnedRoute(ManagedRoute route) { return Routes.Remove(route) ? 0u : 1168u; }
             public ICollection<IPAddress> OpenConnections() { return Open; }
             public IRoutingFilters OpenFilters(uint networkIndex) { return this; }
@@ -1834,29 +1853,69 @@ namespace Commutator
         {
             string folder = Path.Combine(catalog, "dns-route-diagnostics");
             Directory.CreateDirectory(folder);
+            try { CheckDnsRouteSnapshots(folder); }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void CheckDnsRouteSnapshots(string folder)
+        {
             var resolver = IPAddress.Parse("192.0.2.53");
             var system = new FakeRouting { Physical = 7, RedirectedHost = resolver };
-            var gateway = new IPv4Route { InterfaceIndex = 7 };
+            var nextHop = IPAddress.Parse("192.0.2.1");
+            var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(nextHop.GetAddressBytes(), 0) };
             var diagnostics = new DnsDiagnostics();
             var session = new SplitRoutingSession(folder, gateway, null, new[] { resolver }, diagnostics, system);
             session.InstallProtection(null, null);
             var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "");
-            session.Configure(new RoutingDirections("direct", new[] { direct }),
-                Array.Empty<KeyValuePair<string, DnsUpstream>>());
+            var rest = new RoutingDirection("rest", "Личный", true, "rest.conf", "");
+            session.Configure(new RoutingDirections("rest", new[] { direct, rest }),
+                new[] { new KeyValuePair<string, DnsUpstream>("rest.conf", new DnsUpstream(25) { Connected = true }) });
 
             var report = diagnostics.Snapshot();
             foreach (var expected in new[]
             {
                 "RouteNotSelected interface=7 code=0 family=IPv4 minimumPrefix=2 selectedInterface=25 selectedPrefix=1",
-                "ResolverRouteNotSelected interface=7 code=0 family=IPv4 minimumPrefix=0 selectedInterface=25 selectedPrefix=1"
+                "ResolverRouteNotSelected interface=7 code=0 family=IPv4 minimumPrefix=0 selectedInterface=25 selectedPrefix=1",
             })
                 if (!report.Any(line => line.EndsWith(" " + expected, StringComparison.Ordinal)))
                     throw new Exception("Missing route selection detail: " + expected);
-            if (report.Any(line => line.Contains(resolver.ToString())))
-                throw new Exception("DNS route logging exposed the resolver address.");
+            if (report.Any(line => line.Contains(resolver.ToString()) || line.Contains(nextHop.ToString())))
+                throw new Exception("DNS route logging exposed the resolver or gateway address.");
+            if (!report.Any(line => line.Contains("ResolverRouteSnapshot interface=7") &&
+                line.Contains("exactRouteCode=0") && line.Contains("boundPrefix=32") && line.Contains("tableCode=0") &&
+                line.Contains("if=7/prefix=32") && line.Contains("if=25/prefix=1")))
+                throw new Exception("The resolver failure must preserve the /32 and /1 rows: " + string.Join(" | ", report));
             Equal("Прямой выход · DNS обычной сети не ответил на тестовый запрос. · " +
                 "Интерфейс трафика 7, интерфейс DNS 7, DNS-серверов доступно для запроса: 0",
                 session.CheckConnection(direct, CancellationToken.None, includeInterfaces: true));
+
+            session.RetryRoutes();
+            Equal("1", system.CapturedRouteTables.ToString());
+            system.Routes.RemoveWhere(route => route.Address.Equals(resolver));
+            system.DropRedirectedHostRoute = true;
+            system.Clock = system.Clock.AddSeconds(5);
+            session.RetryRoutes();
+            for (int i = 0; i < 40; i++)
+                diagnostics.Record(DnsFailure.Socket, 25, i);
+            report = diagnostics.Snapshot();
+            var client = new DesktopClient(fields =>
+            {
+                if (fields[0] == "directions.dns-check")
+                    return new[] { "dns-check" };
+                if (fields[0] == "profiles.list")
+                    return new[] { "profiles" };
+                throw new Exception("Unexpected command: " + fields[0]);
+            }, uri => null);
+            var missing = report.SingleOrDefault(line => line.Contains("ResolverRouteSnapshot interface=7") &&
+                line.Contains("exactRouteCode=1168") && line.Contains("boundPrefix=-1") && line.Contains("if=25/prefix=1"));
+            if (missing == null || !client.LogReport("Диагностика", report).Contains(missing))
+                throw new Exception("The log lost the snapshot of the missing host route after a burst of socket errors.");
+
+            system.DropRedirectedHostRoute = false;
+            system.RedirectedHost = null;
+            session.RetryRoutes();
+            if (!diagnostics.Snapshot().Any(line => line.EndsWith("ResolverRouteRecovered interface=7 selectedPrefix=32", StringComparison.Ordinal)))
+                throw new Exception("The resolver recovery was not recorded.");
         }
 
         private static void AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(string catalog)
