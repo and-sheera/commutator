@@ -65,6 +65,8 @@ namespace Commutator
                 Console.WriteLine("OK: rule lists, DNS suffixes, shared addresses, overlapping networks and OpenVPN rule updates.");
                 RoutesIPv6LikeTheMac(catalog);
                 Console.WriteLine("OK: IPv6 follows the directions as on the Mac: per-VPN support, direct exit, the rest, outages and AAAA answers.");
+                ResolvesLocalSitesWithoutRoutingLoopback(catalog);
+                Console.WriteLine("OK: DNS answers for local sites leave loopback to Windows.");
                 StartsLikeTheMacAndKeepsSavedDirections(catalog);
                 Console.WriteLine("OK: a new install has the Mac's directions and saved v1/v2 files read unchanged.");
                 TransfersRouteDraftsBetweenWindows();
@@ -1683,6 +1685,48 @@ namespace Commutator
             {
                 return string.Join(" ", Policy.Networks.Where(pair => pair.Key.IsIPv6).OrderBy(pair => pair.Key.ToString(), StringComparer.Ordinal)
                     .Select(pair => pair.Key + "=" + pair.Value));
+            }
+        }
+
+        private static void ResolvesLocalSitesWithoutRoutingLoopback(string catalog)
+        {
+            string folder = Path.Combine(catalog, "dns-loopback");
+            Directory.CreateDirectory(folder);
+            var system = new FakeRouting { Physical = 7 };
+            var nextHop = IPAddress.Parse("192.0.2.1");
+            var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(nextHop.GetAddressBytes(), 0) };
+            var session = new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(),
+                new DnsDiagnostics(), system);
+            try
+            {
+                session.InstallProtection(null, null);
+                var rest = new RoutingDirection("rest", "Остальное", true, "work.ovpn", "");
+                var tunnel = new DnsUpstream(11) { Connected = true };
+                session.Configure(new RoutingDirections("rest", new[] { rest }),
+                    new[] { new KeyValuePair<string, DnsUpstream>("work.ovpn", tunnel) });
+
+                var upstream = session.SelectUpstream("local.test");
+                session.AcceptAnswers("local.test", upstream, upstream.Servers, new[] { IPAddress.Loopback });
+                session.AcceptAnswers("local.test", upstream, upstream.Servers, new[] { IPAddress.IPv6Loopback });
+
+                var routed = IPAddress.Parse("198.51.100.8");
+                session.AcceptAnswers("local.test", upstream, upstream.Servers, new[] { IPAddress.Loopback, routed });
+                Equal("11", system.Paths[routed]);
+                if (system.Paths.Keys.Any(IPAddress.IsLoopback) || system.Routes.Any(route => IPAddress.IsLoopback(route.Address)))
+                    throw new InvalidOperationException("The DNS answer must not create filters or routes for loopback.");
+
+                Reject(() => session.AcceptAnswers("local.test", upstream, upstream.Servers,
+                    new[] { IPAddress.Loopback.MapToIPv6() }));
+                var endpoint = IPAddress.Parse("192.0.2.8");
+                session.ResolveEndpoints(endpoint.ToString(), CancellationToken.None);
+                session.ReserveEndpoint(endpoint);
+                upstream = session.SelectUpstream(endpoint.ToString());
+                Reject(() => session.AcceptAnswers(endpoint.ToString(), upstream, upstream.Servers, new[] { IPAddress.Loopback }));
+            }
+            finally
+            {
+                session.StopAsync().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
             }
         }
 

@@ -511,8 +511,10 @@ namespace Commutator
 
                 bool endpoint = IsEndpoint(name);
                 // VPN servers are reached over IPv4 only, so their IPv6 answers bind nothing.
-                var distinct = answers.Distinct().Where(address => !endpoint || address.AddressFamily == AddressFamily.InterNetwork)
-                    .ToArray();
+                // Site loopback addresses can be returned as-is: Windows keeps them on this PC.
+                var distinct = answers.Where(address => endpoint
+                    ? address.AddressFamily == AddressFamily.InterNetwork
+                    : address.IsIPv4MappedToIPv6 || !IPAddress.IsLoopback(address)).Distinct().ToArray();
                 if (distinct.Any(address => !IsUnicast(address) || endpoints.ContainsKey(address) != endpoint))
                 {
                     diagnostics.Record(DnsFailure.AddressConflict, upstream.Index);
