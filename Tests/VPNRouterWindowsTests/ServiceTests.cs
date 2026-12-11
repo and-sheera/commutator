@@ -72,6 +72,7 @@ namespace Commutator
                 RejectsInvalidRouteTransfersWithoutChangingTheDraft();
                 Console.WriteLine("OK: Windows route transfers update drafts atomically and omit connection settings.");
                 ReportsBoundedDnsDiagnostics(catalog);
+                ReportsDnsRouteSelectionWithoutAddresses(catalog);
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
                 ReportsDiagnosticStateWithoutPrivateNames(catalog);
                 Console.WriteLine("OK: the diagnostic report includes engine and DNS status without private data.");
@@ -1605,16 +1606,19 @@ namespace Commutator
             public readonly HashSet<IPAddress> Open = new HashSet<IPAddress>();
             public FilterPolicy Policy;
             public uint Physical;
+            public IPAddress RedirectedHost;
 
             public DateTime Now { get { return Clock; } }
 
-            public bool UsesAdapter(IPAddress address, uint index, int minimumPrefix = 0)
+            public RouteSelection BestRoute(IPAddress address)
             {
+                if (address.Equals(RedirectedHost))
+                    return new RouteSelection(0, 25, 1);
                 var best = Routes.Where(route => new IPPrefix(route.Address, route.Prefix).Contains(address))
                     .OrderByDescending(route => route.Prefix).Select(route => (ManagedRoute?)route).FirstOrDefault();
                 if (best == null)
-                    return minimumPrefix == 0 && index == Physical;
-                return best.Value.Index == index && best.Value.Prefix >= minimumPrefix;
+                    return new RouteSelection(0, Physical, 0);
+                return new RouteSelection(0, best.Value.Index, best.Value.Prefix);
             }
 
             public bool HasOtherRoute(IPPrefix destination, uint index) { return false; }
@@ -1817,11 +1821,42 @@ namespace Commutator
             var report = service.Dispatch(new[] { "directions.dns-diagnostics" });
             Equal("dns-diagnostics", report[0]);
             Equal("33", report.Length.ToString());
-            Equal("AddRoute interface=7 code=5008", report[1]);
-            Equal("AddRoute interface=7 code=5039", report[32]);
+            var pattern = @"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} UTC AddRoute interface=7 code={0} count=2 last=";
+            foreach (int i in new[] { 1, 32 })
+                if (!System.Text.RegularExpressions.Regex.IsMatch(report[i], pattern.Replace("{0}", (5007 + i).ToString())))
+                    throw new Exception("Missing DNS timestamp, code or repeat count: " + report[i]);
             service.Dispatch(new[] { "directions.start" });
             WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
             Equal("1", service.Dispatch(new[] { "directions.dns-diagnostics" }).Length.ToString());
+        }
+
+        private static void ReportsDnsRouteSelectionWithoutAddresses(string catalog)
+        {
+            string folder = Path.Combine(catalog, "dns-route-diagnostics");
+            Directory.CreateDirectory(folder);
+            var resolver = IPAddress.Parse("192.0.2.53");
+            var system = new FakeRouting { Physical = 7, RedirectedHost = resolver };
+            var gateway = new IPv4Route { InterfaceIndex = 7 };
+            var diagnostics = new DnsDiagnostics();
+            var session = new SplitRoutingSession(folder, gateway, null, new[] { resolver }, diagnostics, system);
+            session.InstallProtection(null, null);
+            var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "");
+            session.Configure(new RoutingDirections("direct", new[] { direct }),
+                Array.Empty<KeyValuePair<string, DnsUpstream>>());
+
+            var report = diagnostics.Snapshot();
+            foreach (var expected in new[]
+            {
+                "RouteNotSelected interface=7 code=0 family=IPv4 minimumPrefix=2 selectedInterface=25 selectedPrefix=1",
+                "ResolverRouteNotSelected interface=7 code=0 family=IPv4 minimumPrefix=0 selectedInterface=25 selectedPrefix=1"
+            })
+                if (!report.Any(line => line.EndsWith(" " + expected, StringComparison.Ordinal)))
+                    throw new Exception("Missing route selection detail: " + expected);
+            if (report.Any(line => line.Contains(resolver.ToString())))
+                throw new Exception("DNS route logging exposed the resolver address.");
+            Equal("Прямой выход · DNS обычной сети не ответил на тестовый запрос. · " +
+                "Интерфейс трафика 7, интерфейс DNS 7, DNS-серверов доступно для запроса: 0",
+                session.CheckConnection(direct, CancellationToken.None, includeInterfaces: true));
         }
 
         private static void AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(string catalog)

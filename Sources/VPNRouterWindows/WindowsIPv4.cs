@@ -69,18 +69,33 @@ namespace Commutator
 
         public static bool UsesAdapter(IPAddress address, uint index, int minimumPrefix = 0)
         {
+            return BestRoute(address).UsesAdapter(index, minimumPrefix);
+        }
+
+        public static RouteSelection BestRoute(IPAddress address)
+        {
             if (address.AddressFamily == AddressFamily.InterNetworkV6)
             {
                 var destination = Socket(address);
                 ForwardRow best;
                 SocketAddress source;
-                return GetBestRoute2(IntPtr.Zero, 0, IntPtr.Zero, ref destination, 0, out best, out source) == 0 &&
-                    best.InterfaceIndex == index && best.Destination.Length >= minimumPrefix;
+                uint result = GetBestRoute2(IntPtr.Zero, 0, IntPtr.Zero, ref destination, 0, out best, out source);
+                return result == 0 ? new RouteSelection(0, best.InterfaceIndex, best.Destination.Length) :
+                    new RouteSelection(result, 0, -1);
             }
             IPv4Route route;
             uint target = BitConverter.ToUInt32(address.GetAddressBytes(), 0);
-            uint mask = minimumPrefix == 0 ? 0u : unchecked((uint)IPAddress.HostToNetworkOrder(-1 << (32 - minimumPrefix)));
-            return GetBestRoute(target, 0, out route) == 0 && route.InterfaceIndex == index && (route.Mask & mask) == mask;
+            uint code = GetBestRoute(target, 0, out route);
+            if (code != 0)
+                return new RouteSelection(code, 0, -1);
+            uint mask = unchecked((uint)IPAddress.NetworkToHostOrder((int)route.Mask));
+            int prefix = 0;
+            while ((mask & 0x80000000u) != 0)
+            {
+                prefix++;
+                mask <<= 1;
+            }
+            return new RouteSelection(0, route.InterfaceIndex, prefix);
         }
 
         public static bool HasOtherRoute(IPPrefix destination, uint index)

@@ -216,10 +216,12 @@ namespace Commutator
                 var servers = upstream.Servers;
                 if (servers.Length == 0)
                     diagnostics.Record(DnsFailure.NoResolvers, upstream.Index);
-                foreach (var server in servers)
+                for (int attempt = 0; attempt < servers.Length; attempt++)
                 {
                     if (shutdown.IsCancellationRequested)
                         break;
+                    var server = servers[attempt];
+                    var transport = server.TunnelQuery != null ? DnsTransport.Tunnel : overTcp ? DnsTransport.Tcp : DnsTransport.Udp;
                     try
                     {
                         byte[] answer = server.TunnelQuery == null
@@ -239,12 +241,34 @@ namespace Commutator
                             question.CapAnswerTtl(answer, DnsAddressBinding.Lifetime);
                         return answer;
                     }
-                    catch (IOException error) { diagnostics.Record(DnsFailure.ResolverIo, upstream.Index, error.HResult); }
-                    catch (InvalidDataException) { diagnostics.Record(DnsFailure.InvalidReply, upstream.Index); }
-                    catch (SocketException error) { diagnostics.Record(DnsFailure.Socket, upstream.Index, error.NativeErrorCode); }
-                    catch (OpenVpnSessionException) { diagnostics.Record(DnsFailure.AnswerRejected, upstream.Index); }
+                    catch (IOException error)
+                    {
+                        var socket = error.InnerException as SocketException;
+                        diagnostics.RecordResolver(DnsFailure.ResolverIo, upstream.Index,
+                            socket == null ? error.HResult : socket.NativeErrorCode,
+                            server.Index, transport, attempt + 1, servers.Length);
+                    }
+                    catch (InvalidDataException)
+                    {
+                        diagnostics.RecordResolver(DnsFailure.InvalidReply, upstream.Index, 0,
+                            server.Index, transport, attempt + 1, servers.Length);
+                    }
+                    catch (SocketException error)
+                    {
+                        diagnostics.RecordResolver(DnsFailure.Socket, upstream.Index, error.NativeErrorCode,
+                            server.Index, transport, attempt + 1, servers.Length);
+                    }
+                    catch (OpenVpnSessionException)
+                    {
+                        diagnostics.RecordResolver(DnsFailure.AnswerRejected, upstream.Index, 0,
+                            server.Index, transport, attempt + 1, servers.Length);
+                    }
                     catch (ObjectDisposedException) { }
-                    catch (Win32Exception error) { diagnostics.Record(DnsFailure.Windows, upstream.Index, error.NativeErrorCode); }
+                    catch (Win32Exception error)
+                    {
+                        diagnostics.RecordResolver(DnsFailure.Windows, upstream.Index, error.NativeErrorCode,
+                            server.Index, transport, attempt + 1, servers.Length);
+                    }
                 }
                 return question.Failure(query);
             }
@@ -272,16 +296,20 @@ namespace Commutator
             throw new VpnEndpointDnsException();
         }
 
-        public static ProbeResult CheckResolver(DnsUpstream upstream, CancellationToken stop)
+        public static ProbeResult CheckResolver(DnsUpstream upstream, CancellationToken stop, out int serverCount)
         {
             if (!upstream.Requests.Wait(0))
+            {
+                serverCount = upstream.Servers.Length;
                 return ProbeResult.Busy;
+            }
             try
             {
                 // This probe uses only the selected resolver and never installs a traffic route.
                 var query = AddressQuery("example.org");
                 var question = DnsQuestion.Read(query);
                 var servers = upstream.Servers;
+                serverCount = servers.Length;
                 bool answered = servers.Any(server => !stop.IsCancellationRequested &&
                     QueryAddresses(server, question, query, stop).Length != 0);
                 if (!ReferenceEquals(servers, upstream.Servers))

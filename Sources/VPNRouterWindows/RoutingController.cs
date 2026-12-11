@@ -1013,7 +1013,7 @@ namespace Commutator
             return settings.Items.FirstOrDefault(item => item.Id == id && item.Enabled);
         }
 
-        private string[] CheckConnection(string id)
+        private string[] CheckConnection(string id, bool includeInterfaces = false)
         {
             RoutingDirection direction;
             SplitRoutingSession session;
@@ -1026,7 +1026,7 @@ namespace Commutator
                 token = stop.Token;
             }
             return new[] { direction == null ? "Направление выключено или недоступно." :
-                direction.Name + " · " + session.CheckConnection(direction, token) };
+                direction.Name + " · " + session.CheckConnection(direction, token, includeInterfaces) };
         }
 
         private string[] PingInterface(string profile)
@@ -1054,7 +1054,8 @@ namespace Commutator
                 var settings = directionUpdates.Applied ?? directionUpdates.Current;
                 ids = settings.Items.Where(item => item.Enabled).Select(item => item.Id).ToArray();
             }
-            return new[] { "dns-check" }.Concat(ids.Select(id => "Проверка DNS: " + CheckConnection(id)[0])).ToArray();
+            return new[] { "dns-check" }.Concat(ids.Select(id => "Проверка DNS: " +
+                CheckConnection(id, includeInterfaces: true)[0])).ToArray();
         }
 
         private string[] CheckServer(string id)

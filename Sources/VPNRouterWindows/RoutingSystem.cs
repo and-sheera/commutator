@@ -120,12 +120,30 @@ namespace Commutator
         void Close();
     }
 
+    internal struct RouteSelection
+    {
+        public readonly uint Code, Index;
+        public readonly int Prefix;
+
+        public RouteSelection(uint code, uint index, int prefix)
+        {
+            Code = code;
+            Index = index;
+            Prefix = prefix;
+        }
+
+        public bool UsesAdapter(uint index, int minimumPrefix = 0)
+        {
+            return Code == 0 && Index == index && Prefix >= minimumPrefix;
+        }
+    }
+
     /// The Windows calls the routing session makes, so its decisions can be checked without
     /// changing the machine's routes and filters.
     internal interface IRoutingSystem
     {
         DateTime Now { get; }
-        bool UsesAdapter(IPAddress address, uint index, int minimumPrefix = 0);
+        RouteSelection BestRoute(IPAddress address);
         /// A row for the same destination on another interface, which ours could not outrank.
         bool HasOtherRoute(IPPrefix destination, uint index);
         bool RouteExists(ManagedRoute route);
@@ -144,9 +162,9 @@ namespace Commutator
 
         public DateTime Now { get { return DateTime.UtcNow; } }
 
-        public bool UsesAdapter(IPAddress address, uint index, int minimumPrefix = 0)
+        public RouteSelection BestRoute(IPAddress address)
         {
-            return WindowsIPv4.UsesAdapter(address, index, minimumPrefix);
+            return WindowsIPv4.BestRoute(address);
         }
 
         public bool HasOtherRoute(IPPrefix destination, uint index)

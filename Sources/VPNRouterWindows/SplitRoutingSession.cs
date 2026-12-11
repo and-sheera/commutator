@@ -256,7 +256,7 @@ namespace Commutator
                 {
                     DnsUpstream owner;
                     if (resolvers.TryGetValue(address, out owner) && bindings[address].Path.Resolver &&
-                        system.UsesAdapter(address, owner.Index))
+                        UsesExpectedRoute(address, owner.Index, DnsFailure.ResolverRouteNotSelected))
                         servers.Add(new DnsServer(address, owner.Index));
                 }
                 if (!upstream.Servers.SequenceEqual(servers))
@@ -297,16 +297,17 @@ namespace Commutator
                 if (!policyReady || endpoints.ContainsKey(target) ||
                     (bindings.TryGetValue(target, out binding) && binding.Path != null &&
                      (!binding.Path.Traffic || binding.Path.Index != index)) ||
-                    !system.UsesAdapter(target, index))
+                    !system.BestRoute(target).UsesAdapter(index))
                     return 0;
                 return index;
             }
         }
 
-        public string CheckConnection(RoutingDirection direction, CancellationToken stop)
+        public string CheckConnection(RoutingDirection direction, CancellationToken stop, bool includeInterfaces = false)
         {
             DnsUpstream upstream;
             string path, resolver;
+            uint trafficIndex;
             lock (gate)
             {
                 if (!policyReady || stop.IsCancellationRequested)
@@ -316,6 +317,7 @@ namespace Commutator
                 if (resolver == null)
                     return "VPN недоступен. Трафик заблокирован.";
                 upstream = resolver == RoutingDirections.Direct ? direct : upstreams[resolver];
+                trafficIndex = path == RoutingDirections.Direct ? direct.Index : upstreams[path].Index;
             }
             string connection = path != RoutingDirections.Direct ? "VPN подключён" :
                 direction.Profile == RoutingDirections.Direct ? "Прямой выход" : "VPN недоступен, используется прямой выход";
@@ -323,13 +325,17 @@ namespace Commutator
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
             {
                 deadline.CancelAfter(1200);
-                var result = SplitDnsProxy.CheckResolver(upstream, deadline.Token);
+                int serverCount;
+                var result = SplitDnsProxy.CheckResolver(upstream, deadline.Token, out serverCount);
                 if (stop.IsCancellationRequested || result == SplitDnsProxy.ProbeResult.Changed)
                     return "Маршрутизация сейчас меняется.";
+                string interfaces = includeInterfaces ? string.Format(CultureInfo.InvariantCulture,
+                    " · Интерфейс трафика {0}, интерфейс DNS {1}, DNS-серверов доступно для запроса: {2}",
+                    trafficIndex, upstream.Index, serverCount) : "";
                 if (result == SplitDnsProxy.ProbeResult.Busy)
-                    return connection + " · " + dns + " обрабатывает другие запросы. Повторите проверку.";
+                    return connection + " · " + dns + " обрабатывает другие запросы. Повторите проверку." + interfaces;
                 return connection + " · " + dns + (result == SplitDnsProxy.ProbeResult.Answered
-                    ? " отвечает." : " не ответил на тестовый запрос.");
+                    ? " отвечает." : " не ответил на тестовый запрос.") + interfaces;
             }
         }
 
@@ -491,12 +497,20 @@ namespace Commutator
                 {
                     var path = bindings[address].Path;
                     if (path == null || !path.Traffic)
+                    {
+                        diagnostics.Record(DnsFailure.AnswerBlocked, upstream.Index);
                         throw new OpenVpnSessionException(RouteNotSelected);
+                    }
                     // The filters already hold IPv6 to the chosen interface and block it elsewhere,
                     // also when its VPN carries no IPv6: the client then falls back to IPv4.
                     if (address.AddressFamily == AddressFamily.InterNetworkV6)
                         continue;
-                    if (path.Index == 0 || !system.UsesAdapter(address, path.Index))
+                    if (path.Index == 0)
+                    {
+                        diagnostics.Record(DnsFailure.AnswerBlocked, upstream.Index);
+                        throw new OpenVpnSessionException(RouteNotSelected);
+                    }
+                    if (!UsesExpectedRoute(address, path.Index, DnsFailure.AnswerRouteNotSelected))
                         throw new OpenVpnSessionException(RouteNotSelected);
                 }
             }
@@ -697,7 +711,7 @@ namespace Commutator
 
         private bool EnsureRoute(ManagedRoute route)
         {
-            if (route.IsHost && !endpoints.ContainsKey(route.Address) && system.UsesAdapter(route.Address, route.Index, 2))
+            if (route.IsHost && !endpoints.ContainsKey(route.Address) && system.BestRoute(route.Address).UsesAdapter(route.Index, 2))
                 return true;
 
             if (system.HasOtherRoute(new IPPrefix(route.Address, route.Prefix), route.Index))
@@ -729,10 +743,17 @@ namespace Commutator
                     throw new OpenVpnSessionException(RouteNotSelected);
                 }
             }
-            bool selected = !route.IsHost || system.UsesAdapter(route.Address, route.Index, 2);
-            if (!selected)
-                diagnostics.Record(DnsFailure.RouteNotSelected, route.Index);
-            return selected;
+            return !route.IsHost || UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, 2);
+        }
+
+        private bool UsesExpectedRoute(IPAddress address, uint index, DnsFailure failure, int minimumPrefix = 0)
+        {
+            var selected = system.BestRoute(address);
+            if (selected.UsesAdapter(index, minimumPrefix))
+                return true;
+            diagnostics.RecordRoute(failure, index, address.AddressFamily == AddressFamily.InterNetworkV6,
+                minimumPrefix, selected);
+            return false;
         }
 
         private void RemoveRoutes(Func<ManagedRoute, bool> predicate)
