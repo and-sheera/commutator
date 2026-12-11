@@ -24,7 +24,7 @@ namespace Commutator
         private readonly object gate = new object();
         private readonly IRoutingSystem system;
         private readonly IPv4Route gateway;
-        private readonly IPAddress gateway6;
+        private readonly IPAddress gateway4, gateway6;
         private readonly string routeFile, routeFile6;
         private readonly WindowsDnsPolicy dnsPolicy;
         private readonly DnsUpstream direct;
@@ -89,6 +89,7 @@ namespace Commutator
             this.system = system;
             this.diagnostics = diagnostics;
             this.gateway = gateway;
+            gateway4 = new IPAddress((long)gateway.NextHop);
             this.gateway6 = gateway6;
             this.networkDns = networkDns;
             routeFile = Path.Combine(catalog, RouteFile);
@@ -274,7 +275,10 @@ namespace Commutator
 
         private bool ResolverRouteIsUsable(IPAddress address, uint index)
         {
-            var selected = system.BestRoute(address);
+            // The DNS socket is bound to the physical interface. A VPN's unbound default must
+            // not hide a reachable DNS gateway on that link.
+            bool bound = IsGatewayDns(address, index);
+            var selected = bound ? system.BestRouteOnInterface(address, index) : system.BestRoute(address);
             if (selected.UsesAdapter(index))
             {
                 if (resolverRouteSnapshots.Remove(address))
@@ -291,10 +295,16 @@ namespace Commutator
                 TryRoute(address, index, IPPrefix.HostPrefix(address), out expected))
             {
                 resolverRouteSnapshots[address] = now;
-                diagnostics.RecordResolverRouteSnapshot(expected.Index, expected.Prefix, selected,
-                    system.CaptureRouteTable(expected, selected));
+                var unbound = bound ? system.BestRoute(address) : selected;
+                diagnostics.RecordResolverRouteSnapshot(expected.Index, expected.Prefix, unbound,
+                    system.CaptureRouteTable(expected, unbound));
             }
             return false;
+        }
+
+        private bool IsGatewayDns(IPAddress address, uint index)
+        {
+            return index == direct.Index && address.Equals(gateway4) && networkDns.Contains(address);
         }
 
         private bool IsEndpoint(string name)
@@ -721,20 +731,26 @@ namespace Commutator
 
         private void CheckRoute(ManagedRoute route)
         {
-            if (EnsureRoute(route))
+            bool gatewayDns = route.IsHost && IsGatewayDns(route.Address, route.Index) && !endpoints.ContainsKey(route.Address);
+            if (EnsureRoute(route, gatewayDns))
                 retryRoutes.Remove(route);
             else
                 retryRoutes.Add(route);
         }
 
-        // Tunnels take routes on-link; the usual network needs its gateway, and without an IPv6 one
-        // there is no IPv6 route to make.
+        // The IPv4 gateway is itself on-link. Using it as its own next hop can leave the host route
+        // visible in the table while Windows selects the VPN's catch-all route.
         private bool TryRoute(IPAddress address, uint index, byte prefix, out ManagedRoute route)
         {
             bool v6 = address.AddressFamily == AddressFamily.InterNetworkV6;
             IPAddress nextHop;
             if (index == gateway.InterfaceIndex)
-                nextHop = v6 ? gateway6 : new IPAddress((long)gateway.NextHop);
+            {
+                if (v6)
+                    nextHop = gateway6;
+                else
+                    nextHop = prefix == 32 && address.Equals(gateway4) ? IPAddress.Any : gateway4;
+            }
             else
             {
                 var tunnel = upstreams.Values.FirstOrDefault(path => path.Index == index);
@@ -744,7 +760,7 @@ namespace Commutator
             return nextHop != null;
         }
 
-        private bool EnsureRoute(ManagedRoute route)
+        private bool EnsureRoute(ManagedRoute route, bool interfaceBound = false)
         {
             if (route.IsHost && !endpoints.ContainsKey(route.Address) && system.BestRoute(route.Address).UsesAdapter(route.Index, 2))
                 return true;
@@ -778,12 +794,13 @@ namespace Commutator
                     throw new OpenVpnSessionException(RouteNotSelected);
                 }
             }
-            return !route.IsHost || UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, 2);
+            return !route.IsHost || UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, 2, interfaceBound);
         }
 
-        private bool UsesExpectedRoute(IPAddress address, uint index, DnsFailure failure, int minimumPrefix = 0)
+        private bool UsesExpectedRoute(IPAddress address, uint index, DnsFailure failure, int minimumPrefix = 0,
+            bool interfaceBound = false)
         {
-            var selected = system.BestRoute(address);
+            var selected = interfaceBound ? system.BestRouteOnInterface(address, index) : system.BestRoute(address);
             if (selected.UsesAdapter(index, minimumPrefix))
                 return true;
             diagnostics.RecordRoute(failure, index, address.AddressFamily == AddressFamily.InterNetworkV6,

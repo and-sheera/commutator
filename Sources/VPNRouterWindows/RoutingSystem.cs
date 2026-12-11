@@ -181,6 +181,7 @@ namespace Commutator
     {
         DateTime Now { get; }
         RouteSelection BestRoute(IPAddress address);
+        RouteSelection BestRouteOnInterface(IPAddress address, uint index);
         RouteTableSnapshot CaptureRouteTable(ManagedRoute expected, RouteSelection selected);
         /// A row for the same destination on another interface, which ours could not outrank.
         bool HasOtherRoute(IPPrefix destination, uint index);
@@ -203,6 +204,11 @@ namespace Commutator
         public RouteSelection BestRoute(IPAddress address)
         {
             return WindowsIPv4.BestRoute(address);
+        }
+
+        public RouteSelection BestRouteOnInterface(IPAddress address, uint index)
+        {
+            return WindowsIPv4.BestRouteOnInterface(address, index);
         }
 
         public RouteTableSnapshot CaptureRouteTable(ManagedRoute expected, RouteSelection selected)

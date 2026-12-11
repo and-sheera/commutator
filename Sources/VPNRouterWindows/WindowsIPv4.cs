@@ -91,7 +91,7 @@ namespace Commutator
             return new RouteSelection(0, route.InterfaceIndex, prefix);
         }
 
-        private static RouteSelection BestRouteOnInterface(IPAddress address, uint index)
+        public static RouteSelection BestRouteOnInterface(IPAddress address, uint index)
         {
             var destination = Socket(address);
             ForwardRow best;

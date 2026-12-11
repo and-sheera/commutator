@@ -75,6 +75,8 @@ namespace Commutator
                 Console.WriteLine("OK: Windows route transfers update drafts atomically and omit connection settings.");
                 ReportsBoundedDnsDiagnostics(catalog);
                 ReportsDnsRouteSelectionWithoutAddresses(catalog);
+                KeepsGatewayDnsOnThePhysicalInterface(catalog);
+                Console.WriteLine("OK: a gateway that serves DNS uses an on-link route and the proxy's bound interface.");
                 Console.WriteLine("OK: DNS diagnostics are bounded and reset for each routing session.");
                 ReportsDiagnosticStateWithoutPrivateNames(catalog);
                 Console.WriteLine("OK: the diagnostic report includes engine and DNS status without private data.");
@@ -1625,6 +1627,13 @@ namespace Commutator
                 return new RouteSelection(0, best.Value.Index, best.Value.Prefix);
             }
 
+            public RouteSelection BestRouteOnInterface(IPAddress address, uint index)
+            {
+                return Routes.Where(route => route.Index == index && new IPPrefix(route.Address, route.Prefix).Contains(address))
+                    .OrderByDescending(route => route.Prefix).Select(route => new RouteSelection(0, route.Index, route.Prefix))
+                    .DefaultIfEmpty(new RouteSelection(1168, 0, -1)).First();
+            }
+
             public RouteTableSnapshot CaptureRouteTable(ManagedRoute expected, RouteSelection selected)
             {
                 CapturedRouteTables++;
@@ -1891,6 +1900,58 @@ namespace Commutator
             service.Dispatch(new[] { "directions.start" });
             WaitUntil(() => service.Dispatch(new[] { "status" })[0] == "off");
             Equal("1", service.Dispatch(new[] { "directions.dns-diagnostics" }).Length.ToString());
+        }
+
+        private static void KeepsGatewayDnsOnThePhysicalInterface(string catalog)
+        {
+            string folder = Path.Combine(catalog, "gateway-dns");
+            Directory.CreateDirectory(folder);
+            var resolver = IPAddress.Parse("192.0.2.1");
+            var system = new FakeRouting { Physical = 7, RedirectedHost = resolver };
+            var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(resolver.GetAddressBytes(), 0) };
+            var diagnostics = new DnsDiagnostics();
+            var session = new SplitRoutingSession(folder, gateway, null, new[] { resolver }, diagnostics, system);
+            try
+            {
+                session.InstallProtection(null, null);
+                var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "direct.test");
+                var rest = new RoutingDirection("rest", "Личный", true, "rest.conf", "");
+                var settings = new RoutingDirections("rest", new[] { direct, rest });
+                var tunnels = new[] { new KeyValuePair<string, DnsUpstream>("rest.conf", new DnsUpstream(25) { Connected = true }) };
+                session.Configure(settings, tunnels);
+
+                Equal("7 via 0.0.0.0", system.Route("192.0.2.1/32"));
+                Equal("25", system.BestRoute(resolver).Index.ToString());
+                var upstream = session.SelectUpstream("direct.test");
+                var server = upstream.Servers.Single();
+                Equal(resolver.ToString(), server.Address.ToString());
+                Equal("7", server.Index.ToString());
+                Equal("7 control", system.Paths[resolver]);
+                Equal("0", diagnostics.Snapshot().Length.ToString());
+
+                system.Routes.RemoveWhere(route => route.Address.Equals(resolver));
+                system.DropRedirectedHostRoute = true;
+                var link = new ManagedRoute { Address = IPAddress.Parse("192.0.2.0"), Prefix = 24, Index = 7, NextHop = IPAddress.Any };
+                system.Routes.Add(link);
+                session.Configure(settings, tunnels);
+                Equal("24", system.BestRouteOnInterface(resolver, 7).Prefix.ToString());
+                Equal("7", session.SelectUpstream("direct.test").Servers.Single().Index.ToString());
+
+                system.Routes.Remove(link);
+                session.Configure(settings, tunnels);
+                Equal("0", session.SelectUpstream("direct.test").Servers.Length.ToString());
+                if (!diagnostics.Snapshot().Any(line => line.Contains("ResolverRouteNotSelected interface=7")))
+                    throw new InvalidOperationException("The proxy must report when the bound interface loses its route.");
+
+                system.DropRedirectedHostRoute = false;
+                session.RetryRoutes();
+                Equal("7", session.SelectUpstream("direct.test").Servers.Single().Index.ToString());
+            }
+            finally
+            {
+                session.StopAsync().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
         }
 
         private static void ReportsDnsRouteSelectionWithoutAddresses(string catalog)
