@@ -110,10 +110,24 @@ namespace Commutator
         }
     }
 
+    internal sealed class TransportPermission
+    {
+        public readonly string Executable;
+        public readonly IPAddress Endpoint;
+        public readonly bool UdpOnly;
+
+        public TransportPermission(string executable, IPAddress endpoint, bool udpOnly)
+        {
+            Executable = executable;
+            Endpoint = endpoint;
+            UdpOnly = udpOnly;
+        }
+    }
+
     internal interface IRoutingFilters
     {
         void Install(IPAddress[] networkDns, string proxyPath);
-        Action AllowTransport(string executable, IPAddress endpoint, bool udpOnly);
+        Action AllowTransport(TransportPermission permission);
         void SetPolicy(FilterPolicy policy, IEnumerable<IPAddress> invalidate);
         void ForgetDestinations(IEnumerable<IPAddress> addresses);
         void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false, bool allowTraffic = true);

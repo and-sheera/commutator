@@ -78,11 +78,16 @@ namespace Commutator
             this.networkIdentity = networkIdentity ?? SystemNetwork.Identity;
             this.setGuard = setGuard;
             ForgetEnabledAfterBoot();
-            if (setGuard != null)
-            {
-                guarded = File.Exists(EnabledPath);
-                setGuard(guarded ? WantedGuard() : GuardMode.Off);
-            }
+        }
+
+        internal void RestoreNetwork(Action cleanup)
+        {
+            // A crash during an explicit stop may leave the guard but no enabled marker.
+            // In that case stale routes and NRPT must be restored before opening the network.
+            guarded = File.Exists(EnabledPath);
+            if (guarded) setGuard(WantedGuard());
+            cleanup();
+            if (!guarded) setGuard(GuardMode.Off);
         }
 
         private GuardMode WantedGuard()
@@ -198,11 +203,28 @@ namespace Commutator
         {
             if (value != "0" && value != "1")
                 throw new OpenVpnSessionException("Укажите, открывается ли окно при входе.");
-            if (value == "1")
-                WriteMarker(LoginPath, "1");
+            bool enable = value == "1";
+            bool changeGuard = guarded && !disabling && enable != File.Exists(LoginPath);
+            // A crash between WFP and the marker must leave the stricter boot policy.
+            if (enable)
+            {
+                if (changeGuard) setGuard(GuardMode.RestoreAtBoot);
+                try { WriteMarker(LoginPath, "1"); }
+                catch
+                {
+                    if (changeGuard) setGuard(GuardMode.UntilReboot);
+                    throw;
+                }
+            }
             else
+            {
                 File.Delete(LoginPath);
-            if (guarded && !disabling) setGuard(WantedGuard());
+                if (changeGuard)
+                {
+                    try { setGuard(GuardMode.UntilReboot); }
+                    catch { WriteMarker(LoginPath, "1"); throw; }
+                }
+            }
             return new[] { "login", value };
         }
 
@@ -953,6 +975,8 @@ namespace Commutator
             }
         }
 
+        private bool WaitingWithGuard { get { return phase == Off && guarded; } }
+
         private string[] Snapshot()
         {
             string personal = "", work = "";
@@ -963,14 +987,14 @@ namespace Commutator
                 else if (directionStates[i] == "work")
                     work = directionStates[i + 1];
             }
-            return new[] { phase, message, personal, work };
+            return new[] { WaitingWithGuard ? CleanupRequired : phase, message, personal, work };
         }
 
         private string[] DirectionSnapshot()
         {
             bool pending = phase == Active && directionUpdates != null && directionUpdates.Applied != null &&
                 directionUpdates.Applied != directionUpdates.Current;
-            if (phase == Off && guarded)
+            if (WaitingWithGuard)
                 return new[] { CleanupRequired, message + " Трафик заблокирован. Для снятия защиты выключите VPN." };
             return new[] { phase, pending ? "Применение настроек…" : message }.Concat(directionStates).ToArray();
         }
@@ -1026,7 +1050,7 @@ namespace Commutator
 
         private RoutingHealth DesktopHealth()
         {
-            if (phase == Off && guarded) return RoutingHealth.Cleanup;
+            if (WaitingWithGuard) return RoutingHealth.Cleanup;
             if (phase == Off)
                 return failed ? RoutingHealth.Failed : RoutingHealth.Off;
             if (phase == CleanupRequired)
@@ -1159,7 +1183,7 @@ namespace Commutator
 
         private string[] DescribeSite(string host, string ip)
         {
-            if (phase == Off && guarded) return new[] { "заблокировано: действует защита трафика", "" };
+            if (WaitingWithGuard) return new[] { "заблокировано: действует защита трафика", "" };
             if (phase == Off)
                 return new[] { "напрямую: VPN выключен", "" };
             var session = phase == Active ? directionUpdates.Session : null;

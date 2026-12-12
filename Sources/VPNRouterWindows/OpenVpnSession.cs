@@ -73,7 +73,7 @@ namespace Commutator
                 if (tunnel.Endpoints.ContainsKey(endpoint)) return;
                 bool udpOnly = tunnel is WireGuardTunnel;
                 string executable = udpOnly ? amnezia : tunnel is XrayTunnel ? xray : openVpn;
-                tunnel.Endpoints.Add(endpoint, routing.ReserveTransport(endpoint, executable, udpOnly));
+                tunnel.Endpoints.Add(endpoint, routing.ReserveTransport(new TransportPermission(executable, endpoint, udpOnly)));
             };
             Func<string, Task<RoutingTunnel>> startTunnel = async profile =>
             {

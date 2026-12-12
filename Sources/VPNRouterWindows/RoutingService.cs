@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
@@ -11,6 +12,35 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Commutator
 {
+    // Called by the elevated package only when the previous binary predates the shared
+    // sublayer. Keep it blocked until its own dynamic filters have been acknowledged.
+    public static class LegacyRoutingRollback
+    {
+        public static void Resume(Action waitForPolicy)
+        {
+            string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Commutator");
+            string executable = Path.Combine(directory, "Commutator.exe");
+            // The candidate may have failed before it could create the sublayer.
+            LeakProtection.SetGuard(File.Exists(Path.Combine(directory, "Profiles", "launch-at-login"))
+                ? GuardMode.RestoreAtBoot : GuardMode.UntilReboot);
+            var gateway = WindowsIPv4.ReadRoutes().Single(route => route.Mask == 0 && route.NextHop != 0);
+            var dns = SplitRoutingSession.NetworkDnsOf(gateway.InterfaceIndex);
+            ResumeWithDns(new LeakProtection(gateway.InterfaceIndex), dns, executable, waitForPolicy, LeakProtection.SetGuard);
+        }
+
+        internal static void ResumeWithDns(IRoutingFilters filters, IPAddress[] dns, string executable,
+            Action waitForPolicy, Action<GuardMode> setGuard)
+        {
+            try
+            {
+                filters.Install(dns, executable);
+                waitForPolicy();
+            }
+            finally { filters.Close(); }
+            setGuard(GuardMode.Off);
+        }
+    }
+
     internal sealed class RoutingService : ServiceBase
     {
         private const string NameInScm = "CommutatorRouting";
@@ -53,12 +83,21 @@ namespace Commutator
             if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Недопустимый каталог Коммутатора.");
             string profiles = Path.Combine(directory, "Profiles");
-            RecoverNetwork(profiles, () =>
+            RecoverNetwork(profiles, () => ClearNetwork(profiles, task => task.GetAwaiter().GetResult()), LeakProtection.SetGuard);
+        }
+
+        private static void ClearNetwork(string profiles, Action<Task> wait)
+        {
+            try
             {
                 SplitRoutingSession.ClearPreviousRoutes(profiles);
-                WireGuardTunnel.ClearStaleTunnelsAsync(profiles).GetAwaiter().GetResult();
-                new WindowsDnsPolicy(profiles).RestoreAsync().GetAwaiter().GetResult();
-            }, LeakProtection.SetGuard);
+                wait(WireGuardTunnel.ClearStaleTunnelsAsync(profiles));
+            }
+            finally
+            {
+                // NRPT survives a reboot even if Windows cut off the previous shutdown cleanup.
+                wait(new WindowsDnsPolicy(profiles).RestoreAsync());
+            }
         }
 
         internal static void RecoverNetwork(string directory, Action restore, Action<GuardMode> setGuard)
@@ -78,17 +117,8 @@ namespace Commutator
             var pipe = RoutingPipe.Create(RoutingPipe.Name, operators, LocalOperators.ReadMembers());
             try
             {
-                try
-                {
-                    SplitRoutingSession.ClearPreviousRoutes(catalog);
-                    controller.ClearStaleProfileFiles();
-                    WaitForPendingOperation(WireGuardTunnel.ClearStaleTunnelsAsync(catalog));
-                }
-                finally
-                {
-                    // NRPT survives a reboot even if Windows cut off the previous shutdown cleanup.
-                    WaitForPendingOperation(new WindowsDnsPolicy(catalog).RestoreAsync());
-                }
+                controller.RestoreNetwork(() => ClearNetwork(catalog, WaitForPendingOperation));
+                controller.ClearStaleProfileFiles();
                 // A failed native load must surface before Setup considers the service started.
                 using (RoutingCore.Create(0, -1)) { }
                 if (args.Length == 1 && args[0] == "resume-directions")

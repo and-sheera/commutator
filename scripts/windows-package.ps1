@@ -330,6 +330,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     $changed = [Collections.Generic.List[string]]::new()
     $restartOld = $service.State -eq 'Running'
     $captureRouting = $restartOld -and $null -ne $UpdateVersion
+    $candidateStarted = $false
     $resume = $false
     $handle = Get-Service -Name $serviceName
     try {
@@ -349,6 +350,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             $changed.Add($name)
             [IO.File]::Copy((Join-Path $PSScriptRoot $name), $updates[$name], $true)
         }
+        $candidateStarted = $true
         Start-InstalledService $handle $resume
         Set-ItemProperty -LiteralPath $packageKey -Name DisplayVersion -Value $Version
         Set-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher -Value $Publisher
@@ -378,7 +380,18 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
                 else { Set-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher -Value $Record.UpdatePublisher }
             }
             $handle.Refresh()
-            if ($restartOld -and $handle.Status -eq 'Stopped') { Start-InstalledService $handle $resume }
+            if ($restartOld -and $handle.Status -eq 'Stopped') {
+                # The previous setup script and service have just been restored together.
+                # Older services have their own dynamic sublayer and cannot retire the new guard.
+                if ($candidateStarted -and (Test-Path -LiteralPath (Join-Path $profilesDirectory 'routing-enabled')) -and
+                    -not [IO.File]::ReadAllText($appSetup).Contains('--recover-network')) {
+                    $candidate = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Commutator.exe')))
+                    $handoff = $candidate.GetType('Commutator.LegacyRoutingRollback', $true)
+                    $captureRouting = $true
+                    $handoff::Resume([Action]{ Start-InstalledService $handle $true })
+                }
+                else { Start-InstalledService $handle $resume }
+            }
         }
         catch {
             [IO.File]::WriteAllText((Join-Path $Rollback 'KeepRollback'), '')

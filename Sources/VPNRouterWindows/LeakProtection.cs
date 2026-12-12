@@ -4,6 +4,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 
 namespace Commutator
 {
@@ -17,7 +18,7 @@ namespace Commutator
         private const uint Permit = 0x1002, Block = 0x1001;
         private const uint Equal = 0, FlagsAllSet = 6, NotEqual = 10;
         private const uint UInt8 = 1, UInt16 = 2, UInt32 = 3, UInt64 = 4, ByteArray16 = 11, ByteBlob = 12,
-            V4Mask = 0x100, V6Mask = 0x101;
+            SecurityDescriptor = 14, V4Mask = 0x100, V6Mask = 0x101;
         private const uint DynamicSession = 1, LoopbackFlag = 1, ClearActionRight = 8, RpcAuthWinNT = 10;
         internal const byte DefaultWeight = 0, UniqueLocalWeight = 1, FallbackWeight = 2, NetworkWeight = 3, HostWeight = 4,
             DnsBlockWeight = 8, EssentialWeight = 12;
@@ -35,6 +36,7 @@ namespace Commutator
         private static readonly Guid OutboundPacketV4 = new Guid("1e5c9fae-8a84-4135-a331-950b54229ecd");
         private static readonly Guid OutboundPacketV6 = new Guid("a3b3ab6b-3564-488c-9117-f34e82142763");
         private static readonly Guid AppId = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
+        private static readonly Guid UserId = new Guid("af043a0a-b34d-4f86-979c-c90371af6e66");
         private static readonly Guid Flags = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
         private static readonly Guid InterfaceIndex = new Guid("667fd755-d695-434a-8af5-d3835a1259bc");
         private static readonly Guid LocalInterface = new Guid("4cd62a49-59c3-4969-b7f3-bda5d32890a4");
@@ -44,7 +46,7 @@ namespace Commutator
         private static readonly Guid Protocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
         private static readonly Guid[] AleLayers = { Connect, Receive };
         private static readonly Guid[] AleLayers6 = { Connect6, Receive6 };
-        // Unmanaged copies of IPv6 condition values, freed once their filter is added.
+        // Unmanaged copies of condition values, freed once their filter is added.
         private readonly List<IntPtr> buffers = new List<IntPtr>();
         // Dynamic permits must share the same sublayer with the lower-weight base blocks.
         // These keys belong to this installation across process restarts and upgrades.
@@ -168,6 +170,26 @@ namespace Commutator
                 rule.Blocks ? DefaultWeight : EssentialWeight, action, conditions);
         }
 
+        // The desktop client runs from the same binary. Only LocalSystem receives
+        // FWP_ACTRL_MATCH_FILTER on the ALE user condition.
+        internal static byte[] DnsProxyAccess()
+        {
+            var descriptor = new RawSecurityDescriptor("O:SYG:SYD:P(A;;0x1;;;SY)");
+            var bytes = new byte[descriptor.BinaryLength];
+            descriptor.GetBinaryForm(bytes, 0);
+            return bytes;
+        }
+
+        private Condition ProxyUser()
+        {
+            var bytes = DnsProxyAccess();
+            var blob = new Blob { Size = (uint)bytes.Length, Data = Buffer(bytes) };
+            IntPtr pointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Blob)));
+            buffers.Add(pointer);
+            Marshal.StructureToPtr(blob, pointer, false);
+            return Pointer(UserId, SecurityDescriptor, pointer);
+        }
+
         public void Install(IPAddress[] networkDns, string proxyPath)
         {
             IntPtr dnsProxy = IntPtr.Zero;
@@ -180,19 +202,13 @@ namespace Commutator
                     {
                         foreach (var server in networkDns)
                             Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Address(server),
-                                Scalar(RemotePort, UInt16, DnsPort), Pointer(AppId, ByteBlob, dnsProxy));
+                                Scalar(RemotePort, UInt16, DnsPort), Pointer(AppId, ByteBlob, dnsProxy), ProxyUser());
                         Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
                     }
                     foreach (var server in networkDns)
                         Add(OutboundPacketV4, EssentialWeight, Permit, Scalar(InterfaceIndex, UInt32, networkIndex), Address(server));
                     foreach (Guid ale in AleLayers6)
-                    {
-                        foreach (var scope in LinkScope6)
-                            Add(ale, EssentialWeight, Permit, Address(scope));
-                        // The proxy asks only the usual network's IPv4 resolvers.
                         Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
-                    }
-                    foreach (var scope in LinkScope6) Add(OutboundPacketV6, EssentialWeight, Permit, Address(scope));
                 });
             }
             finally
@@ -202,18 +218,18 @@ namespace Commutator
             }
         }
 
-        public Action AllowTransport(string executable, IPAddress endpoint, bool udpOnly)
+        public Action AllowTransport(TransportPermission permission)
         {
             IntPtr application = IntPtr.Zero;
             try
             {
-                Check(FwpmGetAppIdFromFileName0(executable, out application));
+                Check(FwpmGetAppIdFromFileName0(permission.Executable, out application));
                 var ids = new List<ulong>();
                 Update(() =>
                 {
                     var conditions = new List<Condition> { Number(LocalInterface, networkLuid),
-                        Pointer(AppId, ByteBlob, application), Address(endpoint) };
-                    if (udpOnly) conditions.Add(Scalar(Protocol, UInt8, (uint)ProtocolType.Udp));
+                        Pointer(AppId, ByteBlob, application), Address(permission.Endpoint) };
+                    if (permission.UdpOnly) conditions.Add(Scalar(Protocol, UInt8, (uint)ProtocolType.Udp));
                     foreach (Guid layer in AleLayers)
                         ids.Add(Add(layer, EssentialWeight, Permit, conditions.ToArray()));
                 });
@@ -224,6 +240,15 @@ namespace Commutator
                 if (application != IntPtr.Zero)
                     FwpmFreeMemory0(ref application);
             }
+        }
+
+        private void AddFallback(List<ulong> filters, uint index, bool ipv6)
+        {
+            if (index == 0) return;
+            filters.Add(Add(Packet(ipv6), FallbackWeight, Permit, Scalar(InterfaceIndex, UInt32, index)));
+            ulong luid = Luid(index);
+            foreach (Guid layer in Ale(ipv6))
+                filters.Add(Add(layer, FallbackWeight, Permit, Number(LocalInterface, luid)));
         }
 
         public void SetPolicy(FilterPolicy target, IEnumerable<IPAddress> invalidate)
@@ -251,19 +276,12 @@ namespace Commutator
                 Delete(policy);
                 Delete(expired.SelectMany(index => new[] { guardedAdapters[index].Filter, guardedAdapters[index].Filter6 }));
                 foreach (var layer in AleLayers6.Concat(new[] { OutboundPacketV6 }))
+                {
+                    foreach (var scope in LinkScope6) next.Add(Add(layer, EssentialWeight, Permit, Address(scope)));
                     next.Add(Add(layer, UniqueLocalWeight, Permit, Address(UniqueLocal6)));
-                if (fallback != 0)
-                {
-                    next.Add(Add(OutboundPacketV4, FallbackWeight, Permit, Scalar(InterfaceIndex, UInt32, fallback)));
-                    foreach (Guid ale in AleLayers)
-                        next.Add(Add(ale, FallbackWeight, Permit, Number(LocalInterface, Luid(fallback))));
                 }
-                if (fallback6 != 0)
-                {
-                    next.Add(Add(OutboundPacketV6, FallbackWeight, Permit, Scalar(InterfaceIndex, UInt32, fallback6)));
-                    foreach (Guid ale in AleLayers6)
-                        next.Add(Add(ale, FallbackWeight, Permit, Number(LocalInterface, Luid(fallback6))));
-                }
+                AddFallback(next, fallback, false);
+                AddFallback(next, fallback6, true);
                 foreach (var pair in networks)
                 {
                     bool v6 = pair.Key.IsIPv6;

@@ -106,7 +106,7 @@ namespace Commutator
             return gateways[0];
         }
 
-        private static IPAddress[] NetworkDnsOf(uint index)
+        internal static IPAddress[] NetworkDnsOf(uint index)
         {
             var properties = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4))
@@ -181,13 +181,16 @@ namespace Commutator
             }
         }
 
-        public Action ReserveTransport(IPAddress endpoint, string executable, bool udpOnly)
+        public Action ReserveTransport(TransportPermission permission)
         {
             lock (gate)
             {
+                var endpoint = permission.Endpoint;
+                if (!IsUnicast4(endpoint) || string.IsNullOrEmpty(permission.Executable))
+                    throw new OpenVpnSessionException("Не удалось определить транспорт VPN.");
                 ReserveEndpoint(endpoint);
                 Action revoke;
-                try { revoke = protection.AllowTransport(executable, endpoint, udpOnly); }
+                try { revoke = protection.AllowTransport(permission); }
                 catch { ReleaseEndpoint(endpoint); throw; }
                 return () =>
                 {
