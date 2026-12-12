@@ -294,11 +294,6 @@ impl Phase {
             Self::Cleanup => "Нужно восстановление",
         }
     }
-
-    /// The tray icon turns to its warning look for these.
-    pub fn troubled(self) -> bool {
-        matches!(self, Self::Degraded | Self::Error | Self::Cleanup)
-    }
 }
 
 /// One direction's tunnel, as macOS TunnelPhase.
