@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -59,6 +60,7 @@ namespace Commutator
         private bool resumeAfterStop, suspended;
         private readonly Action<GuardMode> setGuard;
         private bool guarded, disabling;
+        private SecurityIdentifier owner;
 
         public RoutingController(string catalog, RunDirections run,
             Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null,
@@ -76,46 +78,65 @@ namespace Commutator
             this.bootId = bootId ?? SystemNetwork.SafeBootId;
             this.networkIdentity = networkIdentity ?? SystemNetwork.Identity;
             this.setGuard = setGuard;
-            ForgetEnabledAfterBoot();
         }
 
-        internal void RestoreNetwork(Action cleanup)
+        internal void RestoreNetwork(SecurityIdentifier[] members, Action cleanup)
         {
+            ReadRoutingIntent(members);
             // A crash during an explicit stop may leave the guard but no enabled marker.
             // In that case stale routes and NRPT must be restored before opening the network.
-            guarded = File.Exists(EnabledPath);
-            if (guarded) setGuard(WantedGuard());
+            guarded = setGuard != null && File.Exists(EnabledPath);
+            if (guarded) setGuard(WantedGuard(owner));
             cleanup();
-            if (!guarded) setGuard(GuardMode.Off);
+            if (!guarded && setGuard != null) setGuard(GuardMode.Off);
         }
 
-        private GuardMode WantedGuard()
+        private GuardMode WantedGuard(SecurityIdentifier user)
         {
-            return File.Exists(LoginPath) ? GuardMode.RestoreAtBoot : GuardMode.UntilReboot;
+            return user != null && File.Exists(LoginPath(user)) ? GuardMode.RestoreAtBoot : GuardMode.UntilReboot;
         }
 
         private string EnabledPath { get { return Path.Combine(catalog, "routing-enabled"); } }
 
-        private string LoginPath { get { return Path.Combine(catalog, "launch-at-login"); } }
-
-        // A new boot, not a service restart: unless the window opens at login to show it, VPN
-        // waits for the user's «Включить» rather than come up unseen, as on the Mac.
-        private void ForgetEnabledAfterBoot()
+        private string LoginPath(SecurityIdentifier user)
         {
-            try
+            return Path.Combine(catalog, "launch-at-login." + user.Value);
+        }
+
+        private void SaveRoutingIntent(SecurityIdentifier user)
+        {
+            WriteMarker(EnabledPath, bootId() + (user == null ? "" : "\n" + user.Value));
+            owner = user;
+        }
+
+        private void ReadRoutingIntent(SecurityIdentifier[] members)
+        {
+            // The old machine-wide flag cannot identify the operator who enabled VPN.
+            File.Delete(Path.Combine(catalog, "launch-at-login"));
+            owner = null;
+            if (!File.Exists(EnabledPath)) return;
+            string[] fields = File.ReadAllLines(EnabledPath);
+            // Before logon there is no user token. Match a current member's canonical
+            // SID directly, never infer an owner from the next connected client.
+            if (fields.Length == 2)
+                owner = members.FirstOrDefault(member => member.Value == fields[1]);
+            if (fields.Length == 0 || fields[0].Length == 0 || (fields.Length != 1 && owner == null))
             {
-                if (!File.Exists(EnabledPath) || File.ReadAllText(EnabledPath).Trim() == bootId())
-                    return;
-                if (File.Exists(LoginPath))
-                    WriteMarker(EnabledPath, bootId());
-                else
-                {
-                    File.Delete(EnabledPath);
-                    RecordEvent("Новая загрузка Windows: VPN не включается сам — окно не открывается при входе");
-                }
+                File.Delete(EnabledPath);
+                owner = null;
+                RecordEvent("VPN не включается сам — не удалось подтвердить оператора");
+                return;
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            if (fields[0] == bootId())
+                return;
+            if (WantedGuard(owner) == GuardMode.RestoreAtBoot)
+                SaveRoutingIntent(owner);
+            else
+            {
+                File.Delete(EnabledPath);
+                owner = null;
+                RecordEvent("Новая загрузка Windows: VPN не включается сам — окно не открывается при входе");
+            }
         }
 
         private static void WriteMarker(string path, string text)
@@ -161,7 +182,7 @@ namespace Commutator
                     return Task.FromResult(false);
                 lastResumeIdentity = identity;
                 RecordEvent("Восстановление включённой маршрутизации");
-                try { return StartDirections(LoadResolvedDirections(), identity); }
+                try { return StartDirections(LoadResolvedDirections(), owner, identity); }
                 catch (Exception error)
                 {
                     if (!(error is OpenVpnSessionException || error is IOException || error is InvalidDataException))
@@ -217,17 +238,18 @@ namespace Commutator
             }
         }
 
-        private string[] SetLaunchAtLogin(string value)
+        private string[] SetLaunchAtLogin(SecurityIdentifier caller, string value)
         {
             if (value != "0" && value != "1")
                 throw new OpenVpnSessionException("Укажите, открывается ли окно при входе.");
             bool enable = value == "1";
-            bool changeGuard = guarded && !disabling && enable != File.Exists(LoginPath);
+            string path = LoginPath(caller);
+            bool changeGuard = guarded && !disabling && caller == owner && enable != File.Exists(path);
             // A crash between WFP and the marker must leave the stricter boot policy.
             if (enable)
             {
                 if (changeGuard) setGuard(GuardMode.RestoreAtBoot);
-                try { WriteMarker(LoginPath, "1"); }
+                try { WriteMarker(path, "1"); }
                 catch
                 {
                     if (changeGuard) setGuard(GuardMode.UntilReboot);
@@ -236,11 +258,11 @@ namespace Commutator
             }
             else
             {
-                File.Delete(LoginPath);
+                File.Delete(path);
                 if (changeGuard)
                 {
                     try { setGuard(GuardMode.UntilReboot); }
-                    catch { WriteMarker(LoginPath, "1"); throw; }
+                    catch { WriteMarker(path, "1"); throw; }
                 }
             }
             return new[] { "login", value };
@@ -400,9 +422,12 @@ namespace Commutator
                 directionUpdates.Current = resolved;
         }
 
-        private Task<bool> StartDirections(RoutingDirections settings, string identity = null)
+        private Task<bool> StartDirections(RoutingDirections settings, SecurityIdentifier user, string identity = null)
         {
             RequireOff();
+            // While waiting for a network, the old intent and guard are still in force.
+            if (guarded && owner != user)
+                throw new OpenVpnSessionException("Сначала выключите VPN, включённый другим оператором.");
             var unassigned = settings.Unassigned;
             if (unassigned != null)
                 throw new OpenVpnSessionException("Направлению «" + unassigned.Name +
@@ -410,10 +435,10 @@ namespace Commutator
             sessionIdentity = identity ?? networkIdentity();
             if (setGuard != null && !guarded)
             {
-                setGuard(WantedGuard());
+                setGuard(WantedGuard(user));
                 guarded = true;
             }
-            try { WriteMarker(EnabledPath, bootId()); }
+            try { SaveRoutingIntent(user); }
             catch
             {
                 if (guarded && !File.Exists(EnabledPath)) ReleaseGuard();
@@ -481,7 +506,7 @@ namespace Commutator
             catch (OperationCanceledException) { if (!token.IsCancellationRequested) throw; }
         }
 
-        public string[] Dispatch(string[] request)
+        public string[] Dispatch(string[] request, SecurityIdentifier caller)
         {
             if (request.Length == 2 && request[0] == "directions.check-connection")
                 return CheckConnection(request[1]);
@@ -502,9 +527,7 @@ namespace Commutator
                         case "directions.get.v2":
                             return LoadDirections().Fields("directions.v2");
                         case "directions.start":
-                            StartDirections(LoadResolvedDirections());
-                            // The user's own «Включить»: if it fails, the next network look may retry it once.
-                            lastResumeIdentity = null;
+                            StartSavedDirections(caller);
                             return DirectionSnapshot();
                         case "directions.stop":
                             Disable();
@@ -561,7 +584,7 @@ namespace Commutator
                 if (request.Length == 3 && request[0] == "directions.add-site-rule.v2")
                     return new[] { AddSiteRule(request[1], request[2]) };
                 if (request.Length == 2 && request[0] == "routing.launch-at-login")
-                    return SetLaunchAtLogin(request[1]);
+                    return SetLaunchAtLogin(caller, request[1]);
                 if (request.Length == 3 && request[0] == "directions.set-enabled.v2")
                 {
                     if (request[2] != "0" && request[2] != "1")
@@ -589,7 +612,7 @@ namespace Commutator
                     return DescribeSite(request[1], request[2]);
                 if (request.Length == 5 && request[0] == "start")
                 {
-                    Start(request[1], request[2], request[3], request[4]);
+                    Start(caller, request[1], request[2], request[3], request[4]);
                     return Snapshot();
                 }
                 if (request.Length == 2 && request[0] == "profile.inspect")
@@ -633,10 +656,21 @@ namespace Commutator
             return LoadDirections().Resolve(profile => ResolveProfile(profiles, profile, subscriptions));
         }
 
+        public Task<bool> StartSavedDirections(SecurityIdentifier user)
+        {
+            lock (gate)
+            {
+                var ready = StartDirections(LoadResolvedDirections(), user);
+                // A manual start may be retried on the next network event.
+                lastResumeIdentity = null;
+                return ready;
+            }
+        }
+
         public Task<bool> ResumeSavedDirections()
         {
             lock (gate)
-                return StartDirections(LoadResolvedDirections());
+                return File.Exists(EnabledPath) ? StartDirections(LoadResolvedDirections(), owner) : Task.FromResult(false);
         }
 
         private string[] DeleteProfile(string id)
@@ -841,7 +875,7 @@ namespace Commutator
             });
         }
 
-        private void Start(string personalName, string workName, string workRule, string directRule)
+        private void Start(SecurityIdentifier caller, string personalName, string workName, string workRule, string directRule)
         {
             RequireOff();
             if (!ProfileName.IsMatch(personalName) || (workName.Length != 0 && !ProfileName.IsMatch(workName)))
@@ -864,7 +898,7 @@ namespace Commutator
                 new RoutingDirection("work", "Работа", work != null, work ?? "", workDomain),
                 new RoutingDirection("direct", "Напрямую", directDomain.Length != 0, RoutingDirections.Direct, directDomain),
                 new RoutingDirection("personal", "Личный", true, personal, "")
-            }));
+            }), caller);
         }
 
         private void RequireOff()
@@ -883,6 +917,7 @@ namespace Commutator
             if (shuttingDown) return;
             resumeAfterStop = false;
             File.Delete(EnabledPath);
+            owner = null;
             memory = new RoutingMemory();
             disabling = guarded;
             if (phase == Off && disabling)

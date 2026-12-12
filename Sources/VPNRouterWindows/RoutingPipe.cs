@@ -70,7 +70,7 @@ namespace Commutator
                 return;
             // Read current membership as the service. An old logon token or pipe ACL can outlive a revocation.
             var members = readMembers();
-            bool authorized = false;
+            SecurityIdentifier caller = null;
             pipe.RunAsClient(() =>
             {
                 using (var client = WindowsIdentity.GetCurrent(true))
@@ -79,13 +79,14 @@ namespace Commutator
                     if (user == null)
                         return;
                     var principal = new WindowsPrincipal(client);
-                    authorized = Array.Exists(members, member => member.Equals(user) || principal.IsInRole(member));
+                    if (Array.Exists(members, member => member.Equals(user) || principal.IsInRole(member)))
+                        caller = user;
                 }
             });
             deadline.ThrowIfCancellationRequested();
 
             string[] reply;
-            try { reply = authorized ? controller.Dispatch(request) : new[] { AccessDenied }; }
+            try { reply = caller != null ? controller.Dispatch(request, caller) : new[] { AccessDenied }; }
             catch (OpenVpnSessionException error) { reply = new[] { "error", error.Message }; }
             catch (Exception error) { reply = new[] { "error", OpenVpnSession.FailureMessage(error) }; }
             await WriteAsync(pipe, reply, deadline);

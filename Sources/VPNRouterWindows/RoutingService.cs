@@ -20,9 +20,9 @@ namespace Commutator
         {
             string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Commutator");
             string executable = Path.Combine(directory, "Commutator.exe");
-            // The candidate may have failed before it could create the sublayer.
-            LeakProtection.SetGuard(File.Exists(Path.Combine(directory, "Profiles", "launch-at-login"))
-                ? GuardMode.RestoreAtBoot : GuardMode.UntilReboot);
+            // This legacy service has neither an owner SID nor a way to remove a
+            // persistent guard on the next boot if rollback itself is interrupted.
+            LeakProtection.SetGuard(GuardMode.UntilReboot);
             var gateway = WindowsIPv4.ReadRoutes().Single(route => route.Mask == 0 && route.NextHop != 0);
             var dns = SplitRoutingSession.NetworkDnsOf(gateway.InterfaceIndex);
             ResumeWithDns(new LeakProtection(gateway.InterfaceIndex), dns, executable, waitForPolicy, LeakProtection.SetGuard);
@@ -114,10 +114,11 @@ namespace Commutator
         {
             var operators = (SecurityIdentifier)new NTAccount(Environment.MachineName, LocalOperators.GroupName)
                 .Translate(typeof(SecurityIdentifier));
-            var pipe = RoutingPipe.Create(RoutingPipe.Name, operators, LocalOperators.ReadMembers());
+            var members = LocalOperators.ReadMembers();
+            var pipe = RoutingPipe.Create(RoutingPipe.Name, operators, members);
             try
             {
-                controller.RestoreNetwork(() => ClearNetwork(catalog, WaitForPendingOperation));
+                controller.RestoreNetwork(members, () => ClearNetwork(catalog, WaitForPendingOperation));
                 controller.ClearStaleProfileFiles();
                 // A failed native load must surface before Setup considers the service started.
                 using (RoutingCore.Create(0, -1)) { }
