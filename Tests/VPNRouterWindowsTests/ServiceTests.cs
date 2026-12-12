@@ -29,6 +29,8 @@ namespace Commutator
         {
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-diagnostics" }))
             {
+                ExplainsRejectedNetworkRule();
+                ChecksImplicitExitWhileRouteIsPending();
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
                 ReportsACheckedSiteToTheWindow();
@@ -507,6 +509,9 @@ namespace Commutator
                     service.Dispatch(settings.Fields("directions.apply.v2"));
                     Equal("Starting", desktop()[2]);
                     Equal("Connecting", desktop()[6]);
+                    string summary = service.Dispatch(new[] { "directions.diagnostic-report" })[2];
+                    if (summary.Contains("подключён") || summary.Contains("Private detail"))
+                        throw new Exception("Stale or private detail in log summary: " + summary);
                     report(DirectionHealth.Blocked);
                     Equal("Disconnected", desktop()[2]);
                     Equal("Blocked", desktop()[6]);
@@ -517,6 +522,45 @@ namespace Commutator
                     Equal("напрямую: VPN выключен", service.Dispatch(new[] { "directions.site-route", "", "203.0.113.42" })[0]);
                 }
                 finally { service.BeginShutdown().GetAwaiter().GetResult(); }
+            }
+        }
+
+        private static void ChecksImplicitExitWhileRouteIsPending()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var disabled = new RoutingDirection("rest", "Остальное", false, "work.ovpn", "");
+                var session = trial.Session;
+                session.Configure(new RoutingDirections(disabled.Id, new[] { disabled }), new Dictionary<string, DnsUpstream>());
+                trial.Network.RedirectedHost = trial.Site;
+                Reject(trial.HoldAnswer(RoutingTrial.Personal));
+                if (!session.PendingDirections().Contains(null))
+                    throw new Exception("The implicit direct exit is still waiting for its host route.");
+                Equal("заблокировано: маршрут ещё не подтверждён", session.DescribeSite(RoutingTrial.Personal, "")[0]);
+                trial.Network.RedirectedHost = null;
+                session.RetryRoutes();
+                Equal("0", session.PendingDirections().Count.ToString());
+                Equal("напрямую", session.DescribeSite(RoutingTrial.Personal, trial.Site.ToString())[0]);
+            }
+        }
+
+        private static void ExplainsRejectedNetworkRule()
+        {
+            using (var trial = new RoutingTrial(socketQuery: (ip, index, request, tcp, stop) =>
+                AnswerA(request, "203.0.113.42")))
+            {
+                var session = trial.Session;
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "203.0.113.0/24");
+                var direct = new RoutingDirection("direct", "Напрямую", true, "direct", RoutingTrial.Direct);
+                session.Configure(new RoutingDirections("", new[] { work, direct }), new Dictionary<string, DnsUpstream>
+                {
+                    { work.Profile, new DnsUpstream(11) { Connected = true } }
+                });
+                trial.Network.RedirectedHost = trial.Site;
+                session.Forwarder.Resolve(DnsQuestion.AddressQuery(RoutingTrial.Direct), false, CancellationToken.None);
+                var result = session.DescribeSite(RoutingTrial.Direct, "");
+                Equal("заблокировано: маршрут ещё не подтверждён", result[0]);
+                Equal("Работа|203.0.113.0/24|DNS обычной сети · интерфейс 7|интерфейс 7", string.Join("|", result.Skip(3)));
             }
         }
 
@@ -542,6 +586,7 @@ namespace Commutator
                 Equal("13|7|Wi-Fi|42", string.Join("|", path["expected"], path["actual"], path["adapter"], site["milliseconds"]));
                 Reject(trial.HoldAnswer(RoutingTrial.Direct));
                 client.ResolveHost = name => Array.Empty<IPAddress>();
+                Equal("", session.DescribeSite("", trial.Site.ToString())[4]);
                 string conflict = check();
                 if (!conflict.Contains("общем IP") || !conflict.Contains("work.test") ||
                     !conflict.Contains("интерфейс 13") || conflict.Contains(RoutingTrial.Direct))
@@ -3734,6 +3779,8 @@ namespace Commutator
                 trial.Answer(RoutingTrial.Work);
                 trial.Answer("extra.test");
                 network.ExpectExit(11);
+                var samePath = session.DescribeSite("extra.test", trial.Site.ToString());
+                Equal("через «Проект»|11|shared|Проект|extra.test", string.Join("|", samePath.Take(5)));
                 network.Open.Add(trial.Site);
                 configure("direct");
                 network.ExpectExit(0);

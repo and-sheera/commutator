@@ -1090,10 +1090,11 @@ namespace Commutator
 
         private string DiagnosticState()
         {
-            string routing = "Маршрутизация: " + DescribeHealth(DesktopHealth());
-            if (directionUpdates == null)
+            var health = DesktopHealth();
+            string routing = "Маршрутизация: " + DescribeHealth(health);
+            if (phase != Active)
                 return routing;
-            var settings = directionUpdates.Applied ?? directionUpdates.Current;
+            var settings = directionUpdates.Current;
             // As AppModel.diagnostics on the Mac: the direction's name is the user's own, its VPN
             // only by kind, since a profile's name can be a server.
             return routing + String.Concat(settings.Items.Where(item => item.Enabled).Select(item =>
@@ -1103,9 +1104,8 @@ namespace Commutator
                     return " · «" + item.Name + "»: без VPN";
                 string engine = VpnProfiles.IsWireGuard(profile) ? "AmneziaWG" :
                     VpnProfiles.IsXray(profile) || VpnProfiles.IsSubscription(profile) ? "Xray" : "OpenVPN";
-                DirectionHealth state;
                 return " · «" + item.Name + "» (" + engine + "): " +
-                    DescribeDirection(directionHealth.TryGetValue(item.Id, out state) ? state : DirectionHealth.Connecting);
+                    DescribeDirection(ReportedHealth(item.Id, health));
             }));
         }
 
@@ -1160,26 +1160,30 @@ namespace Commutator
             return RoutingHealth.Connected;
         }
 
+        private DirectionHealth ReportedHealth(string id, RoutingHealth health)
+        {
+            if (health == RoutingHealth.Starting)
+                return guarded && reportedSettings == null ? DirectionHealth.Guarded : DirectionHealth.Connecting;
+            DirectionHealth state;
+            return directionHealth.TryGetValue(id, out state) ? state : DirectionHealth.Connecting;
+        }
+
         private string[] DesktopStatus()
         {
             var status = DirectionSnapshot();
             var health = DesktopHealth();
             var header = status.Take(2).Concat(new[] { health.ToString(), subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) });
-            if (health == RoutingHealth.Starting)
-            {
-                var pending = guarded && reportedSettings == null ? DirectionHealth.Guarded : DirectionHealth.Connecting;
-                return header.Concat(directionUpdates.Current.Items.Where(item => item.Enabled)
-                    .SelectMany(item => new[] { item.Id, "", pending.ToString() })).ToArray();
-            }
             if (phase != Active) return header.ToArray();
-            return header
-                .Concat(Enumerable.Range(0, (status.Length - 2) / 2).SelectMany(index =>
-                {
-                    int offset = 2 + index * 2;
-                    string id = status[offset];
-                    DirectionHealth state;
-                    return new[] { id, status[offset + 1], directionHealth.TryGetValue(id, out state) ? state.ToString() : "" };
-                })).ToArray();
+            var details = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (health != RoutingHealth.Starting)
+                for (int i = 2; i + 1 < status.Length; i += 2)
+                    details[status[i]] = status[i + 1];
+            return header.Concat(directionUpdates.Current.Items.Where(item => item.Enabled).SelectMany(item =>
+            {
+                string detail;
+                details.TryGetValue(item.Id, out detail);
+                return new[] { item.Id, detail ?? "", ReportedHealth(item.Id, health).ToString() };
+            })).ToArray();
         }
 
         private RoutingDirection AppliedDirection(string id)

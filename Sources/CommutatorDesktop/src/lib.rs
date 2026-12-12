@@ -823,6 +823,7 @@ fn follow(next: Next, window: &DesktopWindow, commands: &Commands) {
 fn show_site(window: &DesktopWindow, site: &SiteCheck) {
     window.set_site_line(site.line().into());
     window.set_site_ok(site.confirmed());
+    window.set_site_connected(site.connected);
     window.set_site_note(site.note().into());
 }
 
@@ -5759,8 +5760,13 @@ mod tests {
 
     #[test]
     fn windows_site_check_separates_rules_from_tcp() {
-        let harness = Harness::new(state(true, json!([])));
+        let mut snapshot = state(true, json!([route("work", "Работа", true, "")]));
+        snapshot["checks_supported"] = json!(true);
+        let harness = Harness::new(snapshot);
         let window = &harness.window;
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1100.0, 1400.0));
         let mut site = json!({
             "host":"site.org","address":"203.0.113.7","connected":false,
             "via":"через «Работа»",
@@ -5791,6 +5797,11 @@ mod tests {
         assert!(window.get_site_line().contains("интерфейс 7 (Wi-Fi)"));
         assert!(window.get_site_line().contains("ожидался интерфейс 11"));
         assert!(!window.get_site_ok());
+        assert!(exists(
+            window,
+            "Соединение установлено, путь не подтверждён",
+            AccessibleRole::Image
+        ));
         site["path"]["actual"] = json!(11);
         site["path"]["adapter"] = json!("tun");
         harness.reply("check_site", json!({"site":site}));

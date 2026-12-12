@@ -12,6 +12,35 @@ using System.Threading.Tasks;
 
 namespace Commutator
 {
+    // The first three fields are also understood by older desktop clients.
+    internal sealed class SiteRoute
+    {
+        public string Description, Status = "", Direction = "", Rule = "", Dns = "DNS не требуется", Query = "нет наблюдения";
+        public uint Expected;
+
+        public string[] Fields(string description, uint index = 0)
+        {
+            return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture),
+                Status, Direction, Rule, Dns, Query };
+        }
+
+        public static SiteRoute Parse(string[] fields)
+        {
+            if (fields.Length < 2) throw new InvalidDataException();
+            var route = new SiteRoute { Description = fields[0], Status = fields.ElementAtOrDefault(2) ?? "" };
+            UInt32.TryParse(fields[1], out route.Expected);
+            if (fields.Length >= 7)
+            {
+                route.Direction = fields[3];
+                route.Rule = fields[4];
+                route.Dns = fields[5];
+                route.Query = fields[6];
+            }
+            else route.Dns = "Назначение DNS неизвестно";
+            return route;
+        }
+    }
+
     internal sealed class SplitRoutingSession
     {
         // IPv6 rows live in a file of their own: a version that knows only IPv4 refuses a list it
@@ -574,7 +603,6 @@ namespace Commutator
             host = DomainRules.Normalize(host);
             if (host.Length == 0 && address == null)
                 throw new OpenVpnSessionException("Укажите сайт или IP-адрес.");
-            bool ipv6 = address != null && address.AddressFamily == AddressFamily.InterNetworkV6;
             lock (gate)
             {
                 if (!policyReady)
@@ -583,78 +611,75 @@ namespace Commutator
                     return new[] { "напрямую: локальный или служебный адрес", "" };
                 if ((host.Length > 0 && IsEndpoint(host)) || (address != null && endpoints.ContainsKey(address)))
                     return new[] { "напрямую: адрес сервера VPN", "" };
-                RoutingDirection direction;
                 Binding binding = null;
-                bool named = false;
                 if (address == null)
                 {
-                    // A conflicting lookup returned SERVFAIL, so the client only has the name.
+                    // SERVFAIL leaves the client without the IP. Keep the rejected
+                    // address here so a higher network rule still wins over a name.
                     foreach (var pair in bindings.Where(item => item.Value.Dns.HasLiveName(host)))
                     {
-                        if (pair.Value.Dns.Resolve(pair.Key, policy).Decision == RoutingDecision.Conflict)
-                            return SharedAddressReply(host, pair.Key, pair.Value);
-                        if (pendingPaths.Contains(pair.Key)) binding = pair.Value;
+                        var decision = pair.Value.Dns.Resolve(pair.Key, policy).Decision;
+                        if (decision == RoutingDecision.Conflict || decision == RoutingDecision.Failed ||
+                            pendingPaths.Contains(pair.Key) || pair.Value.Path == AddressPath.Blocked ||
+                            (pair.Value.Path != null && !pair.Value.Path.Traffic))
+                        {
+                            address = pair.Key;
+                            if (decision == RoutingDecision.Conflict) break;
+                        }
                     }
-                    direction = policy.ForName(host);
-                    if (binding != null)
-                        return SiteReply("заблокировано: маршрут ещё не подтверждён", 0, "", host, null, direction, binding);
                 }
-                else if (bindings.TryGetValue(address, out binding))
-                {
-                    var match = binding.Dns.Resolve(address, policy);
-                    if (match.Decision == RoutingDecision.Conflict)
-                        return SharedAddressReply(host, address, binding);
-                    if (match.Decision == RoutingDecision.Failed)
-                        return SiteReply("заблокировано: не удалось определить путь", 0, "", host, address, null, binding);
-                    if (pendingPaths.Contains(address))
-                        return SiteReply("заблокировано: маршрут ещё не подтверждён", 0, "", host, address, match.Direction, binding);
-                    if (binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
-                        return SiteReply("адрес зарезервирован для DNS", 0, "", host, address, match.Direction, binding);
-                    direction = match.Direction;
-                    named = match.Named;
-                }
-                else
-                    direction = policy.ForAddress(address);
-
-                // Worded as the macOS window's «через «Работа»» and «напрямую».
-                var decision = policy.DecisionFor(direction, ipv6);
+                if (address != null) bindings.TryGetValue(address, out binding);
+                bool live = binding != null && binding.Dns.HasLiveName(host);
+                var match = binding == null ? null : binding.Dns.Resolve(address, policy);
+                bool conflict = match != null && match.Decision == RoutingDecision.Conflict;
+                bool failed = match != null && match.Decision == RoutingDecision.Failed;
+                // Several names may use the same path through different directions.
+                // Explain the checked name, while respecting the IP-wide block.
+                var direction = address == null ? policy.ForName(host) :
+                    live ? policy.ForAddress(address, host) :
+                    match != null ? match.Direction : policy.ForAddress(address);
+                bool ipv6 = address != null && address.AddressFamily == AddressFamily.InterNetworkV6;
+                var selected = policy.DecisionFor(direction, ipv6);
+                uint index = PathIndex(selected);
                 string name = direction == null ? "" : "«" + direction.Name + "»";
-                uint index = PathIndex(decision);
-                if (address != null && index != 0 && (binding == null || binding.Path == null) &&
-                    StaticPathBlocked(address, ipv6))
-                    return SiteReply("заблокировано: маршрут ещё не подтверждён", 0, "", host, address, direction, binding);
-                string description = decision == RoutingDecision.Failed ? "заблокировано: не удалось определить путь" :
-                    decision.Reason == RouteReason.NoIPv6 ? "заблокировано: VPN " + name + " не передаёт IPv6" :
-                    decision.Reason == RouteReason.Unassigned ? "заблокировано: для " + name + " не выбран VPN" :
-                    decision.Profile == null ? "заблокировано: VPN " + name + " недоступен" :
-                    decision.Profile != RoutingDirections.Direct ? "через " + name :
-                    decision.Reason == RouteReason.Outage ? "напрямую: VPN " + name + " недоступен" : "напрямую";
-                // Another site's name on this address stays out: the window says only that it
-                // is shared.
-                bool shared = host.Length != 0 && named && binding.Dns.HasOtherLiveName(host);
-                return SiteReply(description, index, shared ? "shared" : "", host, address, direction, binding);
+                var reply = new SiteRoute { Direction = direction == null ? "" : direction.Name };
+                if (!failed && (!conflict || live))
+                    reply.Rule = policy.DescribeRule(direction, host, address, live || address == null);
+                if (host.Length != 0)
+                {
+                    var selection = SelectDns(host);
+                    var resolver = selection.Upstream;
+                    reply.Dns = resolver == null || selection.Servers.Length == 0 ? "DNS недоступен" :
+                        resolver == direct ? "DNS обычной сети" : "DNS VPN";
+                    if (selection.ExpectedIndex != 0)
+                        reply.Dns += " · интерфейс " + selection.ExpectedIndex;
+                    string query;
+                    if (live && binding.Queries != null && binding.Queries.TryGetValue(host, out query))
+                        reply.Query = query;
+                }
+                if (conflict)
+                {
+                    reply.Status = SharedAddressConflict;
+                    return reply.Fields("заблокировано: сайтам на общем IP нужны разные пути. " +
+                        "Недоступны все сайты на этом адресе, даже из направления «Напрямую»");
+                }
+                if (failed || selected == RoutingDecision.Failed)
+                    return reply.Fields("заблокировано: не удалось определить путь");
+                if (address != null && (pendingPaths.Contains(address) ||
+                    (index != 0 && (binding == null || binding.Path == null) &&
+                        StaticPathBlocked(address, ipv6))))
+                    return reply.Fields("заблокировано: маршрут ещё не подтверждён");
+                if (binding != null && binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
+                    return reply.Fields("адрес зарезервирован для DNS");
+                if (host.Length != 0 && match != null && match.Named && binding.Dns.HasOtherLiveName(host))
+                    reply.Status = "shared";
+                string description = selected.Reason == RouteReason.NoIPv6 ? "заблокировано: VPN " + name + " не передаёт IPv6" :
+                    selected.Reason == RouteReason.Unassigned ? "заблокировано: для " + name + " не выбран VPN" :
+                    selected.Profile == null ? "заблокировано: VPN " + name + " недоступен" :
+                    selected.Profile != RoutingDirections.Direct ? "через " + name :
+                    selected.Reason == RouteReason.Outage ? "напрямую: VPN " + name + " недоступен" : "напрямую";
+                return reply.Fields(description, index);
             }
-        }
-
-        private string[] SiteReply(string description, uint index, string status, string host,
-            IPAddress address, RoutingDirection direction, Binding binding)
-        {
-            bool live = binding != null && binding.Dns.HasLiveName(host);
-            string rule = policy.DescribeRule(direction, host, address, live || address == null);
-            string dns = "DNS не требуется", query = "нет наблюдения";
-            if (host.Length != 0)
-            {
-                var selection = SelectDns(host);
-                var resolver = selection.Upstream;
-                dns = resolver == null || selection.Servers.Length == 0 ? "DNS недоступен" :
-                    resolver == direct ? "DNS обычной сети" : "DNS VPN";
-                if (selection.ExpectedIndex != 0)
-                    dns += " · интерфейс " + selection.ExpectedIndex;
-                if (live && binding.Queries != null && binding.Queries.ContainsKey(host))
-                    query = binding.Queries[host];
-            }
-            return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture),
-                status, direction == null ? "" : direction.Name, rule, dns, query };
         }
 
         internal DnsUpstream SelectUpstream(string name)
@@ -787,13 +812,6 @@ namespace Commutator
 
         private static readonly IPPrefix IPv4LinkLocal = new IPPrefix(IPAddress.Parse("169.254.0.0"), 16);
         internal const string SharedAddressConflict = "conflict";
-
-        private string[] SharedAddressReply(string host, IPAddress address, Binding binding)
-        {
-            return SiteReply("заблокировано: сайтам на общем IP нужны разные пути. " +
-                "Недоступны все сайты на этом адресе, даже из направления «Напрямую»", 0, SharedAddressConflict,
-                host, address, host.Length == 0 ? null : policy.ForAddress(address, host), binding);
-        }
 
         private AddressPath HostPath(IPAddress address, Binding binding)
         {

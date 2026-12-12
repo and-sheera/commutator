@@ -313,7 +313,8 @@ namespace Commutator
                         pending.Contains(item) ? DirectionHealth.Pending :
                         decisions[item.Id].Health(ready.Contains(item.Profile)), StringComparer.Ordinal);
                     var rest = enabled.FirstOrDefault(item => item.Id == applied.Fallback);
-                    bool restReady = routing.DecisionFor(rest).Health(ready.Contains(applied.FallbackProfile)) == DirectionHealth.Ready;
+                    bool restReady = !pending.Contains(rest) &&
+                        routing.DecisionFor(rest).Health(ready.Contains(applied.FallbackProfile)) == DirectionHealth.Ready;
                     bool available = restReady && health.Values.All(value => value == DirectionHealth.Ready);
                     updates.Health = health;
                     updates.Degraded = applicationError != null || !available;

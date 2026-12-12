@@ -576,24 +576,22 @@ namespace Commutator
             }
 
             string ip = tested == null ? "" : tested.ToString();
-            var decision = Send("directions.site-route", host, ip);
-            uint expected;
-            UInt32.TryParse(decision[1], out expected);
+            var decision = SiteRoute.Parse(Send("directions.site-route", host, ip));
             var path = new
             {
-                expected,
+                expected = decision.Expected,
                 actual = connection == null ? 0 : connection.Index,
                 adapter = connection == null ? "" : connection.Adapter,
-                direction = decision.ElementAtOrDefault(3) ?? "",
-                rule = decision.ElementAtOrDefault(4) ?? "",
-                dns = decision.ElementAtOrDefault(5) ?? (literal == null ? "Назначение DNS неизвестно" : "DNS не требуется"),
-                dns_query = literal == null ? decision.ElementAtOrDefault(6) ?? "нет наблюдения" : ""
+                direction = decision.Direction,
+                rule = decision.Rule,
+                dns = literal == null ? decision.Dns : "DNS не требуется",
+                dns_query = literal == null ? decision.Query : ""
             };
             return new ClientReply { site_rule_host = host, site = new
             {
                 host = literal == null ? host : ip, address = ip, connected = connection != null,
-                via = decision[0], path, milliseconds = connection == null ? (long?)null : connection.Milliseconds,
-                shared = decision.ElementAtOrDefault(2) == "shared"
+                via = decision.Description, path, milliseconds = connection == null ? (long?)null : connection.Milliseconds,
+                shared = decision.Status == "shared"
             } };
         }
 
