@@ -140,6 +140,13 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
             json!(STANDARD.encode(dns::query(&request.name, request.id)?))
         }
         "route_decision" => json!(input::<crate::RouteRequest>(value)?.decide()),
+        "address_owner" => {
+            let claims = input::<Vec<crate::AddressClaim>>(value)?;
+            match crate::address_owner(&claims) {
+                Some(rank) => json!(rank),
+                None => json!("conflict"),
+            }
+        }
         "dns_upstream" => {
             let request: Upstream = input(value)?;
             json!(dns::upstream(&request.traffic, request.own_dns)?)

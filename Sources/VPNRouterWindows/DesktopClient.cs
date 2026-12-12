@@ -558,7 +558,12 @@ namespace Commutator
             var addresses = literal == null ? ResolveSite(host) : new[] { literal };
             string label = literal == null ? host : literal.ToString();
             if (addresses.Length == 0)
+            {
+                var decision = Send("directions.site-route", host, "");
+                if (decision.Length > 2 && decision[2] == "conflict")
+                    throw new OpenVpnSessionException(label + " — " + decision[0] + ".");
                 throw new OpenVpnSessionException("DNS не вернул адрес для " + label + ".");
+            }
 
             IPAddress tested = addresses[0], source = null;
             long? milliseconds = null;

@@ -770,8 +770,7 @@ pub struct SiteCheck {
     pub connected: bool,
     pub via: String,
     pub milliseconds: Option<i64>,
-    /// Another site last resolved to this address: on a shared CDN address the route is that
-    /// site's.
+    /// Another site also resolved to this address.
     pub shared: bool,
     /// That site's name, where the system may say it.
     pub shared_with: String,
@@ -795,14 +794,14 @@ impl SiteCheck {
         format!("{} → {} · {}{time}", self.host, self.address, self.via)
     }
 
-    /// Why the route may be another site's.
+    /// How sharing a CDN address affects the route on this platform.
     pub fn note(&self) -> String {
         if !self.connected || !(self.shared || !self.shared_with.is_empty()) {
             return String::new();
         }
         if self.shared_with.is_empty() {
-            "Этот адрес последним получил другой сайт: у сайтов общий адрес, и путь выбрал тот, \
-             чьё правило выше в списке направлений."
+            "У нескольких сайтов общий IP. Пока им нужны разные пути, недоступны все сайты \
+             на этом адресе, даже из направления «Напрямую»."
                 .into()
         } else {
             format!(
@@ -1074,11 +1073,7 @@ mod tests {
         );
         check.shared_with.clear();
         check.shared = true;
-        assert!(
-            check
-                .note()
-                .starts_with("Этот адрес последним получил другой сайт:")
-        );
+        assert!(check.note().contains("недоступны все сайты"));
         check.connected = false;
         assert_eq!(
             check.line(),

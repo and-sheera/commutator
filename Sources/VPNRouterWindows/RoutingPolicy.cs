@@ -6,13 +6,14 @@ using System.Net;
 
 namespace Commutator
 {
-    internal enum RouteReason { Normal, Outage, Unassigned, NoIPv6, UnsupportedFamily, CoreError }
+    internal enum RouteReason { Normal, Outage, Unassigned, NoIPv6, UnsupportedFamily, CoreError, Conflict }
 
     internal sealed class RoutingDecision
     {
         public readonly string Profile, Resolver;
         public readonly RouteReason Reason;
         public static readonly RoutingDecision Failed = new RoutingDecision(null, null, RouteReason.CoreError);
+        public static readonly RoutingDecision Conflict = new RoutingDecision(null, null, RouteReason.Conflict);
 
         private RoutingDecision(string profile, string resolver, RouteReason reason)
         {
@@ -79,6 +80,20 @@ namespace Commutator
         }
     }
 
+    internal sealed class AddressMatch
+    {
+        public readonly RoutingDirection Direction;
+        public readonly RoutingDecision Decision;
+        public readonly bool Named;
+
+        public AddressMatch(RoutingDirection direction, RoutingDecision decision, bool named)
+        {
+            Direction = direction;
+            Decision = decision;
+            Named = named;
+        }
+    }
+
     internal sealed class RoutingPolicy
     {
         private readonly RoutingDirection[] active;
@@ -137,50 +152,64 @@ namespace Commutator
                 ? decision : RoutingDecision.Failed;
         }
 
-        public RoutingDirection ForAddress(uint address, IEnumerable<string> names)
+        public RoutingDirection ForAddress(uint address, string name = null)
         {
-            return ForAddress(new IPv4Network(address, 32).Address, names);
+            return ForAddress(new IPv4Network(address, 32).Address, name);
         }
 
-        public RoutingDirection ForAddress(IPAddress address, IEnumerable<string> names)
+        public RoutingDirection ForAddress(IPAddress address, string name = null)
         {
-            return DirectionAt(core.Select(MatchAddressRank(address, names)));
+            return DirectionAt(core.Select(core.MatchAddress(address, name == null ? -1 : core.MatchDomain(name))));
         }
 
-        public RoutingDirection ForKnownAddress(uint address, string[] names, IEnumerable<string> expired,
-            Func<string, bool> connected, out bool named)
+        public AddressMatch ForKnownAddress(IPAddress address, IEnumerable<string> live, IEnumerable<string> expired)
         {
-            return ForKnownAddress(new IPv4Network(address, 32).Address, names, expired, connected, out named);
-        }
-
-        public RoutingDirection ForKnownAddress(IPAddress address, string[] names, IEnumerable<string> expired,
-            Func<string, bool> connected, out bool named)
-        {
-            named = names.Length != 0;
-            int winner = MatchAddressRank(address, names);
-            if (named || winner >= 0)
-                return DirectionAt(core.Select(winner));
-
-            // Only use history when there is no current claim on the address.
-            var duringOutage = expired.Where(name =>
+            bool ipv6 = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+            // Each name competes with the network rules independently. The implicit direct
+            // exit needs a rank of its own when there is no configured fallback.
+            var ranks = new HashSet<int>();
+            foreach (string name in live)
             {
-                var direction = ForName(name);
-                return direction != null && direction.Profile != RoutingDirections.Direct && !connected(direction.Profile);
-            }).ToArray();
-            named = duringOutage.Length != 0;
-            return ForAddress(address, duringOutage);
-        }
-
-        private int MatchAddressRank(IPAddress address, IEnumerable<string> names)
-        {
-            int rank = -1;
-            foreach (string name in names)
-            {
-                int candidate = core.MatchDomain(name);
-                if (candidate >= 0 && (rank < 0 || candidate < rank))
-                    rank = candidate;
+                int rank = core.Select(core.MatchAddress(address, core.MatchDomain(name)));
+                ranks.Add(rank < 0 ? active.Length : rank);
             }
-            return core.MatchAddress(address, rank);
+            int network = core.MatchAddress(address, -1);
+            bool unclaimed = ranks.Count == 0 && network < 0;
+            foreach (string name in expired)
+            {
+                int rank = core.Select(core.MatchAddress(address, core.MatchDomain(name)));
+                var decision = DecisionFor(DirectionAt(rank), ipv6);
+                // A remembered block must survive a new answer for a different site.
+                if (rank >= 0 && decision.Reason == RouteReason.Outage && (unclaimed || decision.Profile == null))
+                    ranks.Add(rank);
+            }
+            if (ranks.Count == 0)
+            {
+                var direction = DirectionAt(core.Select(network));
+                return new AddressMatch(direction, DecisionFor(direction, ipv6), false);
+            }
+            Func<int, RoutingDirection> owner = rank => rank == active.Length ? null : DirectionAt(rank);
+            int winner = ranks.First();
+            if (ranks.Count > 1)
+            {
+                var claims = ranks.Select(rank =>
+                {
+                    string profile = DecisionFor(owner(rank), ipv6).Profile;
+                    return new { rank, path = profile == null ? null : profile.ToUpperInvariant() };
+                }).ToArray();
+                object result;
+                try { result = call("address_owner", claims); }
+                catch (OpenVpnSessionException) { result = null; }
+                catch (InvalidDataException) { result = null; }
+                catch (ArgumentException) { result = null; }
+                catch (InvalidOperationException) { result = null; }
+                if (!(result is int) || (int)result != ranks.Min() ||
+                    claims.Any(claim => !String.Equals(claim.path, claims[0].path, StringComparison.OrdinalIgnoreCase)))
+                    return new AddressMatch(null, RoutingDecision.Conflict, true);
+                winner = (int)result;
+            }
+            var selected = owner(winner);
+            return new AddressMatch(selected, DecisionFor(selected, ipv6), true);
         }
 
         private RoutingDirection DirectionAt(int rank)

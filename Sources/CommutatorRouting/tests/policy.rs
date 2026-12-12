@@ -37,6 +37,23 @@ impl State {
 }
 
 #[test]
+fn shared_addresses_require_compatible_paths_even_during_an_outage() {
+    let owner = |claims: &str| {
+        let reply: serde_json::Value =
+            serde_json::from_str(&call("address_owner", claims)).unwrap();
+        reply.get("ok").unwrap().clone()
+    };
+    assert_eq!(
+        owner(r#"[{"rank":2,"path":"work"},{"rank":1,"path":"work"}]"#),
+        1
+    );
+    for path in [r#""personal""#, r#""direct""#, "null"] {
+        let claims = format!(r#"[{{"rank":0,"path":"work"}},{{"rank":1,"path":{path}}}]"#);
+        assert_eq!(owner(&claims), "conflict");
+    }
+}
+
+#[test]
 fn decisions_distinguish_outages_from_unsupported_families() {
     let cases: Cases = serde_json::from_str(include_str!("policy.json")).unwrap();
     for mut example in cases.decisions {

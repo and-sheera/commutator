@@ -25,11 +25,13 @@ namespace Commutator
                 Console.WriteLine("OK: protected DNS stays on its tunnel or fails closed.");
                 if (args.Length != 0) return 0;
             }
-            if (args.SequenceEqual(new[] { "--check-shared-ip" }))
+            if (args.Length == 0 || args.SequenceEqual(new[] { "--check-shared-ip" }))
             {
-                bool directFirst = ChecksSharedAddressIsolation(RoutingTrial.Direct, RoutingTrial.Work);
-                bool workFirst = ChecksSharedAddressIsolation(RoutingTrial.Work, RoutingTrial.Direct);
-                return directFirst && workFirst ? 0 : 1;
+                ChecksSharedAddressIsolation();
+                ChecksConflictRecovery();
+                ChecksSharedAddressRuleChanges();
+                Console.WriteLine("OK: conflicting A and AAAA answers block the address before SERVFAIL.");
+                if (args.Length != 0) return 0;
             }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--routing-failures" }))
             {
@@ -1396,7 +1398,7 @@ namespace Commutator
                     ? DirectionRules.Parse("pushed.test\n198.51.100.0/24") : DirectionRules.Empty);
             Func<RoutingPolicy, uint, string> owner = (policy, address) =>
             {
-                var direction = policy.ForAddress(address, Array.Empty<string>());
+                var direction = policy.ForAddress(address);
                 return direction == null ? "" : direction.Id;
             };
             Func<RoutingPolicy, uint, string> laid = (policy, address) =>
@@ -1419,7 +1421,7 @@ namespace Commutator
             }
 
             // A site's name of a lower direction does not take an address from a higher network.
-            Equal("narrow", nested.ForAddress(0x0a010203, new[] { "named.test" }).Id);
+            Equal("narrow", nested.ForAddress(0x0a010203, "named.test").Id);
 
             // No direction for the rest: what no rule claims goes straight out.
             if (nested.Fallback != null) throw new Exception("No direction was chosen for the rest.");
@@ -1484,16 +1486,11 @@ namespace Commutator
             Equal("rest", policy.ForName("notanoffice.test").Id);
             Equal("rest", policy.ForName("ignored.test").Id);
             Equal("first", policy.ForName("service.pushed.test").Id);
-            Equal("first", policy.ForAddress(0xcb007108, Array.Empty<string>()).Id);
-            Equal("first", policy.ForAddress(0xc0000280, new[] { "cdn.test", "office.test" }).Id);
-            Equal("second", policy.ForAddress(0xc0000280, new[] { "cdn.test" }).Id);
-            bool named;
-            Func<string, bool> connected = profile => profile != "work.ovpn";
-            Equal("first", policy.ForKnownAddress(0xcb007109, Array.Empty<string>(), new[] { "office.test" }, connected, out named).Id);
-            Equal("second", policy.ForKnownAddress(0xcb007109, new[] { "cdn.test" }, new[] { "office.test" }, connected, out named).Id);
-            Equal("second", policy.ForKnownAddress(0xc0000280, Array.Empty<string>(), new[] { "office.test" }, connected, out named).Id);
-            Equal("first", policy.ForAddress(0xc000027f, new[] { "cdn.test" }).Id);
-            Equal(null, TestDecision(policy.ForAddress(0xc000027f, Array.Empty<string>()), profile => false).Profile);
+            Equal("first", policy.ForAddress(0xcb007108).Id);
+            Equal("first", policy.ForAddress(0xc0000280, "office.test").Id);
+            Equal("second", policy.ForAddress(0xc0000280, "cdn.test").Id);
+            Equal("first", policy.ForAddress(0xc000027f, "cdn.test").Id);
+            Equal(null, TestDecision(policy.ForAddress(0xc000027f), profile => false).Profile);
             Equal(null, TestDecision(policy.ForName("office.test"), profile => false).Resolver);
             Equal("direct", TestDecision(policy.ForName("cdn.test"), profile => false).Profile);
             var connectedWithoutDns = TestDecision(policy.ForName("office.test"), profile => true, false);
@@ -1507,7 +1504,7 @@ namespace Commutator
                 throw new Exception("A reserved transport endpoint must have priority over network rules.");
             var reordered = makePolicy(new RoutingDirections(settings.Fallback, settings.Items.Reverse().ToArray()));
             Equal("second", reordered.ForName("sub.office.test").Id);
-            Equal("second", reordered.ForAddress(0xc000027f, new[] { "office.test", "cdn.test" }).Id);
+            Equal("second", reordered.ForAddress(0xc000027f, "office.test").Id);
             File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
         }
 
@@ -1593,7 +1590,7 @@ namespace Commutator
                     var filters = policy.Networks(Array.Empty<IPPrefix>()).ToArray();
                     foreach (var address in new[] { ipv4, ipv6 })
                     {
-                        var owner = policy.ForAddress(address, Array.Empty<string>());
+                        var owner = policy.ForAddress(address);
                         var filter = filters.Single(pair => pair.Key.Contains(address)).Value;
                         Equal(row.Value, owner.Id);
                         Equal(row.Value, filter.Id);
@@ -1641,10 +1638,10 @@ namespace Commutator
             // The fallback still receives server rules. Moving an exception above it must win.
             var policy = make(new[] { off, personal, direct, work, extra, unset });
             Equal("personal", policy.ForName("api.pushed.test").Id);
-            Equal("personal", policy.ForAddress(IPAddress.Parse("198.51.100.42"), Array.Empty<string>()).Id);
+            Equal("personal", policy.ForAddress(IPAddress.Parse("198.51.100.42")).Id);
             var reordered = make(new[] { direct, personal, work });
             Equal("direct", reordered.ForName("api.pushed.test").Id);
-            Equal("direct", reordered.ForAddress(IPAddress.Parse("198.51.100.42"), Array.Empty<string>()).Id);
+            Equal("direct", reordered.ForAddress(IPAddress.Parse("198.51.100.42")).Id);
 
             // Only work and extra share a tunnel. Their outage settings remain independent.
             foreach (var row in new[]
@@ -1665,7 +1662,7 @@ namespace Commutator
             var withoutRest = make(new[] { disabled, work });
             Equal("work", withoutRest.ForName("work.test").Id);
             foreach (var match in new[] { withoutRest.ForName("outside.test"), withoutRest.ForName("api.pushed.test"),
-                withoutRest.ForAddress(IPAddress.Parse("198.51.100.42"), Array.Empty<string>()) })
+                withoutRest.ForAddress(IPAddress.Parse("198.51.100.42")) })
             {
                 if (match != null) throw new Exception("A disabled fallback claimed traffic.");
                 CheckTrafficAndDns("direct", TestDecision(match, profile => false));
@@ -1778,22 +1775,27 @@ namespace Commutator
                 "office", "Работа", "1", "work.ovpn", "1", "office.test",
                 "other", "Другой VPN", "1", "other.ovpn", "1", "other.test",
                 "rest", "Остальной трафик", "1", "direct", "1", "" }, profile => profile);
-            var policy = new RoutingPolicy(settings, profile => DirectionRules.Empty);
+            var office = new DnsUpstream(11) { Connected = true };
+            Func<RoutingPolicy> current = () => new RoutingPolicy(settings, profile => DirectionRules.Empty,
+                new Dictionary<string, DnsUpstream> { { "work.ovpn", office },
+                    { "other.ovpn", new DnsUpstream(12) { Connected = true } } });
+            var policy = current();
             var binding = new DnsAddressBinding();
-            uint address = 0xc000020a;
+            var address = IPAddress.Parse("192.0.2.10");
             var now = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc);
-            bool officeConnected = true, named;
-            Func<string, bool> connected = profile => profile != "work.ovpn" || officeConnected;
 
             binding.Observe("office.test", now);
             binding.Maintain(now.AddSeconds(59), false);
-            Equal("work.ovpn", TestDecision(binding.DirectionFor(address, policy, connected, out named), connected).Profile);
+            Equal("work.ovpn", binding.Resolve(address, policy).Decision.Profile);
             binding.Maintain(now.AddSeconds(60), false);
-            Equal("direct", TestDecision(binding.DirectionFor(address, policy, connected, out named), connected).Profile);
-            officeConnected = false;
-            Equal(null, TestDecision(binding.DirectionFor(address, policy, connected, out named), connected).Profile);
+            Equal("direct", binding.Resolve(address, policy).Decision.Profile);
+            office.Connected = false;
+            policy = current();
+            Equal(null, binding.Resolve(address, policy).Decision.Profile);
             binding.Observe("other.test", now.AddSeconds(61));
-            Equal("other.ovpn", TestDecision(binding.DirectionFor(address, policy, connected, out named), connected).Profile);
+            Equal("Conflict", binding.Resolve(address, policy).Decision.Reason.ToString());
+            office.Connected = true;
+            Equal("other.ovpn", binding.Resolve(address, current()).Decision.Profile);
         }
 
         private static void DetectsDirectExitDuringHandoff()
@@ -2058,7 +2060,7 @@ namespace Commutator
 
         private sealed class RoutingTrial : IDisposable
         {
-            public const string Work = "private.work.test", Direct = "direct.test";
+            public const string Work = "private.work.test", Direct = "direct.test", Personal = "outside.test";
             public readonly IPAddress Site = IPAddress.Parse("203.0.113.42");
             private readonly IPAddress networkDns = IPAddress.Parse("192.0.2.53");
             internal readonly string folder = Path.Combine(Path.GetTempPath(), "commutator-routing-" + Guid.NewGuid().ToString("N"));
@@ -2115,7 +2117,8 @@ namespace Commutator
                     AdapterDns = new[] { sharedDns ? networkDns : IPAddress.Parse("198.51.100.53") } };
                 Session.Configure(settings, new Dictionary<string, DnsUpstream>
                 {
-                    { "work.ovpn", work }, { "personal.ovpn", new DnsUpstream(12) { Connected = true } }
+                    { "work.ovpn", work }, { "personal.ovpn", new DnsUpstream(12) { Connected = true,
+                        SupportsIPv6 = supportsIPv6, AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } } }
                 });
             }
 
@@ -2731,23 +2734,114 @@ namespace Commutator
             }
         }
 
-        private static bool ChecksSharedAddressIsolation(string first, string second)
+        private static byte[] AnswerWithAddress(byte[] query, IPAddress site)
+        {
+            var bytes = site.GetAddressBytes();
+            var reply = query.Concat(new byte[] { 0xc0, 12, 0, query[query.Length - 3], 0, 1, 0, 0, 0, 60,
+                0, (byte)bytes.Length }).Concat(bytes).ToArray();
+            reply[2] = 0x81;
+            reply[3] = 0x80;
+            reply[7] = 1;
+            return reply;
+        }
+
+        private static void ChecksSharedAddressIsolation()
+        {
+            var paths = new Dictionary<string, uint> {
+                { RoutingTrial.Direct, 7 }, { RoutingTrial.Work, 11 }, { RoutingTrial.Personal, 12 }
+            };
+            foreach (var site in new[] { IPAddress.Parse("203.0.113.42"), IPAddress.Parse("2001:db8::42") })
+            foreach (string first in paths.Keys)
+            foreach (string second in paths.Keys.Where(name => name != first))
+            using (var trial = new RoutingTrial(socketQuery: (server, index, query, tcp, stop) => AnswerWithAddress(query, site)))
+            {
+                var network = trial.Network;
+                network.Watched = site;
+                trial.Configure(11);
+                Func<string, string> resolve = name =>
+                {
+                    var query = DnsQuestion.AddressQuery(name);
+                    if (IPPrefix.Host(site).IsIPv6) query[query.Length - 3] = 28;
+                    var reply = trial.Session.Forwarder.Resolve(query, false, CancellationToken.None);
+                    return (reply[3] & 15).ToString();
+                };
+                Equal("0", resolve(first));
+                network.ExpectExit(paths[first]);
+                network.Open.Add(site);
+                int start = network.History.Count;
+                Equal("2", resolve(second));
+                Equal("0", network.Paths[site]);
+                Equal("2", resolve(first));
+                trial.Configure(11, connected: false);
+                if (network.History.Skip(start).Any(step => step.Permission.Index != 0))
+                    throw new Exception("A shared address remained accessible: " + first + " / " + second);
+            }
+        }
+
+        private static void ChecksSharedAddressRuleChanges()
         {
             using (var trial = new RoutingTrial())
             {
+                var session = trial.Session;
+                var network = trial.Network;
+                var tunnels = new Dictionary<string, DnsUpstream>(StringComparer.OrdinalIgnoreCase) {
+                    { "work.ovpn", new DnsUpstream(11) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } } }
+                };
+                Action<string> configure = profile => session.Configure(new RoutingDirections("", new[] {
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
+                    new RoutingDirection("extra", "Проект", true, profile, "extra.test"),
+                    new RoutingDirection("direct", "Напрямую", true, "direct", RoutingTrial.Work)
+                }), tunnels);
+                configure("work.ovpn");
+                trial.Answer(RoutingTrial.Work);
+                trial.Answer("extra.test");
+                network.ExpectExit(11);
+                network.Open.Add(trial.Site);
+                configure("direct");
+                network.ExpectExit(0);
+                var byName = session.DescribeSite("extra.test", "");
+                var byAddress = session.DescribeSite("", trial.Site.ToString());
+                Equal("conflict", byName[2]);
+                Equal(byAddress[0], byName[0]);
+                if (!byName[0].Contains("все сайты") || byName[0].Contains(RoutingTrial.Work))
+                    throw new Exception("Explain the shared block without disclosing other names.");
+                configure("WORK.ovpn");
+                network.ExpectExit(11);
+            }
+        }
+
+        private static void ChecksConflictRecovery()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var network = trial.Network;
                 trial.Configure(11);
-                trial.Answer(first);
-                trial.Network.ExpectExit(first == RoutingTrial.Direct ? 7u : 11u);
-                var deliver = trial.HoldAnswer(second);
-                bool rejected = false;
-                try { deliver(); }
-                catch (OpenVpnSessionException) { rejected = true; }
-                var conflict = trial.Network.History.Last();
+                trial.Answer(RoutingTrial.Work);
+                trial.Advance(20);
+                Reject(trial.HoldAnswer(RoutingTrial.Direct));
+                network.Open.Add(trial.Site);
+                trial.Advance(70);
+                trial.Session.MaintainBindings();
+                Equal("0", network.Paths[trial.Site]);
+                network.Open.Clear();
+                trial.Advance(30);
+                Reject(trial.HoldAnswer(RoutingTrial.Work));
+                network.RedirectedHost = trial.Site;
+                trial.Advance(31);
+                trial.Session.MaintainBindings();
+                Equal("0", network.Paths[trial.Site]);
+                network.RedirectedHost = null;
+                trial.Session.RetryRoutes();
+                network.ExpectExit(11);
+                trial.Advance(30);
+                trial.Session.MaintainBindings();
+                network.ExpectExit(12);
                 trial.Configure(11, connected: false);
-                var outage = trial.Network.History.Last();
-                Console.WriteLine("Shared IP {0} ({1} then {2}): {3}, permission {4}, after outage {5}. Expected refusal and block.",
-                    trial.Site, first, second, conflict.Operation, conflict.Permission, outage.Permission);
-                return rejected && conflict.Permission.Index == 0 && outage.Permission.Index == 0;
+                network.ExpectExit(0);
+                Reject(trial.HoldAnswer(RoutingTrial.Direct));
+                network.ExpectExit(0);
+                trial.Configure(13);
+                network.ExpectExit(7);
             }
         }
 

@@ -59,6 +59,7 @@ namespace Commutator
 
         private sealed class AddressPath : IEquatable<AddressPath>
         {
+            public static readonly AddressPath Conflict = new AddressPath(0, false, false);
             public readonly uint Index;
             public readonly bool Resolver, Traffic;
 
@@ -290,7 +291,7 @@ namespace Commutator
                         continue;
                     foreach (var server in upstream.RoutedDns)
                         if (!resolvers.ContainsKey(server) && !endpoints.ContainsKey(server) && IsUnicast4(server) &&
-                            PathIndex(policy.DecisionFor(policy.ForAddress(server, Array.Empty<string>()))) == upstream.Index)
+                            PathIndex(policy.DecisionFor(policy.ForAddress(server))) == upstream.Index)
                             resolvers.Add(server, upstream);
                 }
                 foreach (var address in resolverRouteSnapshots.Keys.ToArray())
@@ -526,15 +527,26 @@ namespace Commutator
                 Binding binding = null;
                 bool named = false;
                 if (address == null)
+                {
+                    // A conflicting lookup returned SERVFAIL, so the client only has the name.
+                    if (bindings.Values.Any(item => item.Path == AddressPath.Conflict && item.Dns.HasLiveName(host)))
+                        return new[] { SharedAddressMessage, "", "conflict" };
                     direction = policy.ForName(host);
+                }
                 else if (bindings.TryGetValue(address, out binding))
                 {
                     if (binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
                         return new[] { "адрес зарезервирован для DNS", "" };
-                    direction = binding.Dns.DirectionFor(address, policy, connected.Contains, out named);
+                    var match = binding.Dns.Resolve(address, policy);
+                    if (match.Decision == RoutingDecision.Conflict)
+                        return new[] { SharedAddressMessage, "", "conflict" };
+                    if (pendingPaths.Contains(address))
+                        return new[] { "заблокировано: маршрут ещё не подтверждён", "" };
+                    direction = match.Direction;
+                    named = match.Named;
                 }
                 else
-                    direction = policy.ForAddress(address, Array.Empty<string>());
+                    direction = policy.ForAddress(address);
 
                 // Worded as the macOS window's «через «Работа»» and «напрямую».
                 var decision = policy.DecisionFor(direction, ipv6);
@@ -659,7 +671,7 @@ namespace Commutator
                 foreach (var address in distinct)
                 {
                     var path = bindings[address].Path;
-                    if (path == null || !path.Traffic)
+                    if (path == null || !path.Traffic || pendingPaths.Contains(address))
                     {
                         diagnostics.Record(DnsFailure.AnswerBlocked, upstream.Index);
                         throw new OpenVpnSessionException(RouteNotSelected);
@@ -679,13 +691,18 @@ namespace Commutator
             }
         }
 
+        private const string SharedAddressMessage =
+            "заблокировано: сайтам на общем IP нужны разные пути. Недоступны все сайты на этом адресе, даже из направления «Напрямую»";
+
         private AddressPath HostPath(IPAddress address, Binding binding)
         {
             if (endpoints.ContainsKey(address))
                 return new AddressPath(direct.Index, networkDns.Contains(address), false);
-            bool named;
-            var direction = binding.Dns.DirectionFor(address, policy, connected.Contains, out named);
-            uint index = PathIndex(policy.DecisionFor(direction, address.AddressFamily == AddressFamily.InterNetworkV6));
+            var match = binding.Dns.Resolve(address, policy);
+            if (match.Decision == RoutingDecision.Conflict)
+                return AddressPath.Conflict;
+            bool named = match.Named;
+            uint index = PathIndex(match.Decision);
             DnsUpstream resolver;
             if (resolvers.TryGetValue(address, out resolver) &&
                 (resolver == direct || !named || index == resolver.Index))
@@ -725,8 +742,21 @@ namespace Commutator
                 ReplaceHostRoutes(changes);
             }
 
+            // Removing a host block can expose a network rule or the fallback just as
+            // granting a host permit can. Keep the block pending until Windows agrees.
+            foreach (var address in changes.Keys.ToArray())
+            {
+                var previous = bindings[address].Path;
+                if (previous == null || previous.Index != 0) continue;
+                var next = changes[address];
+                uint index = next == null
+                    ? PathIndex(policy.DecisionFor(policy.ForAddress(address), IPPrefix.Host(address).IsIPv6))
+                    : next.Index;
+                if (index != 0 && !UsesExpectedRoute(address, index, DnsFailure.RouteNotSelected))
+                    changes.Remove(address);
+            }
             protection.ForgetDestinations(changes.Where(pair => pair.Value == null).Select(pair => pair.Key));
-            foreach (var group in changes.Where(pair => pair.Value != null).GroupBy(pair => pair.Value))
+            foreach (var group in changes.Where(pair => pair.Value != null && pair.Value.Index != 0).GroupBy(pair => pair.Value))
                 protection.AllowDestinations(group.Key.Index, group.Select(pair => pair.Key), group.Key.Resolver, group.Key.Traffic);
             foreach (var pair in changes)
             {
@@ -800,8 +830,15 @@ namespace Commutator
         {
             lock (gate)
             {
-                if (!policyReady || retryRoutes.Count == 0)
+                if (!policyReady)
                     return;
+                if (pendingPaths.Count != 0)
+                {
+                    ApplyPaths(true);
+                    UpdateResolvers();
+                    return;
+                }
+                if (retryRoutes.Count == 0) return;
                 foreach (var route in retryRoutes.ToArray())
                     CheckRoute(route);
                 UpdateResolvers();
@@ -826,7 +863,8 @@ namespace Commutator
                 {
                     // A client may still hold a known address while its protected direction is down.
                     // An IPv6 address blocked only because its VPN carries no IPv6 expires as usual.
-                    if (pair.Value.Path != null && pair.Value.Path.Index == 0 && !BlockedByFamily(pair.Key, pair.Value))
+                    if (pair.Value.Path != null && pair.Value.Path.Index == 0 && pair.Value.Path.Traffic &&
+                        pair.Value.Dns.Resolve(pair.Key, policy).Decision.Reason != RouteReason.NoIPv6)
                         continue;
                     changed |= pair.Value.Dns.Maintain(now, open.Contains(pair.Key));
                 }
@@ -837,15 +875,6 @@ namespace Commutator
                     UpdateResolvers();
                 }
             }
-        }
-
-        private bool BlockedByFamily(IPAddress address, Binding binding)
-        {
-            if (address.AddressFamily != AddressFamily.InterNetworkV6)
-                return false;
-            bool named;
-            var direction = binding.Dns.DirectionFor(address, policy, connected.Contains, out named);
-            return policy.DecisionFor(direction, true).Reason == RouteReason.NoIPv6;
         }
 
         private void CheckRoute(ManagedRoute route)

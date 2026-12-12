@@ -5778,11 +5778,7 @@ mod tests {
             "site.org → 203.0.113.7 · через «Работа» (Работа) · 42 мс"
         );
         assert!(window.get_site_ok());
-        assert!(
-            window
-                .get_site_note()
-                .starts_with("Этот адрес последним получил другой сайт")
-        );
+        assert!(window.get_site_note().contains("недоступны все сайты"));
         assert!(
             button(window, "Добавить в направление")
                 .accessible_enabled()

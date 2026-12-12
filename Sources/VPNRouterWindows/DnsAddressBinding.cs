@@ -12,6 +12,12 @@ namespace Commutator
 
         public bool IsEmpty { get { return names.Count == 0; } }
         public bool HasLiveNames { get { return names.Values.Any(expiry => expiry != DateTime.MinValue); } }
+        public bool HasLiveName(string name)
+        {
+            DateTime expiry;
+            return names.TryGetValue(name, out expiry) && expiry != DateTime.MinValue;
+        }
+
         public bool HasOtherLiveName(string host)
         {
             return names.Any(entry => entry.Value != DateTime.MinValue &&
@@ -41,16 +47,11 @@ namespace Commutator
             return !inUse && affected.Length != 0;
         }
 
-        public RoutingDirection DirectionFor(uint address, RoutingPolicy policy, Func<string, bool> connected, out bool named)
+        public AddressMatch Resolve(IPAddress address, RoutingPolicy policy)
         {
-            return DirectionFor(new IPv4Network(address, 32).Address, policy, connected, out named);
-        }
-
-        public RoutingDirection DirectionFor(IPAddress address, RoutingPolicy policy, Func<string, bool> connected, out bool named)
-        {
-            var live = names.Where(entry => entry.Value != DateTime.MinValue).Select(entry => entry.Key).ToArray();
+            var live = names.Where(entry => entry.Value != DateTime.MinValue).Select(entry => entry.Key);
             var expired = names.Where(entry => entry.Value == DateTime.MinValue).Select(entry => entry.Key);
-            return policy.ForKnownAddress(address, live, expired, connected, out named);
+            return policy.ForKnownAddress(address, live, expired);
         }
     }
 }

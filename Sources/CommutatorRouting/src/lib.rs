@@ -61,6 +61,23 @@ pub fn select_direction(matched: Option<usize>, fallback: Option<usize>) -> Opti
 }
 
 #[derive(Deserialize)]
+struct AddressClaim {
+    rank: usize,
+    // The effective profile for this family, including direct fallback or a block.
+    path: Option<String>,
+}
+
+// Priority resolves overlapping rules for one name. Across different names it
+// can only decide which label to display once all paths agree.
+fn address_owner(claims: &[AddressClaim]) -> Option<usize> {
+    let first = claims.iter().min_by_key(|claim| claim.rank)?;
+    claims
+        .iter()
+        .all(|claim| claim.path == first.path)
+        .then_some(first.rank)
+}
+
+#[derive(Deserialize)]
 pub struct RouteRequest {
     pub path: Path,
     pub family: u32,
