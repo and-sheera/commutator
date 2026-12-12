@@ -1758,28 +1758,51 @@ namespace Commutator
                 system.Install(Array.Empty<IPAddress>(), null, null, null);
                 system.AddRoute(row);
                 system.AllowDestinations(11, new[] { host });
-                Equal("11", system.History.Last().Exit.ToString());
+                system.ExpectExit(11);
                 system.AllowDestinations(0, new[] { host });
                 system.RemoveOwnedRoute(row);
                 if (leak) system.AllowDestinations(7, new[] { host });
                 system.AllowDestinations(0, new[] { host });
                 system.AddRoute(row);
                 system.AllowDestinations(11, new[] { host });
-                Equal("11", system.History.Last().Exit.ToString());
+                system.ExpectExit(11);
                 var unsafeStep = system.History.FirstOrDefault(step => step.Direct);
                 Equal(leak ? "allow" : null, unsafeStep == null ? null : unsafeStep.Operation);
+            }
+        }
+
+        private struct FilterPermission
+        {
+            public readonly uint? Index;
+            public readonly bool ControlOnly;
+
+            public FilterPermission(uint index, bool allowTraffic = true)
+            {
+                Index = index;
+                ControlOnly = !allowTraffic;
+            }
+
+            // A missing filter session leaves the selected route unrestricted. A control-only
+            // permission never grants access to the application whose path we are watching.
+            public bool Allows(uint selected)
+            {
+                return !Index.HasValue || (!ControlOnly && Index == selected && selected != 0);
+            }
+
+            public override string ToString()
+            {
+                return Index.HasValue ? Index.Value.ToString() + (ControlOnly ? " control" : "") : "unfiltered";
             }
         }
 
         private sealed class RoutingStep
         {
             public DateTime At;
-            public string Operation, Permission;
+            public string Operation;
+            public FilterPermission Permission;
             public uint Selected, Physical, Error;
             public IPAddress Address;
-            // A missing filter session leaves the selected route unrestricted. A control-only
-            // permission never grants access to the application whose path we are watching.
-            public uint Exit { get { return Permission == null || Permission == Selected.ToString() ? Selected : 0; } }
+            public uint Exit { get { return Permission.Allows(Selected) ? Selected : 0; } }
             public bool Direct { get { return Exit != 0 && Exit == Physical; } }
         }
 
@@ -1792,7 +1815,7 @@ namespace Commutator
             private bool installed;
             public DateTime Clock = new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
             public readonly HashSet<ManagedRoute> Routes = new HashSet<ManagedRoute>();
-            public readonly Dictionary<IPAddress, string> Paths = new Dictionary<IPAddress, string>();
+            public readonly Dictionary<IPAddress, FilterPermission> Paths = new Dictionary<IPAddress, FilterPermission>();
             public readonly HashSet<IPAddress> Open = new HashSet<IPAddress>();
             public FilterPolicy Policy;
             private uint physical;
@@ -1807,15 +1830,23 @@ namespace Commutator
 
             public DateTime Now { get { return Clock; } }
 
-            private string PermissionFor(IPAddress host)
+            public void ExpectExit(uint expected)
             {
-                if (!installed) return null;
-                string path;
+                var step = History.Last();
+                if (step.Exit != expected)
+                    throw new Exception(string.Format("Expected exit {0} after {1}, selected {2}, permission {3}.",
+                        expected, step.Operation, step.Selected, step.Permission));
+            }
+
+            private FilterPermission PermissionFor(IPAddress host)
+            {
+                if (!installed) return default(FilterPermission);
+                FilterPermission path;
                 if (Paths.TryGetValue(host, out path)) return path;
-                if (Policy == null) return "0";
+                if (Policy == null) return new FilterPermission(0);
                 uint fallback = IPPrefix.Host(host).IsIPv6 ? Policy.Fallback6 : Policy.Fallback;
-                return Policy.Networks.Where(pair => pair.Key.Contains(host))
-                    .Select(pair => pair.Value).DefaultIfEmpty(fallback).Single().ToString();
+                return new FilterPermission(Policy.Networks.Where(pair => pair.Key.Contains(host))
+                    .Select(pair => pair.Value).DefaultIfEmpty(fallback).Single());
             }
 
             // Snapshot after each operation, including those that change the default path
@@ -1859,30 +1890,26 @@ namespace Commutator
 
             public bool HasOtherRoute(IPPrefix destination, uint index) { return false; }
             public bool RouteExists(ManagedRoute route) { return Routes.Contains(route); }
+            private static bool ConsumeFailure(ref IPAddress target, ManagedRoute route)
+            {
+                if (!route.Address.Equals(target)) return false;
+                target = null;
+                return true;
+            }
+
             public uint AddRoute(ManagedRoute route)
             {
-                if (route.Address.Equals(FailNextAdd))
-                {
-                    FailNextAdd = null;
-                    Record("add", 5, route.Address);
-                    return 5;
-                }
-                if (!DropRedirectedHostRoute || !route.Address.Equals(RedirectedHost))
+                uint result = ConsumeFailure(ref FailNextAdd, route) ? 5u : 0u;
+                if (result == 0 && (!DropRedirectedHostRoute || !route.Address.Equals(RedirectedHost)))
                     Routes.Add(route);
-                Record("add", 0, route.Address);
-                return 0;
+                Record("add", result, route.Address);
+                return result;
             }
             public uint RemoveOwnedRoute(ManagedRoute route)
             {
-                if (route.Address.Equals(FailNextRemoval))
-                {
-                    FailNextRemoval = null;
-                    Record("remove", 5, route.Address);
-                    return 5;
-                }
-                bool removed = Routes.Remove(route);
-                Record("remove", removed ? 0u : 1168u, route.Address);
-                return removed ? 0u : 1168u;
+                uint result = ConsumeFailure(ref FailNextRemoval, route) ? 5u : Routes.Remove(route) ? 0u : 1168u;
+                Record("remove", result, route.Address);
+                return result;
             }
             public ICollection<IPAddress> OpenConnections() { return Open; }
             public IRoutingFilters OpenFilters(uint networkIndex) { return this; }
@@ -1912,7 +1939,7 @@ namespace Commutator
                 }
                 Policy = policy;
                 foreach (var address in invalidate)
-                    Paths[address] = "0";
+                    Paths[address] = new FilterPermission(0);
                 Record("policy");
             }
 
@@ -1926,7 +1953,7 @@ namespace Commutator
             public void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false, bool allowTraffic = true)
             {
                 foreach (var address in destinations.ToArray())
-                    Paths[address] = index.ToString() + (allowTraffic ? "" : " control");
+                    Paths[address] = new FilterPermission(index, allowTraffic);
                 Record("allow");
             }
 
@@ -2058,13 +2085,15 @@ namespace Commutator
                 Equal("11 via 0.0.0.0", network.Route("203.0.113.42/32"));
                 Equal("0", network.Paths[trial.Site]);
                 trial.Configure(13);
-                Equal("13", network.History.Last().Exit.ToString());
+                network.ExpectExit(13);
 
                 network.FailNextPolicy = true;
                 Reject(() => trial.Configure(14));
-                Equal("13", network.History.Last().Exit.ToString());
+                var failure = network.History.FindIndex(step => step.Operation == "policy" && step.Error == 5);
+                if (failure < 1 || !network.History[failure].Permission.Equals(network.History[failure - 1].Permission))
+                    throw new Exception("A failed filter transaction changed the watched permission.");
                 trial.Configure(14);
-                Equal("14", network.History.Last().Exit.ToString());
+                network.ExpectExit(14);
                 // A retry can also report an already removed row (1168) from the same journal.
                 Equal("add,remove,policy", string.Join(",", network.History.Where(step => step.Error == 5).Select(step => step.Operation)));
                 if (network.History.Any(step => step.Direct)) throw new Exception("A retry allowed direct traffic.");
@@ -2088,7 +2117,7 @@ namespace Commutator
                     network.Routes.Any(route => route.Address.Equals(trial.Site)))
                     throw new Exception("A stale DNS answer changed the new adapter's paths.");
                 trial.Answer(RoutingTrial.Work);
-                Equal("13", network.History.Last().Exit.ToString());
+                network.ExpectExit(13);
                 if (network.History.Any(step => step.Direct)) throw new Exception("A stale answer allowed direct traffic.");
             }
         }
@@ -2100,7 +2129,7 @@ namespace Commutator
                 var network = trial.Network;
                 trial.Configure(11);
                 trial.Answer(RoutingTrial.Work);
-                Equal("11", network.History.Last().Exit.ToString());
+                network.ExpectExit(11);
                 network.Physical = 9;
                 trial.Restart();
                 if (!network.History.Any(step => step.Operation == "remove" && trial.Site.Equals(step.Address)) ||
@@ -2108,7 +2137,7 @@ namespace Commutator
                     throw new Exception("A replacement session must recover the previous routes before reconfiguration.");
                 trial.Configure(13);
                 trial.Answer(RoutingTrial.Work);
-                Equal("13", network.History.Last().Exit.ToString());
+                network.ExpectExit(13);
                 Equal("9", trial.Session.SelectUpstream(RoutingTrial.Direct).Servers.Single().Index.ToString());
             }
         }
@@ -2136,7 +2165,7 @@ namespace Commutator
             {
                 trial.Configure(11);
                 trial.Answer(first);
-                Equal(first == RoutingTrial.Direct ? "7" : "11", trial.Network.History.Last().Exit.ToString());
+                trial.Network.ExpectExit(first == RoutingTrial.Direct ? 7u : 11u);
                 var deliver = trial.HoldAnswer(second);
                 bool rejected = false;
                 try { deliver(); }
@@ -2146,7 +2175,7 @@ namespace Commutator
                 var outage = trial.Network.History.Last();
                 Console.WriteLine("Shared IP {0} ({1} then {2}): {3}, permission {4}, after outage {5}. Expected refusal and block.",
                     trial.Site, first, second, conflict.Operation, conflict.Permission, outage.Permission);
-                return rejected && conflict.Permission == "0" && outage.Permission == "0";
+                return rejected && conflict.Permission.Index == 0 && outage.Permission.Index == 0;
             }
         }
 
@@ -3637,6 +3666,11 @@ namespace Commutator
             try { action(); }
             catch (OpenVpnSessionException) { return; }
             throw new InvalidOperationException("The service accepted an invalid command.");
+        }
+
+        private static void Equal(string expected, FilterPermission actual)
+        {
+            Equal(expected, actual.ToString());
         }
 
         private static void Equal(string expected, string actual)
