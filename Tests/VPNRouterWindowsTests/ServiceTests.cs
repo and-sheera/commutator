@@ -1483,16 +1483,21 @@ namespace Commutator
         private sealed class PolicyCases
         {
             public Dictionary<string, string[]> Rules { get; set; }
-            public Dictionary<string, Dictionary<string, string>> Orders { get; set; }
+            public DirectionOrder[] Orders { get; set; }
             public VpnState[] States { get; set; }
+        }
+
+        private sealed class DirectionOrder
+        {
+            public string[] Ids { get; set; }
+            public Dictionary<string, string> Winners { get; set; }
         }
 
         private sealed class VpnState
         {
             public bool Up { get; set; }
             public bool Block { get; set; }
-            public string Work { get; set; }
-            public string Personal { get; set; }
+            public Dictionary<string, string> Expected { get; set; }
         }
 
         private static void ChecksDirectionOrdersAndOutages()
@@ -1520,12 +1525,13 @@ namespace Commutator
                 Func<string, bool> connected = profile => profile == "work.ovpn" ? work.Up : personal.Up;
                 var expected = new Dictionary<string, string>
                 {
-                    { "work", work.Work }, { "personal", personal.Personal }, { "direct", "direct" }, { "none", "direct" }
+                    { "work", work.Expected["work"] }, { "personal", personal.Expected["personal"] },
+                    { "direct", "direct" }, { "none", "direct" }
                 };
                 foreach (var order in cases.Orders)
-                foreach (var row in order.Value)
+                foreach (var row in order.Winners)
                 {
-                    var items = order.Key.Split(' ').Select(id => directions[id]).ToArray();
+                    var items = order.Ids.Select(id => directions[id]).ToArray();
                     var settings = new RoutingDirections(row.Key == "none" ? "" : row.Key, items);
                     var policy = new RoutingPolicy(settings, profile => DirectionRules.Empty);
                     var matched = policy.ForName("api.dev.office.test");

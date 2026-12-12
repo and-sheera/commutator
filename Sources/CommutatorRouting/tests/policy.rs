@@ -5,16 +5,21 @@ use std::collections::BTreeMap;
 #[derive(Deserialize)]
 struct Cases {
     rules: BTreeMap<String, Vec<String>>,
-    orders: BTreeMap<String, BTreeMap<String, String>>,
-    states: Vec<State>,
+    orders: [Order; 6],
+    states: [State; 4],
+}
+
+#[derive(Deserialize)]
+struct Order {
+    ids: [String; 3],
+    winners: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct State {
     up: bool,
     block: bool,
-    work: Option<String>,
-    personal: Option<String>,
+    expected: BTreeMap<String, Option<String>>,
 }
 
 impl State {
@@ -53,18 +58,18 @@ impl Cases {
 fn direction_order_and_outages_match_the_windows_examples() {
     let cases: Cases = serde_json::from_str(include_str!("policy.json")).unwrap();
     let mut checked = std::collections::BTreeSet::new();
-    for (order, winners) in &cases.orders {
-        let ids: Vec<_> = order.split_whitespace().collect();
+    for order in &cases.orders {
+        let ids = order.ids.each_ref().map(String::as_str);
         let owner = |rank: Option<usize>| rank.map_or("none", |i| ids[i]);
-        for (rest, winner) in winners {
+        for (rest, winner) in &order.winners {
             let policy = cases.policy(&ids, rest);
             let matched = owner(policy.select(policy.match_domain("api.dev.office.test")));
             let outside = owner(policy.select(policy.match_domain("outside.test")));
-            assert_eq!(matched, winner, "{order} / {rest}");
-            assert_eq!(outside, rest, "{order} / {rest}");
+            assert_eq!(matched, winner, "{ids:?} / {rest}");
+            assert_eq!(outside, rest, "{ids:?} / {rest}");
             for ip in ["192.0.2.42", "2001:db8:1::42"] {
                 let rank = policy.match_address(ip.parse().unwrap(), None);
-                assert_eq!(owner(rank), winner, "{order} / {rest} / {ip}");
+                assert_eq!(owner(rank), winner, "{ids:?} / {rest} / {ip}");
             }
             for work in &cases.states {
                 for personal in &cases.states {
@@ -81,8 +86,8 @@ fn direction_order_and_outages_match_the_windows_examples() {
                             Traffic::Blocked => (None, "blocked"),
                         };
                         let expected = match expected_id.as_str() {
-                            "work" => work.work.as_deref(),
-                            "personal" => personal.personal.as_deref(),
+                            "work" => work.expected["work"].as_deref(),
+                            "personal" => personal.expected["personal"].as_deref(),
                             "direct" | "none" => Some("direct"),
                             _ => unreachable!(),
                         };
@@ -93,21 +98,14 @@ fn direction_order_and_outages_match_the_windows_examples() {
                         };
                         assert_eq!(
                             actual, expected,
-                            "{order} / {rest} / {id}: {work:?} {personal:?}"
+                            "{ids:?} / {rest} / {id}: {work:?} {personal:?}"
                         );
                         assert_eq!(
                             commutator_routing::dns::upstream(kind, true).unwrap(),
                             resolver
                         );
                     }
-                    checked.insert((
-                        order,
-                        rest,
-                        work.up,
-                        work.block,
-                        personal.up,
-                        personal.block,
-                    ));
+                    checked.insert((ids, rest, work.up, work.block, personal.up, personal.block));
                 }
             }
         }

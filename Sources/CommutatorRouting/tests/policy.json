@@ -4,18 +4,18 @@
     "personal": ["dev.office.test", "192.0.2.0/25", "2001:db8:1::/48"],
     "direct": ["api.dev.office.test", "192.0.2.42", "2001:db8:1::42"]
   },
-  "orders": {
-    "work personal direct": {"none": "work", "work": "personal", "personal": "work", "direct": "work"},
-    "work direct personal": {"none": "work", "work": "direct", "personal": "work", "direct": "work"},
-    "personal work direct": {"none": "personal", "work": "personal", "personal": "work", "direct": "personal"},
-    "personal direct work": {"none": "personal", "work": "personal", "personal": "direct", "direct": "personal"},
-    "direct work personal": {"none": "direct", "work": "direct", "personal": "direct", "direct": "work"},
-    "direct personal work": {"none": "direct", "work": "direct", "personal": "direct", "direct": "personal"}
-  },
+  "orders": [
+    {"ids": ["work", "personal", "direct"], "winners": {"none": "work", "work": "personal", "personal": "work", "direct": "work"}},
+    {"ids": ["work", "direct", "personal"], "winners": {"none": "work", "work": "direct", "personal": "work", "direct": "work"}},
+    {"ids": ["personal", "work", "direct"], "winners": {"none": "personal", "work": "personal", "personal": "work", "direct": "personal"}},
+    {"ids": ["personal", "direct", "work"], "winners": {"none": "personal", "work": "personal", "personal": "direct", "direct": "personal"}},
+    {"ids": ["direct", "work", "personal"], "winners": {"none": "direct", "work": "direct", "personal": "direct", "direct": "work"}},
+    {"ids": ["direct", "personal", "work"], "winners": {"none": "direct", "work": "direct", "personal": "direct", "direct": "personal"}}
+  ],
   "states": [
-    {"up": true,  "block": true,  "work": "work",   "personal": "personal"},
-    {"up": true,  "block": false, "work": "work",   "personal": "personal"},
-    {"up": false, "block": true,  "work": null,     "personal": null},
-    {"up": false, "block": false, "work": "direct", "personal": "direct"}
+    {"up": true,  "block": true,  "expected": {"work": "work",   "personal": "personal"}},
+    {"up": true,  "block": false, "expected": {"work": "work",   "personal": "personal"}},
+    {"up": false, "block": true,  "expected": {"work": null,     "personal": null}},
+    {"up": false, "block": false, "expected": {"work": "direct", "personal": "direct"}}
   ]
 }
