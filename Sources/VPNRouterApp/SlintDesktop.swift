@@ -372,9 +372,7 @@ private final class DesktopBridge {
                                       via: model.via(check.interface), milliseconds: check.milliseconds,
                                       shared: check.sharedWith != nil, shared_with: check.sharedWith ?? "")
                         },
-                        site_rule_host: model.routeCheck.flatMap { check in
-                            IPAddress(check.host) == nil ? RuleSet.normalizeDomain(check.host) : nil
-                        } ?? "",
+                        site_rule_host: model.routeCheck.flatMap { RuleSet.checkedHost($0.host) } ?? "",
                         watching_traffic: model.settings.watchTraffic,
                         traffic: model.traffic.entries.map(TrafficRow.init),
                         version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? VPNRouterVersion.current,

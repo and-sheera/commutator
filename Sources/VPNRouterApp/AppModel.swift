@@ -1341,23 +1341,17 @@ final class AppModel: ObservableObject {
     }
 
     func applyDesktopSiteRule(_ host: String, to id: UUID) async throws -> String {
-        guard let domain = RuleSet.normalizeDomain(host), domain.contains("."), IPAddress(domain) == nil,
-              id != settings.defaultDirection, let index = settings.directions.firstIndex(where: { $0.id == id })
+        guard id != settings.defaultDirection, let index = settings.directions.firstIndex(where: { $0.id == id })
         else {
             throw RouterErrorInfo(.invalidConfiguration, "В это направление нельзя добавить правило сайта.")
         }
         var proposed = settings
-        if let existing = proposed.directions[index].rules.firstIndex(where: {
-            $0.kind == .domain && RuleSet.normalizeDomain($0.value) == domain
-        }) {
-            guard !proposed.directions[index].rules[existing].enabled else { return domain }
-            proposed.directions[index].rules[existing].enabled = true
-        } else {
-            proposed.directions[index].rules.append(.init(kind: .domain, value: domain))
-        }
-        _ = try RuleSet(lists: proposed.directions.map { ($0.id, $0.rules) })
+        let added = try proposed.directions[index].addCheckedHost(host)
+        guard proposed.directions[index].rules != settings.directions[index].rules else { return added }
+        // Validate the total in the core without replacing saved rule IDs and switches.
+        _ = try RoutingDraft(settings: proposed).applied(to: proposed)
         try await commitDesktopRoutes(proposed, from: freshDraft())
-        return domain
+        return added
     }
 
     func applyDesktopRoutes(_ draft: RoutingDraft) async throws {

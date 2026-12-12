@@ -1260,32 +1260,26 @@ namespace Commutator
         private string AddSiteRule(string id, string host)
         {
             RequireDirectionsEditable();
-            System.Net.IPAddress address;
-            // An address from «Трафик» is a rule too, as the Mac's addRule takes it.
-            bool literal = System.Net.IPAddress.TryParse((host ?? "").Trim(), out address) &&
-                address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
-            string domain = literal ? address.ToString() : DomainRules.Normalize(host);
-            if (!literal && !domain.Contains("."))
-                throw new OpenVpnSessionException("Укажите полное имя сайта.");
             var settings = LoadDirections();
             int index = Array.FindIndex(settings.Items, candidate => candidate.Id == id && candidate.Id != settings.Fallback);
             if (index < 0)
                 throw new OpenVpnSessionException("В это направление нельзя добавить правило сайта.");
             var item = settings.Items[index];
-            if (literal ? item.RuleText.Split('\n').Any(line => line.Trim() == domain)
-                : DirectionRules.Parse(item.RuleText).Domains.Contains(domain))
-                return domain;
-            var rules = item.RuleText.Length == 0 ? domain : item.RuleText + "\n" + domain;
+            var rule = RoutingCore.SiteRule(host, item.RuleText);
+            host = (string)rule["host"];
+            if (rule["existing"] != null)
+                return host;
+            var rules = item.RuleText.Length == 0 ? host : item.RuleText + "\n" + host;
             Func<RoutingDirection, RoutingDirection> update = direction => direction.Id == id
                 ? new RoutingDirection(direction.Id, direction.Name, direction.Enabled, direction.Profile, rules, direction.BlockWhenDown)
                 : direction;
             settings.Items[index] = update(item);
-            settings = RoutingDirections.Parse(settings.Fields("directions.v2"), profile => profile);
+            settings = settings.Validated();
             // A rule edit keeps the runtime's resolved profile paths, including unaffected directions.
             var active = directionUpdates == null ? null : directionUpdates.Current;
             var resolved = active == null ? null : new RoutingDirections(active.Fallback, active.Items.Select(update).ToArray());
             WriteDirections(settings, resolved);
-            return domain;
+            return host;
         }
 
         private string[] DescribeSite(string host, string ip)

@@ -72,9 +72,37 @@ public struct RuleSet: Sendable {
     public static func normalizeDomain(_ raw: String) -> String? {
         try? CoreCall.run("normalize_domain", CoreCall.Text(text: raw), as: String.self)
     }
+
+    public static func checkedHost(_ raw: String) -> String? {
+        try? CheckedHost.read(raw, rules: []).host
+    }
+}
+
+private struct CheckedHost: Decodable {
+    let host: String
+    let kind: RuleKind
+    let existing: Int?
+
+    static func read(_ host: String, rules: [RoutingRule]) throws -> CheckedHost {
+        let text = rules.map(\.value).joined(separator: "\n")
+        return try CoreCall.run("site_rule", ["host": host, "text": text], as: CheckedHost.self)
+    }
 }
 
 extension Direction {
+    public mutating func addCheckedHost(_ host: String) throws -> String {
+        let rule = try CheckedHost.read(host, rules: rules)
+        if let index = rule.existing {
+            guard rules.indices.contains(index) else {
+                throw RouterErrorInfo(.invalidConfiguration, "Не удалось определить правило направления.")
+            }
+            rules[index].enabled = true
+        } else {
+            rules.append(.init(kind: rule.kind, value: rule.host))
+        }
+        return rule.host
+    }
+
     // The text editor carries no switches. Match duplicates in their old
     // order, even after inserting a neighbouring line.
     fileprivate var ruleSwitches: [String: [Bool]] {

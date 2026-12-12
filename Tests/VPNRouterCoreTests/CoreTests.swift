@@ -43,6 +43,22 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
     #expect(rules.classify(ip: "2001:db8:1::42") == work)
 }
 
+@Test func checkedHostsKeepAddressesAndRestoreEquivalentDisabledRules() throws {
+    let disabled = RoutingRule(kind: .cidr, value: "2001:0DB8::7/128", enabled: false)
+    var direction = Direction(name: "Работа", path: .direct, rules: [disabled])
+    let restored = try direction.addCheckedHost("2001:db8::7")
+    #expect(restored == "2001:db8::7")
+    #expect(direction.rules.first?.id == disabled.id)
+    #expect(direction.rules.first?.enabled == true)
+    _ = try direction.addCheckedHost("192.0.2.7")
+    _ = try direction.addCheckedHost("2001:0DB8::8")
+    _ = try direction.addCheckedHost("Check.Example.")
+    _ = try direction.addCheckedHost("check.example")
+    #expect(throws: RouterErrorInfo.self) { try direction.addCheckedHost("192.0.2.0/24") }
+    #expect(direction.rules.map(\.kind) == [.cidr, .ip, .ip, .domain])
+    #expect(direction.rules.map(\.value) == ["2001:0DB8::7/128", "192.0.2.7", "2001:db8::8", "check.example"])
+}
+
 @Test func pastedProfilePicksItsEngine() {
     #expect(ExitEngine(profile: " vpn://AAAA\n") == .amneziaWG)
     #expect(ExitEngine(profile: "[Interface]\nPrivateKey = x\n[Peer]\n") == .amneziaWG)

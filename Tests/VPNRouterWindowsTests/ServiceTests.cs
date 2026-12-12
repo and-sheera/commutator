@@ -48,6 +48,7 @@ namespace Commutator
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
                 ReportsACheckedSiteToTheWindow();
+                AddsCheckedHostsThroughTheDesktopClient();
                 Console.WriteLine("OK: site diagnostics separate policy, DNS and TCP.");
                 if (args.Length != 0) return 0;
             }
@@ -119,7 +120,6 @@ namespace Commutator
                 if (args.Length != 0) return 0;
             }
             RefreshesDesktopOverviewChecks();
-            AddsOnlyTheCheckedDomainThroughTheDesktopClient();
             Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
             DescribesSavedVpnsAndTheirActions();
             Console.WriteLine("OK: the VPN page gets servers, login state, subscription and pings, and its actions reach the service.");
@@ -640,7 +640,8 @@ namespace Commutator
             Equal("True", site["shared"].ToString());
             if (site["milliseconds"] != null)
                 throw new Exception("A site that did not answer has no time.");
-            Equal("", (string)reply["site_rule_host"]);
+            Equal("192.0.2.1", (string)reply["site_rule_host"]);
+            Equal("", asked[1]);
             Equal("192.0.2.1", asked[2]);
 
             // An IPv6 address is checked the same way, as on the Mac.
@@ -649,9 +650,13 @@ namespace Commutator
             site = (Dictionary<string, object>)reply["site"];
             Equal("2001:db8::1", (string)site["host"]);
             Equal("2001:db8::1", (string)site["address"]);
+            Equal("2001:db8::1", (string)reply["site_rule_host"]);
+            Equal("", asked[1]);
             Equal("False", site["connected"].ToString());
             Equal("через «Работа»", (string)site["via"]);
             Equal("2001:db8::1", asked[2]);
+            if (json.Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"check_site\",\"text\":\"1.2.3\"}"))["error"] == null)
+                throw new Exception("A partial IPv4 address must not turn into a different host.");
         }
 
         private static void DescribesSavedVpnsAndTheirActions()
@@ -889,7 +894,7 @@ namespace Commutator
             Equal("3", foreignCalls.ToString());
         }
 
-        private static void AddsOnlyTheCheckedDomainThroughTheDesktopClient()
+        private static void AddsCheckedHostsThroughTheDesktopClient()
         {
             string catalog = Path.Combine(Path.GetTempPath(), "commutator-overview-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(catalog);
@@ -923,6 +928,28 @@ namespace Commutator
                 var saved = RoutingDirections.Parse(service.Dispatch(new[] { "directions.get.v2" }), id => id);
                 Equal("existing.example\ncheck.example", saved.Items[0].RuleText);
                 Equal("", saved.Items[1].RuleText);
+
+                Func<string, string> append = host => service.Dispatch(new[] { "directions.add-site-rule.v2", "work", host })[0];
+                Equal("2001:db8::7", append(" 2001:0DB8:0:0::7 "));
+                Equal("2001:db8::7", append("2001:db8::7"));
+                Equal("192.0.2.7", append("192.0.2.7"));
+                foreach (string invalid in new[] { "1.2.3", "2001:::7", "a.test\nb.test", "192.0.2.0/24", "localhost" })
+                    Reject(() => append(invalid));
+                Reject(() => service.Dispatch(new[] { "directions.add-site-rule.v2", "personal", "2001:db8::7" }));
+                Reject(() => service.Dispatch(new[] { "directions.add-site-rule.v2", "missing", "192.0.2.7" }));
+                saved = RoutingDirections.Parse(service.Dispatch(new[] { "directions.get.v2" }), id => id);
+                Equal("existing.example\ncheck.example\n2001:db8::7\n192.0.2.7", saved.Items[0].RuleText);
+
+                service.Dispatch(new[] { "directions.apply.v2", "personal",
+                    "work", "Работа", "0", "", "1", "192.0.2.7/32\n2001:0db8::7/128",
+                    "other", "Другие", "0", "", "1", string.Join("\n", Enumerable.Repeat("example.org", 498)),
+                    "personal", "Личный", "0", "", "1", "parked.example" });
+                Equal("192.0.2.7", append("192.0.2.7"));
+                Equal("2001:db8::7", append("2001:db8::7"));
+                Equal("Разрешено не более 500 правил", Refusal(() => append("2001:db8::8")));
+                saved = RoutingDirections.Parse(service.Dispatch(new[] { "directions.get.v2" }), id => id);
+                Equal("192.0.2.7/32\n2001:0db8::7/128", saved.Items[0].RuleText);
+                Equal("parked.example", saved.Items[2].RuleText);
             }
             finally
             {

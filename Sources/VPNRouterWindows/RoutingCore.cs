@@ -83,6 +83,11 @@ namespace Commutator
             return value;
         }
 
+        internal static Dictionary<string, object> SiteRule(string host, string text = "")
+        {
+            return (Dictionary<string, object>)Call("site_rule", new { host, text });
+        }
+
         internal static bool IsNewer(string candidate, string installed)
         {
             return (bool)Call("version_newer", new { candidate = candidate, installed = installed });

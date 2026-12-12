@@ -551,19 +551,11 @@ namespace Commutator
             Uri url;
             if (host.Contains("://") && Uri.TryCreate(host, UriKind.Absolute, out url))
                 host = url.IdnHost;
-            IPAddress literal;
             if (host.StartsWith("[", StringComparison.Ordinal) && host.EndsWith("]", StringComparison.Ordinal))
                 host = host.Substring(1, host.Length - 2);
-            if (IPAddress.TryParse(host, out literal) &&
-                (literal.AddressFamily == AddressFamily.InterNetwork || literal.AddressFamily == AddressFamily.InterNetworkV6))
-                host = "";
-            else
-            {
-                literal = null;
-                host = DomainRules.Normalize(host);
-                if (host.Length == 0 || !host.Contains("."))
-                    throw new OpenVpnSessionException("Укажите полное имя сайта или IP-адрес.");
-            }
+            var rule = RoutingCore.SiteRule(host);
+            host = (string)rule["host"];
+            var literal = (string)rule["kind"] == "ip" ? IPAddress.Parse(host) : null;
             var addresses = literal == null ? ResolveHost(host) : new[] { literal };
             IPAddress tested = addresses.FirstOrDefault();
             SiteConnection connection = null;
@@ -576,7 +568,7 @@ namespace Commutator
             }
 
             string ip = tested == null ? "" : tested.ToString();
-            var decision = SiteRoute.Parse(Send("directions.site-route", host, ip));
+            var decision = SiteRoute.Parse(Send("directions.site-route", literal == null ? host : "", ip));
             var path = new
             {
                 expected = decision.Expected,
@@ -589,7 +581,7 @@ namespace Commutator
             };
             return new ClientReply { site_rule_host = host, site = new
             {
-                host = literal == null ? host : ip, address = ip, connected = connection != null,
+                host, address = ip, connected = connection != null,
                 via = decision.Description, path, milliseconds = connection == null ? (long?)null : connection.Milliseconds,
                 shared = decision.Status == "shared"
             } };

@@ -18,6 +18,13 @@ struct Text {
 }
 
 #[derive(Deserialize)]
+struct SiteRule {
+    host: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
 struct Import {
     settings: Settings,
     text: String,
@@ -86,6 +93,10 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
     Ok(match operation {
         "defaults" => json!(settings::defaults()),
         "parse_rules" => json!(rules::parse(&input::<Text>(value)?.text)?),
+        "site_rule" => {
+            let request = input::<SiteRule>(value)?;
+            json!(rules::site_rule(&request.host, &request.text)?)
+        }
         "normalize_domain" => json!(rules::normalize_domain(&input::<Text>(value)?.text)),
         "apply_draft" => json!(settings::apply(&input(value)?)?),
         "export_routes" => json!(transfer::export(&input(value)?)?),

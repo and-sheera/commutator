@@ -502,19 +502,16 @@ impl SiteRule {
         else {
             return;
         };
-        let exists = row.rules.lines().any(|line| {
-            line.trim()
-                .trim_start_matches("*.")
-                .trim_matches('.')
-                .eq_ignore_ascii_case(&self.host)
-        });
-        if !exists {
+        let Ok(rule) = commutator_routing::rules::site_rule(&self.host, &row.rules) else {
+            return;
+        };
+        if rule.existing.is_none() {
             let separator = if row.rules.is_empty() || row.rules.ends_with('\n') {
                 ""
             } else {
                 "\n"
             };
-            row.rules = format!("{}{separator}{}", row.rules, self.host).into();
+            row.rules = format!("{}{separator}{}", row.rules, rule.host).into();
             draft.set_row_data(index, row);
         }
     }
@@ -6687,7 +6684,7 @@ mod tests {
             json!({
                 "site": {"host":"203.0.113.9","address":"203.0.113.9","connected":false,
                          "via":"через «Личный»"},
-                "site_rule_host": ""
+                "site_rule_host": "203.0.113.9"
             }),
         );
         assert_eq!(
@@ -6696,10 +6693,70 @@ mod tests {
         );
         assert!(!window.get_site_ok());
         assert_eq!(window.get_site_note(), "");
-        assert!(
-            !exists(window, "Добавить в направление", AccessibleRole::Button),
-            "an address is no site to add"
+        assert!(exists(
+            window,
+            "Добавить в направление",
+            AccessibleRole::Button
+        ));
+        window.invoke_add_site_rule("work".into());
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"add_site_rule","id":"work","text":"203.0.113.9"})
         );
+    }
+
+    #[test]
+    fn checked_site_merges_equivalent_addresses_without_rewriting_the_draft() {
+        let mut snapshot = state(
+            true,
+            json!([
+                route("work", "Работа", true, "192.0.2.7/32"),
+                route("rest", "Остальное", true, "")
+            ]),
+        );
+        snapshot["checks_supported"] = json!(true);
+        snapshot["fallback"] = json!("rest");
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        let mut edited = harness.draft()[0].clone();
+        edited.rules = "unfinished!\n192.0.2.7/32\n2001:0DB8::7/128".into();
+        edited.name = "Черновик".into();
+        harness.shell.draft.set_row_data(0, edited.clone());
+        window.set_dirty(true);
+        for host in ["2001:db8::7", "192.0.2.7", "2001:db8::8"] {
+            harness.reply(
+                "check_site",
+                json!({
+                    "site":{"host":host,"address":host,"connected":true,"via":"напрямую"},
+                    "site_rule_host":host
+                }),
+            );
+            assert!(exists(
+                window,
+                "Добавить в направление",
+                AccessibleRole::Button
+            ));
+            assert_eq!(window.get_rule_directions().row_count(), 1);
+            window.invoke_add_site_rule("work".into());
+            assert_eq!(
+                harness.next_request(),
+                json!({"op":"add_site_rule","id":"work","text":host})
+            );
+            if host == "2001:db8::8" {
+                harness.reply(
+                    "add_site_rule",
+                    json!({"error":"Разрешено не более 500 правил"}),
+                );
+            } else {
+                harness.reply(
+                    "add_site_rule",
+                    json!({"site_rule":{"id":"work","host":host}}),
+                );
+            }
+            assert_eq!(harness.draft()[0], edited);
+            assert!(window.get_dirty());
+            assert_eq!(harness.overview(0).rules, "192.0.2.7/32\n2001:db8::7");
+        }
     }
 
     #[test]

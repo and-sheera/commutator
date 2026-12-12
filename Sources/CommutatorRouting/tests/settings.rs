@@ -91,6 +91,36 @@ fn rules_read_sites_addresses_ranges_and_links() {
 }
 
 #[test]
+fn site_rule_matches_one_host_even_in_an_unfinished_draft() {
+    let check = |host: &str| {
+        let request = json!({"host": host, "text": "unfinished!\n192.0.2.7/32\n2001:0DB8::7/128\n*.Пример.РФ.\n2001:db8::/64"});
+        serde_json::from_str::<Value>(&call("site_rule", &request.to_string())).unwrap()
+    };
+    for (input, host, kind, existing) in [
+        (" 192.0.2.7 ", "192.0.2.7", "ip", Some(1)),
+        ("2001:db8::7", "2001:db8::7", "ip", Some(2)),
+        ("Пример.рф.", "xn--e1afmkfd.xn--p1ai", "domain", Some(3)),
+        ("2001:0db8:0:0::8", "2001:db8::8", "ip", None),
+    ] {
+        assert_eq!(
+            check(input),
+            json!({"ok":{"host": host, "kind": kind, "existing": existing}})
+        );
+    }
+    for invalid in [
+        "",
+        "localhost",
+        "1.2.3",
+        "2001:::1",
+        "192.0.2.7/32",
+        "a.test\nb.test",
+        "https://a.test",
+    ] {
+        assert!(check(invalid)["error"].is_string(), "{invalid}");
+    }
+}
+
+#[test]
 fn a_line_that_is_not_a_rule_is_named_in_the_error() {
     for line in [
         "not a site!",

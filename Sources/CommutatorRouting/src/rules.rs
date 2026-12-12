@@ -119,6 +119,40 @@ pub fn parse_line(raw: &str) -> Result<Option<Rule>, String> {
         })
 }
 
+#[derive(Serialize)]
+pub struct SiteRule {
+    pub host: String,
+    pub kind: Kind,
+    /// The matching line, so a saved disabled rule can be enabled in place.
+    pub existing: Option<usize>,
+}
+
+/// A checked host is a single address or full site name, never a link or a range.
+pub fn site_rule(host: &str, text: &str) -> Result<SiteRule, String> {
+    let host = host.trim();
+    let (host, kind, normalized) = if let Ok(ip) = host.parse::<IpAddr>() {
+        (
+            ip.to_string(),
+            Kind::Ip,
+            Network::parse(host).unwrap().to_string(),
+        )
+    } else {
+        let domain = normalize_domain(host)
+            .filter(|name| name.contains('.'))
+            .ok_or("Укажите полное имя сайта или IP-адрес.")?;
+        (domain.clone(), Kind::Domain, domain)
+    };
+    // Other lines in the editor may still be incomplete.
+    let existing = text.split(NEWLINES).position(
+        |line| matches!(parse_line(line), Ok(Some(rule)) if rule.normalized == normalized),
+    );
+    Ok(SiteRule {
+        host,
+        kind,
+        existing,
+    })
+}
+
 /// A direction's list, one rule a line; the first line that is not a rule is the error.
 pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
     text.split(NEWLINES)
