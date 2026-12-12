@@ -737,11 +737,7 @@ struct Shell {
 enum Question {
     Quit,
     Delete(String),
-    /// Leaving «Маршруты» for another page with edits not applied.
-    LeaveRoutes(i32),
-    /// «Выйти» with edits not applied.
-    ExitWithEdits,
-    InstallWithEdits,
+    Edits(AfterEdits),
     /// «Удалить VPN…».
     DeleteVpn(String),
     /// The VPN a direction ran before a new one was added for it, now used nowhere.
@@ -759,10 +755,15 @@ enum ExitProgress {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum AfterSave {
+enum AfterEdits {
     Page(i32),
     Exit,
     Install,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum AfterSave {
+    Edits(AfterEdits),
     /// Offer to delete the VPN the direction ran before.
     Retire(String),
     /// The VPN is out of every direction: now it can go.
@@ -963,20 +964,40 @@ impl Shell {
             show_window(window);
             return Next::Nothing;
         }
-        self.continue_exit(window)
+        if window.get_dirty() {
+            show_window(window);
+        }
+        self.resolve_edits(window, AfterEdits::Exit)
     }
 
-    /// Quitting once nothing runs: also after the answer or the apply it waited for, whose reply
-    /// is still being taken.
+    fn resolve_edits(&self, window: &DesktopWindow, action: AfterEdits) -> Next {
+        if window.get_dirty() {
+            // A second question could replace the action waiting for the save reply.
+            if window.get_busy() {
+                return Next::Nothing;
+            }
+            window.set_page(1);
+            return self.put(Question::Edits(action), ask_about_edits());
+        }
+        match action {
+            AfterEdits::Page(page) => {
+                window.set_page(page);
+                Next::Nothing
+            }
+            AfterEdits::Exit => self.continue_exit(window),
+            // The platform confirms the VPN interruption without requesting a normal exit.
+            AfterEdits::Install if window.get_update_phase() == "ready" => {
+                Next::Send(json!({"op":"update_install"}))
+            }
+            AfterEdits::Install => Next::Nothing,
+        }
+    }
+
     fn continue_exit(&self, window: &DesktopWindow) -> Next {
-        if !window.get_dirty() && !window.get_running() {
+        if !window.get_running() {
             return Next::Quit;
         }
         show_window(window);
-        if window.get_dirty() {
-            window.set_page(1);
-            return self.put(Question::ExitWithEdits, ask_about_edits());
-        }
         self.put(
             Question::Quit,
             ask(
@@ -992,18 +1013,7 @@ impl Shell {
         if window.get_busy() || window.get_dialog_open() || window.get_checking_update() {
             return Next::Nothing;
         }
-        if window.get_dirty() {
-            window.set_page(1);
-            return self.put(Question::InstallWithEdits, ask_about_edits());
-        }
-        Self::install_update(window)
-    }
-
-    fn install_update(window: &DesktopWindow) -> Next {
-        if window.get_update_phase() != "ready" {
-            return Next::Nothing;
-        }
-        Next::Send(json!({"op":"update_install"}))
+        self.resolve_edits(window, AfterEdits::Install)
     }
 
     fn finish_exit(&self, window: &DesktopWindow, reply: &Reply) -> Next {
@@ -1037,8 +1047,8 @@ impl Shell {
         if window.get_dialog_open() {
             return Next::Nothing;
         }
-        if window.get_page() == 1 && page != 1 && window.get_dirty() {
-            return self.put(Question::LeaveRoutes(page), ask_about_edits());
+        if window.get_page() == 1 && page != 1 {
+            return self.resolve_edits(window, AfterEdits::Page(page));
         }
         window.set_page(page);
         Next::Nothing
@@ -1653,14 +1663,6 @@ impl Shell {
         let Some(question) = self.question.take() else {
             return Next::Nothing;
         };
-        let save = |after: AfterSave| {
-            self.after_save.set(Some(after));
-            Next::Send(draft_request(
-                "save_routes",
-                window.get_routes().iter(),
-                &window.get_fallback(),
-            ))
-        };
         match (question, choice) {
             (Question::Quit, 0) => {
                 self.exit_progress.set(ExitProgress::AwaitingReply);
@@ -1668,21 +1670,17 @@ impl Shell {
                 Next::Send(json!({"op": "set_routing", "enabled": false}))
             }
             (Question::Delete(id), 0) => self.delete_direction(window, &id),
-            (Question::LeaveRoutes(page), 0) => save(AfterSave::Page(page)),
-            (Question::LeaveRoutes(page), 1) => {
-                self.restore_draft(window);
-                window.set_page(page);
-                Next::Nothing
+            (Question::Edits(action), 0) => {
+                self.after_save.set(Some(AfterSave::Edits(action)));
+                Next::Send(draft_request(
+                    "save_routes",
+                    window.get_routes().iter(),
+                    &window.get_fallback(),
+                ))
             }
-            (Question::ExitWithEdits, 0) => save(AfterSave::Exit),
-            (Question::ExitWithEdits, 1) => {
+            (Question::Edits(action), 1) => {
                 self.restore_draft(window);
-                self.continue_exit(window)
-            }
-            (Question::InstallWithEdits, 0) => save(AfterSave::Install),
-            (Question::InstallWithEdits, 1) => {
-                self.restore_draft(window);
-                Self::install_update(window)
+                self.resolve_edits(window, action)
             }
             (Question::DeleteVpn(id), 0) => self.take_out_and_delete(window, &id),
             (Question::Retire(id), 0) => self.delete_vpn(&id),
@@ -2061,15 +2059,8 @@ impl Shell {
         }
         let next = match operation {
             "save_routes" => match self.after_save.take() {
-                Some(AfterSave::Page(page)) if failure.is_none() => {
-                    window.set_page(page);
-                    Next::Nothing
-                }
-                Some(AfterSave::Exit) if failure.is_none() => self.continue_exit(window),
-                Some(AfterSave::Install)
-                    if failure.is_none() && !reply.unavailable && !window.get_dirty() =>
-                {
-                    Self::install_update(window)
+                Some(AfterSave::Edits(action)) if failure.is_none() && !reply.unavailable => {
+                    self.resolve_edits(window, action)
                 }
                 Some(AfterSave::Retire(old)) if failure.is_none() => self.retire(window, &old),
                 Some(AfterSave::DeleteVpn(id)) if failure.is_none() => self.delete_vpn(&id),
@@ -4432,6 +4423,7 @@ mod tests {
         assert_eq!(save["op"], "save_routes");
         assert_eq!(save["routes"][0]["rules"], "edited.example");
         window.invoke_update_install();
+        button(window, "Обзор").invoke_accessible_default_action();
         assert!(harness.sent.try_recv().is_err());
         assert!(!window.get_dialog_open());
         assert_eq!(window.get_update_phase(), "ready");
