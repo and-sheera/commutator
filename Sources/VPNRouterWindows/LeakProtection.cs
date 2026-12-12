@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 
 namespace Commutator
 {
+    internal enum GuardMode { Off, UntilReboot, RestoreAtBoot }
+
     // IPv4 and IPv6 get the same rules on their own layers, as the Mac's PF policy gives both
     // families one table per direction.
     internal sealed class LeakProtection : IRoutingFilters
@@ -44,7 +46,10 @@ namespace Commutator
         private static readonly Guid[] AleLayers6 = { Connect6, Receive6 };
         // Unmanaged copies of IPv6 condition values, freed once their filter is added.
         private readonly List<IntPtr> buffers = new List<IntPtr>();
-        private readonly Guid sublayer = Guid.NewGuid();
+        // Dynamic permits must share the same sublayer with the lower-weight base blocks.
+        // These keys belong to this installation across process restarts and upgrades.
+        private static readonly Guid sublayer = new Guid("9820aa55-4437-4466-94b9-740f372e6d13");
+        private const uint Persistent = 1, FilterMissing = 0x80320003, SublayerMissing = 0x80320007;
         private readonly uint networkIndex;
         private readonly ulong networkLuid;
         private readonly Dictionary<uint, AdapterGuard> guardedAdapters = new Dictionary<uint, AdapterGuard>();
@@ -52,89 +57,173 @@ namespace Commutator
         private readonly Dictionary<IPAddress, ulong[]> paths = new Dictionary<IPAddress, ulong[]>();
         private IntPtr engine;
 
-        public LeakProtection(uint networkIndex)
+        private LeakProtection(bool dynamicSession)
         {
-            this.networkIndex = networkIndex;
-            networkLuid = Luid(networkIndex);
-            var session = new Session { Display = new DisplayData { Name = Name }, Flags = DynamicSession };
+            var session = new Session { Display = new DisplayData { Name = Name }, Flags = dynamicSession ? DynamicSession : 0 };
             Check(FwpmEngineOpen0(IntPtr.Zero, RpcAuthWinNT, IntPtr.Zero, ref session, out engine));
         }
 
-        public void Install(IPAddress[] networkDns, string openVpnPath, string amneziaPath, string proxyPath)
+        public LeakProtection(uint networkIndex) : this(true)
         {
-            IntPtr openVpn = IntPtr.Zero, amnezia = IntPtr.Zero, dnsProxy = IntPtr.Zero;
+            this.networkIndex = networkIndex;
+            try { networkLuid = Luid(networkIndex); }
+            catch { Close(); throw; }
+        }
+
+        public static void SetGuard(GuardMode mode)
+        {
+            var guard = new LeakProtection(false);
+            try { guard.Update(() => guard.ReplaceGuard(mode)); }
+            finally { guard.Close(); }
+        }
+
+        private void ReplaceGuard(GuardMode mode)
+        {
+            IntPtr existing;
+            Guid key = sublayer;
+            uint result = FwpmSubLayerGetByKey0(engine, ref key, out existing);
+            if (result == SublayerMissing)
+            {
+                if (mode == GuardMode.Off) return;
+                var layer = new Sublayer { Key = key, Display = new DisplayData { Name = Name },
+                    Flags = Persistent, Weight = ushort.MaxValue };
+                Check(FwpmSubLayerAdd0(engine, ref layer, IntPtr.Zero));
+            }
+            else
+            {
+                Check(result);
+                try
+                {
+                    var layer = (Sublayer)Marshal.PtrToStructure(existing, typeof(Sublayer));
+                    if (layer.Display.Name != Name || layer.Provider != IntPtr.Zero)
+                        throw new OpenVpnSessionException("Подуровень фильтрации занят другой программой.");
+                }
+                finally { FwpmFreeMemory0(ref existing); }
+            }
+
+            foreach (var rule in GuardRules()) ReplaceBaseFilter(mode, rule);
+            if (mode == GuardMode.Off) Check(FwpmSubLayerDeleteByKey0(engine, ref key));
+        }
+
+        internal enum GuardRuleKind : byte { BlockAll = 1, Loopback = 2, Dhcp = 3 }
+
+        internal struct GuardRule
+        {
+            public readonly Guid Key, Layer;
+            public readonly GuardRuleKind Kind;
+            public bool Blocks { get { return Kind == GuardRuleKind.BlockAll; } }
+
+            public GuardRule(Guid layer, GuardRuleKind kind)
+            {
+                Layer = layer;
+                Kind = kind;
+                // Stable across processes and versions. Never enumerate or delete by display name.
+                byte[] bytes = sublayer.ToByteArray();
+                byte[] other = layer.ToByteArray();
+                for (int i = 0; i < bytes.Length; i++) bytes[i] ^= other[i];
+                bytes[15] ^= (byte)kind;
+                Key = new Guid(bytes);
+            }
+        }
+
+        internal static IEnumerable<GuardRule> GuardRules()
+        {
+            foreach (var layer in AleLayers.Concat(AleLayers6).Concat(new[] { OutboundPacketV4, OutboundPacketV6 }))
+            {
+                yield return new GuardRule(layer, GuardRuleKind.BlockAll);
+                yield return new GuardRule(layer, GuardRuleKind.Loopback);
+            }
+            foreach (var layer in AleLayers) yield return new GuardRule(layer, GuardRuleKind.Dhcp);
+            yield return new GuardRule(OutboundPacketV4, GuardRuleKind.Dhcp);
+        }
+
+        private void ReplaceBaseFilter(GuardMode mode, GuardRule rule)
+        {
+            Guid key = rule.Key;
+            uint action = rule.Blocks ? Block : Permit;
+            IntPtr previous;
+            uint result = FwpmFilterGetByKey0(engine, ref key, out previous);
+            if (result != FilterMissing)
+            {
+                Check(result);
+                try
+                {
+                    var filter = (Filter)Marshal.PtrToStructure(previous, typeof(Filter));
+                    if (filter.Sublayer != sublayer || filter.Layer != rule.Layer || filter.Display.Name != Name ||
+                        filter.Provider != IntPtr.Zero || filter.Action.Type != action)
+                        throw new OpenVpnSessionException("Идентификатор фильтра занят другой программой.");
+                }
+                finally { FwpmFreeMemory0(ref previous); }
+                Check(FwpmFilterDeleteByKey0(engine, ref key));
+            }
+            if (mode == GuardMode.Off) return;
+            var conditions = Array.Empty<Condition>();
+            if (rule.Kind == GuardRuleKind.Loopback)
+                conditions = new[] { Scalar(Flags, UInt32, LoopbackFlag, FlagsAllSet) };
+            // DHCP discovery must work before there is an interface or a gateway to bind to.
+            if (rule.Kind == GuardRuleKind.Dhcp)
+                conditions = rule.Layer == OutboundPacketV4 ? new[] { Address(IPAddress.Broadcast) } :
+                    new[] { Scalar(Protocol, UInt8, (uint)ProtocolType.Udp), Scalar(LocalPort, UInt16, 68), Scalar(RemotePort, UInt16, 67) };
+            AddFilter(key, mode == GuardMode.RestoreAtBoot ? Persistent : 0, rule.Layer,
+                rule.Blocks ? DefaultWeight : EssentialWeight, action, conditions);
+        }
+
+        public void Install(IPAddress[] networkDns, string proxyPath)
+        {
+            IntPtr dnsProxy = IntPtr.Zero;
             try
             {
-                if (openVpnPath != null)
-                    Check(FwpmGetAppIdFromFileName0(openVpnPath, out openVpn));
-                if (amneziaPath != null)
-                    Check(FwpmGetAppIdFromFileName0(amneziaPath, out amnezia));
                 Check(FwpmGetAppIdFromFileName0(proxyPath, out dnsProxy));
                 Update(() =>
                 {
-                    var layer = new Sublayer { Key = sublayer, Display = new DisplayData { Name = Name }, Weight = ushort.MaxValue };
-                    Check(FwpmSubLayerAdd0(engine, ref layer, IntPtr.Zero));
                     foreach (Guid ale in AleLayers)
                     {
-                        Add(ale, EssentialWeight, Permit, Scalar(Flags, UInt32, LoopbackFlag, FlagsAllSet));
-                        Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Scalar(Protocol, UInt8, (uint)ProtocolType.Udp),
-                            Scalar(LocalPort, UInt16, 68), Scalar(RemotePort, UInt16, 67));
                         foreach (var server in networkDns)
                             Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Address(server),
                                 Scalar(RemotePort, UInt16, DnsPort), Pointer(AppId, ByteBlob, dnsProxy));
                         Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
-                        Add(ale, DefaultWeight, Block);
                     }
+                    foreach (var server in networkDns)
+                        Add(OutboundPacketV4, EssentialWeight, Permit, Scalar(InterfaceIndex, UInt32, networkIndex), Address(server));
                     foreach (Guid ale in AleLayers6)
                     {
-                        Add(ale, EssentialWeight, Permit, Scalar(Flags, UInt32, LoopbackFlag, FlagsAllSet));
                         foreach (var scope in LinkScope6)
                             Add(ale, EssentialWeight, Permit, Address(scope));
                         // The proxy asks only the usual network's IPv4 resolvers.
                         Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
-                        Add(ale, UniqueLocalWeight, Permit, Address(UniqueLocal6));
-                        Add(ale, DefaultWeight, Block);
                     }
-                    if (openVpn != IntPtr.Zero)
-                        AddTransportFilters(openVpn, udpOnly: false);
-                    if (amnezia != IntPtr.Zero)
-                        AddTransportFilters(amnezia, udpOnly: true);
+                    foreach (var scope in LinkScope6) Add(OutboundPacketV6, EssentialWeight, Permit, Address(scope));
                 });
             }
             finally
             {
-                if (openVpn != IntPtr.Zero)
-                    FwpmFreeMemory0(ref openVpn);
-                if (amnezia != IntPtr.Zero)
-                    FwpmFreeMemory0(ref amnezia);
                 if (dnsProxy != IntPtr.Zero)
                     FwpmFreeMemory0(ref dnsProxy);
             }
         }
 
-        public void AllowTransport(string executable, bool udpOnly)
+        public Action AllowTransport(string executable, IPAddress endpoint, bool udpOnly)
         {
             IntPtr application = IntPtr.Zero;
             try
             {
                 Check(FwpmGetAppIdFromFileName0(executable, out application));
-                Update(() => AddTransportFilters(application, udpOnly));
+                var ids = new List<ulong>();
+                Update(() =>
+                {
+                    var conditions = new List<Condition> { Number(LocalInterface, networkLuid),
+                        Pointer(AppId, ByteBlob, application), Address(endpoint) };
+                    if (udpOnly) conditions.Add(Scalar(Protocol, UInt8, (uint)ProtocolType.Udp));
+                    foreach (Guid layer in AleLayers)
+                        ids.Add(Add(layer, EssentialWeight, Permit, conditions.ToArray()));
+                });
+                return () => Update(() => Delete(ids));
             }
             finally
             {
                 if (application != IntPtr.Zero)
                     FwpmFreeMemory0(ref application);
             }
-        }
-
-        private void AddTransportFilters(IntPtr application, bool udpOnly)
-        {
-            var conditions = new List<Condition> { Number(LocalInterface, networkLuid), Pointer(AppId, ByteBlob, application) };
-            if (udpOnly)
-                conditions.Add(Scalar(Protocol, UInt8, (uint)ProtocolType.Udp));
-            var fields = conditions.ToArray();
-            foreach (Guid layer in AleLayers)
-                Add(layer, EssentialWeight, Permit, fields);
         }
 
         public void SetPolicy(FilterPolicy target, IEnumerable<IPAddress> invalidate)
@@ -161,12 +250,20 @@ namespace Commutator
             {
                 Delete(policy);
                 Delete(expired.SelectMany(index => new[] { guardedAdapters[index].Filter, guardedAdapters[index].Filter6 }));
+                foreach (var layer in AleLayers6.Concat(new[] { OutboundPacketV6 }))
+                    next.Add(Add(layer, UniqueLocalWeight, Permit, Address(UniqueLocal6)));
                 if (fallback != 0)
+                {
+                    next.Add(Add(OutboundPacketV4, FallbackWeight, Permit, Scalar(InterfaceIndex, UInt32, fallback)));
                     foreach (Guid ale in AleLayers)
                         next.Add(Add(ale, FallbackWeight, Permit, Number(LocalInterface, Luid(fallback))));
+                }
                 if (fallback6 != 0)
+                {
+                    next.Add(Add(OutboundPacketV6, FallbackWeight, Permit, Scalar(InterfaceIndex, UInt32, fallback6)));
                     foreach (Guid ale in AleLayers6)
                         next.Add(Add(ale, FallbackWeight, Permit, Number(LocalInterface, Luid(fallback6))));
+                }
                 foreach (var pair in networks)
                 {
                     bool v6 = pair.Key.IsIPv6;
@@ -264,6 +361,8 @@ namespace Commutator
                 {
                     if (allowTraffic)
                         yield return Add(ale, HostWeight, Permit, Number(LocalInterface, luid), Address(address));
+                    else
+                        yield return Add(ale, HostWeight, Block, Address(address));
                     if (resolver && index != networkIndex)
                         yield return Add(ale, EssentialWeight, Permit, Number(LocalInterface, luid), Address(address),
                             Scalar(RemotePort, UInt16, DnsPort));
@@ -315,11 +414,16 @@ namespace Commutator
 
         private ulong Add(Guid layer, byte weight, uint action, params Condition[] conditions)
         {
+            return AddFilter(Guid.Empty, 0, layer, weight, action, conditions);
+        }
+
+        private ulong AddFilter(Guid key, uint flags, Guid layer, byte weight, uint action, Condition[] conditions)
+        {
             uint result;
             ulong id;
             var filter = new Filter
             {
-                Display = new DisplayData { Name = Name }, Flags = action == Block ? ClearActionRight : 0u,
+                Key = key, Display = new DisplayData { Name = Name }, Flags = flags | (action == Block ? ClearActionRight : 0u),
                 Layer = layer, Sublayer = sublayer, Weight = new Value { Type = UInt8, Data = new IntPtr(weight) },
                 ConditionCount = (uint)conditions.Length, Action = new FilterAction { Type = action }
             };
@@ -454,6 +558,18 @@ namespace Commutator
             public ulong Id;
             public Value EffectiveWeight;
         }
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerGetByKey0(IntPtr engine, ref Guid key, out IntPtr layer);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterGetByKey0(IntPtr engine, ref Guid key, out IntPtr filter);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
 
         [DllImport("fwpuclnt.dll")]
         private static extern uint FwpmFilterDeleteById0(IntPtr engine, ulong id);

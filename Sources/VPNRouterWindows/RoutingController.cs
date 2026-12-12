@@ -58,11 +58,13 @@ namespace Commutator
         private readonly Func<string> bootId, networkIdentity;
         private string sessionIdentity, lastResumeIdentity;
         private bool resumeAfterStop;
+        private readonly Action<GuardMode> setGuard;
+        private bool guarded, disabling;
 
         public RoutingController(string catalog, RunDirections run,
             Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null,
             TrafficMonitor traffic = null, Func<IEnumerable<TrafficConnection>> trafficSample = null,
-            Func<string> bootId = null, Func<string> networkIdentity = null)
+            Func<string> bootId = null, Func<string> networkIdentity = null, Action<GuardMode> setGuard = null)
         {
             this.catalog = catalog;
             savedProfiles = new VpnProfiles(catalog);
@@ -74,7 +76,18 @@ namespace Commutator
                 WatchTraffic(true);
             this.bootId = bootId ?? SystemNetwork.SafeBootId;
             this.networkIdentity = networkIdentity ?? SystemNetwork.Identity;
+            this.setGuard = setGuard;
             ForgetEnabledAfterBoot();
+            if (setGuard != null)
+            {
+                guarded = File.Exists(EnabledPath);
+                setGuard(guarded ? WantedGuard() : GuardMode.Off);
+            }
+        }
+
+        private GuardMode WantedGuard()
+        {
+            return File.Exists(LoginPath) ? GuardMode.RestoreAtBoot : GuardMode.UntilReboot;
         }
 
         private string EnabledPath { get { return Path.Combine(catalog, "routing-enabled"); } }
@@ -189,6 +202,7 @@ namespace Commutator
                 WriteMarker(LoginPath, "1");
             else
                 File.Delete(LoginPath);
+            if (guarded && !disabling) setGuard(WantedGuard());
             return new[] { "login", value };
         }
 
@@ -353,11 +367,21 @@ namespace Commutator
             if (unassigned != null)
                 throw new OpenVpnSessionException("Направлению «" + unassigned.Name +
                     "» не выбран VPN: выберите его на странице «Маршруты» или выключите направление");
+            sessionIdentity = networkIdentity();
+            if (setGuard != null && !guarded)
+            {
+                setGuard(WantedGuard());
+                guarded = true;
+            }
+            try { WriteMarker(EnabledPath, bootId()); }
+            catch
+            {
+                if (guarded && !File.Exists(EnabledPath)) ReleaseGuard();
+                throw;
+            }
             phase = Active;
             failed = false;
             message = "Включение маршрутизации…";
-            sessionIdentity = networkIdentity();
-            WriteMarker(EnabledPath, bootId());
             directionUpdates = new RoutingUpdates(settings);
             directionHealth = directionUpdates.Health;
             directionDegraded = false;
@@ -443,13 +467,7 @@ namespace Commutator
                             lastResumeIdentity = null;
                             return DirectionSnapshot();
                         case "directions.stop":
-                            if (!shuttingDown)
-                            {
-                                // Only the user's «Выключить» forgets it; a shutdown keeps it for the next start.
-                                resumeAfterStop = false;
-                                File.Delete(EnabledPath);
-                                Stop();
-                            }
+                            Disable();
                             return DirectionSnapshot();
                         case "directions.dns-diagnostics":
                             return new[] { "dns-diagnostics" }.Concat(dnsDiagnostics.Snapshot()).ToArray();
@@ -476,8 +494,7 @@ namespace Commutator
                                 new[] { Path.GetFileName(path), Path.GetFileName(path), "0" })).Concat(savedProfiles.Ids().SelectMany(id =>
                                 new[] { id, savedProfiles.Name(id), VpnProfiles.IsSubscription(id) ? "2" : "1" })).ToArray();
                         case "stop":
-                            if (!shuttingDown)
-                                Stop();
+                            Disable();
                             return Snapshot();
                     }
                 }
@@ -821,6 +838,33 @@ namespace Commutator
             savedProfiles.ClearStaleRuntimeFiles();
         }
 
+        private void Disable()
+        {
+            if (shuttingDown) return;
+            resumeAfterStop = false;
+            File.Delete(EnabledPath);
+            disabling = guarded;
+            if (phase == Off && disabling)
+                ReleaseGuard();
+            else
+                Stop();
+        }
+
+        // The last step of a deliberate stop, never part of shutting down a tunnel or service.
+        private void ReleaseGuard()
+        {
+            try { setGuard(GuardMode.Off); }
+            catch (OpenVpnSessionException error)
+            {
+                phase = CleanupRequired;
+                message = error.Message;
+                retryCleanup = () => Task.FromResult(0);
+                return;
+            }
+            guarded = disabling = failed = false;
+            message = OffMessage;
+        }
+
         private void Stop()
         {
             if (phase == Active)
@@ -895,6 +939,7 @@ namespace Commutator
                 phase = cleanup == null ? Off : CleanupRequired;
                 message = result;
                 failed = result != OffMessage;
+                if (phase == Off && disabling) ReleaseGuard();
                 directionStates = Array.Empty<string>();
                 directionUpdates = null;
                 RecordState();
@@ -925,6 +970,8 @@ namespace Commutator
         {
             bool pending = phase == Active && directionUpdates != null && directionUpdates.Applied != null &&
                 directionUpdates.Applied != directionUpdates.Current;
+            if (phase == Off && guarded)
+                return new[] { CleanupRequired, message + " Трафик заблокирован. Для снятия защиты выключите VPN." };
             return new[] { phase, pending ? "Применение настроек…" : message }.Concat(directionStates).ToArray();
         }
 
@@ -979,6 +1026,7 @@ namespace Commutator
 
         private RoutingHealth DesktopHealth()
         {
+            if (phase == Off && guarded) return RoutingHealth.Cleanup;
             if (phase == Off)
                 return failed ? RoutingHealth.Failed : RoutingHealth.Off;
             if (phase == CleanupRequired)
@@ -1111,6 +1159,7 @@ namespace Commutator
 
         private string[] DescribeSite(string host, string ip)
         {
+            if (phase == Off && guarded) return new[] { "заблокировано: действует защита трафика", "" };
             if (phase == Off)
                 return new[] { "напрямую: VPN выключен", "" };
             var session = phase == Active ? directionUpdates.Session : null;

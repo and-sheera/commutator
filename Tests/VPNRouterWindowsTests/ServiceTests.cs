@@ -32,6 +32,9 @@ namespace Commutator
                 RetriesFailedRouteAndFilterChanges();
                 RejectsLateAnswersAfterAdapterChange();
                 RestartsRoutingFromTheSavedJournal();
+                KeepsGuardUntilExplicitStop();
+                RestrictsBootstrapTraffic();
+                RecoversNetworkOnlyAfterCleanup();
                 UsesOnePolicyForBothFamiliesAndDns();
                 BlocksOnInvalidCoreReply();
                 RevokesOldPermissionsWhenLayoutFails();
@@ -1793,7 +1796,7 @@ namespace Commutator
             foreach (bool leak in new[] { false, true })
             {
                 var system = new FakeRouting { Physical = 7, Watched = host };
-                system.Install(Array.Empty<IPAddress>(), null, null, null);
+                system.Install(Array.Empty<IPAddress>(), null);
                 system.AddRoute(row);
                 system.AllowDestinations(11, new[] { host });
                 system.ExpectExit(11);
@@ -1851,6 +1854,22 @@ namespace Commutator
             public bool FailNextPolicy;
             public readonly List<RoutingStep> History = new List<RoutingStep>();
             private bool installed;
+            public GuardMode Guard;
+            public readonly Dictionary<Guid, Guid> BaseFilters = new Dictionary<Guid, Guid>();
+            public bool FailRemoval { get; set; }
+            public void SetGuard(GuardMode mode)
+            {
+                if (mode == GuardMode.Off && FailRemoval)
+                    throw new OpenVpnSessionException("Сбой удаления фильтра.");
+                var records = LeakProtection.GuardRules().ToDictionary(rule => rule.Key, rule => rule.Layer);
+                foreach (var pair in records)
+                {
+                    if (mode == GuardMode.Off) BaseFilters.Remove(pair.Key);
+                    else BaseFilters[pair.Key] = pair.Value;
+                }
+                Guard = mode;
+                Record("guard");
+            }
             public DateTime Clock = new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
             public readonly HashSet<ManagedRoute> Routes = new HashSet<ManagedRoute>();
             public readonly Dictionary<IPAddress, FilterPermission> Paths = new Dictionary<IPAddress, FilterPermission>();
@@ -1878,7 +1897,7 @@ namespace Commutator
 
             private FilterPermission PermissionFor(IPAddress host)
             {
-                if (!installed) return default(FilterPermission);
+                if (!installed) return Guard == GuardMode.Off ? default(FilterPermission) : new FilterPermission(0);
                 FilterPermission path;
                 if (Paths.TryGetValue(host, out path)) return path;
                 if (Policy == null) return new FilterPermission(0);
@@ -1952,14 +1971,31 @@ namespace Commutator
             public ICollection<IPAddress> OpenConnections() { return Open; }
             public IRoutingFilters OpenFilters(uint networkIndex) { return this; }
 
-            public void Install(IPAddress[] networkDns, string openVpnPath, string amneziaPath, string proxyPath)
+            private readonly List<Tuple<string, IPAddress, bool>> transports = new List<Tuple<string, IPAddress, bool>>();
+            private IPAddress[] bootstrapDns;
+            public string Proxy;
+            public bool BootstrapAllowed(string app, IPAddress server, int port, bool udp)
             {
+                return installed && ((app == Proxy && port == 53 && bootstrapDns.Contains(server)) ||
+                    transports.Any(rule => rule.Item1 == app && rule.Item2.Equals(server) && (!rule.Item3 || udp)));
+            }
+
+            public void Install(IPAddress[] networkDns, string proxyPath)
+            {
+                Proxy = proxyPath;
+                bootstrapDns = networkDns;
                 installed = true;
                 Record("install");
             }
-            public void AllowTransport(string executable, bool udpOnly) { }
+            public Action AllowTransport(string executable, IPAddress endpoint, bool udpOnly)
+            {
+                var rule = Tuple.Create(executable, endpoint, udpOnly);
+                transports.Add(rule);
+                return () => transports.Remove(rule);
+            }
             public void Close()
             {
+                transports.Clear();
                 installed = false;
                 Paths.Clear();
                 Policy = null;
@@ -2032,11 +2068,12 @@ namespace Commutator
 
             private void Start()
             {
+                Network.SetGuard(GuardMode.UntilReboot);
                 var gateway = new IPv4Route { InterfaceIndex = Network.Physical,
                     NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
                 Session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"), new[] { networkDns },
                     new DnsDiagnostics(), Network, decide);
-                Session.InstallProtection(null, null);
+                Session.InstallProtection();
             }
 
             public void Restart()
@@ -2103,6 +2140,7 @@ namespace Commutator
                 finally
                 {
                     Session.RemoveProtection();
+                    Network.SetGuard(GuardMode.Off);
                     Directory.Delete(folder, true);
                 }
             }
@@ -2163,8 +2201,142 @@ namespace Commutator
             }
         }
 
+        private static void RestrictsBootstrapTraffic()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var network = trial.Network;
+                var dns = IPAddress.Parse("192.0.2.53");
+                var endpoint = IPAddress.Parse("192.0.2.8");
+                var release = trial.Session.ReserveTransport(endpoint, "wireguard.exe", true);
+                if (!network.BootstrapAllowed(network.Proxy, dns, 53, false) ||
+                    !network.BootstrapAllowed("wireguard.exe", endpoint, 443, true) ||
+                    network.BootstrapAllowed("browser.exe", endpoint, 443, true) ||
+                    network.BootstrapAllowed("wireguard.exe", endpoint, 443, false) ||
+                    network.BootstrapAllowed("wireguard.exe", trial.Site, 443, true) ||
+                    network.BootstrapAllowed(network.Proxy, trial.Site, 53, true) ||
+                    network.BootstrapAllowed(network.Proxy, dns, 443, true) ||
+                    network.BootstrapAllowed("browser.exe", dns, 53, true))
+                    throw new Exception("Unexpected initial DNS or VPN transport permission.");
+                release();
+                if (network.BootstrapAllowed("wireguard.exe", endpoint, 443, true))
+                    throw new Exception("A stopped tunnel retained its transport exception.");
+                trial.Session.ReserveTransport(endpoint, "openvpn.exe", false);
+                trial.Restart();
+                if (network.BootstrapAllowed("openvpn.exe", endpoint, 443, false))
+                    throw new Exception("An old transport survived the crash.");
+                network.ExpectExit(0);
+            }
+        }
+
+        private static void RecoversNetworkOnlyAfterCleanup()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-recover-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string marker = Path.Combine(folder, "routing-enabled");
+                File.WriteAllText(marker, "boot");
+                var network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
+                var foreign = Guid.NewGuid();
+                network.BaseFilters.Add(foreign, Guid.NewGuid());
+                network.SetGuard(GuardMode.RestoreAtBoot);
+                bool fail = true;
+                int restored = 0;
+                Action recover = () => RoutingService.RecoverNetwork(folder, () =>
+                {
+                    if (fail) throw new OpenVpnSessionException("Сбой восстановления DNS.");
+                    restored++;
+                }, network.SetGuard);
+                using (RoutingService.OwnNetwork(folder))
+                {
+                    try { recover(); throw new Exception("Recovery ran while the service was active."); }
+                    catch (IOException) { }
+                }
+                Reject(recover);
+                if (!File.Exists(marker)) throw new Exception("A failed cleanup lost the enabled marker.");
+                network.ExpectExit(0);
+                fail = false;
+                network.FailRemoval = true;
+                Reject(recover);
+                network.ExpectExit(0);
+                network.FailRemoval = false;
+                recover();
+                recover();
+                network.ExpectExit(7);
+                if (File.Exists(marker) || restored != 3 || network.BaseFilters.Keys.Single() != foreign)
+                    throw new Exception("Recovery did not complete idempotently.");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void KeepsGuardUntilExplicitStop()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-guard-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
+            string boot = "one";
+            Func<RoutingController> create = () => new RoutingController(folder, (updates, stop, report) =>
+            {
+                network.Record("prepare");
+                updates.InitialPolicy.TrySetResult(true);
+                return Task.Delay(Timeout.Infinite, stop);
+            }, bootId: () => boot, networkIdentity: () => "ethernet", setGuard: network.SetGuard);
+            RoutingController service = null;
+            try
+            {
+                service = create();
+                service.ResumeSavedDirections().GetAwaiter().GetResult();
+                network.ExpectExit(0);
+                Equal("prepare", network.History.Last().Operation);
+                Equal("UntilReboot", network.Guard.ToString());
+                var original = network.BaseFilters.Keys.ToArray();
+                var blocked = LeakProtection.GuardRules().Where(rule => rule.Blocks).Select(rule => rule.Layer).ToArray();
+                if (blocked.Distinct().Count() != 6 ||
+                    !blocked.Contains(new Guid("1e5c9fae-8a84-4135-a331-950b54229ecd")) ||
+                    !blocked.Contains(new Guid("a3b3ab6b-3564-488c-9117-f34e82142763")))
+                    throw new Exception("The guard must block both packet layers and all four ALE layers.");
+                service.BeginShutdown().GetAwaiter().GetResult();
+                network.ExpectExit(0);
+                service = create();
+                service.ResumeIfWanted().GetAwaiter().GetResult();
+                service.Dispatch(new[] { "routing.launch-at-login", "1" });
+                Equal("RestoreAtBoot", network.Guard.ToString());
+                service.BeginShutdown().GetAwaiter().GetResult();
+                boot = "two";
+                service = create();
+                network.ExpectExit(0);
+                if (network.BaseFilters.Count != original.Length || !original.All(network.BaseFilters.ContainsKey))
+                    throw new Exception("Restoring routing duplicated or replaced guard keys.");
+                service.ResumeIfWanted().GetAwaiter().GetResult();
+                network.FailRemoval = true;
+                service.Dispatch(new[] { "directions.stop" });
+                if (!SpinWait.SpinUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "cleanup", 5000))
+                    throw new Exception("Failed guard removal must remain retryable.");
+                network.ExpectExit(0);
+                network.FailRemoval = false;
+                service.Dispatch(new[] { "directions.stop" });
+                if (!SpinWait.SpinUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "off", 5000))
+                    throw new Exception("Retry must release the guard.");
+                network.ExpectExit(7);
+                service.Dispatch(new[] { "routing.launch-at-login", "0" });
+                service.ResumeSavedDirections().GetAwaiter().GetResult();
+                service.BeginShutdown().GetAwaiter().GetResult();
+                boot = "three";
+                service = create();
+                network.ExpectExit(7);
+                if (service.ResumeIfWanted().Result) throw new Exception("Unexpected resume.");
+            }
+            finally
+            {
+                if (service != null) service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
         private static void RestartsRoutingFromTheSavedJournal()
         {
+            foreach (string watched in new[] { "203.0.113.42", "2001:db8::42" })
             using (var trial = new RoutingTrial())
             {
                 var network = trial.Network;
@@ -2172,7 +2344,12 @@ namespace Commutator
                 trial.Answer(RoutingTrial.Work);
                 network.ExpectExit(11);
                 network.Physical = 9;
+                int beforeCrash = network.History.Count;
+                network.Watched = IPAddress.Parse(watched);
                 trial.Restart();
+                if (network.History.Skip(beforeCrash).Any(step => step.Exit != 0))
+                    throw new Exception("Traffic escaped while the crashed session was being replaced.");
+                network.Watched = trial.Site;
                 if (!network.History.Any(step => step.Operation == "remove" && trial.Site.Equals(step.Address)) ||
                     network.Routes.Count != 0 || network.Paths.Count != 0)
                     throw new Exception("A replacement session must recover the previous routes before reconfiguration.");
@@ -2356,7 +2533,7 @@ namespace Commutator
                 new DnsDiagnostics(), system);
             try
             {
-                session.InstallProtection(null, null);
+                session.InstallProtection();
                 var resolver = IPAddress.Parse("198.51.100.53");
                 var tunnel = new DnsUpstream(11) { Connected = true, AdapterDns = new[] { resolver } };
                 var tunnels = new Dictionary<string, DnsUpstream> { { "work.ovpn", tunnel } };
@@ -2404,7 +2581,7 @@ namespace Commutator
                 new DnsDiagnostics(), system);
             try
             {
-                session.InstallProtection(null, null);
+                session.InstallProtection();
                 var rest = new RoutingDirection("rest", "Остальное", true, "work.ovpn", "");
                 var tunnel = new DnsUpstream(11) { Connected = true };
                 session.Configure(new RoutingDirections("rest", new[] { rest }),
@@ -2445,7 +2622,7 @@ namespace Commutator
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
             var session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"), Array.Empty<IPAddress>(),
                 new DnsDiagnostics(), system);
-            session.InstallProtection(null, null);
+            session.InstallProtection();
             // «Работа» has a VPN with IPv6, «Дом» one without, «Офис» one that is down.
             var work = new DnsUpstream(11) { Connected = true, SupportsIPv6 = true };
             var home = new DnsUpstream(12) { Connected = true };
@@ -2611,7 +2788,7 @@ namespace Commutator
             var session = new SplitRoutingSession(folder, gateway, null, new[] { resolver }, diagnostics, system);
             try
             {
-                session.InstallProtection(null, null);
+                session.InstallProtection();
                 var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "direct.test");
                 var rest = new RoutingDirection("rest", "Личный", true, "rest.conf", "");
                 var settings = new RoutingDirections("rest", new[] { direct, rest });
@@ -2668,7 +2845,7 @@ namespace Commutator
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(nextHop.GetAddressBytes(), 0) };
             var diagnostics = new DnsDiagnostics();
             var session = new SplitRoutingSession(folder, gateway, null, new[] { resolver }, diagnostics, system);
-            session.InstallProtection(null, null);
+            session.InstallProtection();
             var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "");
             var rest = new RoutingDirection("rest", "Личный", true, "rest.conf", "");
             session.Configure(new RoutingDirections("rest", new[] { direct, rest }),
@@ -3468,7 +3645,7 @@ namespace Commutator
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
             // No network DNS here: the direct way has nobody to ask, so its check says so.
             var session = new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(), new DnsDiagnostics(), system);
-            session.InstallProtection(null, null);
+            session.InstallProtection();
             try { CheckEachDirection(session); }
             finally { Directory.Delete(folder, true); }
         }

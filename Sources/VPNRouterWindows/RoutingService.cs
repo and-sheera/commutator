@@ -14,6 +14,7 @@ namespace Commutator
     internal sealed class RoutingService : ServiceBase
     {
         private const string NameInScm = "CommutatorRouting";
+        internal static readonly string Catalog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Profiles");
         private readonly RoutingController controller;
         private readonly string catalog;
         private readonly string updateState;
@@ -27,14 +28,47 @@ namespace Commutator
         {
             // The command-line build targets the legacy .NET Framework TLS defaults.
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            catalog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Profiles");
+            catalog = Catalog;
             updateState = Path.Combine(catalog, "routing-update.v1");
             var profiles = new VpnProfiles(catalog);
             controller = new RoutingController(catalog, (updates, stop, status) =>
-                OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status));
+                OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status), setGuard: LeakProtection.SetGuard);
             ServiceName = NameInScm;
             CanShutdown = true;
             CanHandlePowerEvent = true;
+        }
+
+        // The lock lives in the protected catalog. It also excludes an SCM restart during
+        // recovery and is released by Windows even when the process crashes.
+        internal static FileStream OwnNetwork(string directory)
+        {
+            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Недопустимый каталог службы Коммутатора.");
+            return File.Open(Path.Combine(directory, "routing.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+
+        internal static void RecoverNetwork()
+        {
+            string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Commutator");
+            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Недопустимый каталог Коммутатора.");
+            string profiles = Path.Combine(directory, "Profiles");
+            RecoverNetwork(profiles, () =>
+            {
+                SplitRoutingSession.ClearPreviousRoutes(profiles);
+                WireGuardTunnel.ClearStaleTunnelsAsync(profiles).GetAwaiter().GetResult();
+                new WindowsDnsPolicy(profiles).RestoreAsync().GetAwaiter().GetResult();
+            }, LeakProtection.SetGuard);
+        }
+
+        internal static void RecoverNetwork(string directory, Action restore, Action<GuardMode> setGuard)
+        {
+            using (OwnNetwork(directory))
+            {
+                restore();
+                File.Delete(Path.Combine(directory, "routing-enabled"));
+                setGuard(GuardMode.Off);
+            }
         }
 
         protected override void OnStart(string[] args)

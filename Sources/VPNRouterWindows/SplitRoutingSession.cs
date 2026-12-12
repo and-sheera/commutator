@@ -172,21 +172,32 @@ namespace Commutator
             }
         }
 
-        public void InstallProtection(string openVpnPath, string amneziaPath)
+        public void InstallProtection()
         {
             using (var current = Process.GetCurrentProcess())
             {
                 protection = system.OpenFilters(gateway.InterfaceIndex);
-                protection.Install(networkDns, openVpnPath, amneziaPath, current.MainModule.FileName);
-                foreach (var endpoint in endpoints.Keys)
-                    protection.AllowDestinations(direct.Index, new[] { endpoint }, allowTraffic: false);
+                protection.Install(networkDns, current.MainModule.FileName);
             }
         }
 
-        public void AllowTransport(string executable)
+        public Action ReserveTransport(IPAddress endpoint, string executable, bool udpOnly)
         {
             lock (gate)
-                protection.AllowTransport(executable, udpOnly: false);
+            {
+                ReserveEndpoint(endpoint);
+                Action revoke;
+                try { revoke = protection.AllowTransport(executable, endpoint, udpOnly); }
+                catch { ReleaseEndpoint(endpoint); throw; }
+                return () =>
+                {
+                    lock (gate)
+                    {
+                        revoke();
+                        ReleaseEndpoint(endpoint);
+                    }
+                };
+            }
         }
 
         public async Task StartDnsAsync()

@@ -62,19 +62,18 @@ namespace Commutator
             bool useTap = false;
             string amnezia = WireGuardTunnel.InstalledExecutable(catalog);
             string xray = null;
-            bool xrayPermitted = false;
             uint servicePid = 0;
             string openVpn = null;
             var subscriptionProfiles = new Dictionary<string, XrayProfile>(StringComparer.OrdinalIgnoreCase);
             // What each saved profile was when its tunnel started, so a new login or server restarts it alone.
             var startedFingerprints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            Func<RoutingTunnel, IPAddress, bool> reserve = (tunnel, endpoint) =>
+            Action<RoutingTunnel, IPAddress> reserve = (tunnel, endpoint) =>
             {
-                if (tunnel.Endpoints.Contains(endpoint))
-                    return false;
-                routing.ReserveEndpoint(endpoint);
-                return tunnel.Endpoints.Add(endpoint);
+                if (tunnel.Endpoints.ContainsKey(endpoint)) return;
+                bool udpOnly = tunnel is WireGuardTunnel;
+                string executable = udpOnly ? amnezia : tunnel is XrayTunnel ? xray : openVpn;
+                tunnel.Endpoints.Add(endpoint, routing.ReserveTransport(endpoint, executable, udpOnly));
             };
             Func<string, Task<RoutingTunnel>> startTunnel = async profile =>
             {
@@ -139,8 +138,8 @@ namespace Commutator
                     throw new OpenVpnSessionException("Не удалось подтвердить восстановление адаптера VPN.");
                 foreach (var endpoint in tunnel.Endpoints.ToArray())
                 {
-                    routing.ReleaseEndpoint(endpoint);
-                    tunnel.Endpoints.Remove(endpoint);
+                    endpoint.Value();
+                    tunnel.Endpoints.Remove(endpoint.Key);
                 }
                 VpnProfiles.ClearRuntimeDirectories(tunnel.RuntimeDirectories);
                 tunnel.Dispose();
@@ -153,6 +152,7 @@ namespace Commutator
             bool configured = false;
             try
             {
+                routing.InstallProtection();
                 RoutingDirections applied = null;
                 string applicationError = null;
                 while (!stop.IsCancellationRequested)
@@ -210,14 +210,7 @@ namespace Commutator
                                     using (var service = Process.GetProcessById((int)servicePid))
                                         executable = Path.Combine(Path.GetDirectoryName(service.MainModule.FileName), "openvpn.exe");
                                 }
-                                if (configured)
-                                    routing.AllowTransport(executable);
                                 openVpn = executable;
-                            }
-                            if (configured && needsXray && !xrayPermitted)
-                            {
-                                routing.AllowTransport(xray);
-                                xrayPermitted = true;
                             }
                             if (configured && (changedProfiles.Count != 0 || pool.Items.Keys.Any(profile => !desired.Contains(profile))))
                                 routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key) && !changedProfiles.Contains(pair.Key)));
@@ -231,19 +224,13 @@ namespace Commutator
                                 {
                                     foreach (var tunnel in pool.Items.Values.OfType<Tunnel>().Where(item => item.Endpoints.Count == 0))
                                     {
-                                        tunnel.ReserveObservedEndpoint(routing.ReserveEndpoint);
+                                        tunnel.ReserveObservedEndpoint(address => reserve(tunnel, address));
                                         if (tunnel.Endpoints.Count == 0 && tunnel.HasExited)
                                             throw new OpenVpnSessionException(await tunnel.ExitMessageAsync());
                                     }
                                     if (transportWait.Elapsed >= TimeSpan.FromSeconds(45))
                                         throw new OpenVpnSessionException("OpenVPN не выбрал доступный адрес сервера IPv4.");
                                     await Task.Delay(250, stop);
-                                }
-                                routing.InstallProtection(openVpn, amnezia);
-                                if (needsXray)
-                                {
-                                    routing.AllowTransport(xray);
-                                    xrayPermitted = true;
                                 }
                             }
                             routing.Configure(settings, paths());
@@ -281,7 +268,7 @@ namespace Commutator
                         if (!applied.TunnelProfiles.Contains(pair.Key, StringComparer.OrdinalIgnoreCase))
                             continue;
                         var tunnel = pair.Value;
-                        changed |= tunnel.Refresh(routing.ReserveEndpoint);
+                        changed |= tunnel.Refresh(address => reserve(tunnel, address));
                         states[pair.Key] = tunnel.Upstream.Connected ? "Подключён" : tunnel.HasExited
                             ? await tunnel.ExitMessageAsync() : tunnel.DisconnectedMessage;
                     }
@@ -502,11 +489,10 @@ namespace Commutator
             {
                 ruleReader.Read();
                 var remote = ruleReader.RemoteAddress;
-                if (remote == null || Endpoints.Contains(remote))
+                if (remote == null || Endpoints.ContainsKey(remote))
                     return false;
                 // Administrator-installed profiles can keep their original remote selection.
                 reserve(remote);
-                Endpoints.Add(remote);
                 return true;
             }
 

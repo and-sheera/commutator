@@ -7,7 +7,7 @@ namespace Commutator
 {
     internal abstract class RoutingTunnel : IDisposable
     {
-        public readonly HashSet<IPAddress> Endpoints = new HashSet<IPAddress>();
+        public readonly Dictionary<IPAddress, Action> Endpoints = new Dictionary<IPAddress, Action>();
         public readonly List<string> RuntimeDirectories = new List<string>();
         public DnsUpstream Upstream { get; protected set; }
         public uint Index { get { return Upstream == null ? 0 : Upstream.Index; } }

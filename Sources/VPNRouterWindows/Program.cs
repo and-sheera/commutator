@@ -1,4 +1,5 @@
 using System;
+using System.Security.Principal;
 using System.ServiceProcess;
 using System.Threading;
 using System.Windows.Forms;
@@ -12,8 +13,22 @@ namespace Commutator
         {
             if (args.Length == 1 && args[0] == "--service")
             {
+                using (RoutingService.OwnNetwork(RoutingService.Catalog))
                 using (var service = new RoutingService())
                     ServiceBase.Run(service);
+                return;
+            }
+            if (args.Length == 1 && args[0] == "--recover-network")
+            {
+                Environment.ExitCode = 1;
+                try
+                {
+                    using (var identity = WindowsIdentity.GetCurrent())
+                        if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) return;
+                    RoutingService.RecoverNetwork();
+                    Environment.ExitCode = 0;
+                }
+                catch (Exception) { /* The maintenance script checks the exit code and keeps the installation. */ }
                 return;
             }
 

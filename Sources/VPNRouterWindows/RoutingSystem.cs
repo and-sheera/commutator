@@ -112,8 +112,8 @@ namespace Commutator
 
     internal interface IRoutingFilters
     {
-        void Install(IPAddress[] networkDns, string openVpnPath, string amneziaPath, string proxyPath);
-        void AllowTransport(string executable, bool udpOnly);
+        void Install(IPAddress[] networkDns, string proxyPath);
+        Action AllowTransport(string executable, IPAddress endpoint, bool udpOnly);
         void SetPolicy(FilterPolicy policy, IEnumerable<IPAddress> invalidate);
         void ForgetDestinations(IEnumerable<IPAddress> addresses);
         void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false, bool allowTraffic = true);

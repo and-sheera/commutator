@@ -164,6 +164,20 @@ function Remove-Installation {
     if (Test-Path -LiteralPath (Join-Path $catalog 'dns-policy.v1')) {
         throw 'Служба не завершила восстановление правил DNS Windows. Повторите удаление после восстановления сети.'
     }
+    # A service stop keeps the guard for restart and update. Only removal releases it.
+    if (-not $Rollback -and (Test-Path -LiteralPath $catalog -PathType Container)) {
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
+            ((Get-Item -LiteralPath $exe -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Восстановите файл службы Коммутатора и повторите удаление.'
+        }
+        $recovery = Start-Process -FilePath $exe -ArgumentList '--recover-network' -WindowStyle Hidden -Wait -PassThru
+        try {
+            if ($recovery.ExitCode -ne 0) {
+                throw 'Не удалось восстановить сеть. Повторите удаление после остановки службы Коммутатора.'
+            }
+        }
+        finally { $recovery.Dispose() }
+    }
     if ($registration) {
         & $sc delete $serviceName | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось удалить регистрацию службы Коммутатора.' }
