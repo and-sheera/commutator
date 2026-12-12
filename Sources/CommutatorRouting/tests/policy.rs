@@ -1,4 +1,6 @@
-use commutator_routing::{NetworkClaims, Path, Policy, Traffic, network::Network};
+use commutator_routing::{
+    NetworkClaims, Path, Policy, Traffic, call, dns::Resolver, network::Network,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -7,6 +9,7 @@ struct Cases {
     rules: BTreeMap<String, Vec<String>>,
     orders: [Order; 6],
     states: [State; 4],
+    decisions: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -19,17 +22,36 @@ struct Order {
 struct State {
     up: bool,
     block: bool,
+    reason: String,
     expected: BTreeMap<String, Option<String>>,
 }
 
 impl State {
-    fn traffic(&self) -> Traffic {
-        let path = if self.up {
+    fn path(&self) -> Path {
+        if self.up {
             Path::TunnelUp
         } else {
             Path::TunnelDown
-        };
-        path.traffic(self.block)
+        }
+    }
+}
+
+#[test]
+fn decisions_distinguish_outages_from_unsupported_families() {
+    let cases: Cases = serde_json::from_str(include_str!("policy.json")).unwrap();
+    for mut example in cases.decisions {
+        let expected = example.as_object_mut().unwrap().remove("expected").unwrap();
+        let path: Path = serde_json::from_value(example["path"].clone()).unwrap();
+        let decision = path.decide(
+            example["family"].as_u64().unwrap() as u32,
+            example["block"].as_bool().unwrap(),
+            example["ipv6"].as_bool().unwrap(),
+            example["own_dns"].as_bool().unwrap(),
+        );
+        assert_eq!(serde_json::json!(decision), expected);
+        let reply: serde_json::Value =
+            serde_json::from_str(&call("route_decision", &example.to_string())).unwrap();
+        assert_eq!(reply["ok"], expected);
     }
 }
 
@@ -74,36 +96,41 @@ fn direction_order_and_outages_match_the_windows_examples() {
             for work in &cases.states {
                 for personal in &cases.states {
                     for (id, expected_id) in [(matched, winner), (outside, rest)] {
-                        let traffic = match id {
-                            "work" => work.traffic(),
-                            "personal" => personal.traffic(),
-                            "direct" | "none" => Path::Direct.traffic(true),
+                        let (path, block) = match id {
+                            "work" => (work.path(), work.block),
+                            "personal" => (personal.path(), personal.block),
+                            "direct" | "none" => (Path::Direct, true),
                             _ => unreachable!(),
                         };
-                        let (actual, kind) = match traffic {
-                            Traffic::Tunnel => (Some(id), "tunnel"),
-                            Traffic::Direct => (Some("direct"), "direct"),
-                            Traffic::Blocked => (None, "blocked"),
-                        };
-                        let expected = match expected_id.as_str() {
-                            "work" => work.expected["work"].as_deref(),
-                            "personal" => personal.expected["personal"].as_deref(),
-                            "direct" | "none" => Some("direct"),
+                        let (expected, reason) = match expected_id.as_str() {
+                            "work" => (work.expected["work"].as_deref(), work.reason.as_str()),
+                            "personal" => (
+                                personal.expected["personal"].as_deref(),
+                                personal.reason.as_str(),
+                            ),
+                            "direct" | "none" => (Some("direct"), "normal"),
                             _ => unreachable!(),
                         };
                         let resolver = match expected {
-                            Some("direct") => "network",
-                            Some(_) => "tunnel",
-                            None => "none",
+                            Some("direct") => Resolver::Network,
+                            Some(_) => Resolver::Tunnel,
+                            None => Resolver::None,
                         };
-                        assert_eq!(
-                            actual, expected,
-                            "{ids:?} / {rest} / {id}: {work:?} {personal:?}"
-                        );
-                        assert_eq!(
-                            commutator_routing::dns::upstream(kind, true).unwrap(),
-                            resolver
-                        );
+                        for family in [4, 6] {
+                            let vpn = matches!(id, "work" | "personal");
+                            let decision = path.decide(family, block, vpn, vpn);
+                            let actual = match decision.traffic {
+                                Traffic::Tunnel => Some(id),
+                                Traffic::Direct => Some("direct"),
+                                Traffic::Blocked => None,
+                            };
+                            assert_eq!(
+                                actual, expected,
+                                "{ids:?} / {rest} / {id}: {work:?} {personal:?}"
+                            );
+                            assert_eq!(decision.resolver, resolver);
+                            assert_eq!(serde_json::json!(decision.reason), reason);
+                        }
                     }
                     checked.insert((ids, rest, work.up, work.block, personal.up, personal.block));
                 }

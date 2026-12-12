@@ -32,6 +32,9 @@ namespace Commutator
                 RetriesFailedRouteAndFilterChanges();
                 RejectsLateAnswersAfterAdapterChange();
                 RestartsRoutingFromTheSavedJournal();
+                UsesOnePolicyForBothFamiliesAndDns();
+                BlocksOnInvalidCoreReply();
+                RevokesOldPermissionsWhenLayoutFails();
                 Console.WriteLine("OK: routing failures and transitions are checked without network access.");
                 if (args.Length != 0) return 0;
             }
@@ -1410,7 +1413,7 @@ namespace Commutator
 
             // No direction for the rest: what no rule claims goes straight out.
             if (nested.Fallback != null) throw new Exception("No direction was chosen for the rest.");
-            Equal("direct", RoutingPolicy.TrafficProfile(nested.ForName("unclaimed.test"), profile => false));
+            Equal("direct", TestDecision(nested.ForName("unclaimed.test"), profile => false).Profile);
 
             // The rest's direction: its own list waits, what its server pushed applies.
             var rest = make(new[]
@@ -1427,10 +1430,10 @@ namespace Commutator
             foreach (bool block in new[] { true, false })
             {
                 var unset = make(new[] { new RoutingDirection("work", "Работа", true, "", "work.test", block) }, "");
-                Equal(null, RoutingPolicy.TrafficProfile(unset.ForName("work.test"), profile => true));
+                Equal(null, TestDecision(unset.ForName("work.test"), profile => true).Profile);
             }
             var waiting = make(new[] { new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test", false) }, "");
-            Equal("direct", RoutingPolicy.TrafficProfile(waiting.ForName("work.test"), profile => false));
+            Equal("direct", TestDecision(waiting.ForName("work.test"), profile => false).Profile);
 
             // The service saves such a direction, as the Mac does, but routing does not start with it.
             RunDirections run = (updates, stop, status) => Task.Delay(Timeout.Infinite, stop);
@@ -1480,13 +1483,13 @@ namespace Commutator
             Equal("second", policy.ForKnownAddress(0xcb007109, new[] { "cdn.test" }, new[] { "office.test" }, connected, out named).Id);
             Equal("second", policy.ForKnownAddress(0xc0000280, Array.Empty<string>(), new[] { "office.test" }, connected, out named).Id);
             Equal("first", policy.ForAddress(0xc000027f, new[] { "cdn.test" }).Id);
-            Equal(null, RoutingPolicy.TrafficProfile(policy.ForAddress(0xc000027f, Array.Empty<string>()), profile => false));
-            Equal(null, RoutingPolicy.ResolverProfile(RoutingPolicy.TrafficProfile(policy.ForName("office.test"), profile => false), profile => false));
-            Equal("direct", RoutingPolicy.TrafficProfile(policy.ForName("cdn.test"), profile => false));
-            string connectedWithoutDns = RoutingPolicy.TrafficProfile(policy.ForName("office.test"), profile => true);
-            Equal("work.ovpn", connectedWithoutDns);
-            Equal("direct", RoutingPolicy.ResolverProfile(connectedWithoutDns, profile => false));
-            Equal("work.ovpn", RoutingPolicy.ResolverProfile(connectedWithoutDns, profile => true));
+            Equal(null, TestDecision(policy.ForAddress(0xc000027f, Array.Empty<string>()), profile => false).Profile);
+            Equal(null, TestDecision(policy.ForName("office.test"), profile => false).Resolver);
+            Equal("direct", TestDecision(policy.ForName("cdn.test"), profile => false).Profile);
+            var connectedWithoutDns = TestDecision(policy.ForName("office.test"), profile => true, false);
+            Equal("work.ovpn", connectedWithoutDns.Profile);
+            Equal("direct", connectedWithoutDns.Resolver);
+            Equal("work.ovpn", TestDecision(policy.ForName("office.test"), profile => true).Resolver);
             var networks = policy.Networks(new[] { IPPrefix.From(new IPv4Network(0xc0000201, 32)) }).ToArray();
             Equal("first", networks.Single(pair => pair.Key.Contains(0xc000027f)).Value.Id);
             Equal("second", networks.Single(pair => pair.Key.Contains(0xc0000280)).Value.Id);
@@ -1503,6 +1506,7 @@ namespace Commutator
             public Dictionary<string, string[]> Rules { get; set; }
             public DirectionOrder[] Orders { get; set; }
             public VpnState[] States { get; set; }
+            public Dictionary<string, object>[] Decisions { get; set; }
         }
 
         private sealed class DirectionOrder
@@ -1515,6 +1519,7 @@ namespace Commutator
         {
             public bool Up { get; set; }
             public bool Block { get; set; }
+            public string Reason { get; set; }
             public Dictionary<string, string> Expected { get; set; }
         }
 
@@ -1524,6 +1529,15 @@ namespace Commutator
             using (var stream = typeof(ServiceTests).Assembly.GetManifestResourceStream("policy.json"))
             using (var reader = new StreamReader(stream))
                 cases = new JavaScriptSerializer().Deserialize<PolicyCases>(reader.ReadToEnd());
+
+            foreach (var input in cases.Decisions)
+            {
+                var expected = (Dictionary<string, object>)input["expected"];
+                input.Remove("expected");
+                var actual = (Dictionary<string, object>)RoutingCore.Call("route_decision", input);
+                foreach (var pair in expected)
+                    Equal((string)pair.Value, (string)actual[pair.Key]);
+            }
 
             var ipv4 = IPAddress.Parse("192.0.2.42");
             var ipv6 = IPAddress.Parse("2001:db8:1::42");
@@ -1540,18 +1554,28 @@ namespace Commutator
                     { "direct", new RoutingDirection("direct", "Напрямую", true, "direct",
                         string.Join("\n", cases.Rules["direct"])) }
                 };
-                Func<string, bool> connected = profile => profile == "work.ovpn" ? work.Up : personal.Up;
+                var tunnels = new Dictionary<string, DnsUpstream>
+                {
+                    { "work.ovpn", new DnsUpstream(11) { Connected = work.Up, SupportsIPv6 = true,
+                        AdapterDns = new[] { IPAddress.Parse("192.0.2.53") } } },
+                    { "personal.ovpn", new DnsUpstream(12) { Connected = personal.Up, SupportsIPv6 = true,
+                        AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } } }
+                };
                 var expected = new Dictionary<string, string>
                 {
                     { "work", work.Expected["work"] }, { "personal", personal.Expected["personal"] },
                     { "direct", "direct" }, { "none", "direct" }
+                };
+                var reasons = new Dictionary<string, string>
+                {
+                    { "work", work.Reason }, { "personal", personal.Reason }, { "direct", "normal" }, { "none", "normal" }
                 };
                 foreach (var order in cases.Orders)
                 foreach (var row in order.Winners)
                 {
                     var items = order.Ids.Select(id => directions[id]).ToArray();
                     var settings = new RoutingDirections(row.Key == "none" ? "" : row.Key, items);
-                    var policy = new RoutingPolicy(settings, profile => DirectionRules.Empty);
+                    var policy = new RoutingPolicy(settings, profile => DirectionRules.Empty, tunnels);
                     var matched = policy.ForName("api.dev.office.test");
                     var outside = policy.ForName("outside.test");
                     Equal(row.Value, matched.Id);
@@ -1559,23 +1583,37 @@ namespace Commutator
                     var filters = policy.Networks(Array.Empty<IPPrefix>()).ToArray();
                     foreach (var address in new[] { ipv4, ipv6 })
                     {
-                        Equal(row.Value, policy.ForAddress(address, Array.Empty<string>()).Id);
-                        Equal(row.Value, filters.Single(pair => pair.Key.Contains(address)).Value.Id);
+                        var owner = policy.ForAddress(address, Array.Empty<string>());
+                        var filter = filters.Single(pair => pair.Key.Contains(address)).Value;
+                        Equal(row.Value, owner.Id);
+                        Equal(row.Value, filter.Id);
+                        bool v6 = address.Equals(ipv6);
+                        CheckTrafficAndDns(expected[row.Value], policy.DecisionFor(owner, v6));
+                        CheckTrafficAndDns(expected[row.Value], policy.DecisionFor(filter, v6));
+                        CheckTrafficAndDns(expected[row.Value], policy.DecisionFor(matched, v6));
+                        CheckTrafficAndDns(expected[row.Key], policy.DecisionFor(outside, v6));
+                        Equal(reasons[row.Value], policy.DecisionFor(matched, v6).Reason);
+                        Equal(reasons[row.Key], policy.DecisionFor(outside, v6).Reason);
                     }
-                    CheckTrafficAndDns(expected[row.Value], matched, connected);
-                    CheckTrafficAndDns(expected[row.Key], outside, connected);
                     checkedCases++;
                 }
             }
             Equal("384", checkedCases.ToString());
         }
 
-        private static void CheckTrafficAndDns(string expected, RoutingDirection direction, Func<string, bool> connected)
+        private static RoutingDecision TestDecision(RoutingDirection direction, Func<string, bool> connected, bool ownDns = true)
+        {
+            var tunnel = new DnsUpstream(11) { Connected = direction != null && connected(direction.Profile) };
+            if (ownDns) tunnel.AdapterDns = new[] { IPAddress.Parse("192.0.2.53") };
+            return RoutingDecision.Evaluate(direction, tunnel, 4, RoutingCore.Call);
+        }
+
+        private static void CheckTrafficAndDns(string expected, RoutingDecision decision)
         {
             string profile = expected == null || expected == "direct" ? expected : expected + ".ovpn";
-            string traffic = RoutingPolicy.TrafficProfile(direction, connected);
-            Equal(profile, traffic);
-            Equal(profile, RoutingPolicy.ResolverProfile(traffic, vpn => true));
+            Equal(profile, decision.Profile);
+            Equal(profile, decision.Resolver);
+            if (decision.Reason == "core_error") throw new Exception("Invalid core reply.");
         }
 
         private static void ChecksExtraDirectionsAndSharedProfiles()
@@ -1609,8 +1647,8 @@ namespace Commutator
             {
                 var match = policy.ForName(row.Site);
                 Equal(row.Owner, match.Id);
-                CheckTrafficAndDns(row.Up, match, profile => true);
-                CheckTrafficAndDns(row.Down, match, profile => profile != "work.ovpn");
+                CheckTrafficAndDns(row.Up, TestDecision(match, profile => true));
+                CheckTrafficAndDns(row.Down, TestDecision(match, profile => profile != "work.ovpn"));
             }
 
             var disabled = new RoutingDirection("personal", "Личный", false, "personal.ovpn", "work.test");
@@ -1620,7 +1658,7 @@ namespace Commutator
                 withoutRest.ForAddress(IPAddress.Parse("198.51.100.42"), Array.Empty<string>()) })
             {
                 if (match != null) throw new Exception("A disabled fallback claimed traffic.");
-                CheckTrafficAndDns("direct", match, profile => false);
+                CheckTrafficAndDns("direct", TestDecision(match, profile => false));
             }
         }
 
@@ -1739,13 +1777,13 @@ namespace Commutator
 
             binding.Observe("office.test", now);
             binding.Maintain(now.AddSeconds(59), false);
-            Equal("work.ovpn", RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
+            Equal("work.ovpn", TestDecision(binding.DirectionFor(address, policy, connected, out named), connected).Profile);
             binding.Maintain(now.AddSeconds(60), false);
-            Equal("direct", RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
+            Equal("direct", TestDecision(binding.DirectionFor(address, policy, connected, out named), connected).Profile);
             officeConnected = false;
-            Equal(null, RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
+            Equal(null, TestDecision(binding.DirectionFor(address, policy, connected, out named), connected).Profile);
             binding.Observe("other.test", now.AddSeconds(61));
-            Equal("other.ovpn", RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
+            Equal("other.ovpn", TestDecision(binding.DirectionFor(address, policy, connected, out named), connected).Profile);
         }
 
         private static void DetectsDirectExitDuringHandoff()
@@ -1982,8 +2020,11 @@ namespace Commutator
             public readonly FakeRouting Network = new FakeRouting { Physical = 7 };
             public SplitRoutingSession Session { get; private set; }
 
-            public RoutingTrial()
+            private readonly Func<string, object, object> decide;
+
+            public RoutingTrial(Func<string, object, object> decide = null)
             {
+                this.decide = decide;
                 Network.Watched = Site;
                 Start();
                 Directory.CreateDirectory(folder);
@@ -1994,7 +2035,7 @@ namespace Commutator
                 var gateway = new IPv4Route { InterfaceIndex = Network.Physical,
                     NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
                 Session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"), new[] { networkDns },
-                    new DnsDiagnostics(), Network);
+                    new DnsDiagnostics(), Network, decide);
                 Session.InstallProtection(null, null);
             }
 
@@ -2139,6 +2180,108 @@ namespace Commutator
                 trial.Answer(RoutingTrial.Work);
                 network.ExpectExit(13);
                 Equal("9", trial.Session.SelectUpstream(RoutingTrial.Direct).Servers.Single().Index.ToString());
+            }
+        }
+
+        private static void UsesOnePolicyForBothFamiliesAndDns()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var session = trial.Session;
+                var network = trial.Network;
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn",
+                    "work.test\n2001:db8:1::/48\n203.0.113.0/24", false);
+                var settings = new RoutingDirections("", new[] { work });
+                var tunnel = new DnsUpstream(11) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
+                var tunnels = new Dictionary<string, DnsUpstream> { { work.Profile, tunnel } };
+                session.Configure(settings, tunnels);
+                var late = trial.HoldAnswer(RoutingTrial.Work);
+                tunnel.SupportsIPv6 = true;
+                const string site6 = "2001:db8:1::42";
+                Equal("заблокировано: VPN «Работа» не передаёт IPv6|", string.Join("|", session.DescribeSite("", site6).Take(2)));
+                Equal("2001:db8:1::/48=0", network.Networks6());
+                Equal("", network.Route("2001:db8:1::/48"));
+                Equal("11 via 0.0.0.0", network.Route("203.0.113.0/24"));
+                Equal("11", session.SelectUpstream(RoutingTrial.Work).Servers.Single().Index.ToString());
+                session.Configure(settings, tunnels);
+                Reject(late);
+                Equal("через «Работа»|11", string.Join("|", session.DescribeSite("", site6).Take(2)));
+                Equal("2001:db8:1::/48=11", network.Networks6());
+                Equal("11 via ::", network.Route("2001:db8:1::/48"));
+                trial.Answer(RoutingTrial.Work);
+                network.ExpectExit(11);
+            }
+        }
+
+        private static void BlocksOnInvalidCoreReply()
+        {
+            int failure = 0;
+            using (var trial = new RoutingTrial((operation, request) =>
+            {
+                if (operation != "route_decision") return RoutingCore.Call(operation, request);
+                var reply = (Dictionary<string, object>)RoutingCore.Call(operation, request);
+                if ((string)reply["traffic"] != "tunnel") return reply;
+                switch (failure)
+                {
+                    case 1: return null;
+                    case 2: throw new InvalidDataException();
+                    case 3: return new Dictionary<string, object> {
+                        { "traffic", "direct" }, { "resolver", "network" }, { "reason", "normal" } };
+                    default: return reply;
+                }
+            }))
+            {
+                var network = trial.Network;
+                var session = trial.Session;
+                trial.Configure(11);
+                trial.Answer(RoutingTrial.Work);
+                network.ExpectExit(11);
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "");
+                Equal("Ready", session.DecisionFor(work).Health(true).ToString());
+                for (failure = 1; failure <= 3; failure++)
+                {
+                    trial.Configure(11);
+                    Equal("Blocked", session.DecisionFor(work).Health(true).ToString());
+                    Equal("Не удалось определить путь. Трафик заблокирован.", session.CheckConnection(work, CancellationToken.None));
+                    if (session.SelectUpstream(RoutingTrial.Work) != null)
+                        throw new Exception("A failed decision must not authorize DNS.");
+                    Equal("7", session.SelectUpstream(RoutingTrial.Direct).Index.ToString());
+                    Equal("0", network.Paths[trial.Site]);
+                    Equal("0", network.Policy.Fallback.ToString());
+                    Equal("", network.Route("203.0.113.42/32"));
+                    Equal("заблокировано: не удалось определить путь|",
+                        string.Join("|", session.DescribeSite(RoutingTrial.Work, trial.Site.ToString()).Take(2)));
+                }
+                if (network.History.Any(step => step.Direct)) throw new Exception("Core failure allowed a direct exit.");
+                failure = 0;
+                trial.Configure(11);
+                network.ExpectExit(11);
+            }
+        }
+
+        private static void RevokesOldPermissionsWhenLayoutFails()
+        {
+            bool fail = false;
+            using (var trial = new RoutingTrial((operation, request) =>
+                fail && operation == "layout_networks" ? null : RoutingCore.Call(operation, request)))
+            {
+                trial.Configure(11);
+                trial.Answer(RoutingTrial.Direct);
+                trial.Network.ExpectExit(7);
+                fail = true;
+                try
+                {
+                    trial.Configure(11);
+                    throw new Exception("A missing layout must not publish the new policy.");
+                }
+                catch (InvalidDataException) { }
+                trial.Network.ExpectExit(0);
+                Equal("0", trial.Network.Policy.Fallback.ToString());
+                if (trial.Session.SelectUpstream(RoutingTrial.Work) != null)
+                    throw new Exception("A missing layout must not authorize DNS.");
+                fail = false;
+                trial.Configure(11);
+                trial.Network.ExpectExit(7);
             }
         }
 

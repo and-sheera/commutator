@@ -12,10 +12,21 @@
     {"ids": ["direct", "work", "personal"], "winners": {"none": "direct", "work": "direct", "personal": "direct", "direct": "work"}},
     {"ids": ["direct", "personal", "work"], "winners": {"none": "direct", "work": "direct", "personal": "direct", "direct": "personal"}}
   ],
+  "decisions": [
+    {"path":"direct", "family":6, "block":true, "ipv6":false, "own_dns":false, "expected":{"traffic":"direct","resolver":"network","reason":"normal"}},
+    {"path":"unavailable", "family":4, "block":false, "ipv6":false, "own_dns":false, "expected":{"traffic":"blocked","resolver":"none","reason":"unassigned"}},
+    {"path":"tunnel_up", "family":4, "block":true, "ipv6":false, "own_dns":false, "expected":{"traffic":"tunnel","resolver":"network","reason":"normal"}},
+    {"path":"tunnel_up", "family":6, "block":false, "ipv6":true, "own_dns":true, "expected":{"traffic":"tunnel","resolver":"tunnel","reason":"normal"}},
+    {"path":"tunnel_up", "family":6, "block":false, "ipv6":false, "own_dns":true, "expected":{"traffic":"blocked","resolver":"none","reason":"no_ipv6"}},
+    {"path":"tunnel_down", "family":6, "block":true, "ipv6":false, "own_dns":true, "expected":{"traffic":"blocked","resolver":"none","reason":"outage"}},
+    {"path":"tunnel_down", "family":4, "block":false, "ipv6":false, "own_dns":true, "expected":{"traffic":"direct","resolver":"network","reason":"outage"}},
+    {"path":"tunnel_up", "family":5, "block":false, "ipv6":true, "own_dns":true, "expected":{"traffic":"blocked","resolver":"none","reason":"unsupported_family"}},
+    {"path":"direct", "family":0, "block":false, "ipv6":true, "own_dns":false, "expected":{"traffic":"blocked","resolver":"none","reason":"unsupported_family"}}
+  ],
   "states": [
-    {"up": true,  "block": true,  "expected": {"work": "work",   "personal": "personal"}},
-    {"up": true,  "block": false, "expected": {"work": "work",   "personal": "personal"}},
-    {"up": false, "block": true,  "expected": {"work": null,     "personal": null}},
-    {"up": false, "block": false, "expected": {"work": "direct", "personal": "direct"}}
+    {"up": true,  "block": true,  "reason": "normal", "expected": {"work": "work",   "personal": "personal"}},
+    {"up": true,  "block": false, "reason": "normal", "expected": {"work": "work",   "personal": "personal"}},
+    {"up": false, "block": true,  "reason": "outage", "expected": {"work": null,     "personal": null}},
+    {"up": false, "block": false, "reason": "outage", "expected": {"work": "direct", "personal": "direct"}}
   ]
 }

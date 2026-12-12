@@ -320,16 +320,39 @@ pub fn query(name: &str, id: u16) -> Result<Vec<u8>, String> {
     Ok(message)
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolver {
+    None,
+    Network,
+    Tunnel,
+}
+
+impl Resolver {
+    pub fn for_traffic(traffic: &crate::Traffic, own_dns: bool) -> Self {
+        match traffic {
+            crate::Traffic::Direct => Self::Network,
+            crate::Traffic::Tunnel if own_dns => Self::Tunnel,
+            crate::Traffic::Tunnel => Self::Network,
+            crate::Traffic::Blocked => Self::None,
+        }
+    }
+}
+
 /// Which resolver answers a name, given where its traffic goes: the network's own for direct
 /// traffic, the tunnel's for a tunnel that has one, and the network's for one that has none, or
 /// the route would not work at all. Blocked traffic gets no resolver: the proxy answers SERVFAIL
 /// rather than leak the name.
 pub fn upstream(traffic: &str, own_dns: bool) -> Result<&'static str, String> {
-    match traffic {
-        "direct" => Ok("network"),
-        "tunnel" if own_dns => Ok("tunnel"),
-        "tunnel" => Ok("network"),
-        "blocked" => Ok("none"),
-        _ => Err("Ядро Коммутатора получило повреждённый запрос.".into()),
-    }
+    let traffic = match traffic {
+        "direct" => crate::Traffic::Direct,
+        "tunnel" => crate::Traffic::Tunnel,
+        "blocked" => crate::Traffic::Blocked,
+        _ => return Err("Ядро Коммутатора получило повреждённый запрос.".into()),
+    };
+    Ok(match Resolver::for_traffic(&traffic, own_dns) {
+        Resolver::Network => "network",
+        Resolver::Tunnel => "tunnel",
+        Resolver::None => "none",
+    })
 }

@@ -41,7 +41,7 @@ namespace Commutator
         private readonly Dictionary<IPAddress, DateTime> resolverRouteSnapshots = new Dictionary<IPAddress, DateTime>();
         private readonly Dictionary<string, IPAddress[]> endpointNames = new Dictionary<string, IPAddress[]>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> connected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private HashSet<string> ownDns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Func<string, object, object> policyCall;
         private bool policyReady;
         private DateTime nextMaintenance;
         private uint fallbackIndex, fallbackIndex6;
@@ -84,8 +84,9 @@ namespace Commutator
         }
 
         internal SplitRoutingSession(string catalog, IPv4Route gateway, IPAddress gateway6, IPAddress[] networkDns,
-            DnsDiagnostics diagnostics, IRoutingSystem system)
+            DnsDiagnostics diagnostics, IRoutingSystem system, Func<string, object, object> policyCall = null)
         {
+            this.policyCall = policyCall;
             this.system = system;
             this.diagnostics = diagnostics;
             this.gateway = gateway;
@@ -197,6 +198,15 @@ namespace Commutator
                 throw new OpenVpnSessionException("Системный DNS Коммутатора остановился при настройке.");
         }
 
+        private DirectionRules ServerRules(string profile)
+        {
+            DnsUpstream upstream;
+            if (!upstreams.TryGetValue(profile, out upstream)) return DirectionRules.Empty;
+            return new DirectionRules(upstream.ServerRules.Domains, upstream.ServerRules.Networks.Concat(upstream.AdapterDns
+                .Where(IsUnicast4).Select(address => new IPv4Network(IPv4Network.Number(address), 32))),
+                upstream.ServerRules.Networks6);
+        }
+
         public void Configure(RoutingDirections settings, IEnumerable<KeyValuePair<string, DnsUpstream>> tunnels)
         {
             lock (gate)
@@ -205,19 +215,25 @@ namespace Commutator
                 upstreams = tunnels.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
                 connected = new HashSet<string>(upstreams.Where(pair => pair.Value.Connected).Select(pair => pair.Key),
                     upstreams.Comparer);
-                ownDns = new HashSet<string>(upstreams.Where(pair => pair.Value.HasOwnDns).Select(pair => pair.Key),
-                    upstreams.Comparer);
-                policy = new RoutingPolicy(settings, profile =>
+                try
                 {
-                    DnsUpstream upstream;
-                    if (!upstreams.TryGetValue(profile, out upstream))
-                        return DirectionRules.Empty;
-                    return new DirectionRules(upstream.ServerRules.Domains, upstream.ServerRules.Networks.Concat(upstream.AdapterDns
-                        .Where(IsUnicast4).Select(address => new IPv4Network(IPv4Network.Number(address), 32))),
-                        upstream.ServerRules.Networks6);
-                });
-                fallbackIndex = PathIndex(policy.Fallback);
-                fallbackIndex6 = PathIndex(policy.Fallback, true);
+                    policy = new RoutingPolicy(settings, ServerRules, upstreams, policyCall);
+                    var exceptions = new[] { new IPPrefix(IPAddress.Parse("127.0.0.0"), 8) }
+                        .Concat(endpoints.Keys.Concat(networkDns).Select(IPPrefix.Host));
+                    networks = policy.Networks(exceptions).ToDictionary(pair => pair.Key,
+                        pair => PathIndex(policy.DecisionFor(pair.Value, pair.Key.IsIPv6)));
+                }
+                catch
+                {
+                    // Without a complete layout even a former direct exception may now be
+                    // protected. Reapply every invalidated host when the next plan succeeds.
+                    pendingPaths.UnionWith(bindings.Keys.Where(address => !endpoints.ContainsKey(address)));
+                    protection.SetPolicy(new FilterPolicy(0, 0, upstreams.Values.Select(path => path.Index).Distinct(),
+                        new Dictionary<IPPrefix, uint>()), pendingPaths);
+                    throw;
+                }
+                fallbackIndex = PathIndex(policy.DecisionFor(policy.Fallback));
+                fallbackIndex6 = PathIndex(policy.DecisionFor(policy.Fallback, true));
                 // As the Mac warns: the rest goes through a VPN with IPv6, and direct IPv6 has no way out.
                 if (fallbackIndex6 != 0 && fallbackIndex6 != direct.Index && gateway6 == null && !reportedNoGateway6)
                 {
@@ -233,7 +249,7 @@ namespace Commutator
                         continue;
                     foreach (var server in upstream.AdapterDns)
                         if (!resolvers.ContainsKey(server) && !endpoints.ContainsKey(server) && IsUnicast4(server) &&
-                            PathIndex(policy.ForAddress(server, Array.Empty<string>())) == upstream.Index)
+                            PathIndex(policy.DecisionFor(policy.ForAddress(server, Array.Empty<string>()))) == upstream.Index)
                             resolvers.Add(server, upstream);
                 }
                 foreach (var address in resolverRouteSnapshots.Keys.ToArray())
@@ -243,19 +259,16 @@ namespace Commutator
                         resolverRouteSnapshots.Remove(address);
                 }
 
-                var exceptions = new[] { new IPPrefix(IPAddress.Parse("127.0.0.0"), 8) }
-                    .Concat(endpoints.Keys.Concat(networkDns).Select(IPPrefix.Host));
-                networks = policy.Networks(exceptions).ToDictionary(pair => pair.Key, pair => PathIndex(pair.Value, pair.Key.IsIPv6));
                 foreach (var address in resolvers.Keys)
                     GetBinding(address);
 
                 ApplyPaths(true);
-                UpdateResolvers();
+                UpdateResolvers(newPolicy: true);
                 policyReady = true;
             }
         }
 
-        private void UpdateResolvers()
+        private void UpdateResolvers(bool newPolicy = false)
         {
             foreach (var upstream in upstreams.Values.Concat(new[] { direct }))
             {
@@ -268,7 +281,9 @@ namespace Commutator
                         ResolverRouteIsUsable(address, owner.Index))
                         servers.Add(new DnsServer(address, owner.Index));
                 }
-                if (!upstream.Servers.SequenceEqual(servers))
+                // The proxy holds this exact array during a query. Reusing the same tunnel and
+                // DNS addresses must not let an old answer bind hosts under a new policy.
+                if (newPolicy || !upstream.Servers.SequenceEqual(servers))
                     upstream.Servers = servers.ToArray();
             }
         }
@@ -313,17 +328,20 @@ namespace Commutator
             return endpointNames.TryGetValue(name, out addresses) && addresses.Any(endpoints.ContainsKey);
         }
 
-        // Where a direction's traffic leaves, by interface; 0 blocks it. A VPN that carries no IPv6
-        // gets none of it: its direction's IPv6 is blocked rather than sent around the tunnel.
-        private uint PathIndex(RoutingDirection direction, bool ipv6 = false)
+        internal RoutingDecision DecisionFor(RoutingDirection direction)
         {
-            string profile = RoutingPolicy.TrafficProfile(direction, connected.Contains);
-            if (profile == null)
-                return 0;
-            if (profile == RoutingDirections.Direct)
-                return direct.Index;
-            var upstream = upstreams[profile];
-            return ipv6 && !upstream.SupportsIPv6 ? 0 : upstream.Index;
+            lock (gate)
+                return policyReady ? policy.DecisionFor(direction) : RoutingDecision.Failed;
+        }
+
+        private DnsUpstream Upstream(string profile)
+        {
+            return profile == null ? null : profile == RoutingDirections.Direct ? direct : upstreams[profile];
+        }
+
+        private uint PathIndex(RoutingDecision decision)
+        {
+            return decision.Profile == null ? 0 : Upstream(decision.Profile).Index;
         }
 
         // A connected profile must never fall back to a server ping when the address belongs
@@ -349,27 +367,32 @@ namespace Commutator
         public string CheckConnection(RoutingDirection direction, CancellationToken stop, bool includeInterfaces = false)
         {
             DnsUpstream upstream;
-            string path, resolver;
+            RoutingDecision decision;
+            RoutingPolicy checkedPolicy;
             uint trafficIndex;
             lock (gate)
             {
                 if (!policyReady || stop.IsCancellationRequested)
                     return "Маршрутизация сейчас меняется.";
-                path = RoutingPolicy.TrafficProfile(direction, connected.Contains);
-                resolver = RoutingPolicy.ResolverProfile(path, ownDns.Contains);
-                if (resolver == null)
+                checkedPolicy = policy;
+                decision = policy.DecisionFor(direction);
+                if (decision == RoutingDecision.Failed)
+                    return "Не удалось определить путь. Трафик заблокирован.";
+                upstream = Upstream(decision.Resolver);
+                if (upstream == null)
                     return "VPN недоступен. Трафик заблокирован.";
-                upstream = resolver == RoutingDirections.Direct ? direct : upstreams[resolver];
-                trafficIndex = path == RoutingDirections.Direct ? direct.Index : upstreams[path].Index;
+                trafficIndex = PathIndex(decision);
             }
-            string connection = path != RoutingDirections.Direct ? "VPN подключён" :
-                direction.Profile == RoutingDirections.Direct ? "Прямой выход" : "VPN недоступен, используется прямой выход";
-            string dns = resolver == RoutingDirections.Direct ? "DNS обычной сети" : "DNS VPN";
+            string connection = decision.Profile != RoutingDirections.Direct ? "VPN подключён" :
+                decision.Reason == "outage" ? "VPN недоступен, используется прямой выход" : "Прямой выход";
+            string dns = upstream == direct ? "DNS обычной сети" : "DNS VPN";
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
             {
                 deadline.CancelAfter(1200);
                 int serverCount;
                 var result = SplitDnsProxy.CheckResolver(upstream, deadline.Token, out serverCount);
+                lock (gate)
+                    if (!policyReady || policy != checkedPolicy) return "Маршрутизация сейчас меняется.";
                 if (stop.IsCancellationRequested || result == SplitDnsProxy.ProbeResult.Changed)
                     return "Маршрутизация сейчас меняется.";
                 string interfaces = includeInterfaces ? string.Format(CultureInfo.InvariantCulture,
@@ -443,16 +466,15 @@ namespace Commutator
                     direction = policy.ForAddress(address, Array.Empty<string>());
 
                 // Worded as the macOS window's «через «Работа»» and «напрямую».
-                string path = RoutingPolicy.TrafficProfile(direction, connected.Contains);
+                var decision = policy.DecisionFor(direction, ipv6);
                 string name = direction == null ? "" : "«" + direction.Name + "»";
-                uint index = PathIndex(direction, ipv6);
-                // The tunnel is up but carries no IPv6: the site opens over IPv4 instead.
-                string description = path != null && path != RoutingDirections.Direct && index == 0
-                    ? "заблокировано: VPN " + name + " не передаёт IPv6" :
-                    path == null ? "заблокировано: VPN " + name + " недоступен" :
-                    path != RoutingDirections.Direct ? "через " + name :
-                    direction != null && direction.Profile != RoutingDirections.Direct
-                        ? "напрямую: VPN " + name + " недоступен" : "напрямую";
+                uint index = PathIndex(decision);
+                string description = decision == RoutingDecision.Failed ? "заблокировано: не удалось определить путь" :
+                    decision.Reason == "no_ipv6" ? "заблокировано: VPN " + name + " не передаёт IPv6" :
+                    decision.Reason == "unassigned" ? "заблокировано: для " + name + " не выбран VPN" :
+                    decision.Profile == null ? "заблокировано: VPN " + name + " недоступен" :
+                    decision.Profile != RoutingDirections.Direct ? "через " + name :
+                    decision.Reason == "outage" ? "напрямую: VPN " + name + " недоступен" : "напрямую";
                 // Another site's name on this address stays out: the window says only that it
                 // is shared.
                 bool shared = host.Length != 0 && named && binding.Dns.HasOtherLiveName(host);
@@ -469,9 +491,7 @@ namespace Commutator
                     return null;
                 if (IsEndpoint(name))
                     return direct;
-                string path = RoutingPolicy.TrafficProfile(policy.ForName(name), connected.Contains);
-                string resolver = RoutingPolicy.ResolverProfile(path, ownDns.Contains);
-                return resolver == null ? null : resolver == RoutingDirections.Direct ? direct : upstreams[resolver];
+                return Upstream(policy.DecisionFor(policy.ForName(name)).Resolver);
             }
         }
 
@@ -567,7 +587,7 @@ namespace Commutator
                 return new AddressPath(direct.Index, networkDns.Contains(address), false);
             bool named;
             var direction = binding.Dns.DirectionFor(address, policy, connected.Contains, out named);
-            uint index = PathIndex(direction, address.AddressFamily == AddressFamily.InterNetworkV6);
+            uint index = PathIndex(policy.DecisionFor(direction, address.AddressFamily == AddressFamily.InterNetworkV6));
             DnsUpstream resolver;
             if (resolvers.TryGetValue(address, out resolver) &&
                 (resolver == direct || !named || index == resolver.Index))
@@ -726,7 +746,8 @@ namespace Commutator
             if (address.AddressFamily != AddressFamily.InterNetworkV6)
                 return false;
             bool named;
-            return PathIndex(binding.Dns.DirectionFor(address, policy, connected.Contains, out named)) != 0;
+            var direction = binding.Dns.DirectionFor(address, policy, connected.Contains, out named);
+            return policy.DecisionFor(direction, true).Reason == "no_ipv6";
         }
 
         private void CheckRoute(ManagedRoute route)

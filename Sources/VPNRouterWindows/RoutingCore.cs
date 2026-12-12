@@ -47,10 +47,6 @@ namespace Commutator
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         [DefaultDllImportSearchPaths(Search)]
-        private static extern Traffic commutator_policy_traffic(Path path, uint blockWhenDown);
-
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        [DefaultDllImportSearchPaths(Search)]
         private static extern IntPtr commutator_call(byte[] operation, byte[] input);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
@@ -82,7 +78,9 @@ namespace Commutator
                 throw new InvalidDataException();
             if (result.TryGetValue("error", out value))
                 throw new OpenVpnSessionException(value as string ?? "Ядро Коммутатора не смогло выполнить действие.");
-            return result["ok"];
+            if (!result.TryGetValue("ok", out value))
+                throw new InvalidDataException();
+            return value;
         }
 
         internal static bool IsNewer(string candidate, string installed)
@@ -96,9 +94,6 @@ namespace Commutator
             Array.Resize(ref bytes, bytes.Length + 1);
             return bytes;
         }
-
-        private enum Path : uint { Direct = 0, TunnelUp = 1, TunnelDown = 2, Unavailable = 3 }
-        internal enum Traffic : uint { Blocked = 0, Direct = 1, Tunnel = 2 }
 
         internal static RoutingCore Create(int count, int fallback)
         {
@@ -165,14 +160,6 @@ namespace Commutator
         internal int Select(int matched)
         {
             return commutator_policy_select(this, matched);
-        }
-
-        // Without a VPN at all a direction is unavailable, as RoutingPathState on the Mac: it never
-        // goes direct, whatever its outage setting says, or its work sites would leave openly.
-        internal static Traffic Evaluate(bool direct, bool assigned, bool connected, bool blockWhenDown)
-        {
-            Path path = direct ? Path.Direct : !assigned ? Path.Unavailable : connected ? Path.TunnelUp : Path.TunnelDown;
-            return commutator_policy_traffic(path, blockWhenDown ? 1u : 0u);
         }
     }
 }

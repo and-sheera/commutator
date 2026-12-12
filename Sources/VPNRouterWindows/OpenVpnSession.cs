@@ -275,7 +275,6 @@ namespace Commutator
                         throw new OpenVpnSessionException("Системный DNS Коммутатора остановился.");
                     bool changed = false;
                     var states = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    var connected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     var ready = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var pair in pool.Items)
                     {
@@ -283,8 +282,6 @@ namespace Commutator
                             continue;
                         var tunnel = pair.Value;
                         changed |= tunnel.Refresh(routing.ReserveEndpoint);
-                        if (tunnel.Upstream.Connected)
-                            connected.Add(pair.Key);
                         states[pair.Key] = tunnel.Upstream.Connected ? "Подключён" : tunnel.HasExited
                             ? await tunnel.ExitMessageAsync() : tunnel.DisconnectedMessage;
                     }
@@ -313,28 +310,30 @@ namespace Commutator
                         else
                             ready.Add(pair.Key);
                     }
-                    string[] required = applied.Items.Where(item => item.Enabled).Select(item => item.Profile)
-                        .Concat(new[] { applied.FallbackProfile }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                    bool available = required.All(ready.Contains);
-                    updates.Health = applied.Items.Where(item => item.Enabled).ToDictionary(item => item.Id, item =>
-                        ready.Contains(item.Profile) ? DirectionHealth.Ready :
-                        item.Profile == RoutingDirections.Direct || connected.Contains(item.Profile) ? DirectionHealth.DnsUnavailable :
-                        item.BlockWhenDown || item.Profile.Length == 0 ? DirectionHealth.Blocked : DirectionHealth.DirectFallback,
-                        StringComparer.Ordinal);
+                    var enabled = applied.Items.Where(item => item.Enabled).ToArray();
+                    var decisions = enabled.ToDictionary(item => item.Id, routing.DecisionFor);
+                    var health = enabled.ToDictionary(item => item.Id, item =>
+                        decisions[item.Id].Health(ready.Contains(item.Profile)), StringComparer.Ordinal);
+                    var rest = enabled.FirstOrDefault(item => item.Id == applied.Fallback);
+                    bool restReady = routing.DecisionFor(rest).Health(ready.Contains(applied.FallbackProfile)) == DirectionHealth.Ready;
+                    bool available = restReady && health.Values.All(value => value == DirectionHealth.Ready);
+                    updates.Health = health;
                     updates.Degraded = applicationError != null || !available;
                     showStatus(applicationError ?? (available ? "Маршрутизация IPv4 включена" :
-                        required.Any(ready.Contains) ? "Маршрутизация работает частично." : "Подключения недоступны."),
-                        applied.Items.Where(item => item.Enabled).SelectMany(item =>
+                        restReady || health.Values.Contains(DirectionHealth.Ready) ? "Маршрутизация работает частично." : "Подключения недоступны."),
+                        enabled.SelectMany(item =>
                         {
                             string state;
-                            if (item.Profile.Length == 0)
+                            if (decisions[item.Id] == RoutingDecision.Failed)
+                                state = "Не удалось определить путь · Трафик заблокирован";
+                            else if (item.Profile.Length == 0)
                                 state = "VPN не выбран · Трафик заблокирован";
                             else
                             {
                                 if (!states.TryGetValue(item.Profile, out state))
                                     state = "Нет подключения";
-                                if (item.Profile != RoutingDirections.Direct && !connected.Contains(item.Profile))
-                                    state += item.BlockWhenDown ? " · Трафик заблокирован" : " · Прямой выход";
+                                if (health[item.Id] == DirectionHealth.Blocked) state += " · Трафик заблокирован";
+                                if (health[item.Id] == DirectionHealth.DirectFallback) state += " · Прямой выход";
                             }
                             return new[] { item.Id, state };
                         }).ToArray());
