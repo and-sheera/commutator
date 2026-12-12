@@ -53,11 +53,13 @@ namespace Commutator
         private readonly DnsDiagnostics diagnostics;
         internal readonly DnsForwarder Forwarder;
         private IRoutingFilters protection;
+        private bool retired;
 
         private sealed class Binding
         {
             public AddressPath Path;
-            public readonly DnsAddressBinding Dns = new DnsAddressBinding();
+            public readonly DnsAddressBinding Dns;
+            public Binding(DnsAddressBinding dns = null) { Dns = dns ?? new DnsAddressBinding(); }
         }
 
         private sealed class AddressPath : IEquatable<AddressPath>
@@ -140,6 +142,7 @@ namespace Commutator
         {
             lock (gate)
             {
+                if (retired) throw new OpenVpnSessionException("Сеанс маршрутизации завершён.");
                 int count;
                 if (IPAddress.IsLoopback(endpoint))
                     throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
@@ -180,8 +183,13 @@ namespace Commutator
             }
         }
 
-        public void InstallProtection()
+        public void InstallProtection(Dictionary<IPAddress, DnsAddressBinding> knownSites = null)
         {
+            // A client may keep its address across Wi-Fi changes. Transfer only
+            // the names and deadlines. The new policy must select fresh paths.
+            if (knownSites != null)
+                foreach (var pair in knownSites)
+                    bindings.Add(pair.Key, new Binding(pair.Value));
             using (var current = Process.GetCurrentProcess())
             {
                 protection = system.OpenFilters(gateway.InterfaceIndex);
@@ -204,7 +212,8 @@ namespace Commutator
                 {
                     lock (gate)
                     {
-                        revoke();
+                        // Closing the dynamic session has already removed all transport permits.
+                        if (protection != null) revoke();
                         ReleaseEndpoint(endpoint);
                     }
                 };
@@ -252,7 +261,7 @@ namespace Commutator
             lock (gate)
             {
                 policyReady = false;
-                if (protection == null)
+                if (retired || protection == null)
                     throw new OpenVpnSessionException("Сеанс сетевой фильтрации Windows остановлен.");
                 // Invalidate in-flight queries even for tunnels removed by this configuration.
                 foreach (var old in upstreams.Values)
@@ -1178,12 +1187,23 @@ namespace Commutator
             RemoveRoutes(route => true);
         }
 
-        public void RemoveProtection()
+        public void RemoveProtection(Dictionary<IPAddress, DnsAddressBinding> knownSites = null)
         {
-            if (protection != null)
+            lock (gate)
             {
-                protection.Close();
+                // Invalidate in-flight DNS before releasing the lock, even if
+                // closing WFP fails and cleanup has to retry.
+                retired = true;
+                policyReady = false;
+                if (protection != null) protection.Close();
                 protection = null;
+                if (knownSites != null)
+                {
+                    knownSites.Clear();
+                    foreach (var pair in bindings.Where(pair => !pair.Value.Dns.IsEmpty))
+                        knownSites.Add(pair.Key, pair.Value.Dns);
+                    bindings.Clear();
+                }
             }
         }
 

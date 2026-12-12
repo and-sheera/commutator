@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -213,14 +214,41 @@ namespace Commutator
             new Dictionary<string, DirectionHealth>(StringComparer.Ordinal);
         public volatile bool Degraded;
         public volatile SplitRoutingSession Session;
+        private readonly object sessionGate = new object();
+        private readonly Dictionary<IPAddress, DnsAddressBinding> knownSites;
+        private bool stopping;
+
+        public void BeginSession(SplitRoutingSession session)
+        {
+            lock (sessionGate)
+            {
+                if (stopping) throw new OperationCanceledException();
+                Session = session;
+                session.InstallProtection(knownSites);
+            }
+        }
+
+        public void EndSession(bool stop = false)
+        {
+            lock (sessionGate)
+            {
+                // A failed endpoint lookup may start another attempt, but a
+                // cancelled generation must never install filters again.
+                if (stop) stopping = true;
+                if (Session == null) return;
+                Session.RemoveProtection(knownSites);
+                Session = null;
+            }
+        }
         public volatile IReadOnlyDictionary<string, XrayTunnel> XrayChecks =
             new Dictionary<string, XrayTunnel>(StringComparer.OrdinalIgnoreCase);
         public volatile IReadOnlyDictionary<string, DirectionRules> ServerRules =
             new Dictionary<string, DirectionRules>(StringComparer.OrdinalIgnoreCase);
 
-        public RoutingUpdates(RoutingDirections current)
+        public RoutingUpdates(RoutingDirections current, Dictionary<IPAddress, DnsAddressBinding> knownSites)
         {
             Current = current;
+            this.knownSites = knownSites;
         }
     }
 

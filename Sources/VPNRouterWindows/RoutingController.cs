@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -29,6 +30,7 @@ namespace Commutator
         private readonly SemaphoreSlim subscriptionDownloads = new SemaphoreSlim(2);
         private int subscriptionCatalogVersion;
         private RoutingUpdates directionUpdates;
+        private Dictionary<IPAddress, DnsAddressBinding> knownSites = new Dictionary<IPAddress, DnsAddressBinding>();
         private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
         private readonly Queue<string> stateEvents = new Queue<string>();
         private string latestStateEvent;
@@ -57,7 +59,7 @@ namespace Commutator
         // on a different network and our own tunnels never restart it.
         private readonly Func<string> bootId, networkIdentity;
         private string sessionIdentity, lastResumeIdentity;
-        private bool resumeAfterStop;
+        private bool resumeAfterStop, suspended;
         private readonly Action<GuardMode> setGuard;
         private bool guarded, disabling;
 
@@ -146,11 +148,14 @@ namespace Commutator
         {
             lock (gate)
             {
-                if (shuttingDown || phase != Off || !File.Exists(EnabledPath))
+                if (shuttingDown || suspended || phase != Off || !File.Exists(EnabledPath))
                     return Task.FromResult(false);
                 string identity = networkIdentity();
                 if (identity == null)
                 {
+                    // The same Wi-Fi may return after a real disconnect. The
+                    // failure belonged to the previous attachment to it.
+                    lastResumeIdentity = null;
                     message = "Нет подключения к сети. Маршрутизация включится, когда сеть появится.";
                     RecordState();
                     return Task.FromResult(false);
@@ -159,7 +164,7 @@ namespace Commutator
                     return Task.FromResult(false);
                 lastResumeIdentity = identity;
                 RecordEvent("Восстановление включённой маршрутизации");
-                try { return StartDirections(LoadResolvedDirections()); }
+                try { return StartDirections(LoadResolvedDirections(), identity); }
                 catch (Exception error)
                 {
                     if (!(error is OpenVpnSessionException || error is IOException || error is InvalidDataException))
@@ -172,6 +177,22 @@ namespace Commutator
             }
         }
 
+        // A wake can have the same gateway and addresses even though the
+        // tunnels and the adapter behind an index have changed.
+        public void SetSuspended(bool value)
+        {
+            lock (gate)
+            {
+                if (shuttingDown || suspended == value) return;
+                suspended = value;
+                if (!suspended) return;
+                lastResumeIdentity = null;
+                if (phase != Active) return;
+                resumeAfterStop = true;
+                Stop();
+            }
+        }
+
         /// <summary>
         /// A network change, or a wake. A session on a network that is no longer there starts over,
         /// as RouterDaemon.networkChanged; our own tunnels and DNS leave the identity as it was.
@@ -180,7 +201,7 @@ namespace Commutator
         {
             lock (gate)
             {
-                if (shuttingDown)
+                if (shuttingDown || suspended)
                     return;
                 if (phase == Off)
                 {
@@ -382,14 +403,14 @@ namespace Commutator
                 directionUpdates.Current = resolved;
         }
 
-        private Task<bool> StartDirections(RoutingDirections settings)
+        private Task<bool> StartDirections(RoutingDirections settings, string identity = null)
         {
             RequireOff();
             var unassigned = settings.Unassigned;
             if (unassigned != null)
                 throw new OpenVpnSessionException("Направлению «" + unassigned.Name +
                     "» не выбран VPN: выберите его на странице «Маршруты» или выключите направление");
-            sessionIdentity = networkIdentity();
+            sessionIdentity = identity ?? networkIdentity();
             if (setGuard != null && !guarded)
             {
                 setGuard(WantedGuard());
@@ -404,7 +425,7 @@ namespace Commutator
             phase = Active;
             failed = false;
             message = "Включение маршрутизации…";
-            directionUpdates = new RoutingUpdates(settings);
+            directionUpdates = new RoutingUpdates(settings, knownSites);
             directionHealth = directionUpdates.Health;
             directionDegraded = false;
             reported = false;
@@ -421,7 +442,7 @@ namespace Commutator
                 {
                     lock (gate)
                     {
-                        if (phase != Active)
+                        if (phase != Active || updates != directionUpdates)
                             return;
                         message = text;
                         directionStates = states;
@@ -851,7 +872,7 @@ namespace Commutator
 
         private void RequireOff()
         {
-            if (shuttingDown || phase != Off)
+            if (shuttingDown || suspended || phase != Off)
                 throw new OpenVpnSessionException("Дождитесь выключения текущей маршрутизации.");
         }
 
@@ -865,6 +886,7 @@ namespace Commutator
             if (shuttingDown) return;
             resumeAfterStop = false;
             File.Delete(EnabledPath);
+            knownSites = new Dictionary<IPAddress, DnsAddressBinding>();
             disabling = guarded;
             if (phase == Off && disabling)
                 ReleaseGuard();
@@ -894,6 +916,10 @@ namespace Commutator
                 phase = Stopping;
                 message = StoppingMessage;
                 RecordState();
+                // Cancellation can immediately signal the engines to tear down
+                // their routes. Withdraw the old policy first, retaining the base guard.
+                try { directionUpdates.EndSession(stop: true); }
+                catch (OpenVpnSessionException error) { message = error.Message; } // Cleanup retries the close.
                 stop.Cancel();
             }
             else if (phase == CleanupRequired)

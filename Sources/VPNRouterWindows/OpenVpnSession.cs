@@ -51,7 +51,6 @@ namespace Commutator
             var baseline = WindowsIPv4.ReadRoutes();
             var gateways = CheckBaseline(baseline);
             var routing = new SplitRoutingSession(catalog, gateways, updates.Diagnostics);
-            updates.Session = routing;
             var pool = new TunnelPool<RoutingTunnel>();
             var pendingCleanup = new List<RoutingTunnel>();
             var cleanedAdapters = new Dictionary<uint, RoutingTunnel>();
@@ -152,7 +151,7 @@ namespace Commutator
             bool configured = false;
             try
             {
-                routing.InstallProtection();
+                updates.BeginSession(routing);
                 RoutingDirections applied = null;
                 string applicationError = null;
                 while (!stop.IsCancellationRequested)
@@ -332,8 +331,9 @@ namespace Commutator
                 if (!(error is OperationCanceledException) || !stop.IsCancellationRequested)
                     failure = ExceptionDispatchInfo.Capture(error);
             }
-            updates.Session = null;
-            if (failure != null && configured && !stop.IsCancellationRequested)
+            try { updates.EndSession(); }
+            catch (OpenVpnSessionException error) { failure = ExceptionDispatchInfo.Capture(error); }
+            if (failure != null && configured && updates.Session == null && !stop.IsCancellationRequested)
             {
                 updates.InitialPolicy.TrySetResult(false);
                 updates.Degraded = true;
@@ -347,6 +347,7 @@ namespace Commutator
 
             Func<Task> cleanup = async () =>
             {
+                updates.EndSession();
                 foreach (var tunnel in pendingCleanup)
                     tunnel.SignalStop();
                 foreach (var tunnel in pendingCleanup.ToArray())
@@ -354,7 +355,6 @@ namespace Commutator
                 await routing.StopAsync();
                 VerifyCleanup(baseline, gateways, cleanedAdapters.Values.Where(tunnel => tunnel.WasRequested).ToArray(),
                     WindowsIPv4.ReadRoutes());
-                routing.RemoveProtection();
             };
             try { await cleanup(); }
             catch (Exception error)

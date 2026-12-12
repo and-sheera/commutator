@@ -169,11 +169,15 @@ namespace Commutator
             networkTimer.Change(1000, Timeout.Infinite);
         }
 
-        // A wake may bring the same network back or another one: either way the same check.
         protected override bool OnPowerEvent(PowerBroadcastStatus status)
         {
+            if (status == PowerBroadcastStatus.Suspend)
+                controller.SetSuspended(true);
             if (status == PowerBroadcastStatus.ResumeAutomatic || status == PowerBroadcastStatus.ResumeSuspend)
+            {
+                controller.SetSuspended(false);
                 networkTimer.Change(1000, Timeout.Infinite);
+            }
             return true;
         }
 

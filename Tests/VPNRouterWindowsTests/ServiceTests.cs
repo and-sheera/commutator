@@ -18,6 +18,14 @@ namespace Commutator
     {
         private static int Main(string[] args)
         {
+            if (args.Length == 0 || args.SequenceEqual(new[] { "--check-handoff" }))
+            {
+                foreach (string address in new[] { "203.0.113.42", "2001:db8::42" })
+                    ProtectsNetworkHandoff(IPAddress.Parse(address));
+                KeepsWorkingTunnelAcrossOutages();
+                Console.WriteLine("OK: protected paths survive network changes and wake.");
+                if (args.Length != 0) return 0;
+            }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-packets" }))
             {
                 ChecksPacketPaths();
@@ -2204,7 +2212,8 @@ namespace Commutator
                 Network.Record("clock");
             }
 
-            public void Configure(uint workIndex, bool sharedDns = false, bool connected = true, bool supportsIPv6 = true)
+            public void Configure(uint workIndex, bool sharedDns = false, bool connected = true, bool supportsIPv6 = true,
+                bool personalConnected = true)
             {
                 var settings = new RoutingDirections("personal", new[]
                 {
@@ -2216,7 +2225,7 @@ namespace Commutator
                     AdapterDns = new[] { sharedDns ? networkDns : IPAddress.Parse("198.51.100.53") } };
                 Session.Configure(settings, new Dictionary<string, DnsUpstream>
                 {
-                    { "work.ovpn", work }, { "personal.ovpn", new DnsUpstream(12) { Connected = true,
+                    { "work.ovpn", work }, { "personal.ovpn", new DnsUpstream(12) { Connected = personalConnected,
                         SupportsIPv6 = supportsIPv6, AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } } }
                 });
             }
@@ -2714,6 +2723,180 @@ namespace Commutator
                 network.ExpectExit(7);
             }
             finally { Directory.Delete(folder, true); }
+        }
+
+        private static void ProtectsNetworkHandoff(IPAddress site)
+        {
+            var folder = Path.Combine(Path.GetTempPath(), "commutator-handoff-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var network = new FakeRouting { Physical = 7, Watched = site };
+            string identity = "wifi";
+            var cleanup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stopping = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action lateAnswer = null;
+            Action lateStatus = null;
+            int starts = 0;
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                int attempt = Interlocked.Increment(ref starts);
+                var gateway = new IPv4Route { InterfaceIndex = network.Physical, NextHop = 0x0100000A };
+                var session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"),
+                    new[] { IPAddress.Parse("192.0.2.53") }, updates.Diagnostics, network);
+                updates.BeginSession(session);
+                try
+                {
+                    if (attempt == 3) throw new OpenVpnSessionException("Synthetic failure");
+                    if (attempt == 5)
+                    {
+                        network.Record("late DNS");
+                        throw new VpnEndpointDnsException();
+                    }
+                    var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test");
+                    var tunnel = new DnsUpstream((uint)(10 + attempt)) { Connected = true, SupportsIPv6 = true,
+                        AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
+                    session.Configure(new RoutingDirections("", new[] { work }),
+                        new Dictionary<string, DnsUpstream> { { work.Profile, tunnel } });
+                    if (attempt == 1)
+                    {
+                        var direct = session.SelectUpstream(RoutingTrial.Direct);
+                        var servers = direct.Servers;
+                        lateStatus = () => status("Stale", Array.Empty<string>());
+                        lateAnswer = () => session.AcceptAnswers(RoutingTrial.Direct, direct, servers, new[] { site });
+                        session.AcceptAnswers(RoutingTrial.Work, tunnel, tunnel.Servers, new[] { site });
+                    }
+                    status("Ready", Array.Empty<string>());
+                    updates.InitialPolicy.TrySetResult(true);
+                    try { await Task.Delay(Timeout.Infinite, stop); }
+                    catch (OperationCanceledException) { }
+                    if (attempt == 1) await cleanup.Task;
+                    if (attempt == 6) await stopping.Task;
+                }
+                finally
+                {
+                    updates.EndSession();
+                    session.StopAsync().GetAwaiter().GetResult();
+                }
+            }, bootId: () => "boot", networkIdentity: () => identity, setGuard: network.SetGuard);
+            try
+            {
+                service.ResumeSavedDirections().GetAwaiter().GetResult();
+                network.ExpectExit(11);
+                int start = network.History.Count;
+                identity = "ethernet";
+                network.Physical = 9;
+                service.NetworkChanged();
+                network.ExpectExit(0);
+                int before = network.History.Count;
+                Reject(lateAnswer);
+                if (network.History.Count != before) throw new Exception("Stale DNS changed the retiring session.");
+                identity = "new wifi";
+                network.Physical = 8;
+                service.NetworkChanged();
+                cleanup.TrySetResult(true);
+                WaitUntil(() => starts == 2 && service.Dispatch(new[] { "directions.status" })[1] == "Ready");
+                lateStatus();
+                Equal("Ready", service.Dispatch(new[] { "directions.status" })[1]);
+                Reject(lateAnswer);
+                network.ExpectExit(12);
+                if (network.History.Any(step => step.Operation == "install" && step.Physical == 9))
+                    throw new Exception("Routing restarted on a superseded network.");
+
+                identity = null;
+                service.NetworkChanged();
+                WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
+                network.ExpectExit(0);
+                identity = "restored";
+                service.NetworkChanged();
+                WaitUntil(() => starts == 3 && service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
+                network.ExpectExit(0);
+                // A failed attempt can recover on the same gateway after a real disconnect.
+                identity = null;
+                service.NetworkChanged();
+                identity = "restored";
+                service.NetworkChanged();
+                WaitUntil(() => starts == 4 && service.Dispatch(new[] { "directions.status" })[1] == "Ready");
+                network.ExpectExit(14);
+                service.SetSuspended(true);
+                WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
+                service.NetworkChanged();
+                network.ExpectExit(0);
+                Equal("cleanup", service.Dispatch(new[] { "directions.status" })[0]);
+                service.SetSuspended(false);
+                service.NetworkChanged();
+                if (!SpinWait.SpinUntil(() => starts == 6 && service.Dispatch(new[] { "directions.status" })[1] == "Ready", 7000))
+                    throw new TimeoutException("Routing did not recover when the gateway came back before its DNS.");
+                if (network.History.Single(step => step.Operation == "late DNS").Exit != 0)
+                    throw new Exception("Traffic escaped while DNS was unavailable.");
+                network.ExpectExit(16);
+                identity = "third wifi";
+                service.NetworkChanged();
+                service.Dispatch(new[] { "directions.stop" });
+                network.ExpectExit(0);
+                stopping.TrySetResult(true);
+                WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "off");
+                network.ExpectExit(8);
+                service.NetworkChanged();
+                Equal("off", service.Dispatch(new[] { "directions.status" })[0]);
+                Equal("6", starts.ToString());
+                if (network.Routes.Count != 0 || network.Guard != GuardMode.Off || network.BaseFilters.Count != 0)
+                    throw new Exception("Explicit stop did not restore the network.");
+                if (network.History.Last().Operation != "guard" || network.History.Take(network.History.Count - 1)
+                    .Skip(start).Any(step => step.Direct))
+                    throw new Exception("A protected site fell through to direct traffic during handoff.");
+            }
+            finally
+            {
+                cleanup.TrySetResult(true);
+                stopping.TrySetResult(true);
+                service.Dispatch(new[] { "directions.stop" });
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
+        private static void KeepsWorkingTunnelAcrossOutages()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            using (var trial = new RoutingTrial())
+            {
+                var session = trial.Session;
+                var network = trial.Network;
+                var work = ipv6 ? IPAddress.Parse("2001:db8::42") : trial.Site;
+                var other = IPAddress.Parse(ipv6 ? "2001:db8::43" : "203.0.113.43");
+                var direct = IPAddress.Parse(ipv6 ? "2001:db8::44" : "203.0.113.44");
+                var rest = IPAddress.Parse(ipv6 ? "2001:db8::45" : "203.0.113.45");
+                trial.Configure(11);
+                Action<string, IPAddress> resolve = (name, address) =>
+                {
+                    var server = session.SelectUpstream(name);
+                    session.AcceptAnswers(name, server, server.Servers, new[] { address });
+                };
+                resolve(RoutingTrial.Work, work);
+                resolve(RoutingTrial.Personal, other);
+                resolve(RoutingTrial.Direct, direct);
+                network.Watched = other;
+                int start = network.History.Count;
+                trial.Configure(11, connected: false);
+                network.ExpectSitePackets(work, 0);
+                network.ExpectSitePackets(other, 12);
+                network.ExpectSitePackets(rest, 12);
+                if (network.History.Skip(start).Any(step => step.Exit != 12))
+                    throw new Exception("A working tunnel lost its route while the other was down.");
+                trial.Configure(11, connected: false, personalConnected: false);
+                network.ExpectSitePackets(work, 0);
+                network.ExpectSitePackets(other, 0);
+                network.ExpectSitePackets(rest, 0);
+                network.ExpectSitePackets(direct, 7);
+                var dns = session.SelectUpstream(RoutingTrial.Direct).Servers.Single().Address;
+                if (session.SelectUpstream(RoutingTrial.Work) != null || session.SelectUpstream(RoutingTrial.Personal) != null ||
+                    !network.CanSend(dns, 7, 7, true, 53, network.Proxy, true) || network.CanSend(dns, 7, 7, true, 53))
+                    throw new Exception("Only direct DNS from the proxy should survive both outages.");
+                trial.Configure(13, personalConnected: false);
+                network.ExpectSitePackets(work, 13);
+                network.ExpectSitePackets(other, 0);
+                trial.Configure(13);
+                network.ExpectSitePackets(other, 12);
+            }
         }
 
         private static void KeepsGuardUntilExplicitStop()
