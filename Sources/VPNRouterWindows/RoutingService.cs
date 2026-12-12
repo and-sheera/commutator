@@ -23,6 +23,11 @@ namespace Commutator
             LeakProtection.SetGuard(GuardMode.UntilReboot);
         }
 
+        public static void ConfirmOff()
+        {
+            LeakProtection.SetGuard(GuardMode.Off);
+        }
+
         public static void Resume(Action waitForPolicy)
         {
             string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Commutator");

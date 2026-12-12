@@ -299,6 +299,13 @@ function Get-LegacyRoutingRollback {
     $candidate.GetType('Commutator.LegacyRoutingRollback', $true)
 }
 
+function Assert-PackageFile([string]$Path) {
+    $file = Get-Item -LiteralPath $Path -Force
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Неожиданный тип файла $($file.Name)."
+    }
+}
+
 function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publisher, [string]$Rollback) {
     Assert-InstalledDirectory $maintenance
     Assert-InstalledDirectory $appDirectory
@@ -351,15 +358,15 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     foreach ($name in $updates.Keys) {
         $path = $updates[$name]
         if (Test-Path -LiteralPath $path) {
-            $file = Get-Item -LiteralPath $path -Force
-            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "Неожиданный тип файла $name."
-            }
+            Assert-PackageFile $path
             $backups[$name] = Join-Path $Rollback $name
             [IO.File]::Copy($path, $backups[$name])
         }
     }
 
+    if ($service.State -eq 'Running' -and !$backups.ContainsKey('setup-windows.ps1')) {
+        throw 'Не удалось определить версию защиты службы. Восстановите файл setup-windows.ps1 и повторите обновление.'
+    }
     Write-Step 'Обновление окна и системной службы…'
     $changed = [Collections.Generic.List[string]]::new()
     $restartOld = $service.State -eq 'Running'
@@ -371,16 +378,23 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     $savedExe = Join-Path $Rollback 'Commutator.exe'
     $keep = Join-Path $Rollback 'KeepRollback'
     $withdrawn = $false
-    $candidateStarted = $false
-    $publishing = $false
+    $candidatePublished = $false
+    $registration = @(
+        @{ Key = $packageKey; Name = 'DisplayVersion'; Value = $Version; Previous = $Record.DisplayVersion }
+        @{ Key = $packageKey; Name = 'UpdatePublisher'; Value = $Publisher; Previous = $Record.UpdatePublisher }
+        if ($uninstallRecord) {
+            @{ Key = $uninstallKey; Name = 'DisplayVersion'; Value = $Version; Previous = $uninstallRecord.DisplayVersion }
+        }
+    )
+    $published = [Collections.Generic.List[object]]::new()
     $resume = $false
-    # Reserve the backup before any changes, even if a later error leaves the disk full.
-    [IO.File]::WriteAllText($keep, '')
     $handle = Get-Service -Name $serviceName
     try {
+        # Reserve the backup before any changes, even if a later error leaves the disk full.
+        [IO.File]::WriteAllText($keep, '')
         if ($captureRouting) { [IO.File]::WriteAllText($routingUpdate, 'prepare') }
-        # A legacy service loses all its filters on stop, even before the first file swap.
-        if ($legacy -and (Test-Path -LiteralPath $enabledPath -PathType Leaf)) {
+        # A final operator command can still enable routing until the legacy service stops.
+        if ($legacy -and $restartOld) {
             $handoff = Get-LegacyRoutingRollback
             $handoff::Protect()
         }
@@ -393,17 +407,20 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         $stopped = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
         # A manual retry can find the service stopped and the previous routing intent still protected.
         if (Test-Path -LiteralPath $enabledPath -PathType Leaf) { $resume = $true }
-        if ($stopped.State -ne 'Stopped' -or $stopped.ExitCode -ne 0 -or
-            (Test-Path -LiteralPath (Join-Path $profilesDirectory 'dns-policy.v1'))) {
+        # Without the EXE, only a fully republished service can clean up after a crash on startup.
+        $repair = !$restartOld -and !$UpdateVersion -and !(Test-Path -LiteralPath $appExe)
+        $clean = $stopped.ExitCode -eq 0 -and !(Test-Path -LiteralPath (Join-Path $profilesDirectory 'dns-policy.v1'))
+        if ($stopped.State -ne 'Stopped' -or (!$repair -and !$clean)) {
             throw 'Служба не подтвердила штатную остановку. Повторите после восстановления сети.'
+        }
+        if ($handoff -and !$resume) {
+            $handoff::ConfirmOff()
+            $handoff = $null
         }
         Assert-DesktopClosed
         # Both SCM and the desktop use this entry point. Publish it last in either direction.
         if (Test-Path -LiteralPath $appExe) {
-            $file = Get-Item -LiteralPath $appExe -Force
-            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw 'Неожиданный тип файла Commutator.exe.'
-            }
+            Assert-PackageFile $appExe
             [IO.File]::Move($appExe, $savedExe)
             $withdrawn = $true
         }
@@ -412,38 +429,35 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             $changed.Add($name)
         }
         Set-PackageFile (Join-Path $PSScriptRoot 'Commutator.exe') $appExe
-        $candidateStarted = $true
+        $candidatePublished = $true
         Start-InstalledService $handle $resume
-        $publishing = $true
-        Set-ItemProperty -LiteralPath $packageKey -Name DisplayVersion -Value $Version
-        Set-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher -Value $Publisher
-        if ($uninstallRecord) {
-            Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Version
+        foreach ($entry in $registration) {
+            Set-ItemProperty -LiteralPath $entry.Key -Name $entry.Name -Value $entry.Value
+            $published.Add($entry)
         }
         [IO.File]::Delete($keep)
     }
     catch {
         $failure = $_
         try {
-            if ($candidateStarted) {
+            if ($candidatePublished) {
                 Stop-InstalledService $handle
                 [IO.File]::Delete($appExe)
             }
-            foreach ($name in $changed) {
-                if ($backups.ContainsKey($name)) { Set-PackageFile $backups[$name] $updates[$name] }
-                else { [IO.File]::Delete($updates[$name]) }
-            }
-            if ($publishing) {
-                Set-ItemProperty -LiteralPath $packageKey -Name DisplayVersion -Value $Record.DisplayVersion
-                if ($uninstallRecord) {
-                    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $uninstallRecord.DisplayVersion
+            foreach ($entry in $published) {
+                if ($null -eq $entry.Previous) {
+                    Remove-ItemProperty -LiteralPath $entry.Key -Name $entry.Name
                 }
-                if ($null -eq $Record.UpdatePublisher) {
-                    if ($null -ne (Get-ItemProperty -LiteralPath $packageKey).UpdatePublisher) {
-                        Remove-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher
+                else { Set-ItemProperty -LiteralPath $entry.Key -Name $entry.Name -Value $entry.Previous }
+            }
+            foreach ($name in $updates.Keys) {
+                # Replace can also fail after removing the destination. Never publish an incomplete set.
+                if ($backups.ContainsKey($name)) {
+                    if ($changed.Contains($name) -or ![IO.File]::Exists($updates[$name])) {
+                        Set-PackageFile $backups[$name] $updates[$name]
                     }
                 }
-                else { Set-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher -Value $Record.UpdatePublisher }
+                elseif ($changed.Contains($name)) { [IO.File]::Delete($updates[$name]) }
             }
             if ($withdrawn) { Set-PackageFile $savedExe $appExe }
             if (![IO.File]::Exists($appExe)) { throw 'Файл службы отсутствует.' }

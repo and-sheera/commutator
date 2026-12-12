@@ -14,13 +14,16 @@ $definitions = $ast.EndBlock.Statements |
 function Get-CimInstance($ClassName, $Filter) {
     if ($ClassName -eq 'Win32_Process') { return }
     if ($ClassName -ne 'Win32_Service') { throw 'Unexpected system query.' }
-    @{ PathName = '"{0}" --service' -f $appExe; State = $scm.Status; ExitCode = 0 }
+    @{ PathName = '"{0}" --service' -f $appExe; State = $scm.Status; ExitCode = $scm.ExitCode }
 }
-function Get-Service($Name) { $scm }
+function Get-Service($Name) {
+    if ($Fail -eq 'Handle') { throw 'No service handle.' }
+    $scm
+}
 function Get-ItemProperty($LiteralPath) { $registry[$LiteralPath].Clone() }
 function Set-ItemProperty($LiteralPath, $Name, $Value) {
     if ($Value -eq '2.0' -and (!$scm.Active -and !$Off)) { $scm.Premature = $true }
-    if ($Fail -eq 'Registry' -and $LiteralPath -eq 'uninstall' -and $Value -eq '2.0') { throw 'Registry failure.' }
+    if ($Fail -eq 'Registry' -and $LiteralPath -eq 'uninstall') { throw 'Registry access denied.' }
     $registry[$LiteralPath][$Name] = $Value
 }
 function Remove-ItemProperty($LiteralPath, $Name) { $registry[$LiteralPath].Remove($Name) }
@@ -38,10 +41,22 @@ function New-Object($ComObject) {
 class TestLegacyGuard {
     static [bool]$Protected
     static [void] Protect() { [TestLegacyGuard]::Protected = $true }
+    static [void] ConfirmOff() { [TestLegacyGuard]::Protected = $false }
     static [void] Resume([Action]$wait) {
         $wait.Invoke()
         [TestLegacyGuard]::Protected = $false
     }
+}
+
+function Get-TestFiles($Directory) {
+    $files = @{ 'Commutator.lnk' = Join-Path $Directory 'StartMenu.lnk' }
+    foreach ($name in 'Commutator.exe', 'commutator_routing.dll', 'CommutatorDesktop.exe', 'setup-windows.ps1') {
+        $files[$name] = Join-Path $Directory "App\$name"
+    }
+    foreach ($name in 'windows-package.ps1', 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt') {
+        $files[$name] = Join-Path $Directory "Maintenance\$name"
+    }
+    $files
 }
 
 function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Legacy) {
@@ -61,16 +76,23 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
     foreach ($directory in $profilesDirectory, $maintenance, $rollback) {
         $null = [IO.Directory]::CreateDirectory($directory)
     }
-    $appExe = Join-Path $appDirectory 'Commutator.exe'
-    $desktopExe = Join-Path $appDirectory 'CommutatorDesktop.exe'
-    $appSetup = Join-Path $appDirectory 'setup-windows.ps1'
-    $maintenanceScript = Join-Path $maintenance 'windows-package.ps1'
-    $shortcut = Join-Path $work 'StartMenu.lnk'
+    $files = Get-TestFiles $work
+    $appExe = $files['Commutator.exe']
+    $desktopExe = $files['CommutatorDesktop.exe']
+    $appSetup = $files['setup-windows.ps1']
+    $maintenanceScript = $files['windows-package.ps1']
+    $shortcut = $files['Commutator.lnk']
     $routingUpdate = Join-Path $profilesDirectory 'routing-update.v1'
     $serviceName = 'TestService'
     $packageKey = 'package'
     $uninstallKey = 'uninstall'
     $updateVersion = [version]'2.0.0.0'
+    $publisher = 'pin'
+    if ($Fail -eq 'Registry') {
+        # Manual upgrades can change the publisher before an uninstall key write fails.
+        $updateVersion = $null
+        $publisher = 'new-pin'
+    }
     $id = [guid]::NewGuid()
     $registry = @{
         package = @{ InstallLocation = $appDirectory; PackageId = "$id"; DisplayVersion = '1.0'; UpdatePublisher = 'pin' }
@@ -81,16 +103,6 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
     [IO.File]::WriteAllText($profile, 'unchanged')
     $enabled = Join-Path $profilesDirectory 'routing-enabled'
     if (!$Off) { [IO.File]::WriteAllText($enabled, 'boot') }
-    $files = @{
-        'Commutator.exe' = $appExe
-        'commutator_routing.dll' = Join-Path $appDirectory 'commutator_routing.dll'
-        'CommutatorDesktop.exe' = $desktopExe
-        'Commutator.lnk' = $shortcut
-        'setup-windows.ps1' = $appSetup
-    }
-    foreach ($name in 'windows-package.ps1', 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt') {
-        $files[$name] = Join-Path $maintenance $name
-    }
     $old = @{}
     foreach ($name in $files.Keys) {
         $old[$name] = "old-$name"
@@ -98,7 +110,8 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
         [IO.File]::WriteAllText($files[$name], $old[$name])
         [IO.File]::WriteAllText((Join-Path $work $name), "new-$name")
     }
-    $scm = [pscustomobject]@{ Status = 'Running'; Active = !$Off; Lock = $null; Premature = $false; Mixed = $false }
+    if ($Fail -eq 'MissingSetup') { [IO.File]::Delete($appSetup) }
+    $scm = [pscustomobject]@{ Status = 'Running'; Active = !$Off; Lock = $null; Premature = $false; Mixed = $false; Stopped = $false; ExitCode = 0 }
     $scm | Add-Member ScriptMethod Refresh {
         if ($this.Status -eq 'Running' -and [IO.File]::Exists($routingUpdate) -and
             [IO.File]::ReadAllText($routingUpdate) -eq 'starting') {
@@ -109,6 +122,7 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
     $scm | Add-Member ScriptMethod Dispose {}
     $scm | Add-Member ScriptMethod WaitForStatus { if ($this.Status -ne $args[0]) { throw 'Wrong service status.' } }
     $scm | Add-Member ScriptMethod Stop {
+        $this.Stopped = $true
         if ($Legacy -and ![TestLegacyGuard]::Protected) { throw 'Stopped legacy service without a guard.' }
         if ([IO.File]::Exists($routingUpdate) -and [IO.File]::ReadAllText($routingUpdate) -eq 'prepare') {
             $result = if ($this.Active) { 'active' } else { 'off' }
@@ -124,7 +138,7 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
             if ([IO.File]::ReadAllText($files[$name]) -cne $expected) { $this.Mixed = $true }
         }
         $this.Status = 'Running'
-        if ($candidate -and $Fail -eq 'Rollback') {
+        if ($candidate -and $Fail -in 'Rollback', 'CrashRollback') {
             $this.Lock = [IO.File]::Open($files['commutator_routing.dll'], 'Open', 'Read', 'Read')
         }
         if ($args[0] -eq 'resume-directions') {
@@ -132,15 +146,17 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
                 [IO.File]::WriteAllText($routingUpdate, 'failed')
                 return
             }
-            if ($candidate -and $Fail -eq 'Crash') {
+            if ($candidate -and $Fail -in 'Crash', 'CrashRollback') {
                 [IO.File]::WriteAllText($routingUpdate, 'restored')
+                $this.ExitCode = 1067
+                [IO.File]::WriteAllText((Join-Path $profilesDirectory 'dns-policy.v1'), 'pending')
                 $this.Status = 'Stopped'
             }
         }
     }
     if ($Locked) { $scm.Lock = [IO.File]::Open($files[$Locked], 'Open', 'Read', 'Read') }
     $failure = $null
-    try { Update-Package $registry.package.Clone() '2.0' @{ Xray = @{ File = 'Xray.zip' } } 'pin' $rollback }
+    try { Update-Package $registry.package.Clone() '2.0' @{ Xray = @{ File = 'Xray.zip' } } $publisher $rollback }
     catch { $failure = $_ }
     finally { if ($scm.Lock) { $scm.Lock.Dispose() } }
     if ($scm.Mixed -or $scm.Premature -or [TestLegacyGuard]::Protected -or [IO.File]::ReadAllText($profile) -ne 'unchanged' -or
@@ -149,7 +165,11 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
         throw "Mixed start, premature commit, changed profiles or leftover staging files. $failure"
     }
     $keep = Test-Path (Join-Path $rollback 'KeepRollback')
-    if ($Fail -eq 'Rollback') {
+    if ($Fail -in 'MissingSetup', 'Handle') {
+        if (!$failure -or $scm.Stopped -or $keep) { throw "Unsafe preflight failure for $Fail. $failure" }
+        return
+    }
+    if ($Fail -in 'Rollback', 'CrashRollback') {
         if (!$keep -or $scm.Status -ne 'Stopped' -or [IO.File]::Exists($appExe) -or
             "$failure" -notmatch 'повтор' -or !("$failure".Contains($rollback))) {
             throw "Failed rollback left an executable beside the wrong DLL or lost recovery instructions. $failure"
@@ -182,8 +202,12 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
 }
 
 try {
-    foreach ($name in 'Commutator.exe', 'commutator_routing.dll', 'CommutatorDesktop.exe', 'Commutator.lnk',
-        'setup-windows.ps1', 'windows-package.ps1', 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt') {
+    Test-Update -Fail Registry
+    Test-Update -Fail MissingSetup
+    Test-Update -Fail Handle
+    Test-Update -Fail CrashRollback
+    Test-Update -Legacy -Off -Locked commutator_routing.dll
+    foreach ($name in (Get-TestFiles $suite).Keys) {
         Test-Update -Locked $name
         Test-Update -Locked $name -Off
     }
@@ -191,7 +215,6 @@ try {
     Test-Update -Off
     Test-Update -Fail Resume
     Test-Update -Fail Crash
-    Test-Update -Fail Registry
     Test-Update -Legacy -Locked commutator_routing.dll
     Test-Update -Fail Rollback
     'OK: update, locked components, routing, registry and incomplete rollback.'
