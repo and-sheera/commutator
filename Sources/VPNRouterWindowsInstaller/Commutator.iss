@@ -41,14 +41,15 @@ UninstallFilesDir={commonpf64}\Commutator Uninstall
 #endif
 DisableStartupPrompt=yes
 DisableWelcomePage=no
-DisableReadyPage=no
-DisableDirPage=no
+DisableReadyPage=yes
+DisableDirPage=yes
 UsePreviousAppDir=no
 DirExistsWarning=no
 DisableProgramGroupPage=yes
 CloseApplications=no
 RestartApplications=no
 WizardStyle=modern windows11 dynamic
+WizardSizePercent=100
 WizardImageFile={#BrandingDir}\WizardLight-*.png
 WizardImageFileDynamicDark={#BrandingDir}\WizardDark-*.png
 WizardSmallImageFile={#BrandingDir}\WizardSmall-*.png
@@ -67,26 +68,23 @@ PrivilegesRequired=admin
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Messages]
-ru.WelcomeLabel1=Установка Коммутатора
-ru.WelcomeLabel2=Мастер установит приложение, системную службу и VPN-компоненты.%n%nЕсли Коммутатор уже открыт, выйдите из него через значок в трее.
-ru.WizardSelectDir=Папка установки
-ru.SelectDirDesc=Проверьте, где будет установлен Коммутатор.
-ru.SelectDirLabel3=Коммутатор будет установлен в системную папку.
-ru.SelectDirBrowseLabel=Нажмите «Далее», чтобы продолжить.
-ru.ReadyLabel1=Мастер готов установить Коммутатор.
-ru.ReadyLabel2a=Проверьте папку установки и нажмите «Установить».
+ru.WelcomeLabel1=Коммутатор {#PackageVersion}
+ru.WelcomeLabel2=Мастер установит приложение, системную службу, драйвер и компоненты VPN.
+ru.ClickNext=
+ru.ClickFinish=
 ru.FinishedHeadingLabel=Установка завершена
 ru.FinishedLabel=Откройте «Коммутатор» из меню «Пуск».
 ru.FinishedLabelNoIcons=Откройте «Коммутатор» из меню «Пуск».
 ru.FinishedRestartLabel=Чтобы завершить установку Коммутатора, перезагрузите компьютер. Перезагрузить сейчас?
-ru.ConfirmUninstall=Удалить «%1», профили VPN и правила маршрутизации?
+ru.ConfirmUninstall=Удалить %1?%n%nVPN отключится. Приложение, системная служба, профили VPN, сохранённые пароли, настройки и правила маршрутизации будут удалены с этого компьютера.
 ru.UninstallAppTitle=Удаление
 ru.UninstallAppFullTitle=Удаление — %1
 ru.WizardUninstalling=Удаление
+ru.StatusUninstalling=Удаление Коммутатора…
 ru.UninstalledAndNeedsRestart=Чтобы завершить удаление Коммутатора, перезагрузите компьютер. Перезагрузить сейчас?
 ru.UninstallStatusLabel=Подождите, пока Коммутатор будет удалён с компьютера.
 ru.UninstalledAll=Коммутатор удалён с компьютера.
-ru.UninstalledMost=Коммутатор удалён.%n%nЧасть элементов удалить не удалось. Их можно удалить вручную.
+ru.UninstalledMost=Не все файлы Коммутатора удалось удалить.%n%nПерезагрузите компьютер. Если Коммутатор остался в списке приложений Windows, повторите удаление.
 
 #ifndef WizardTest
 [UninstallDelete]
@@ -175,6 +173,8 @@ begin
 end;
 
 procedure InitializeWizard;
+var
+  Version, Description, Hint: String;
 begin
 #ifdef WizardTest
   WizardForm.DirEdit.Text := '{#WizardTestDirectory}\App';
@@ -182,8 +182,29 @@ begin
   WizardForm.DirEdit.Text := ExpandConstant('{commonpf64}\Commutator');
 #endif
   WizardForm.DirEdit.ReadOnly := True;
-  WizardForm.DirBrowseButton.Visible := False;
-  WizardForm.DiskSpaceLabel.Visible := False;
+  Version := '{#PackageVersion}';
+  if Copy(Version, Length(Version) - 1, 2) = '.0' then
+    Delete(Version, Length(Version) - 1, 2);
+  WizardForm.WelcomeLabel1.Caption := 'Коммутатор ' + Version;
+  if ExpandConstant('{param:UPDATEVERSION|}') <> '' then
+  begin
+    Description := 'Мастер обновит приложение и системную службу.';
+    Hint := 'Профили VPN, правила маршрутизации и настройки сохранятся.';
+  end
+  else
+  begin
+    Description := SetupMessage(msgWelcomeLabel2);
+    Hint := 'Если Коммутатор открыт, выберите «Выйти» в меню значка рядом с часами.';
+  end;
+  WizardForm.WelcomeLabel2.Caption := Description + #13#10#13#10 +
+    'Папка установки' + #13#10 + WizardForm.DirEdit.Text + #13#10#13#10 + Hint;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  // With the ready page skipped, Inno still labels the last action as Next.
+  if CurPageID = wpWelcome then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
 procedure FailInstallation(const Message: String);

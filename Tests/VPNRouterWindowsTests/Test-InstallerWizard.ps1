@@ -17,10 +17,25 @@ $priorEvidence = $env:COMMUTATOR_WIZARD_TEST_EVIDENCE
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class InstallerTestWindow
 {
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    private delegate bool Visit(IntPtr window, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, Visit visit, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
+    public static string VisibleText(IntPtr wizard) {
+        var result = new StringBuilder();
+        EnumChildWindows(wizard, delegate(IntPtr child, IntPtr param) {
+            var text = new StringBuilder(2048);
+            if (IsWindowVisible(child) && GetWindowText(child, text, text.Capacity) > 0)
+                result.AppendLine(text.ToString().Replace("&", ""));
+            return true;
+        }, IntPtr.Zero);
+        return result.ToString();
+    }
     public static bool Close(IntPtr wizard) { return PostMessage(wizard, 0x0010, IntPtr.Zero, IntPtr.Zero); }
 }
 '@
@@ -115,9 +130,15 @@ exit $result
             $wizard = Get-Process | Where-Object MainWindowTitle -Like "*$caseId*" | Select-Object -First 1
             if (-not $wizard) { Start-Sleep -Milliseconds 50 }
         }
-        if (-not $wizard -or -not [InstallerTestWindow]::Close($wizard.MainWindowHandle)) {
+        if (-not $wizard) {
             throw 'The wizard did not show the welcome page.'
         }
+        $text = [InstallerTestWindow]::VisibleText($wizard.MainWindowHandle)
+        if (!$text.Contains('1.2.3.4') -or !$text.Contains((Join-Path $stage 'App')) -or
+            !$text.Contains('Установить') -or $text.Contains('Далее')) {
+            throw "Expected a single confirmation with version, destination and install action. Got: $text"
+        }
+        if (-not [InstallerTestWindow]::Close($wizard.MainWindowHandle)) { throw 'Cannot cancel the wizard.' }
         if (-not $cancel.WaitForExit(5000) -or $cancel.ExitCode -ne 2 -or (Test-Path -LiteralPath $resultFile)) {
             $actual = if ($cancel.HasExited) { $cancel.ExitCode } else { 'still running' }
             throw "Cancelling the welcome page should exit without invoking the transaction. Installer: $actual."

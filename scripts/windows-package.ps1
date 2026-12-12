@@ -57,7 +57,7 @@ if ($Uninstall -and -not $Quiet) {
         exit
     }
     $confirmation = [Windows.Forms.MessageBox]::Show(
-        'Удалить Коммутатор, профили VPN и правила маршрутизации? Сначала выберите «Выйти из приложения» в системном трее.',
+        'Удалить Коммутатор, профили VPN и правила маршрутизации? Если Коммутатор открыт, выберите «Выйти» в меню значка рядом с часами.',
         'Удаление Коммутатора', 'YesNo', 'Question', 'Button2')
     if ($confirmation -ne 'Yes') { exit }
 }
@@ -70,7 +70,7 @@ function Write-Step([string]$Message) {
 function Assert-DesktopClosed {
     if (Get-CimInstance Win32_Process -Filter "SessionId <> 0 AND (Name='Commutator.exe' OR Name='CommutatorDesktop.exe')" |
         Where-Object { $_.ExecutablePath -in $appExe, $desktopExe }) {
-        throw 'Закройте окно прежней версии или выберите «Выйти из приложения» в системном трее и повторите.'
+        throw 'Коммутатор ещё открыт. Выберите «Выйти» в меню значка рядом с часами и повторите попытку.'
     }
 }
 
@@ -147,7 +147,7 @@ function Invoke-VerifiedUpdate {
         # Wait only for this window and its client. Setup also checks other sessions under the package mutex.
         foreach ($process in @(Get-Process -Id $DesktopProcess, $ClientProcess -ErrorAction SilentlyContinue)) {
             if ($process.Path -in $appExe, $desktopExe -and -not $process.WaitForExit(15000)) {
-                throw 'Выберите «Выйти из приложения» в системном трее и повторите обновление.'
+                throw 'Выберите «Выйти» в меню значка рядом с часами и повторите обновление.'
             }
         }
         $process = Start-Process -FilePath $package -WorkingDirectory $stage -ArgumentList @(
@@ -185,7 +185,8 @@ function Remove-Package([bool]$PreserveMaintenance = $false) {
     $packageId = [guid]::ParseExact($record.PackageId, 'D')
     if (Test-Path -LiteralPath (Join-Path $appDirectory "package-$packageId")) {
         Assert-DesktopClosed
-        Write-Step 'Остановка и удаление Коммутатора…'
+        # Inno already shows this step and would repeat it in any subsequent error dialog.
+        if (-not $Quiet) { Write-Step 'Остановка и удаление Коммутатора…' }
         $result = & $appSetup -Uninstall -PackageId $packageId
         if ($result.RestartRequired) { $script:restart = $true }
     }
