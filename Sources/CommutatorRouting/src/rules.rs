@@ -99,7 +99,7 @@ pub fn parse_line(raw: &str) -> Result<Option<Rule>, String> {
         return Ok(Some(Rule {
             kind: Kind::Ip,
             value: value.into(),
-            normalized: Network::parse(value).unwrap().to_string(),
+            normalized: Network::host(address).to_string(),
             family: Some(family(address)),
         }));
     }
@@ -131,11 +131,7 @@ pub struct SiteRule {
 pub fn site_rule(host: &str, text: &str) -> Result<SiteRule, String> {
     let host = host.trim();
     let (host, kind, normalized) = if let Ok(ip) = host.parse::<IpAddr>() {
-        (
-            ip.to_string(),
-            Kind::Ip,
-            Network::parse(host).unwrap().to_string(),
-        )
+        (ip.to_string(), Kind::Ip, Network::host(ip).to_string())
     } else {
         let domain = normalize_domain(host)
             .filter(|name| name.contains('.'))

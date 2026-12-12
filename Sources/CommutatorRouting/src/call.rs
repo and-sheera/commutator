@@ -93,6 +93,10 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
     Ok(match operation {
         "defaults" => json!(settings::defaults()),
         "parse_rules" => json!(rules::parse(&input::<Text>(value)?.text)?),
+        "check_site" => {
+            let request = input::<Text>(value)?;
+            json!(rules::site_rule(rules::site(&request.text), "")?)
+        }
         "site_rule" => {
             let request = input::<SiteRule>(value)?;
             json!(rules::site_rule(&request.host, &request.text)?)

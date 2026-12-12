@@ -549,13 +549,14 @@ namespace Commutator
         {
             string host = (input ?? "").Trim();
             Uri url;
-            if (host.Contains("://") && Uri.TryCreate(host, UriKind.Absolute, out url))
-                host = url.IdnHost;
+            // Uri.IdnHost rewrites partial and octal IPv4 addresses before the core can reject them.
+            if (host.Contains("://") && (!Uri.TryCreate(host, UriKind.Absolute, out url) || url.Host.Length == 0))
+                throw new OpenVpnSessionException("Укажите полное имя сайта или IP-адрес.");
             if (host.StartsWith("[", StringComparison.Ordinal) && host.EndsWith("]", StringComparison.Ordinal))
                 host = host.Substring(1, host.Length - 2);
-            var rule = RoutingCore.SiteRule(host);
-            host = (string)rule["host"];
-            var literal = (string)rule["kind"] == "ip" ? IPAddress.Parse(host) : null;
+            var rule = RoutingCore.SiteRule.ForCheck(host);
+            host = rule.Host;
+            var literal = rule.IsAddress ? IPAddress.Parse(host) : null;
             var addresses = literal == null ? ResolveHost(host) : new[] { literal };
             IPAddress tested = addresses.FirstOrDefault();
             SiteConnection connection = null;

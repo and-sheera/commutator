@@ -83,9 +83,28 @@ namespace Commutator
             return value;
         }
 
-        internal static Dictionary<string, object> SiteRule(string host, string text = "")
+        internal sealed class SiteRule
         {
-            return (Dictionary<string, object>)Call("site_rule", new { host, text });
+            public readonly string Host;
+            public readonly bool IsAddress, Exists;
+
+            private SiteRule(object reply)
+            {
+                var rule = (Dictionary<string, object>)reply;
+                Host = (string)rule["host"];
+                IsAddress = (string)rule["kind"] == "ip";
+                Exists = rule["existing"] != null;
+            }
+
+            public static SiteRule ForCheck(string text)
+            {
+                return new SiteRule(Call("check_site", new { text }));
+            }
+
+            public static SiteRule ForDirection(string host, string text)
+            {
+                return new SiteRule(Call("site_rule", new { host, text }));
+            }
         }
 
         internal static bool IsNewer(string candidate, string installed)

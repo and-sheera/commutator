@@ -655,8 +655,18 @@ namespace Commutator
             Equal("False", site["connected"].ToString());
             Equal("через «Работа»", (string)site["via"]);
             Equal("2001:db8::1", asked[2]);
-            if (json.Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"check_site\",\"text\":\"1.2.3\"}"))["error"] == null)
-                throw new Exception("A partial IPv4 address must not turn into a different host.");
+            foreach (string input in new[] { "1.2.3", "https://1.2.3/", "https://192.0.2.010/" })
+            {
+                asked = null;
+                var invalid = json.Deserialize<Dictionary<string, object>>(client.Reply(json.Serialize(new { op = "check_site", text = input })));
+                if (invalid["error"] == null || asked != null)
+                    throw new Exception("An invalid IPv4 address must not turn into a different host: " + input);
+            }
+            foreach (string input in new[] { "https://192.0.2.10:443/path", "https://[2001:0DB8::1]/" })
+            {
+                reply = json.Deserialize<Dictionary<string, object>>(client.Reply(json.Serialize(new { op = "check_site", text = input })));
+                Equal(input.Contains("[") ? "2001:db8::1" : "192.0.2.10", (string)reply["site_rule_host"]);
+            }
         }
 
         private static void DescribesSavedVpnsAndTheirActions()

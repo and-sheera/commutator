@@ -10,6 +10,13 @@ pub struct Network {
 }
 
 impl Network {
+    pub fn host(address: IpAddr) -> Self {
+        Self {
+            address,
+            prefix: bits(address),
+        }
+    }
+
     pub fn new(address: IpAddr, prefix: u32) -> Self {
         let bits = bits(address);
         let prefix = prefix.min(bits);

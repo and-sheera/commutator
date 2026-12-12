@@ -1265,9 +1265,9 @@ namespace Commutator
             if (index < 0)
                 throw new OpenVpnSessionException("В это направление нельзя добавить правило сайта.");
             var item = settings.Items[index];
-            var rule = RoutingCore.SiteRule(host, item.RuleText);
-            host = (string)rule["host"];
-            if (rule["existing"] != null)
+            var rule = RoutingCore.SiteRule.ForDirection(host, item.RuleText);
+            host = rule.Host;
+            if (rule.Exists)
                 return host;
             var rules = item.RuleText.Length == 0 ? host : item.RuleText + "\n" + host;
             Func<RoutingDirection, RoutingDirection> update = direction => direction.Id == id
