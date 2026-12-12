@@ -204,6 +204,14 @@ namespace Commutator
     internal enum DirectionHealth { Connecting, Ready, DnsUnavailable, Blocked, DirectFallback, Failed }
     internal enum RoutingHealth { Initial, Offline, Off, Starting, Connected, Partial, Disconnected, Stopping, Cleanup, Failed }
 
+    // Kept only until the user's explicit stop. No routes, adapter indices,
+    // resolver sockets or permissions may move between network sessions.
+    internal sealed class RoutingMemory
+    {
+        public readonly Dictionary<IPAddress, DnsAddressBinding> Sites = new Dictionary<IPAddress, DnsAddressBinding>();
+        public readonly Dictionary<string, DirectionRules> Rules = new Dictionary<string, DirectionRules>(StringComparer.OrdinalIgnoreCase);
+    }
+
     internal sealed class RoutingUpdates
     {
         public volatile RoutingDirections Current;
@@ -213,18 +221,21 @@ namespace Commutator
         public volatile IReadOnlyDictionary<string, DirectionHealth> Health =
             new Dictionary<string, DirectionHealth>(StringComparer.Ordinal);
         public volatile bool Degraded;
-        public volatile SplitRoutingSession Session;
+        private volatile SplitRoutingSession currentSession;
+        public SplitRoutingSession Session { get { return currentSession; } }
         private readonly object sessionGate = new object();
-        private readonly Dictionary<IPAddress, DnsAddressBinding> knownSites;
-        private bool stopping;
+        private readonly RoutingMemory memory;
+        public volatile bool Stopping;
 
         public void BeginSession(SplitRoutingSession session)
         {
             lock (sessionGate)
             {
-                if (stopping) throw new OperationCanceledException();
-                Session = session;
-                session.InstallProtection(knownSites);
+                if (Stopping) throw new OperationCanceledException();
+                // Publish only after importing the bindings. A failed install
+                // still needs its filter handle closed by EndSession.
+                try { session.InstallProtection(memory); }
+                finally { currentSession = session; }
             }
         }
 
@@ -234,10 +245,10 @@ namespace Commutator
             {
                 // A failed endpoint lookup may start another attempt, but a
                 // cancelled generation must never install filters again.
-                if (stop) stopping = true;
+                if (stop) Stopping = true;
                 if (Session == null) return;
-                Session.RemoveProtection(knownSites);
-                Session = null;
+                Session.RemoveProtection(memory.Sites);
+                currentSession = null;
             }
         }
         public volatile IReadOnlyDictionary<string, XrayTunnel> XrayChecks =
@@ -245,10 +256,10 @@ namespace Commutator
         public volatile IReadOnlyDictionary<string, DirectionRules> ServerRules =
             new Dictionary<string, DirectionRules>(StringComparer.OrdinalIgnoreCase);
 
-        public RoutingUpdates(RoutingDirections current, Dictionary<IPAddress, DnsAddressBinding> knownSites)
+        public RoutingUpdates(RoutingDirections current, RoutingMemory memory)
         {
             Current = current;
-            this.knownSites = knownSites;
+            this.memory = memory;
         }
     }
 
@@ -259,8 +270,8 @@ namespace Commutator
         private readonly Dictionary<string, T> items = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
         public IReadOnlyDictionary<string, T> Items { get { return items; } }
 
-        public async Task ApplyAsync(IEnumerable<string> profiles, Func<string, Task<T>> start, Func<T, Task> stop,
-            ISet<string> changedProfiles = null)
+        public async Task<bool> ApplyAsync(IEnumerable<string> profiles, Func<string, Task<T>> start, Func<T, Task> stop,
+            ISet<string> changedProfiles = null, Func<Task> beforeDnsRetry = null)
         {
             var desired = new HashSet<string>(profiles, items.Comparer);
             foreach (string profile in items.Keys.Where(profile => !desired.Contains(profile) ||
@@ -269,12 +280,21 @@ namespace Commutator
                 await stop(items[profile]);
                 items.Remove(profile);
             }
-            foreach (string profile in desired)
+            for (int attempt = 0; ; attempt++)
             {
-                if (items.ContainsKey(profile))
-                    continue;
-                var tunnel = await start(profile);
-                items.Add(profile, tunnel);
+                VpnEndpointDnsException failed = null;
+                foreach (string profile in desired)
+                {
+                    if (items.ContainsKey(profile)) continue;
+                    try { items.Add(profile, await start(profile)); }
+                    catch (VpnEndpointDnsException error) { failed = error; }
+                }
+                if (failed == null) return true;
+                // With no running tunnel the controller can still refresh the
+                // entire network snapshot. Otherwise retry only missing profiles.
+                if (items.Count == 0) throw failed;
+                if (beforeDnsRetry == null || attempt == VpnEndpointDnsException.Retries) return false;
+                await beforeDnsRetry();
             }
         }
     }

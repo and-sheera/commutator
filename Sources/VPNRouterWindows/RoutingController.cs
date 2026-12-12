@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,8 +14,6 @@ namespace Commutator
         public const string Off = "off", Active = "active", Stopping = "stopping", CleanupRequired = "cleanup";
         private const string OffMessage = "Маршрутизация выключена";
         private const string StoppingMessage = "Выключение маршрутизации…";
-        private const int EndpointDnsRetries = 2;
-        private static readonly TimeSpan EndpointDnsRetryDelay = TimeSpan.FromSeconds(2);
         private static readonly Regex ProfileName = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.ovpn\z",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private readonly object gate = new object();
@@ -30,7 +27,7 @@ namespace Commutator
         private readonly SemaphoreSlim subscriptionDownloads = new SemaphoreSlim(2);
         private int subscriptionCatalogVersion;
         private RoutingUpdates directionUpdates;
-        private Dictionary<IPAddress, DnsAddressBinding> knownSites = new Dictionary<IPAddress, DnsAddressBinding>();
+        private RoutingMemory memory = new RoutingMemory();
         private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
         private readonly Queue<string> stateEvents = new Queue<string>();
         private string latestStateEvent;
@@ -425,7 +422,7 @@ namespace Commutator
             phase = Active;
             failed = false;
             message = "Включение маршрутизации…";
-            directionUpdates = new RoutingUpdates(settings, knownSites);
+            directionUpdates = new RoutingUpdates(settings, memory);
             directionHealth = directionUpdates.Health;
             directionDegraded = false;
             reported = false;
@@ -473,12 +470,12 @@ namespace Commutator
                     catch (VpnEndpointDnsException)
                     {
                         token.ThrowIfCancellationRequested();
-                        if (attempt == EndpointDnsRetries || updates.InitialPolicy.Task.IsCompleted)
+                        if (attempt == VpnEndpointDnsException.Retries || updates.InitialPolicy.Task.IsCompleted)
                             throw;
                     }
                     // After wake, the gateway can reappear before its DNS responds. The session has
                     // finished cleanup, so the next attempt can take a fresh network snapshot.
-                    await Task.Delay(EndpointDnsRetryDelay, token);
+                    await Task.Delay(VpnEndpointDnsException.RetryDelay, token);
                 }
             }
             catch (OperationCanceledException) { if (!token.IsCancellationRequested) throw; }
@@ -886,7 +883,7 @@ namespace Commutator
             if (shuttingDown) return;
             resumeAfterStop = false;
             File.Delete(EnabledPath);
-            knownSites = new Dictionary<IPAddress, DnsAddressBinding>();
+            memory = new RoutingMemory();
             disabling = guarded;
             if (phase == Off && disabling)
                 ReleaseGuard();
@@ -919,7 +916,17 @@ namespace Commutator
                 // Cancellation can immediately signal the engines to tear down
                 // their routes. Withdraw the old policy first, retaining the base guard.
                 try { directionUpdates.EndSession(stop: true); }
-                catch (OpenVpnSessionException error) { message = error.Message; } // Cleanup retries the close.
+                catch (OpenVpnSessionException)
+                {
+                    try { directionUpdates.EndSession(); }
+                    catch (OpenVpnSessionException error)
+                    {
+                        // The worker observes Stopping independently. Its
+                        // cleanup must confirm revocation before signaling VPNs.
+                        message = error.Message;
+                        return;
+                    }
+                }
                 stop.Cancel();
             }
             else if (phase == CleanupRequired)

@@ -54,6 +54,7 @@ namespace Commutator
         internal readonly DnsForwarder Forwarder;
         private IRoutingFilters protection;
         private bool retired;
+        private RoutingMemory memory;
 
         private sealed class Binding
         {
@@ -183,13 +184,13 @@ namespace Commutator
             }
         }
 
-        public void InstallProtection(Dictionary<IPAddress, DnsAddressBinding> knownSites = null)
+        public void InstallProtection(RoutingMemory previous = null)
         {
             // A client may keep its address across Wi-Fi changes. Transfer only
             // the names and deadlines. The new policy must select fresh paths.
-            if (knownSites != null)
-                foreach (var pair in knownSites)
-                    bindings.Add(pair.Key, new Binding(pair.Value));
+            memory = previous ?? new RoutingMemory();
+            foreach (var pair in memory.Sites)
+                bindings.Add(pair.Key, new Binding(pair.Value));
             using (var current = Process.GetCurrentProcess())
             {
                 protection = system.OpenFilters(gateway.InterfaceIndex);
@@ -250,10 +251,19 @@ namespace Commutator
         private DirectionRules ServerRules(string profile)
         {
             DnsUpstream upstream;
-            if (!upstreams.TryGetValue(profile, out upstream)) return DirectionRules.Empty;
-            return new DirectionRules(upstream.ServerRules.Domains, upstream.ServerRules.Networks.Concat(upstream.RoutedDns
+            DirectionRules remembered;
+            if (!memory.Rules.TryGetValue(profile, out remembered)) remembered = DirectionRules.Empty;
+            if (!upstreams.TryGetValue(profile, out upstream)) return remembered;
+            // Until OpenVPN finishes receiving the new push, its former rules
+            // must still participate in the ordinary priority and outage policy.
+            var rules = upstream.ServerRules;
+            if (upstream.Connected) memory.Rules[profile] = rules;
+            else if (remembered.Count != 0 && remembered != rules)
+                rules = new DirectionRules(remembered.Domains.Concat(rules.Domains), remembered.Networks.Concat(rules.Networks),
+                    remembered.Networks6.Concat(rules.Networks6));
+            return new DirectionRules(rules.Domains, rules.Networks.Concat(upstream.RoutedDns
                 .Where(IsUnicast4).Select(address => new IPv4Network(IPv4Network.Number(address), 32))),
-                upstream.ServerRules.Networks6);
+                rules.Networks6);
         }
 
         public void Configure(RoutingDirections settings, IEnumerable<KeyValuePair<string, DnsUpstream>> tunnels)
@@ -1195,7 +1205,18 @@ namespace Commutator
                 // closing WFP fails and cleanup has to retry.
                 retired = true;
                 policyReady = false;
-                if (protection != null) protection.Close();
+                if (protection != null)
+                {
+                    try { protection.Close(); }
+                    catch (OpenVpnSessionException)
+                    {
+                        // The failed close can leave higher-weight permits above
+                        // the base guard until cleanup retries the handle.
+                        protection.SetPolicy(new FilterPolicy(0, 0, Array.Empty<DnsUpstream>(),
+                            new Dictionary<IPPrefix, uint>()), bindings.Keys);
+                        throw;
+                    }
+                }
                 protection = null;
                 if (knownSites != null)
                 {

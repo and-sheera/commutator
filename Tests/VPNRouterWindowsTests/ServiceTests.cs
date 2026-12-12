@@ -23,6 +23,7 @@ namespace Commutator
                 foreach (string address in new[] { "203.0.113.42", "2001:db8::42" })
                     ProtectsNetworkHandoff(IPAddress.Parse(address));
                 KeepsWorkingTunnelAcrossOutages();
+                KeepsStartedTunnelsDuringDnsRetry();
                 Console.WriteLine("OK: protected paths survive network changes and wake.");
                 if (args.Length != 0) return 0;
             }
@@ -1887,6 +1888,7 @@ namespace Commutator
             public uint AddError = 5;
             public bool FailNextPolicy;
             public bool RejectPolicies;
+            public bool FailNextClose;
             public readonly List<RoutingStep> History = new List<RoutingStep>();
             private bool installed;
             public GuardMode Guard;
@@ -2096,6 +2098,12 @@ namespace Commutator
             }
             public void Close()
             {
+                if (FailNextClose)
+                {
+                    FailNextClose = false;
+                    Record("close", 5);
+                    throw new OpenVpnSessionException("Сбой закрытия сеанса WFP.");
+                }
                 transports.Clear();
                 resolvers.Clear();
                 installed = false;
@@ -2725,6 +2733,8 @@ namespace Commutator
             finally { Directory.Delete(folder, true); }
         }
 
+        private enum HandoffStage { Initial = 1, Replacement, FailedStart, Reconnected, LateDns, Awakened }
+
         private static void ProtectsNetworkHandoff(IPAddress site)
         {
             var folder = Path.Combine(Path.GetTempPath(), "commutator-handoff-" + Guid.NewGuid().ToString("N"));
@@ -2738,26 +2748,39 @@ namespace Commutator
             int starts = 0;
             var service = new RoutingController(folder, async (updates, stop, status) =>
             {
-                int attempt = Interlocked.Increment(ref starts);
+                var stage = (HandoffStage)Interlocked.Increment(ref starts);
                 var gateway = new IPv4Route { InterfaceIndex = network.Physical, NextHop = 0x0100000A };
                 var session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"),
                     new[] { IPAddress.Parse("192.0.2.53") }, updates.Diagnostics, network);
                 updates.BeginSession(session);
                 try
                 {
-                    if (attempt == 3) throw new OpenVpnSessionException("Synthetic failure");
-                    if (attempt == 5)
+                    if (stage == HandoffStage.FailedStart) throw new OpenVpnSessionException("Synthetic failure");
+                    if (stage == HandoffStage.LateDns)
                     {
                         network.Record("late DNS");
                         throw new VpnEndpointDnsException();
                     }
-                    var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test");
-                    var tunnel = new DnsUpstream((uint)(10 + attempt)) { Connected = true, SupportsIPv6 = true,
+                    var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "");
+                    var tunnel = new DnsUpstream(10 + (uint)stage) { SupportsIPv6 = true,
                         AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
-                    session.Configure(new RoutingDirections("", new[] { work }),
-                        new Dictionary<string, DnsUpstream> { { work.Profile, tunnel } });
-                    if (attempt == 1)
+                    var settings = new RoutingDirections("", new[] { work });
+                    var tunnels = new Dictionary<string, DnsUpstream> { { work.Profile, tunnel } };
+                    if (stage != HandoffStage.Initial)
                     {
+                        // OpenVPN starts without its pushed domains and routes.
+                        session.Configure(settings, tunnels);
+                        network.ExpectExit(0);
+                        network.ExpectSitePackets(IPAddress.Parse("198.18.0.42"), 0);
+                        if (session.SelectUpstream(RoutingTrial.Work) != null)
+                            throw new Exception("A pushed DNS rule fell through to the physical network.");
+                    }
+                    tunnel.ServerRules = DirectionRules.Parse("work.test\n198.18.0.0/24");
+                    tunnel.Connected = true;
+                    session.Configure(settings, tunnels);
+                    if (stage == HandoffStage.Initial)
+                    {
+                        stop.Register(() => network.Record("signal tunnel"));
                         var direct = session.SelectUpstream(RoutingTrial.Direct);
                         var servers = direct.Servers;
                         lateStatus = () => status("Stale", Array.Empty<string>());
@@ -2768,8 +2791,8 @@ namespace Commutator
                     updates.InitialPolicy.TrySetResult(true);
                     try { await Task.Delay(Timeout.Infinite, stop); }
                     catch (OperationCanceledException) { }
-                    if (attempt == 1) await cleanup.Task;
-                    if (attempt == 6) await stopping.Task;
+                    if (stage == HandoffStage.Initial) await cleanup.Task;
+                    if (stage == HandoffStage.Awakened) await stopping.Task;
                 }
                 finally
                 {
@@ -2784,8 +2807,12 @@ namespace Commutator
                 int start = network.History.Count;
                 identity = "ethernet";
                 network.Physical = 9;
+                network.FailNextClose = true;
+                network.FailNextPolicy = IPPrefix.Host(site).IsIPv6;
                 service.NetworkChanged();
                 network.ExpectExit(0);
+                if (network.History.Single(step => step.Operation == "signal tunnel").Permission.Index != 0)
+                    throw new Exception("The engine received the stop signal before revocation.");
                 int before = network.History.Count;
                 Reject(lateAnswer);
                 if (network.History.Count != before) throw new Exception("Stale DNS changed the retiring session.");
@@ -2793,7 +2820,7 @@ namespace Commutator
                 network.Physical = 8;
                 service.NetworkChanged();
                 cleanup.TrySetResult(true);
-                WaitUntil(() => starts == 2 && service.Dispatch(new[] { "directions.status" })[1] == "Ready");
+                WaitUntil(() => starts == (int)HandoffStage.Replacement && service.Dispatch(new[] { "directions.status" })[1] == "Ready");
                 lateStatus();
                 Equal("Ready", service.Dispatch(new[] { "directions.status" })[1]);
                 Reject(lateAnswer);
@@ -2807,14 +2834,14 @@ namespace Commutator
                 network.ExpectExit(0);
                 identity = "restored";
                 service.NetworkChanged();
-                WaitUntil(() => starts == 3 && service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
+                WaitUntil(() => starts == (int)HandoffStage.FailedStart && service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
                 network.ExpectExit(0);
                 // A failed attempt can recover on the same gateway after a real disconnect.
                 identity = null;
                 service.NetworkChanged();
                 identity = "restored";
                 service.NetworkChanged();
-                WaitUntil(() => starts == 4 && service.Dispatch(new[] { "directions.status" })[1] == "Ready");
+                WaitUntil(() => starts == (int)HandoffStage.Reconnected && service.Dispatch(new[] { "directions.status" })[1] == "Ready");
                 network.ExpectExit(14);
                 service.SetSuspended(true);
                 WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
@@ -2823,7 +2850,8 @@ namespace Commutator
                 Equal("cleanup", service.Dispatch(new[] { "directions.status" })[0]);
                 service.SetSuspended(false);
                 service.NetworkChanged();
-                if (!SpinWait.SpinUntil(() => starts == 6 && service.Dispatch(new[] { "directions.status" })[1] == "Ready", 7000))
+                if (!SpinWait.SpinUntil(() => starts == (int)HandoffStage.Awakened &&
+                    service.Dispatch(new[] { "directions.status" })[1] == "Ready", 7000))
                     throw new TimeoutException("Routing did not recover when the gateway came back before its DNS.");
                 if (network.History.Single(step => step.Operation == "late DNS").Exit != 0)
                     throw new Exception("Traffic escaped while DNS was unavailable.");
@@ -2837,7 +2865,7 @@ namespace Commutator
                 network.ExpectExit(8);
                 service.NetworkChanged();
                 Equal("off", service.Dispatch(new[] { "directions.status" })[0]);
-                Equal("6", starts.ToString());
+                Equal(HandoffStage.Awakened.ToString(), ((HandoffStage)starts).ToString());
                 if (network.Routes.Count != 0 || network.Guard != GuardMode.Off || network.BaseFilters.Count != 0)
                     throw new Exception("Explicit stop did not restore the network.");
                 if (network.History.Last().Operation != "guard" || network.History.Take(network.History.Count - 1)
@@ -2896,6 +2924,33 @@ namespace Commutator
                 network.ExpectSitePackets(other, 0);
                 trial.Configure(13);
                 network.ExpectSitePackets(other, 12);
+            }
+        }
+
+        private static void KeepsStartedTunnelsDuringDnsRetry()
+        {
+            foreach (bool recovers in new[] { false, true })
+            foreach (bool first in new[] { false, true })
+            {
+                var pool = new TunnelPool<object>();
+                int healthy = 0, delayed = 0;
+                var tunnel = new object();
+                Func<string, Task<object>> start = profile =>
+                {
+                    if (profile == "work")
+                    {
+                        healthy++;
+                        return Task.FromResult(tunnel);
+                    }
+                    if (++delayed < 3 || !recovers) throw new VpnEndpointDnsException();
+                    return Task.FromResult(new object());
+                };
+                var desired = first ? new[] { "personal", "work" } : new[] { "work", "personal" };
+                bool complete = pool.ApplyAsync(desired, start, item => { throw new Exception("A working VPN was stopped."); },
+                    beforeDnsRetry: () => Task.FromResult(0)).GetAwaiter().GetResult();
+                if (complete != recovers || healthy != 1 || delayed != 3 || pool.Items["work"] != tunnel ||
+                    pool.Items.ContainsKey("personal") != recovers)
+                    throw new Exception("Only the profile waiting for DNS should be retried.");
             }
         }
 
@@ -4743,8 +4798,8 @@ namespace Commutator
                 string folder = Path.Combine(catalog, "server-check");
                 Directory.CreateDirectory(folder);
                 var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
-                updates.Session = new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(), new DnsDiagnostics(),
-                    new FakeRouting { Physical = 7 });
+                updates.BeginSession(new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(), new DnsDiagnostics(),
+                    new FakeRouting { Physical = 7 }));
                 started.TrySetResult(updates);
                 await Task.Delay(Timeout.Infinite, stop);
             });

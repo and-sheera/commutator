@@ -56,6 +56,8 @@ namespace Commutator
 
     internal sealed class VpnEndpointDnsException : OpenVpnSessionException
     {
+        public const int Retries = 2;
+        public static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(2);
         public VpnEndpointDnsException() : base("Не удалось разрешить имя сервера VPN через обычную сеть.") { }
     }
 

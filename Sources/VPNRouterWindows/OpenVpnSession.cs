@@ -76,6 +76,7 @@ namespace Commutator
             };
             Func<string, Task<RoutingTunnel>> startTunnel = async profile =>
             {
+                stop.ThrowIfCancellationRequested();
                 // Taken before the profile is read: a change made meanwhile restarts it once more.
                 startedFingerprints[profile] = profiles.Fingerprint(profile);
                 if (VpnProfiles.IsXray(profile))
@@ -144,6 +145,16 @@ namespace Commutator
                 tunnel.Dispose();
                 pendingCleanup.Remove(tunnel);
             };
+            Func<Task> stopOrphans = async () =>
+            {
+                foreach (var orphan in pendingCleanup.Where(tunnel => !pool.Items.Values.Contains(tunnel)).ToArray())
+                    await stopTunnel(orphan);
+            };
+            Func<Task> beforeDnsRetry = async () =>
+            {
+                await stopOrphans();
+                await Task.Delay(VpnEndpointDnsException.RetryDelay, stop);
+            };
             Func<IEnumerable<KeyValuePair<string, DnsUpstream>>> paths = () => pool.Items.Select(pair =>
                 new KeyValuePair<string, DnsUpstream>(pair.Key, pair.Value.Upstream));
 
@@ -154,7 +165,7 @@ namespace Commutator
                 updates.BeginSession(routing);
                 RoutingDirections applied = null;
                 string applicationError = null;
-                while (!stop.IsCancellationRequested)
+                while (!stop.IsCancellationRequested && !updates.Stopping)
                 {
                     var settings = updates.Current;
                     if (settings != applied)
@@ -213,7 +224,8 @@ namespace Commutator
                             }
                             if (configured && (changedProfiles.Count != 0 || pool.Items.Keys.Any(profile => !desired.Contains(profile))))
                                 routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key) && !changedProfiles.Contains(pair.Key)));
-                            await pool.ApplyAsync(desired, startTunnel, stopTunnel, changedProfiles);
+                            bool complete = await pool.ApplyAsync(desired, startTunnel, stopTunnel, changedProfiles,
+                                configured ? null : beforeDnsRetry);
                             if (!configured)
                             {
                                 // An administrator profile can delegate server selection to a nested config.
@@ -238,7 +250,7 @@ namespace Commutator
                             else
                                 await SplitRoutingSession.FlushDnsAsync();
                             configured = true;
-                            applicationError = null;
+                            applicationError = complete ? null : "Не удалось разрешить имя одного из серверов VPN.";
                         }
                         catch (Exception error)
                         {
@@ -249,8 +261,7 @@ namespace Commutator
                             var retained = new HashSet<string>(settings.TunnelProfiles, StringComparer.OrdinalIgnoreCase);
                             routing.Configure(settings, paths().Where(pair => retained.Contains(pair.Key)));
                         }
-                        foreach (var orphan in pendingCleanup.Where(tunnel => !pool.Items.Values.Contains(tunnel)).ToArray())
-                            await stopTunnel(orphan);
+                        await stopOrphans();
                         applied = settings;
                         updates.Applied = applied;
                         updates.XrayChecks = pool.Items.Where(pair => pair.Value is XrayTunnel)
@@ -333,7 +344,7 @@ namespace Commutator
             }
             try { updates.EndSession(); }
             catch (OpenVpnSessionException error) { failure = ExceptionDispatchInfo.Capture(error); }
-            if (failure != null && configured && updates.Session == null && !stop.IsCancellationRequested)
+            if (failure != null && configured && updates.Session == null && !updates.Stopping && !stop.IsCancellationRequested)
             {
                 updates.InitialPolicy.TrySetResult(false);
                 updates.Degraded = true;
