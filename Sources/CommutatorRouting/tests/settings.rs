@@ -321,7 +321,7 @@ fn settings_from_before_directions_become_work_direct_and_personal() {
         "directRU": true, "directSU": false, "directRF": true, "useOpenVPN": false, "useAmneziaWG": true,
         "killSwitch": false, "exitEngine": "xray", "corporateDNSFallbackToCurrent": false, "launchAtLogin": true
     });
-    let settings = commutator_routing::legacy::read(&old).unwrap();
+    let settings = commutator_routing::legacy::read(&old).unwrap().settings;
     let ids: Vec<_> = settings
         .directions
         .iter()
@@ -347,11 +347,124 @@ fn settings_from_before_directions_become_work_direct_and_personal() {
     assert!(settings.launch_at_login);
 
     let zones = commutator_routing::legacy::read(&json!({"useOpenVPN": false, "directRU": true, "directSU": false, "directRF": false, "rules": []})).unwrap();
+    let zones = zones.settings;
     assert_eq!(zones.directions[1].rules, ".ru");
     assert_eq!(
         zones.directions[2].exit,
         Exit::Vpn(legacy::AMNEZIAWG.into())
     );
+}
+
+fn read_mac(saved: &Value) -> Value {
+    let response: Value =
+        serde_json::from_str(&call("read_macos_settings", &saved.to_string())).unwrap();
+    assert!(response["ok"].is_object(), "{response}");
+    response["ok"].clone()
+}
+
+#[test]
+fn mac_disabled_direct_exception_stays_out_of_the_active_list() {
+    let mut saved = json!({"directions": [
+        {"id": legacy::DIRECT.to_uppercase(), "name": "Напрямую", "path": {"direct": {}},
+         "rules": [{"value": "public.work.test"}, {"value": "private.work.test", "enabled": false},
+                   {"value": "bank.test", "enabled": true}]},
+        {"id": legacy::WORK, "name": "Работа", "path": {"vpn": {"_0": legacy::OPENVPN}},
+         "rules": [{"value": "work.test"}]}
+    ]});
+    let result = read_mac(&saved);
+    let direct = &result["directions"][0];
+    assert_eq!(direct["id"], legacy::DIRECT);
+    assert_eq!(direct["rules"], "public.work.test\nbank.test");
+    assert_eq!(
+        result["saved_rules"][legacy::DIRECT],
+        json!([
+            {"value": "public.work.test", "enabled": true},
+            {"value": "private.work.test", "enabled": false},
+            {"value": "bank.test", "enabled": true}
+        ])
+    );
+    // Mirror the Mac's write of the full list and classify only the active
+    // text, using the same domain matcher as RuleSet.
+    saved["directions"][0]["rules"] = result["saved_rules"][legacy::DIRECT].clone();
+    let restored = read_mac(&saved);
+    assert_eq!(restored, result);
+    let winner = |settings: &Value, domain: &str| {
+        let mut policy = commutator_routing::Policy::new(2, None);
+        for (rank, route) in settings["directions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            for rule in rules::parse(route["rules"].as_str().unwrap()).unwrap() {
+                policy.add_domain(rank, rule.normalized);
+            }
+        }
+        policy.match_domain(domain)
+    };
+    assert_eq!(winner(&restored, "private.work.test"), Some(1));
+    assert_eq!(winner(&restored, "public.work.test"), Some(0));
+    saved["directions"][0]["rules"][1]["enabled"] = json!(true);
+    let enabled = read_mac(&saved);
+    assert_eq!(winner(&enabled, "private.work.test"), Some(0));
+    assert!(enabled.get("saved_rules").is_none());
+}
+
+#[test]
+fn mac_pre_direction_switches_stay_with_their_rules_after_zones_and_grouping() {
+    let result = read_mac(&json!({
+        "directRU": true, "directSU": false, "directRF": true,
+        "useOpenVPN": false, "useAmneziaWG": true, "killSwitch": false,
+        "rules": [
+            {"target": "corporate", "value": "corp.test", "enabled": false},
+            {"target": "direct", "value": "private.test", "enabled": false},
+            {"target": "corporate", "value": "10.0.0.0/8"},
+            {"target": "direct", "value": "public.test"},
+            {"target": "direct", "value": "2001:db8::/32", "enabled": false}
+        ]
+    }));
+    let directions = result["directions"].as_array().unwrap();
+    assert_eq!(
+        directions
+            .iter()
+            .map(|d| d["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [legacy::WORK, legacy::DIRECT, legacy::PERSONAL]
+    );
+    assert_eq!(directions[0]["enabled"], false);
+    assert_eq!(directions[0]["rules"], "10.0.0.0/8");
+    assert_eq!(directions[1]["enabled"], true);
+    assert_eq!(directions[1]["rules"], ".ru\n.рф\npublic.test");
+    assert_eq!(directions[2]["exit"]["vpn"], legacy::AMNEZIAWG);
+    assert_eq!(directions[2]["enabled"], true);
+    assert_eq!(directions[2]["block_when_down"], false);
+    assert_eq!(result["fallback"], legacy::PERSONAL);
+    assert_eq!(
+        result["saved_rules"][legacy::WORK],
+        json!([
+            {"value": "corp.test", "enabled": false}, {"value": "10.0.0.0/8", "enabled": true}
+        ])
+    );
+    assert_eq!(
+        result["saved_rules"][legacy::DIRECT],
+        json!([
+            {"value": ".ru", "enabled": true}, {"value": ".рф", "enabled": true},
+            {"value": "private.test", "enabled": false}, {"value": "public.test", "enabled": true},
+            {"value": "2001:db8::/32", "enabled": false}
+        ])
+    );
+}
+
+#[test]
+fn mac_switches_do_not_change_windows_drafts() {
+    let input = json!({"directions": [
+        {"id":"work", "name":"Работа", "exit":{"vpn":"work.ovpn"}, "enabled":false,
+         "block_when_down":true, "rules":"work.test\n10.0.0.0/8"},
+        {"id":"direct", "name":"Напрямую", "exit":"direct", "enabled":true,
+         "block_when_down":false, "rules":"bank.test"}
+    ], "fallback":null, "launch_at_login":false, "watch_traffic":false});
+    let output: Value = serde_json::from_str(&call("apply_draft", &input.to_string())).unwrap();
+    assert_eq!(output["ok"], input);
 }
 
 #[test]
@@ -370,7 +483,7 @@ fn saved_mac_directions_keep_ids_order_and_rules() {
         "defaultDirection": "9E1A5B8C-1111-4222-8333-444455556666",
         "launchAtLogin": false, "watchTraffic": true, "subscriptionUserAgent": "Agent/1"
     });
-    let settings = commutator_routing::legacy::read(&saved).unwrap();
+    let settings = commutator_routing::legacy::read(&saved).unwrap().settings;
     let shape: Vec<_> = settings
         .directions
         .iter()

@@ -557,6 +557,65 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     #expect(try IPCCodec.decoder.decode(RouterSettings.self, from: encoded) == settings)
 }
 
+@Test func disabledMacExceptionsSurviveSavingAndCanBeEnabledAgain() throws {
+    let saved = #"""
+    {"directions":[
+      {"id":"\#(LegacyIDs.direct)","name":"Напрямую","path":{"direct":{}},"rules":[
+        {"value":"public.work.test"},{"value":"private.work.test","enabled":false},
+        {"value":"192.0.2.42","enabled":false},{"value":"2001:db8:1::/48","enabled":false},
+        {"value":"bank.test","enabled":true}]},
+      {"id":"\#(LegacyIDs.work)","name":"Работа","path":{"vpn":{"_0":"\#(LegacyIDs.openVPN)"}},
+       "enabled":true,"blockWhenDown":false,"rules":[{"value":"work.test"},{"value":"192.0.2.0/24"},{"value":"2001:db8::/32"}]}
+    ]}
+    """#
+    let settings = try IPCCodec.decoder.decode(RouterSettings.self, from: Data(saved.utf8))
+    let encoded = try IPCCodec.encoder.encode(settings)
+    var restored = try IPCCodec.decoder.decode(RouterSettings.self, from: encoded)
+    #expect(restored == settings)
+    for current in [settings, restored] {
+        let exceptions = current.directions[0].rules
+        #expect(exceptions.map(\.value) == ["public.work.test", "private.work.test", "192.0.2.42", "2001:db8:1::/48", "bank.test"])
+        #expect(exceptions.map(\.enabled) == [true, false, false, false, true])
+        #expect(exceptions.map(\.kind) == [.domain, .domain, .ip, .cidr, .domain])
+        #expect(Set(exceptions.map(\.id)).count == 5)
+        let policy = try RuleSet(lists: current.activeDirections.map { ($0.id, $0.rules) })
+        #expect(policy.classify(domain: "private.work.test") == .direction(LegacyIDs.work))
+        #expect(policy.classify(ip: "192.0.2.42") == LegacyIDs.work)
+        #expect(policy.classify(ip: "2001:db8:1::42") == LegacyIDs.work)
+        #expect(policy.classify(domain: "public.work.test") == .direction(LegacyIDs.direct))
+        #expect(policy.classify(domain: "bank.test") == .direction(LegacyIDs.direct))
+    }
+    var draft = RoutingDraft(settings: restored)
+    draft.texts[LegacyIDs.direct] = "new.test\n" + (draft.texts[LegacyIDs.direct] ?? "")
+    let edited = try draft.applied(to: restored)
+    #expect(edited.directions[0].rules.map(\.enabled) == [true, true, false, false, false, true])
+    restored.directions[0].rules[1].enabled = true
+    let enabled = try IPCCodec.decoder.decode(RouterSettings.self, from: IPCCodec.encoder.encode(restored))
+    let policy = try RuleSet(lists: enabled.activeDirections.map { ($0.id, $0.rules) })
+    #expect(policy.classify(domain: "private.work.test") == .direction(LegacyIDs.direct))
+}
+
+@Test func preDirectionSettingsKeepDisabledRulesAfterAddingZones() throws {
+    let saved = #"""
+    {"directRU":true,"directSU":false,"directRF":true,"useOpenVPN":false,"rules":[
+      {"target":"corporate","value":"corp.test","enabled":false},
+      {"target":"direct","value":"private.test","enabled":false},
+      {"target":"direct","value":"public.test"}]}
+    """#
+    let settings = try IPCCodec.decoder.decode(RouterSettings.self, from: Data(saved.utf8))
+    let restored = try IPCCodec.decoder.decode(RouterSettings.self, from: IPCCodec.encoder.encode(settings))
+    #expect(restored == settings)
+    #expect(restored.directions.map(\.id) == [LegacyIDs.work, LegacyIDs.direct, LegacyIDs.personal])
+    #expect(restored.directions.map(\.enabled) == [false, true, true])
+    #expect(restored.directions[0].rules.map(\.enabled) == [false])
+    #expect(restored.directions[1].rules.map(\.value) == [".ru", ".рф", "private.test", "public.test"])
+    #expect(restored.directions[1].rules.map(\.enabled) == [true, true, false, true])
+    let policy = try RuleSet(lists: restored.activeDirections.map { ($0.id, $0.rules) })
+    #expect(policy.classify(domain: "private.test") == nil)
+    #expect(restored.activeDefault?.id == LegacyIDs.personal)
+    #expect(policy.classify(domain: "public.test") == .direction(LegacyIDs.direct))
+}
+
 @Test func stateFromBeforeRoutesKeepsEveryProfileUnderTheIdsItsRoutesUse() throws {
     let spare = UUID()
     let old = #"""

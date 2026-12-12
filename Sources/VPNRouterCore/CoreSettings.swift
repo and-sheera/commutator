@@ -103,12 +103,19 @@ struct CoreSettings: Codable {
     }
 
     var directions: [Route]
+    // Only read_macos_settings returns the original list when it contains
+    // disabled entries. Drafts and clipboard operations still use plain text.
+    struct SavedRule: Decodable {
+        let value: String
+        let enabled: Bool
+    }
+    var savedRules: [String: [SavedRule]] = [:]
     var fallback: String?
     var launchAtLogin: Bool
     var watchTraffic: Bool
     var subscriptionUserAgent: String?
 
-    private enum Keys: String, CodingKey { case directions, fallback, launchAtLogin, watchTraffic, subscriptionUserAgent }
+    private enum Keys: String, CodingKey { case directions, savedRules, fallback, launchAtLogin, watchTraffic, subscriptionUserAgent }
     private enum WireKeys: String, CodingKey {
         case directions, fallback, launchAtLogin = "launch_at_login", watchTraffic = "watch_traffic"
         case subscriptionUserAgent = "subscription_user_agent"
@@ -128,6 +135,7 @@ struct CoreSettings: Codable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: Keys.self)
         directions = try values.decode([Route].self, forKey: .directions)
+        savedRules = try values.decodeIfPresent([String: [SavedRule]].self, forKey: .savedRules) ?? [:]
         fallback = try values.decodeIfPresent(String.self, forKey: .fallback)
         launchAtLogin = try values.decode(Bool.self, forKey: .launchAtLogin)
         watchTraffic = try values.decode(Bool.self, forKey: .watchTraffic)
@@ -226,7 +234,9 @@ extension RouterSettings {
         self.init(
             directions: try core.directions.map { route in
                 var direction = try route.direction()
-                direction.rules = direction.id == fallback ? [] : RoutingDraft.rules(route.rules, of: direction.id)
+                if direction.id != fallback {
+                    direction.rules = RoutingDraft.rules(route.rules, of: direction.id, saved: core.savedRules[route.id])
+                }
                 return direction
             },
             defaultDirection: fallback,
@@ -257,11 +267,19 @@ extension RoutingDraft {
 
     /// A direction's list as rules. A line the core refuses stays, as a site, so settings an
     /// older version saved still load, and applying the list names that line.
-    static func rules(_ text: String, of direction: UUID) -> [RoutingRule] {
-        let parsed = (try? Self.parsed(text)) ?? text.components(separatedBy: .newlines).flatMap { line in
-            (try? Self.parsed(line)) ?? [CoreRule(kind: .domain, value: line.trimmingCharacters(in: .whitespaces), normalized: "")]
+    static func rules(_ text: String, of direction: UUID, saved: [CoreSettings.SavedRule]? = nil) -> [RoutingRule] {
+        var result: [RoutingRule] = []
+        // A saved value can expand to several lines or none. Keep its switch
+        // with that value and assign stable ids across the entire direction.
+        for entry in saved ?? [.init(value: text, enabled: true)] {
+            let parsed = (try? Self.parsed(entry.value)) ?? entry.value.components(separatedBy: .newlines).flatMap { line in
+                (try? Self.parsed(line)) ?? [CoreRule(kind: .domain, value: line.trimmingCharacters(in: .whitespaces), normalized: "")]
+            }
+            for rule in parsed {
+                result.append(.init(id: ruleID(direction, result.count), kind: rule.kind, value: rule.value, enabled: entry.enabled))
+            }
         }
-        return parsed.enumerated().map { .init(id: ruleID(direction, $0.offset), kind: $0.element.kind, value: $0.element.value) }
+        return result
     }
 
     /// Rule ids that read back the same each time the settings are read: the core keeps lists as

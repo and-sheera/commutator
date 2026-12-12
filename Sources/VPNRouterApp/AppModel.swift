@@ -687,7 +687,13 @@ final class AppModel: ObservableObject {
         let hadEdits = rulesChanged
         let edited = adding(routing)
         do {
-            settings = try adding(freshDraft()).applied(to: settings)
+            var proposed = try adding(freshDraft()).applied(to: settings)
+            // Adding a site explicitly can re-enable that one saved exception.
+            if let index = proposed.directions.firstIndex(where: { $0.id == direction }),
+               let rule = proposed.directions[index].rules.firstIndex(where: { $0.value == host }) {
+                proposed.directions[index].rules[rule].enabled = true
+            }
+            settings = proposed
             routing = hadEdits ? edited : freshDraft()
             applySettings()
         } catch { errorMessage = error.localizedDescription }

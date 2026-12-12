@@ -102,7 +102,22 @@ public struct RoutingDraft: Equatable, Sendable {
     /// no rules: they would only reorder what it gets anyway, and the page does
     /// not show them.
     public func applied(to settings: RouterSettings) throws -> RouterSettings {
-        try RouterSettings(core: CoreCall.run("apply_draft", core(settings), as: CoreSettings.self))
+        var result = try RouterSettings(core: CoreCall.run("apply_draft", core(settings), as: CoreSettings.self))
+        // The text editor carries no switches. Inserting a neighbouring line
+        // must not reactivate an exception. Match duplicates in their old order.
+        for index in result.directions.indices {
+            let id = result.directions[index].id
+            guard let previous = settings.directions.first(where: { $0.id == id }),
+                  previous.rules.contains(where: { !$0.enabled }) else { continue }
+            var old = Dictionary(grouping: previous.rules.reversed(), by: \.value)
+            for position in result.directions[index].rules.indices {
+                let value = result.directions[index].rules[position].value
+                if let rule = old[value]?.popLast() {
+                    result.directions[index].rules[position].enabled = rule.enabled
+                }
+            }
+        }
+        return result
     }
 
     /// A link copied from the browser stands for its site:
