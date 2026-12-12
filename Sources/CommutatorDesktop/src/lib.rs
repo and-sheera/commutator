@@ -741,6 +741,7 @@ enum Question {
     LeaveRoutes(i32),
     /// «Выйти» with edits not applied.
     ExitWithEdits,
+    InstallWithEdits,
     /// «Удалить VPN…».
     DeleteVpn(String),
     /// The VPN a direction ran before a new one was added for it, now used nowhere.
@@ -761,6 +762,7 @@ enum ExitProgress {
 enum AfterSave {
     Page(i32),
     Exit,
+    Install,
     /// Offer to delete the VPN the direction ran before.
     Retire(String),
     /// The VPN is out of every direction: now it can go.
@@ -984,6 +986,24 @@ impl Shell {
                 false,
             ),
         )
+    }
+
+    fn request_update(&self, window: &DesktopWindow) -> Next {
+        if window.get_busy() || window.get_dialog_open() || window.get_checking_update() {
+            return Next::Nothing;
+        }
+        if window.get_dirty() {
+            window.set_page(1);
+            return self.put(Question::InstallWithEdits, ask_about_edits());
+        }
+        Self::install_update(window)
+    }
+
+    fn install_update(window: &DesktopWindow) -> Next {
+        if window.get_update_phase() != "ready" {
+            return Next::Nothing;
+        }
+        Next::Send(json!({"op":"update_install"}))
     }
 
     fn finish_exit(&self, window: &DesktopWindow, reply: &Reply) -> Next {
@@ -1659,6 +1679,11 @@ impl Shell {
                 self.restore_draft(window);
                 self.continue_exit(window)
             }
+            (Question::InstallWithEdits, 0) => save(AfterSave::Install),
+            (Question::InstallWithEdits, 1) => {
+                self.restore_draft(window);
+                Self::install_update(window)
+            }
             (Question::DeleteVpn(id), 0) => self.take_out_and_delete(window, &id),
             (Question::Retire(id), 0) => self.delete_vpn(&id),
             (Question::Component(true), 0) => {
@@ -2041,6 +2066,11 @@ impl Shell {
                     Next::Nothing
                 }
                 Some(AfterSave::Exit) if failure.is_none() => self.continue_exit(window),
+                Some(AfterSave::Install)
+                    if failure.is_none() && !reply.unavailable && !window.get_dirty() =>
+                {
+                    Self::install_update(window)
+                }
                 Some(AfterSave::Retire(old)) if failure.is_none() => self.retire(window, &old),
                 Some(AfterSave::DeleteVpn(id)) if failure.is_none() => self.delete_vpn(&id),
                 _ => Next::Nothing,
@@ -2202,6 +2232,11 @@ impl Commands {
         let number = self.epoch.get() + 1;
         request["owner"] = json!(native_window_id(window));
         if self.tx.send((number, request)).is_ok() {
+            match operation.as_str() {
+                "update_download" => window.set_update_phase("downloading".into()),
+                "update_install" => window.set_update_phase("installing".into()),
+                _ => {}
+            }
             let mut pending = self.in_flight.borrow_mut();
             pending.push(PendingCommand {
                 number,
@@ -2458,23 +2493,14 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         |task| json!({"op":"manage","task":task.as_str()})
     );
     action!(on_update_check, || json!({"op":"update_check"}));
-    // Downloading and installing say so in the title bar while the client works.
-    for (phase, operation) in [
-        ("downloading", "update_download"),
-        ("installing", "update_install"),
-    ] {
-        let (weak, tx) = (window.as_weak(), tx.clone());
-        let handler = move || {
+    action!(on_update_download, || json!({"op":"update_download"}));
+    {
+        let (weak, updating, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_update_install(move || {
             if let Some(window) = weak.upgrade() {
-                window.set_update_phase(phase.into());
-                dispatch(&window, &tx, json!({ "op": operation }));
+                follow(updating.request_update(&window), &window, &commands);
             }
-        };
-        if phase == "downloading" {
-            window.on_update_download(handler);
-        } else {
-            window.on_update_install(handler);
-        }
+        });
     }
     action!(on_release_notes, || json!({"op":"release_notes"}));
     {
@@ -4370,6 +4396,116 @@ mod tests {
             "Показывать в области уведомлений",
             AccessibleRole::Switch
         ));
+    }
+
+    fn update_with_edits() -> Harness {
+        let mut settings = state(true, json!([route("work", "Работа", true, "work.example")]));
+        settings["update"] = json!({"can_install":true,"version":"2.0"});
+        let harness = Harness::new(settings);
+        harness.open_routes(0);
+        field(&harness.window, "Правила").set_accessible_value("edited.example");
+        settle();
+        harness
+    }
+
+    #[test]
+    fn update_install_cancel_keeps_the_draft_and_the_download() {
+        let harness = update_with_edits();
+        let window = &harness.window;
+        window.invoke_update_install();
+        harness.assert_dialog(ask_about_edits());
+        window.invoke_dialog_chosen(2);
+        assert!(!window.get_dialog_open());
+        assert!(window.get_dirty());
+        assert_eq!(harness.draft()[0].rules, "edited.example");
+        assert_eq!(window.get_update_phase(), "ready");
+        assert!(harness.sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn update_install_waits_for_the_save_reply_and_runs_once() {
+        let harness = update_with_edits();
+        let window = &harness.window;
+        window.invoke_update_install();
+        window.invoke_dialog_chosen(0);
+        let (number, save) = harness.numbered_request();
+        assert_eq!(save["op"], "save_routes");
+        assert_eq!(save["routes"][0]["rules"], "edited.example");
+        window.invoke_update_install();
+        assert!(harness.sent.try_recv().is_err());
+        assert!(!window.get_dialog_open());
+        assert_eq!(window.get_update_phase(), "ready");
+
+        let saved = state(
+            true,
+            json!([route("work", "Работа", true, "edited.example")]),
+        );
+        let next = harness.reply_to(number, json!({"state":saved}));
+        assert!(!window.get_dirty());
+        assert_eq!(next, Next::Send(json!({"op":"update_install"})));
+        follow(next, window, &harness.commands);
+        assert_eq!(harness.next_request(), json!({"op":"update_install"}));
+        assert_eq!(window.get_update_phase(), "installing");
+        window.invoke_update_install();
+        assert!(harness.sent.try_recv().is_err());
+        assert_eq!(
+            harness.reply("update_install", json!({"quit":true})),
+            Next::Quit
+        );
+    }
+
+    #[test]
+    fn update_install_stops_on_save_error_even_if_the_user_applies_later() {
+        let harness = update_with_edits();
+        let window = &harness.window;
+        window.invoke_update_install();
+        window.invoke_dialog_chosen(0);
+        assert_eq!(harness.next_request()["op"], "save_routes");
+        harness.reply("save_routes", json!({"error":"Отказ"}));
+        harness.assert_dialog(ask("Ошибка", "Отказ", &["OK"], false));
+        window.invoke_dialog_chosen(0);
+        assert!(window.get_dirty());
+        assert_eq!(harness.draft()[0].rules, "edited.example");
+        assert_eq!(window.get_update_phase(), "ready");
+
+        window.invoke_save_routes();
+        assert_eq!(harness.next_request()["op"], "save_routes");
+        let saved = state(
+            true,
+            json!([route("work", "Работа", true, "edited.example")]),
+        );
+        assert_eq!(
+            harness.reply("save_routes", json!({"state":saved})),
+            Next::Nothing
+        );
+        assert!(harness.sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn update_install_discards_only_on_request_and_allows_retry_after_denied_elevation() {
+        let harness = update_with_edits();
+        let window = &harness.window;
+        window.invoke_update_install();
+        window.invoke_dialog_chosen(1);
+        assert_eq!(harness.next_request(), json!({"op":"update_install"}));
+        assert!(!window.get_dirty());
+        assert_eq!(harness.draft()[0].rules, "work.example");
+        assert_eq!(
+            harness.reply(
+                "update_install",
+                json!({
+                    "quit": false,
+                    "update": {"message":"Установка отменена.", "can_install":true, "version":"2.0"}
+                })
+            ),
+            Next::Nothing
+        );
+        assert!(window.get_running());
+        assert_eq!(window.get_update_phase(), "ready");
+        assert!(harness.sent.try_recv().is_err());
+        window.invoke_update_install();
+        assert_eq!(harness.next_request(), json!({"op":"update_install"}));
+        assert!(harness.sent.try_recv().is_err());
     }
 
     #[test]
