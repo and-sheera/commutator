@@ -10,6 +10,8 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 В проверке сайта Windows отделяйте решение правил от интерфейса установленного TCP-соединения, а назначение DNS от наблюдения за запросом. Имя второго сайта при конфликте адресов не показывайте. Проверка — `ServiceTests.exe --check-diagnostics` и тесты Slint.
 
+Для «Трафика» в Windows проверяйте TCP по IPv4 и IPv6, в том числе на адаптере без IPv4. Проверки — `ServiceTests.exe --check-traffic` и тесты Slint.
+
 Для инженерных навыков Matt Pocock читайте [Agent skills](CLAUDE.md#agent-skills).
 
 # Commands

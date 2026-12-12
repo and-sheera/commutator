@@ -1,12 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -33,6 +33,7 @@ namespace Commutator
         public uint Index;
         public string Name = "";
         public bool Tunnel;
+        public IEnumerable<IPAddress> Addresses;
     }
 
     // What the routing session knows at a sample: the directions behind each tunnel interface,
@@ -243,7 +244,7 @@ namespace Commutator
     // an address.
     internal static class SystemTraffic
     {
-        private const int AfInet = 2, TcpTableOwnerPidAll = 5, SynSent = 3, Established = 5;
+        private const int AfInet = 2, AfInet6 = 23, TcpTableOwnerPidAll = 5, SynSent = 3, Established = 5;
 
         [DllImport("iphlpapi.dll")]
         private static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool order, int family, int tableClass, uint reserved);
@@ -257,48 +258,83 @@ namespace Commutator
         [DllImport("kernel32.dll")]
         private static extern bool CloseHandle(IntPtr handle);
 
-        // Outbound IPv4 connections being set up or open, to an address outside this computer.
+        internal delegate uint TcpTable(IntPtr table, ref int size, bool order, int family, int tableClass, uint reserved);
+
         public static List<TrafficConnection> Connections()
         {
+            return Connections(GetExtendedTcpTable);
+        }
+
+        internal static List<TrafficConnection> Connections(TcpTable read)
+        {
+            var found = new List<TrafficConnection>();
+            ReadConnections(read, AfInet, found);
+            ReadConnections(read, AfInet6, found);
+            return found;
+        }
+
+        private static void ReadConnections(TcpTable read, int family, List<TrafficConnection> found)
+        {
+            // A missing family must not hide connections in the other table.
+            const uint insufficientBuffer = 122;
             int size = 0;
-            GetExtendedTcpTable(IntPtr.Zero, ref size, false, AfInet, TcpTableOwnerPidAll, 0);
-            for (int attempt = 0; attempt < 3; attempt++)
+            if (read(IntPtr.Zero, ref size, false, family, TcpTableOwnerPidAll, 0) != insufficientBuffer)
+                return;
+            bool v6 = family == AfInet6;
+            int stride = v6 ? 56 : 24;
+            for (int attempt = 0; attempt < 3 && size >= 4; attempt++)
             {
-                IntPtr table = Marshal.AllocHGlobal(size);
+                int capacity = size;
+                IntPtr table = Marshal.AllocHGlobal(capacity);
                 try
                 {
-                    uint result = GetExtendedTcpTable(table, ref size, false, AfInet, TcpTableOwnerPidAll, 0);
-                    if (result == 122)
+                    uint result = read(table, ref size, false, family, TcpTableOwnerPidAll, 0);
+                    if (result == insufficientBuffer)
                         continue;
                     if (result != 0)
-                        throw new Win32Exception((int)result);
+                        return;
                     int count = Marshal.ReadInt32(table);
-                    var found = new List<TrafficConnection>();
+                    if (count > (capacity - 4) / stride)
+                        return;
                     for (int i = 0; i < count; i++)
                     {
-                        // MIB_TCPROW_OWNER_PID: state, local address and port, remote address and port, process id.
-                        IntPtr row = table + 4 + i * 24;
-                        int state = Marshal.ReadInt32(row);
-                        var remote = new IPAddress((uint)Marshal.ReadInt32(row + 12) & 0xFFFFFFFFL);
-                        if ((state != Established && state != SynSent) || IPAddress.IsLoopback(remote) ||
-                            remote.Equals(IPAddress.Any))
+                        // MIB_TCP6ROW_OWNER_PID puts state after both scoped endpoints.
+                        // MIB_TCPROW_OWNER_PID starts with state. Both end with the PID.
+                        IntPtr row = table + 4 + i * stride;
+                        int state = Marshal.ReadInt32(row, v6 ? 48 : 0);
+                        if (state != Established && state != SynSent)
                             continue;
+                        var remote = v6 ? Address6(row + 24) : new IPAddress((uint)Marshal.ReadInt32(row + 12));
+                        var local = v6 ? Address6(row) : new IPAddress((uint)Marshal.ReadInt32(row + 4));
+                        if (!SplitRoutingSession.IsUnicast(remote) || local.Equals(remote))
+                            continue;
+                        IntPtr port = row + (v6 ? 44 : 16);
                         found.Add(new TrafficConnection
                         {
-                            Local = new IPAddress((uint)Marshal.ReadInt32(row + 4) & 0xFFFFFFFFL),
+                            Local = local,
                             Remote = remote,
-                            Port = ((Marshal.ReadByte(row + 16) << 8) | Marshal.ReadByte(row + 17)),
-                            Pid = Marshal.ReadInt32(row + 20)
+                            Port = (Marshal.ReadByte(port) << 8) | Marshal.ReadByte(port + 1),
+                            Pid = Marshal.ReadInt32(row + (stride - 4))
                         });
                     }
-                    return found;
+                    return;
                 }
                 finally
                 {
                     Marshal.FreeHGlobal(table);
                 }
             }
-            return new List<TrafficConnection>();
+        }
+
+        private static IPAddress Address6(IntPtr endpoint)
+        {
+            var bytes = new byte[16];
+            Marshal.Copy(endpoint, bytes, 0, bytes.Length);
+            uint scope = (uint)IPAddress.NetworkToHostOrder(Marshal.ReadInt32(endpoint + 16));
+            // A dual-stack socket can also appear in the IPv4 table. Use the same
+            // address for interface selection, duplicate suppression and DNS.
+            var address = new IPAddress(bytes, scope);
+            return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
         }
 
         public static TrafficOwner Owner(int pid)
@@ -352,22 +388,34 @@ namespace Commutator
 
         public static TrafficInterface InterfaceOf(IPAddress local)
         {
+            return InterfaceOf(local, Interfaces);
+        }
+
+        internal static TrafficInterface InterfaceOf(IPAddress local, Func<AddressFamily, IEnumerable<TrafficInterface>> interfaces)
+        {
+            return interfaces(local.AddressFamily).FirstOrDefault(face => face.Addresses.Contains(local));
+        }
+
+        private static IEnumerable<TrafficInterface> Interfaces(AddressFamily family)
+        {
+            bool v6 = family == AddressFamily.InterNetworkV6;
             foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
             {
+                if (!adapter.Supports(v6 ? NetworkInterfaceComponent.IPv6 : NetworkInterfaceComponent.IPv4))
+                    continue;
                 IPInterfaceProperties properties;
-                try { properties = adapter.GetIPProperties(); }
-                catch (NetworkInformationException) { continue; }
-                if (!properties.UnicastAddresses.Any(address => address.Address.Equals(local)))
-                    continue;
-                IPv4InterfaceProperties ipv4;
-                try { ipv4 = properties.GetIPv4Properties(); }
-                catch (NetworkInformationException) { continue; }
-                if (ipv4 == null)
-                    continue;
-                string description = adapter.Description ?? "";
-                return new TrafficInterface
+                int index;
+                try
                 {
-                    Index = (uint)ipv4.Index,
+                    properties = adapter.GetIPProperties();
+                    index = v6 ? properties.GetIPv6Properties().Index : properties.GetIPv4Properties().Index;
+                }
+                catch (NetworkInformationException) { continue; }
+                string description = adapter.Description ?? "";
+                yield return new TrafficInterface
+                {
+                    Addresses = properties.UnicastAddresses.Select(entry => entry.Address),
+                    Index = (uint)index,
                     Name = adapter.Name,
                     // Another VPN program's adapter, as an utun on the Mac.
                     Tunnel = adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
@@ -376,7 +424,6 @@ namespace Commutator
                             description.IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0)
                 };
             }
-            return null;
         }
 
         public static void LookupReverse(IPAddress address, Action<string> found)

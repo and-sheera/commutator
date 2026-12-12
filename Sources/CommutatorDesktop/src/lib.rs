@@ -3696,6 +3696,45 @@ mod tests {
     }
 
     #[test]
+    fn traffic_keeps_ipv6_addresses_intact_alongside_ipv4() {
+        let entries = json!([
+            traffic_entry("6", 2.0, "Mail", "2001:db8::9", "Работа"),
+            traffic_entry("4", 1.0, "Safari", "192.0.2.8", "Напрямую (Ethernet)")
+        ]);
+        let harness = Harness::new(traffic_state(true, true, entries));
+        let window = &harness.window;
+        window.set_page(4);
+        window.set_show_traffic(true);
+        settle();
+
+        element(window, "Куда", AccessibleRole::Button).invoke_accessible_default_action();
+        settle();
+        assert_eq!(
+            traffic_column(window, |row| row.destination.clone()),
+            ["192.0.2.8", "2001:db8::9"]
+        );
+        for (query, address) in [("DB8::9", "2001:db8::9"), ("192.0.", "192.0.2.8")] {
+            field(window, "Сайт, адрес или приложение").set_accessible_value(query);
+            settle();
+            let rows = window.get_traffic_rows();
+            assert_eq!(rows.row_count(), 1);
+            window.invoke_copy_text(rows.row_data(0).unwrap().host);
+            assert_eq!(
+                harness.next_request(),
+                json!({"op":"copy_text","text":address})
+            );
+        }
+        button(window, "Очистить").invoke_accessible_default_action();
+        assert_eq!(harness.next_request(), json!({"op":"clear_traffic"}));
+        harness.reply(
+            "clear_traffic",
+            json!({"state": traffic_state(true, true, json!([]))}),
+        );
+        assert_eq!(window.get_traffic_count(), 0);
+        assert_eq!(window.get_traffic_rows().row_count(), 0);
+    }
+
+    #[test]
     fn a_connection_goes_into_a_direction_or_the_clipboard_and_the_draft_stays() {
         let entries = json!([traffic_entry(
             "1",
