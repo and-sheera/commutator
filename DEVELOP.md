@@ -420,6 +420,21 @@ VPNROUTER_DEMO=1 Build/Commutator.app/Contents/MacOS/VPNRouterApp
 
 ## Тесты
 
+Ядро Rust и служба Windows читают одну [таблицу выбора направления](Sources/CommutatorRouting/tests/policy.json). Запустите Cargo по команде ниже и `scripts/build-windows.ps1 -Test` в Windows PowerShell. Сборка включает таблицу только в `ServiceTests.exe`. В `orders` для каждого порядка указаны направление для остатка (`none` означает отсутствие) и победитель для `api.dev.office.test`, `192.0.2.42` и `2001:db8:1::42`. Имя `outside.test` проверяет остаток. В `states` заданы доступность VPN, блокировка при обрыве и ожидаемый путь для каждого профиля (`null` означает блокировку). Шесть порядков, четыре варианта остатка и четыре состояния каждого из двух VPN дают 384 сочетания.
+
+Контрольные примеры для имитации сети Windows используют обычный интерфейс 7, рабочий VPN 11 и личный VPN 12. Последний столбец отличает проверяемое сегодня поведение от целевых ограничений, которые ещё предстоит реализовать.
+
+| Условия | Ожидаемое решение | Покрытие |
+|---|---|---|
+| Два домена через VPN 11 получили `203.0.113.42` | Сохранить путь 11 для обоих | `ChecksSharedAndUnreachableAddresses` |
+| Два разных домена получили один A или AAAA, пути 7 и 11, 7 и 12 либо 11 и 12, в обоих порядках | До выдачи второго ответа заблокировать общий IP для обоих до устранения конфликта | Целевое поведение. Сейчас действует приоритет направления |
+| У VPN 12 есть только IPv4, пришли A и AAAA | IPv4 через 12, IPv6 заблокирован | `RoutesIPv6LikeTheMac` |
+| DNS VPN 11 доступен только через чужой интерфейс | Исключить этот сервер, оставить DNS прямых сайтов на 7 | `ChecksSharedAndUnreachableAddresses` |
+| У подключённого VPN 11 нет своего DNS | Только явно заданный резерв через 11 с подтверждённым маршрутом, иначе SERVFAIL | Целевое поведение. Сейчас возможен DNS обычной сети |
+| Для сайта VPN 11 система выбрала интерфейс 25 | Отклонить ответ DNS, сохранить путь других сайтов | `ChecksSharedAndUnreachableAddresses`. Блокировку ранее открытых потоков нужно проверять отдельно |
+| Loopback, link-local, multicast, ULA | Не привязывать loopback, отклонить ответы с link-local и multicast, направить ULA по правилам | `ResolvesLocalSitesWithoutRoutingLoopback`, `RoutesIPv6LikeTheMac` |
+| Адрес сервера VPN или прямой DNS на шлюзе | Оставить служебный обмен на 7, адрес VPN не выдавать как адрес сайта | `ResolvesLocalSitesWithoutRoutingLoopback`, `KeepsGatewayDnsOnThePhysicalInterface` |
+
 ```sh
 cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore
 zsh scripts/build-routing-core-macos.sh swift build

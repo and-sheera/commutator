@@ -27,6 +27,22 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
     #expect(throws: RouterErrorInfo.self) { try RuleSet(lists: [(work, domains("1.2.3"))]) }
 }
 
+@Test func disabledExceptionsLeaveTrafficWithTheNextDirection() throws {
+    let rules = try RuleSet(lists: [
+        (direct, [
+            RoutingRule(kind: .domain, value: "private.work.test", enabled: false),
+            RoutingRule(kind: .domain, value: "public.work.test"),
+            RoutingRule(kind: .ip, value: "192.0.2.42", enabled: false),
+            RoutingRule(kind: .cidr, value: "2001:db8:1::/48", enabled: false),
+        ]),
+        (work, domains("work.test") + networks("192.0.2.0/24", "2001:db8::/32")),
+    ])
+    #expect(rules.classify(domain: "private.work.test") == .direction(work))
+    #expect(rules.classify(domain: "public.work.test") == .direction(direct))
+    #expect(rules.classify(ip: "192.0.2.42") == work)
+    #expect(rules.classify(ip: "2001:db8:1::42") == work)
+}
+
 @Test func pastedProfilePicksItsEngine() {
     #expect(ExitEngine(profile: " vpn://AAAA\n") == .amneziaWG)
     #expect(ExitEngine(profile: "[Interface]\nPrivateKey = x\n[Peer]\n") == .amneziaWG)

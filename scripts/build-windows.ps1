@@ -112,7 +112,8 @@ if ($Test) {
     $testSource = Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\ServiceTests.cs'
     # Override the entry point, output and subsystem while keeping the application build settings.
     $testArguments = @($arguments | Where-Object { $_ -notlike '/out:*' -and $_ -ne '/target:winexe' })
-    & $compiler /target:exe /main:Commutator.ServiceTests "/out:$testOutput" @testArguments $testSource
+    $policyCases = Join-Path $projectRoot 'Sources\CommutatorRouting\tests\policy.json'
+    & $compiler /target:exe /main:Commutator.ServiceTests "/out:$testOutput" "/resource:$policyCases,policy.json" @testArguments $testSource
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать проверки службы Коммутатора.' }
     & $testOutput
     if ($LASTEXITCODE -ne 0) { throw 'Проверки службы Коммутатора завершились ошибкой.' }

@@ -1,4 +1,139 @@
-use commutator_routing::{NetworkClaims, Path, Policy, Traffic};
+use commutator_routing::{NetworkClaims, Path, Policy, Traffic, network::Network};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+#[derive(Deserialize)]
+struct Cases {
+    rules: BTreeMap<String, Vec<String>>,
+    orders: BTreeMap<String, BTreeMap<String, String>>,
+    states: Vec<State>,
+}
+
+#[derive(Debug, Deserialize)]
+struct State {
+    up: bool,
+    block: bool,
+    work: Option<String>,
+    personal: Option<String>,
+}
+
+impl State {
+    fn traffic(&self) -> Traffic {
+        let path = if self.up {
+            Path::TunnelUp
+        } else {
+            Path::TunnelDown
+        };
+        path.traffic(self.block)
+    }
+}
+
+impl Cases {
+    fn policy(&self, ids: &[&str], rest: &str) -> Policy {
+        let fallback = ids.iter().position(|&id| id == rest);
+        let mut policy = Policy::new(ids.len(), fallback);
+        for (rank, &id) in ids.iter().enumerate() {
+            // Policy receives only active rules. The service parks the fallback list.
+            if Some(rank) == fallback {
+                continue;
+            }
+            for rule in &self.rules[id] {
+                if let Some(net) = Network::parse(rule) {
+                    policy.add_network(rank, net.address, net.prefix);
+                } else {
+                    policy.add_domain(rank, rule.clone());
+                }
+            }
+        }
+        policy
+    }
+}
+
+#[test]
+fn direction_order_and_outages_match_the_windows_examples() {
+    let cases: Cases = serde_json::from_str(include_str!("policy.json")).unwrap();
+    let mut checked = std::collections::BTreeSet::new();
+    for (order, winners) in &cases.orders {
+        let ids: Vec<_> = order.split_whitespace().collect();
+        let owner = |rank: Option<usize>| rank.map_or("none", |i| ids[i]);
+        for (rest, winner) in winners {
+            let policy = cases.policy(&ids, rest);
+            let matched = owner(policy.select(policy.match_domain("api.dev.office.test")));
+            let outside = owner(policy.select(policy.match_domain("outside.test")));
+            assert_eq!(matched, winner, "{order} / {rest}");
+            assert_eq!(outside, rest, "{order} / {rest}");
+            for ip in ["192.0.2.42", "2001:db8:1::42"] {
+                let rank = policy.match_address(ip.parse().unwrap(), None);
+                assert_eq!(owner(rank), winner, "{order} / {rest} / {ip}");
+            }
+            for work in &cases.states {
+                for personal in &cases.states {
+                    for (id, expected_id) in [(matched, winner), (outside, rest)] {
+                        let traffic = match id {
+                            "work" => work.traffic(),
+                            "personal" => personal.traffic(),
+                            "direct" | "none" => Path::Direct.traffic(true),
+                            _ => unreachable!(),
+                        };
+                        let (actual, kind) = match traffic {
+                            Traffic::Tunnel => (Some(id), "tunnel"),
+                            Traffic::Direct => (Some("direct"), "direct"),
+                            Traffic::Blocked => (None, "blocked"),
+                        };
+                        let expected = match expected_id.as_str() {
+                            "work" => work.work.as_deref(),
+                            "personal" => personal.personal.as_deref(),
+                            "direct" | "none" => Some("direct"),
+                            _ => unreachable!(),
+                        };
+                        let resolver = match expected {
+                            Some("direct") => "network",
+                            Some(_) => "tunnel",
+                            None => "none",
+                        };
+                        assert_eq!(
+                            actual, expected,
+                            "{order} / {rest} / {id}: {work:?} {personal:?}"
+                        );
+                        assert_eq!(
+                            commutator_routing::dns::upstream(kind, true).unwrap(),
+                            resolver
+                        );
+                    }
+                    checked.insert((
+                        order,
+                        rest,
+                        work.up,
+                        work.block,
+                        personal.up,
+                        personal.block,
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(checked.len(), 384);
+}
+
+#[test]
+fn additional_directions_keep_their_priority_up_to_the_settings_limit() {
+    for count in 4..=commutator_routing::settings::MAX_DIRECTIONS {
+        let last = count - 1;
+        let mut policy = Policy::new(count, Some(1));
+        policy.add_domain(last - 1, "project.test".into());
+        policy.add_domain(last, "api.project.test".into());
+        policy.add_domain(last, "last.test".into());
+        policy.add_network(last, "2001:db8:42::".parse().unwrap(), 48);
+
+        assert_eq!(policy.match_domain("api.project.test"), Some(last - 1));
+        assert_eq!(policy.match_domain("last.test"), Some(last));
+        assert_eq!(
+            policy.match_address("2001:db8:42::1".parse().unwrap(), None),
+            Some(last)
+        );
+        assert_eq!(policy.select(policy.match_domain("outside.test")), Some(1));
+    }
+}
 
 #[test]
 fn list_order_wins_over_the_longer_domain_suffix() {
@@ -53,6 +188,7 @@ fn outage_blocks_or_goes_direct_according_to_the_winning_direction() {
     assert_eq!(Path::TunnelDown.traffic(false), Traffic::Direct);
     assert_eq!(Path::Direct.traffic(true), Traffic::Direct);
     assert_eq!(Path::Unavailable.traffic(false), Traffic::Blocked);
+    assert_eq!(Path::Unavailable.traffic(true), Traffic::Blocked);
 }
 
 #[test]

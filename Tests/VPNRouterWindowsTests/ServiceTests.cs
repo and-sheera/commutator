@@ -56,6 +56,8 @@ namespace Commutator
                 PersistsRoutingRulesAndOutagePolicy(catalog);
                 ChoosesDirectionsByPriority(catalog);
                 ChecksDirectionOrdersAndOutages();
+                ChecksExtraDirectionsAndSharedProfiles();
+                ChecksSharedAndUnreachableAddresses(catalog);
                 Console.WriteLine("OK: every order of work, personal and direct keeps its priority and outage policy for DNS, IPv4 and IPv6.");
                 FollowsTheMacPolicyReference(catalog);
                 Console.WriteLine("OK: directions follow the Mac policy for nested networks, the rest, no direction for the rest and a direction without a VPN.");
@@ -1478,54 +1480,123 @@ namespace Commutator
             File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
         }
 
+        private sealed class PolicyCases
+        {
+            public Dictionary<string, string[]> Rules { get; set; }
+            public Dictionary<string, Dictionary<string, string>> Orders { get; set; }
+            public VpnState[] States { get; set; }
+        }
+
+        private sealed class VpnState
+        {
+            public bool Up { get; set; }
+            public bool Block { get; set; }
+            public string Work { get; set; }
+            public string Personal { get; set; }
+        }
+
         private static void ChecksDirectionOrdersAndOutages()
         {
+            PolicyCases cases;
+            using (var stream = typeof(ServiceTests).Assembly.GetManifestResourceStream("policy.json"))
+            using (var reader = new StreamReader(stream))
+                cases = new JavaScriptSerializer().Deserialize<PolicyCases>(reader.ReadToEnd());
+
             var ipv4 = IPAddress.Parse("192.0.2.42");
             var ipv6 = IPAddress.Parse("2001:db8:1::42");
-            const string host = "api.dev.office.test";
-            foreach (bool blockWork in new[] { true, false })
-            foreach (bool blockPersonal in new[] { true, false })
+            int checkedCases = 0;
+            foreach (var work in cases.States)
+            foreach (var personal in cases.States)
             {
-                var work = new RoutingDirection("work", "Работа", true, "work.ovpn",
-                    "office.test\n192.0.2.0/24\n2001:db8::/32", blockWork);
-                var personal = new RoutingDirection("personal", "Личный", true, "personal.ovpn",
-                    "dev.office.test\n192.0.2.0/25\n2001:db8:1::/48", blockPersonal);
-                var direct = new RoutingDirection("direct", "Напрямую", true, RoutingDirections.Direct,
-                    "api.dev.office.test\n192.0.2.42\n2001:db8:1::42");
-                var directions = new[] { work, personal, direct };
-                foreach (var first in directions)
-                foreach (var second in directions.Where(item => item != first))
-                foreach (var rest in directions.Concat(new RoutingDirection[] { null }))
+                var directions = new Dictionary<string, RoutingDirection>
                 {
-                    var third = directions.Single(item => item != first && item != second);
-                    var settings = new RoutingDirections(rest == null ? "" : rest.Id, new[] { first, second, third });
+                    { "work", new RoutingDirection("work", "Работа", true, "work.ovpn",
+                        string.Join("\n", cases.Rules["work"]), work.Block) },
+                    { "personal", new RoutingDirection("personal", "Личный", true, "personal.ovpn",
+                        string.Join("\n", cases.Rules["personal"]), personal.Block) },
+                    { "direct", new RoutingDirection("direct", "Напрямую", true, "direct",
+                        string.Join("\n", cases.Rules["direct"])) }
+                };
+                Func<string, bool> connected = profile => profile == "work.ovpn" ? work.Up : personal.Up;
+                var expected = new Dictionary<string, string>
+                {
+                    { "work", work.Work }, { "personal", personal.Personal }, { "direct", "direct" }, { "none", "direct" }
+                };
+                foreach (var order in cases.Orders)
+                foreach (var row in order.Value)
+                {
+                    var items = order.Key.Split(' ').Select(id => directions[id]).ToArray();
+                    var settings = new RoutingDirections(row.Key == "none" ? "" : row.Key, items);
                     var policy = new RoutingPolicy(settings, profile => DirectionRules.Empty);
-                    // The rest's parked rules cannot compete with an explicit match.
-                    var winner = first == rest ? second : first;
-                    var matched = policy.ForName(host);
+                    var matched = policy.ForName("api.dev.office.test");
                     var outside = policy.ForName("outside.test");
-                    if (matched != winner || outside != rest)
-                        throw new Exception("A parked list or a more specific suffix displaced the first matching direction.");
+                    Equal(row.Value, matched.Id);
+                    Equal(row.Key, outside == null ? "none" : outside.Id);
                     var filters = policy.Networks(Array.Empty<IPPrefix>()).ToArray();
                     foreach (var address in new[] { ipv4, ipv6 })
                     {
-                        Equal(winner.Id, policy.ForAddress(address, Array.Empty<string>()).Id);
-                        Equal(winner.Id, filters.Single(pair => pair.Key.Contains(address)).Value.Id);
+                        Equal(row.Value, policy.ForAddress(address, Array.Empty<string>()).Id);
+                        Equal(row.Value, filters.Single(pair => pair.Key.Contains(address)).Value.Id);
                     }
-                    foreach (bool workUp in new[] { true, false })
-                    foreach (bool personalUp in new[] { true, false })
-                    {
-                        Func<string, bool> connected = profile => profile == work.Profile ? workUp : personalUp;
-                        foreach (var target in new[] { matched, outside })
-                        {
-                            string expected = target == null || target == direct ? RoutingDirections.Direct :
-                                connected(target.Profile) ? target.Profile : target.BlockWhenDown ? null : RoutingDirections.Direct;
-                            string traffic = RoutingPolicy.TrafficProfile(target, connected);
-                            Equal(expected, traffic);
-                            Equal(expected, RoutingPolicy.ResolverProfile(traffic, profile => true));
-                        }
-                    }
+                    CheckTrafficAndDns(expected[row.Value], matched, connected);
+                    CheckTrafficAndDns(expected[row.Key], outside, connected);
+                    checkedCases++;
                 }
+            }
+            Equal("384", checkedCases.ToString());
+        }
+
+        private static void CheckTrafficAndDns(string expected, RoutingDirection direction, Func<string, bool> connected)
+        {
+            string profile = expected == null || expected == "direct" ? expected : expected + ".ovpn";
+            string traffic = RoutingPolicy.TrafficProfile(direction, connected);
+            Equal(profile, traffic);
+            Equal(profile, RoutingPolicy.ResolverProfile(traffic, vpn => true));
+        }
+
+        private static void ChecksExtraDirectionsAndSharedProfiles()
+        {
+            var pushed = DirectionRules.Parse("pushed.test\n198.51.100.0/24");
+            var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test");
+            var personal = new RoutingDirection("personal", "Личный", true, "personal.ovpn", "work.test");
+            var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "api.pushed.test\n198.51.100.42");
+            var off = new RoutingDirection("off", "Выключено", false, "direct", "work.test\nextra.test");
+            var extra = new RoutingDirection("extra", "Проект", true, "work.ovpn", "extra.test", false);
+            var unset = new RoutingDirection("unset", "Без VPN", true, "", "unset.test", false);
+            Func<RoutingDirection[], RoutingPolicy> make = items => new RoutingPolicy(
+                new RoutingDirections("personal", items), profile => profile == "personal.ovpn" ? pushed : DirectionRules.Empty);
+
+            // The fallback still receives server rules. Moving an exception above it must win.
+            var policy = make(new[] { off, personal, direct, work, extra, unset });
+            Equal("personal", policy.ForName("api.pushed.test").Id);
+            Equal("personal", policy.ForAddress(IPAddress.Parse("198.51.100.42"), Array.Empty<string>()).Id);
+            var reordered = make(new[] { direct, personal, work });
+            Equal("direct", reordered.ForName("api.pushed.test").Id);
+            Equal("direct", reordered.ForAddress(IPAddress.Parse("198.51.100.42"), Array.Empty<string>()).Id);
+
+            // Only work and extra share a tunnel. Their outage settings remain independent.
+            foreach (var row in new[]
+            {
+                new { Site = "work.test", Owner = "work", Up = "work", Down = (string)null },
+                new { Site = "extra.test", Owner = "extra", Up = "work", Down = "direct" },
+                new { Site = "unset.test", Owner = "unset", Up = (string)null, Down = (string)null },
+                new { Site = "outside.test", Owner = "personal", Up = "personal", Down = "personal" }
+            })
+            {
+                var match = policy.ForName(row.Site);
+                Equal(row.Owner, match.Id);
+                CheckTrafficAndDns(row.Up, match, profile => true);
+                CheckTrafficAndDns(row.Down, match, profile => profile != "work.ovpn");
+            }
+
+            var disabled = new RoutingDirection("personal", "Личный", false, "personal.ovpn", "work.test");
+            var withoutRest = make(new[] { disabled, work });
+            Equal("work", withoutRest.ForName("work.test").Id);
+            foreach (var match in new[] { withoutRest.ForName("outside.test"), withoutRest.ForName("api.pushed.test"),
+                withoutRest.ForAddress(IPAddress.Parse("198.51.100.42"), Array.Empty<string>()) })
+            {
+                if (match != null) throw new Exception("A disabled fallback claimed traffic.");
+                CheckTrafficAndDns("direct", match, profile => false);
             }
         }
 
@@ -1750,6 +1821,53 @@ namespace Commutator
             }
         }
 
+        private static void ChecksSharedAndUnreachableAddresses(string catalog)
+        {
+            string folder = Path.Combine(catalog, "policy-answers");
+            Directory.CreateDirectory(folder);
+            var system = new FakeRouting { Physical = 7 };
+            var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
+            var session = new SplitRoutingSession(folder, gateway, null, new[] { IPAddress.Parse("192.0.2.53") },
+                new DnsDiagnostics(), system);
+            try
+            {
+                session.InstallProtection(null, null);
+                var resolver = IPAddress.Parse("198.51.100.53");
+                var tunnel = new DnsUpstream(11) { Connected = true, AdapterDns = new[] { resolver } };
+                var tunnels = new Dictionary<string, DnsUpstream> { { "work.ovpn", tunnel } };
+                var settings = new RoutingDirections("", new[]
+                {
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
+                    new RoutingDirection("extra", "Проект", true, "work.ovpn", "extra.test", false)
+                });
+                session.Configure(settings, tunnels);
+                var shared = IPAddress.Parse("203.0.113.42");
+                foreach (string name in new[] { "work.test", "extra.test" })
+                {
+                    var upstream = session.SelectUpstream(name);
+                    Equal("11", upstream.Servers.Single().Index.ToString());
+                    session.AcceptAnswers(name, upstream, upstream.Servers, new[] { shared });
+                    Equal("11", system.Paths[shared]);
+                }
+
+                // A route via another adapter cannot authorize a positive DNS answer.
+                var unreachable = IPAddress.Parse("203.0.113.43");
+                system.RedirectedHost = unreachable;
+                Reject(() => session.AcceptAnswers("work.test", tunnel, tunnel.Servers, new[] { unreachable }));
+                Equal("11", system.Paths[shared]);
+
+                system.RedirectedHost = resolver;
+                session.Configure(settings, tunnels);
+                Equal("0", session.SelectUpstream("work.test").Servers.Length.ToString());
+                Equal("7", session.SelectUpstream("outside.test").Servers.Single().Index.ToString());
+            }
+            finally
+            {
+                session.StopAsync().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
         private static void ResolvesLocalSitesWithoutRoutingLoopback(string catalog)
         {
             string folder = Path.Combine(catalog, "dns-loopback");
@@ -1782,6 +1900,8 @@ namespace Commutator
                 var endpoint = IPAddress.Parse("192.0.2.8");
                 session.ResolveEndpoints(endpoint.ToString(), CancellationToken.None);
                 session.ReserveEndpoint(endpoint);
+                Equal("7 control", system.Paths[endpoint]);
+                Reject(() => session.AcceptAnswers("local.test", upstream, upstream.Servers, new[] { endpoint }));
                 upstream = session.SelectUpstream(endpoint.ToString());
                 Reject(() => session.AcceptAnswers(endpoint.ToString(), upstream, upstream.Servers, new[] { IPAddress.Loopback }));
             }
@@ -1871,12 +1991,12 @@ namespace Commutator
             Equal("12", system.Paths[IPAddress.Parse("192.0.2.7")]);
             // Link-local and multicast answers are refused; unique local ones keep their direction.
             upstream = session.SelectUpstream("work.test");
-            try
+            foreach (string address in new[] { "fe80::9", "ff02::1" })
             {
-                session.AcceptAnswers("work.test", upstream, upstream.Servers, new[] { IPAddress.Parse("fe80::9") });
-                throw new InvalidOperationException("A link-local answer must not bind.");
+                var local = IPAddress.Parse(address);
+                Reject(() => session.AcceptAnswers("work.test", upstream, upstream.Servers, new[] { local }));
+                if (system.Paths.ContainsKey(local)) throw new Exception("A link-local or multicast answer was bound.");
             }
-            catch (OpenVpnSessionException) { }
             session.AcceptAnswers("work.test", upstream, upstream.Servers, new[] { IPAddress.Parse("fd00:1::9") });
             Equal("11", system.Paths[IPAddress.Parse("fd00:1::9")]);
             if (!LeakProtection.LinkScope6.Select(scope => scope.ToString()).SequenceEqual(new[] { "fe80::/10", "ff00::/8" }) ||

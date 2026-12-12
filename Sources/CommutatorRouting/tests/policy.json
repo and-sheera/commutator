@@ -1,0 +1,21 @@
+{
+  "rules": {
+    "work": ["office.test", "192.0.2.0/24", "2001:db8::/32"],
+    "personal": ["dev.office.test", "192.0.2.0/25", "2001:db8:1::/48"],
+    "direct": ["api.dev.office.test", "192.0.2.42", "2001:db8:1::42"]
+  },
+  "orders": {
+    "work personal direct": {"none": "work", "work": "personal", "personal": "work", "direct": "work"},
+    "work direct personal": {"none": "work", "work": "direct", "personal": "work", "direct": "work"},
+    "personal work direct": {"none": "personal", "work": "personal", "personal": "work", "direct": "personal"},
+    "personal direct work": {"none": "personal", "work": "personal", "personal": "direct", "direct": "personal"},
+    "direct work personal": {"none": "direct", "work": "direct", "personal": "direct", "direct": "work"},
+    "direct personal work": {"none": "direct", "work": "direct", "personal": "direct", "direct": "personal"}
+  },
+  "states": [
+    {"up": true,  "block": true,  "work": "work",   "personal": "personal"},
+    {"up": true,  "block": false, "work": "work",   "personal": "personal"},
+    {"up": false, "block": true,  "work": null,     "personal": null},
+    {"up": false, "block": false, "work": "direct", "personal": "direct"}
+  ]
+}
