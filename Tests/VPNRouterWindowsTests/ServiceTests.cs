@@ -5,6 +5,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -20,8 +21,10 @@ namespace Commutator
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-packets" }))
             {
                 ChecksPacketPaths();
+                ChecksUdpPeers();
                 ChecksPacketHandoff();
                 ChecksNetworkHandoff();
+                ChecksGatewayHandoff();
                 ChecksRemovedSiteNetwork();
                 ChecksPacketExceptions();
                 Console.WriteLine("OK: IPv4 and IPv6 packet paths for TCP, UDP and QUIC.");
@@ -1875,6 +1878,7 @@ namespace Commutator
             public IPAddress FailNextPermit;
             public uint AddError = 5;
             public bool FailNextPolicy;
+            public bool RejectPolicies;
             public readonly List<RoutingStep> History = new List<RoutingStep>();
             private bool installed;
             public GuardMode Guard;
@@ -1900,6 +1904,10 @@ namespace Commutator
             public readonly HashSet<ManagedRoute> Routes = new HashSet<ManagedRoute>();
             public readonly Dictionary<IPAddress, FilterPermission> Paths = new Dictionary<IPAddress, FilterPermission>();
             public readonly HashSet<IPAddress> Open = new HashSet<IPAddress>();
+            public readonly HashSet<IPAddress> UdpPeers = new HashSet<IPAddress>();
+            public bool CannotListUdp;
+            public uint ReusedIndex;
+            public bool IsCurrentAdapter(uint index) { return index != ReusedIndex; }
             public FilterPolicy Policy;
             private uint physical;
             public uint Physical
@@ -1925,39 +1933,39 @@ namespace Commutator
             {
                 FilterPermission path;
                 if (Paths.TryGetValue(host, out path))
-                    foreach (var rule in LeakProtection.PathRule.For(LeakProtection.HostWeight, path.Index.Value, !path.ControlOnly))
+                    foreach (var rule in LeakProtection.PathRule.For(LeakProtection.Destination.Host, path.Index.Value,
+                        !path.ControlOnly, resolvers.Contains(host)))
                         yield return rule;
                 if (Policy == null) yield break;
                 foreach (var network in Policy.Networks.Where(pair => pair.Key.Contains(host)))
-                    foreach (var rule in LeakProtection.PathRule.For(LeakProtection.NetworkWeight, network.Value))
+                    foreach (var rule in LeakProtection.PathRule.For(LeakProtection.Destination.Network, network.Value))
                         yield return rule;
                 var fallback = IPPrefix.Host(host).IsIPv6 ? Policy.Fallback6 : Policy.Fallback;
-                foreach (var rule in LeakProtection.PathRule.For(LeakProtection.FallbackWeight, fallback))
+                foreach (var rule in LeakProtection.PathRule.For(LeakProtection.Destination.Fallback, fallback))
                     yield return rule;
             }
 
             // A socket keeps its original local interface, even when Windows
             // selects a different outbound interface for its next datagram.
             public bool CanSend(IPAddress host, uint source, uint outgoing, bool udp, int port,
-                string application = "browser.exe", bool system = false, bool repeat = false)
+                string application = "browser.exe", bool system = false, bool packetOnly = false)
             {
                 if (IPAddress.IsLoopback(host)) return true;
                 if (Policy != null && LeakProtection.LinkScope6.Any(prefix => prefix.Contains(host))) return true;
                 if (Policy != null && LeakProtection.UniqueLocal6.Contains(host) && !Paths.ContainsKey(host) &&
                     !Policy.Networks.Keys.Any(prefix => prefix.Contains(host)) && outgoing == Physical && source == Physical) return true;
-                FilterPermission path;
-                if (Paths.TryGetValue(host, out path) && path.Index == 0) return false;
+                var matches = RulesFor(host).Where(rule => rule.Index == 0 ||
+                    (rule.Index == source && (rule.Layer != LeakProtection.Stage.Packet || rule.Index == outgoing)))
+                    .OrderByDescending(rule => rule.Weight).ToArray();
+                if (matches.Any(rule => rule.Weight == LeakProtection.ClosedHostWeight ||
+                    (rule.Layer == LeakProtection.Stage.BlockNonDns && port != 53))) return false;
                 if (installed && system && source == Physical && BootstrapAllowed(application, host, port, udp))
                     return outgoing == Physical;
                 if (system && application == Proxy && port == 53 && resolvers.Contains(host))
                     return PermissionFor(host).Index == outgoing && source == outgoing;
                 if (port == 53) return false;
-                var matches = RulesFor(host).Where(rule => rule.Index == 0 ||
-                    (rule.Index == source && (!rule.Packet || rule.Index == outgoing))).OrderByDescending(rule => rule.Weight);
-                // Service-only destinations force ALE reauthorization. For an
-                // ordinary retransmission test the packet filter on its own.
-                if ((!repeat || path.ControlOnly) && matches.FirstOrDefault(rule => !rule.Packet).Index == 0) return false;
-                return matches.FirstOrDefault(rule => rule.Packet).Index != 0;
+                if (!packetOnly && matches.FirstOrDefault(rule => rule.Layer == LeakProtection.Stage.Ale).Index == 0) return false;
+                return matches.FirstOrDefault(rule => rule.Layer == LeakProtection.Stage.Packet).Index != 0;
             }
 
             public void ExpectSitePackets(IPAddress host, uint permitted)
@@ -1968,7 +1976,7 @@ namespace Commutator
                 foreach (bool repeat in new[] { false, true })
                 {
                     bool sent = CanSend(host, source, outgoing, protocol != "TCP", protocol == "UDP" ? 3478 : 443,
-                        repeat: repeat);
+                        packetOnly: repeat);
                     if (sent != (source == permitted && outgoing == permitted))
                         throw new Exception(string.Format("{0} to {1} from {2} via {3}: allowed={4}, expected path {5}.",
                             protocol, host, source, outgoing, sent, permitted));
@@ -2048,7 +2056,12 @@ namespace Commutator
                 Record("remove", result, route.Address);
                 return result;
             }
-            public ICollection<IPAddress> OpenConnections() { return Open; }
+            public ICollection<IPAddress> OpenConnections() { return new HashSet<IPAddress>(Open); }
+            public bool AddUdpPeers(ICollection<IPAddress> open)
+            {
+                foreach (var address in UdpPeers) open.Add(address);
+                return !CannotListUdp;
+            }
             public IRoutingFilters OpenFilters(uint networkIndex) { return this; }
 
             private readonly List<TransportPermission> transports = new List<TransportPermission>();
@@ -2086,7 +2099,7 @@ namespace Commutator
             public void SetPolicy(FilterPolicy policy, IEnumerable<IPAddress> invalidate)
             {
                 // A failed filter transaction leaves both the previous policy and host rules intact.
-                if (FailNextPolicy)
+                if (FailNextPolicy || RejectPolicies)
                 {
                     FailNextPolicy = false;
                     Record("policy", 5);
@@ -2247,6 +2260,28 @@ namespace Commutator
             }
         }
 
+        private static void ChecksUdpPeers()
+        {
+            // Synthetic FWPS_ALE_ENDPOINT_PROPERTIES0. WFP stores IPv4 as a
+            // host-order integer and IPv6 as 16 bytes, including mapped IPv4.
+            foreach (var ip in new[] { "203.0.113.42", "2001:db8:7::42", "::ffff:203.0.113.42" })
+            {
+                var address = IPAddress.Parse(ip);
+                var bytes = address.GetAddressBytes();
+                var record = new byte[96];
+                if (bytes.Length == 4) Array.Reverse(bytes);
+                else record[8] = 1;
+                bytes.CopyTo(record, 28);
+                var pinned = GCHandle.Alloc(record, GCHandleType.Pinned);
+                try
+                {
+                    var expected = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+                    Equal(expected.ToString(), LeakProtection.UdpPeer(pinned.AddrOfPinnedObject()).ToString());
+                }
+                finally { pinned.Free(); }
+            }
+        }
+
         private static void ChecksPacketPaths()
         {
             foreach (var site in new[] { IPAddress.Parse("2001:db8::42"), IPAddress.Parse("203.0.113.42") })
@@ -2275,6 +2310,20 @@ namespace Commutator
                 network.RedirectedHost = null;
                 trial.Session.RetryRoutes();
                 network.ExpectSitePackets(site, 11);
+                network.Open.Clear();
+                network.UdpPeers.Add(site);
+                trial.Advance(61);
+                trial.Session.MaintainBindings();
+                network.ExpectSitePackets(site, 11);
+                network.UdpPeers.Clear();
+                network.CannotListUdp = true;
+                trial.Advance(61);
+                trial.Session.MaintainBindings();
+                network.ExpectSitePackets(site, 11);
+                network.CannotListUdp = false;
+                trial.Advance(10);
+                trial.Session.MaintainBindings();
+                network.ExpectSitePackets(site, 12);
             }
         }
 
@@ -2321,6 +2370,13 @@ namespace Commutator
                 network.ExpectSitePackets(site, 0);
                 trial.Configure(13);
                 network.ExpectSitePackets(site, 13);
+                network.ReusedIndex = 13;
+                session.RetryRoutes();
+                network.ExpectSitePackets(site, 0);
+                network.ExpectSitePackets(unrelated, 12);
+                trial.Configure(13);
+                network.ExpectSitePackets(site, 0);
+                network.ReusedIndex = 0;
                 trial.Configure(13, supportsIPv6: false);
                 network.ExpectSitePackets(site, IPPrefix.Host(site).IsIPv6 ? 0u : 13u);
                 foreach (uint reused in new uint[] { 7, 12 })
@@ -2372,6 +2428,34 @@ namespace Commutator
                 network.ExpectSitePackets(site, 0);
                 configure(work, personal);
                 network.ExpectSitePackets(site, 11);
+                network.RejectPolicies = true;
+                Reject(() => configure(personal, work));
+                network.ExpectSitePackets(site, 0);
+                network.ExpectExit(0);
+                if (network.Guard == GuardMode.Off) throw new Exception("Lost the base guard after WFP failure.");
+            }
+        }
+
+        private static void ChecksGatewayHandoff()
+        {
+            foreach (string rule in new[] { "work.test", "203.0.113.0/24", "" })
+            using (var trial = new RoutingTrial())
+            {
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn", rule);
+                var tunnel = new DnsUpstream(11) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
+                Action configure = () => trial.Session.Configure(new RoutingDirections(rule == "" ? work.Id : "", new[] { work }),
+                    new Dictionary<string, DnsUpstream> { { work.Profile, tunnel } });
+                configure();
+                if (rule == "work.test") trial.Answer(RoutingTrial.Work);
+                var network = trial.Network;
+                network.ExpectSitePackets(trial.Site, 11);
+                int start = network.History.Count;
+                tunnel.NextHop = 1;
+                configure();
+                var removal = network.History.Skip(start).First(step => step.Operation == "remove");
+                if (removal.Permission.Index != 0)
+                    throw new Exception("Traffic was still allowed during a gateway change on the same adapter.");
+                network.ExpectSitePackets(trial.Site, 11);
             }
         }
 
@@ -2426,14 +2510,24 @@ namespace Commutator
                 network.ExpectSitePackets(trial.Site, 11);
 
                 var endpoint = IPAddress.Parse("192.0.2.8");
+                var direct = session.SelectUpstream(RoutingTrial.Direct);
+                session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { endpoint });
+                network.Open.Add(endpoint);
+                network.ExpectSitePackets(endpoint, 7);
                 var release = session.ReserveTransport(new TransportPermission("wireguard.exe", endpoint, true));
-                network.ExpectSitePackets(endpoint, 0);
-                if (!network.CanSend(endpoint, 7, 7, true, 51820, "wireguard.exe", true) ||
-                    network.CanSend(endpoint, 7, 7, true, 51820, "wireguard.exe", false) ||
-                    network.CanSend(endpoint, 7, 7, false, 51820, "wireguard.exe", true))
+                // The engine shares its IP path with the old socket. The changed
+                // ALE policy must deny that socket when Windows reauthorizes it.
+                foreach (bool udp in new[] { false, true })
+                    if (network.CanSend(endpoint, 7, 7, udp, 443) ||
+                        network.CanSend(endpoint, 11, 7, udp, 443, packetOnly: true))
+                        throw new Exception("A browser kept access to a newly reserved VPN endpoint.");
+                if (!network.CanSend(endpoint, 7, 7, udp: true, port: 51820, application: "wireguard.exe", system: true) ||
+                    network.CanSend(endpoint, 7, 7, udp: true, port: 51820, application: "wireguard.exe", system: false) ||
+                    network.CanSend(endpoint, 7, 7, udp: false, port: 51820, application: "wireguard.exe", system: true))
                     throw new Exception("A transport permit must be limited to the engine under LocalSystem.");
                 release();
-                network.ExpectSitePackets(endpoint, 0);
+                if (network.CanSend(endpoint, 7, 7, udp: true, port: 51820, application: "wireguard.exe", system: true))
+                    throw new Exception("The revoked transport permit is still active.");
 
                 foreach (var server in new[] { work.Servers.Single(), session.SelectUpstream(RoutingTrial.Direct).Servers.Single() })
                 foreach (bool udp in new[] { false, true })
@@ -3093,9 +3187,11 @@ namespace Commutator
                 network.Watched = resolver;
                 session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { resolver });
                 network.ExpectExit(7);
+                network.ExpectSitePackets(resolver, 7);
                 network.Open.Add(resolver);
                 Reject(() => session.AcceptAnswers(RoutingTrial.Work, work, work.Servers, new[] { resolver }));
                 network.ExpectExit(0);
+                network.ExpectSitePackets(resolver, 0);
                 Equal("7 control", network.Paths[resolver]);
                 Equal("conflict", session.DescribeSite("", resolver.ToString())[2]);
                 Equal("7", direct.Servers.Single().Index.ToString());

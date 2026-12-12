@@ -55,6 +55,7 @@ namespace Commutator
         private const uint Persistent = 1, FilterMissing = 0x80320003, SublayerMissing = 0x80320007;
         private readonly uint networkIndex;
         private readonly ulong networkLuid;
+        private readonly Dictionary<uint, ulong> identities = new Dictionary<uint, ulong>();
         private string proxyPath;
         private readonly Dictionary<uint, AdapterGuard> guardedAdapters = new Dictionary<uint, AdapterGuard>();
         private readonly List<ulong> policy = new List<ulong>();
@@ -241,6 +242,9 @@ namespace Commutator
             }
         }
 
+        internal enum Destination : byte { Fallback = FallbackWeight, Network = NetworkWeight, Host = HostWeight }
+        internal enum Stage { Ale, Packet, BlockNonDns }
+
         // A specific destination needs its own deny below its permit, otherwise
         // another adapter can match a broader rule on ALE reauthorization.
         // Keep the two in separate WFP weight ranges.
@@ -248,26 +252,29 @@ namespace Commutator
         {
             public readonly byte Weight;
             public readonly uint Index;
-            public readonly bool Packet;
+            public readonly Stage Layer;
 
-            private PathRule(byte weight, uint index, bool packet)
+            private PathRule(byte weight, uint index, Stage layer)
             {
                 Weight = weight;
                 Index = index;
-                Packet = packet;
+                Layer = layer;
             }
 
-            public static IEnumerable<PathRule> For(byte weight, uint index, bool traffic = true)
+            public static IEnumerable<PathRule> For(Destination destination, uint index, bool traffic = true, bool resolver = false)
             {
-                if (weight != FallbackWeight)
+                byte weight = (byte)destination;
+                if (destination != Destination.Fallback)
                 {
-                    if (index == 0 && weight == HostWeight) weight = ClosedHostWeight;
-                    yield return new PathRule(weight, 0, false);
-                    yield return new PathRule(weight, 0, true);
+                    if (index == 0 && destination == Destination.Host) weight = ClosedHostWeight;
+                    yield return new PathRule(weight, 0, Stage.Ale);
+                    yield return new PathRule(weight, 0, Stage.Packet);
                 }
                 if (index == 0) yield break;
-                if (traffic) yield return new PathRule((byte)(weight + 1), index, false);
-                yield return new PathRule((byte)(weight + 1), index, true);
+                if (traffic) yield return new PathRule((byte)(weight + 1), index, Stage.Ale);
+                // The IP layer cannot distinguish DNS from an already authorized site on the same adapter.
+                else if (resolver) yield return new PathRule(weight, 0, Stage.BlockNonDns);
+                yield return new PathRule((byte)(weight + 1), index, Stage.Packet);
             }
         }
 
@@ -276,7 +283,13 @@ namespace Commutator
             foreach (var rule in rules)
             {
                 ulong luid = rule.Index == 0 ? 0 : Luid(rule.Index);
-                foreach (Guid layer in rule.Packet ? new[] { Packet(v6) } : Ale(v6))
+                if (rule.Layer == Stage.BlockNonDns)
+                {
+                    yield return Add(OutboundTransportV4, rule.Weight, Block, destination(),
+                        Scalar(RemotePort, UInt16, DnsPort, NotEqual));
+                    continue;
+                }
+                foreach (Guid layer in rule.Layer == Stage.Packet ? new[] { Packet(v6) } : Ale(v6))
                 {
                     var conditions = new List<Condition>();
                     if (destination != null) conditions.Add(destination());
@@ -285,7 +298,7 @@ namespace Commutator
                         // The source address belongs to the original socket. Check
                         // the current outbound interface independently on every packet.
                         conditions.Add(Number(LocalInterface, luid));
-                        if (rule.Packet) conditions.Add(Scalar(InterfaceIndex, UInt32, rule.Index));
+                        if (rule.Layer == Stage.Packet) conditions.Add(Scalar(InterfaceIndex, UInt32, rule.Index));
                     }
                     yield return Add(layer, rule.Weight, rule.Index == 0 ? Block : Permit, conditions.ToArray());
                 }
@@ -302,7 +315,7 @@ namespace Commutator
             foreach (uint index in tunnels)
             {
                 ulong luid;
-                if (ConvertInterfaceIndexToLuid(index, out luid) == 0)
+                if (ConvertInterfaceIndexToLuid(index, out luid) == 0 && MatchesAdapter(index, luid))
                     adapters.Add(index, luid);
             }
             var expired = guardedAdapters.Where(pair =>
@@ -321,10 +334,10 @@ namespace Commutator
                     foreach (var scope in LinkScope6) next.Add(Add(layer, EssentialWeight, Permit, Address(scope)));
                     next.Add(Add(layer, UniqueLocalWeight, Permit, Address(UniqueLocal6)));
                 }
-                next.AddRange(AddRules(false, PathRule.For(FallbackWeight, fallback)));
-                next.AddRange(AddRules(true, PathRule.For(FallbackWeight, fallback6)));
+                next.AddRange(AddRules(false, PathRule.For(Destination.Fallback, fallback)));
+                next.AddRange(AddRules(true, PathRule.For(Destination.Fallback, fallback6)));
                 foreach (var pair in networks)
-                    next.AddRange(AddRules(pair.Key.IsIPv6, PathRule.For(NetworkWeight, pair.Value), () => Address(pair.Key)));
+                    next.AddRange(AddRules(pair.Key.IsIPv6, PathRule.For(Destination.Network, pair.Value), () => Address(pair.Key)));
                 // Keep the source guard until the adapter disappears, including while a removed tunnel is closing.
                 foreach (var adapter in adapters.Where(pair => !guards.ContainsKey(pair.Key)))
                     guards.Add(adapter.Key, new AdapterGuard
@@ -400,16 +413,11 @@ namespace Commutator
         private IEnumerable<ulong> AddPath(IPAddress address, uint index, bool resolver, bool allowTraffic)
         {
             bool v6 = address.AddressFamily == AddressFamily.InterNetworkV6;
-            foreach (ulong id in AddRules(v6, PathRule.For(HostWeight, index, allowTraffic), () => Address(address)))
+            foreach (ulong id in AddRules(v6, PathRule.For(Destination.Host, index, allowTraffic, resolver), () => Address(address)))
                 yield return id;
             if (index == 0) yield break;
             if (resolver && index != networkIndex)
                 foreach (ulong id in AllowService(proxyPath, address, Luid(index), dns: true)) yield return id;
-            // ALE restricts new connections. The IP layer cannot distinguish DNS
-            // from previously authorized site traffic on the same adapter.
-            if (resolver && !allowTraffic && !v6)
-                yield return Add(OutboundTransportV4, HostWeight, Block, Address(address),
-                    Scalar(RemotePort, UInt16, DnsPort, NotEqual));
         }
 
         private static Guid[] Ale(bool v6) { return v6 ? AleLayers6 : AleLayers; }
@@ -422,11 +430,70 @@ namespace Commutator
                 Check(FwpmFilterDeleteById0(engine, filter));
         }
 
-        private static ulong Luid(uint index)
+        // Windows can recycle an index while an old tunnel still reports it.
+        // Only a new routing session can establish a different identity for it.
+        private bool MatchesAdapter(uint index, ulong luid)
+        {
+            ulong expected;
+            if (identities.TryGetValue(index, out expected)) return expected == luid;
+            identities.Add(index, luid);
+            return true;
+        }
+
+        public bool IsCurrentAdapter(uint index)
+        {
+            ulong luid;
+            return ConvertInterfaceIndexToLuid(index, out luid) == 0 && MatchesAdapter(index, luid);
+        }
+
+        private ulong Luid(uint index)
         {
             ulong luid;
             Check(ConvertInterfaceIndexToLuid(index, out luid));
+            if (!MatchesAdapter(index, luid))
+                throw new OpenVpnSessionException("Сетевой интерфейс изменился. Перезапустите маршрутизацию.");
             return luid;
+        }
+
+        // The UDP listener table lacks remote addresses. Keep DNS bindings for
+        // peers reported by ALE, and postpone expiry on an incomplete snapshot.
+        public bool AddUdpPeers(ICollection<IPAddress> open)
+        {
+            var filter = new EndpointTemplate { Protocol = new Value { Type = UInt8, Data = (IntPtr)ProtocolType.Udp } };
+            IntPtr cursor;
+            if (FwpsAleEndpointCreateEnumHandle0(engine, ref filter, out cursor) != 0) return false;
+            try
+            {
+                const int batch = 128;
+                uint count;
+                do
+                {
+                    IntPtr entries;
+                    if (FwpsAleEndpointEnum0(engine, cursor, batch, out entries, out count) != 0) return false;
+                    try
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var entry = Marshal.ReadIntPtr(entries, i * IntPtr.Size);
+                            var peer = UdpPeer(entry);
+                            if (peer != null) open.Add(peer);
+                        }
+                    }
+                    finally { if (entries != IntPtr.Zero) FwpmFreeMemory0(ref entries); }
+                } while (count == batch);
+                return true;
+            }
+            finally { FwpsAleEndpointDestroyEnumHandle0(engine, cursor); }
+        }
+
+        internal static IPAddress UdpPeer(IntPtr entry)
+        {
+            var peer = (EndpointProperties)Marshal.PtrToStructure(entry, typeof(EndpointProperties));
+            if (peer.Version == 0) return new IPv4Network(peer.Remote4, 32).Address;
+            if (peer.Version != 1) return null;
+            var bytes = BitConverter.GetBytes(peer.Remote6First).Concat(BitConverter.GetBytes(peer.Remote6Last));
+            var address = new IPAddress(bytes.ToArray());
+            return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
         }
 
         public void Close()
@@ -573,6 +640,19 @@ namespace Commutator
         private struct Value { public uint Type; public IntPtr Data; }
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct EndpointTemplate { public Value Local, Remote, Protocol, LocalPort, RemotePort; }
+
+        // Only the prefix of FWPS_ALE_ENDPOINT_PROPERTIES0 through remoteAddress.
+        [StructLayout(LayoutKind.Explicit)]
+        private struct EndpointProperties
+        {
+            [FieldOffset(8)] public uint Version;
+            [FieldOffset(28)] public uint Remote4;
+            [FieldOffset(28)] public ulong Remote6First;
+            [FieldOffset(36)] public ulong Remote6Last;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct Condition { public Guid Key; public uint Match; public Value Value; }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -626,6 +706,15 @@ namespace Commutator
 
         [DllImport("fwpuclnt.dll")]
         private static extern void FwpmFreeMemory0(ref IntPtr memory);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpsAleEndpointCreateEnumHandle0(IntPtr engine, ref EndpointTemplate filter, out IntPtr cursor);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpsAleEndpointEnum0(IntPtr engine, IntPtr cursor, uint size, out IntPtr entries, out uint count);
+
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpsAleEndpointDestroyEnumHandle0(IntPtr engine, IntPtr cursor);
 
         [DllImport("fwpuclnt.dll")]
         private static extern uint FwpmSubLayerAdd0(IntPtr engine, ref Sublayer sublayer, IntPtr security);

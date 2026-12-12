@@ -36,8 +36,10 @@ namespace Commutator
         private Dictionary<string, DnsUpstream> upstreams = new Dictionary<string, DnsUpstream>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<IPAddress, int> endpoints = new Dictionary<IPAddress, int>();
         private RoutingPolicy policy;
+        private RoutingDirections configured;
+        private HashSet<uint> rejectedAdapters;
         private IReadOnlyDictionary<IPPrefix, uint> networks = new Dictionary<IPPrefix, uint>();
-        private FilterPolicy published = new FilterPolicy(0, 0, Array.Empty<uint>(), new Dictionary<IPPrefix, uint>());
+        private FilterPolicy published = new FilterPolicy(0, 0, Array.Empty<DnsUpstream>(), new Dictionary<IPPrefix, uint>());
         private Dictionary<IPAddress, DnsUpstream> resolvers = new Dictionary<IPAddress, DnsUpstream>();
         private readonly Dictionary<IPAddress, DateTime> resolverRouteSnapshots = new Dictionary<IPAddress, DateTime>();
         private readonly Dictionary<string, IPAddress[]> endpointNames = new Dictionary<string, IPAddress[]>(StringComparer.OrdinalIgnoreCase);
@@ -123,7 +125,7 @@ namespace Commutator
                 .Distinct().ToArray();
         }
 
-        public bool IsRunning { get { return proxy != null && proxy.IsRunning; } }
+        public bool IsRunning { get { return protection != null && proxy != null && proxy.IsRunning; } }
         public bool HasNetworkDns { get { return direct.Servers.Length != 0; } }
 
         public IPAddress[] ResolveEndpoints(string name, CancellationToken stop)
@@ -250,6 +252,8 @@ namespace Commutator
             lock (gate)
             {
                 policyReady = false;
+                if (protection == null)
+                    throw new OpenVpnSessionException("Сеанс сетевой фильтрации Windows остановлен.");
                 // Invalidate in-flight queries even for tunnels removed by this configuration.
                 foreach (var old in upstreams.Values)
                     old.Servers = Array.Empty<DnsServer>();
@@ -260,7 +264,9 @@ namespace Commutator
                 {
                     foreach (var pair in upstreams)
                         pair.Value.FallbackDns = pair.Value.HasOwnDns ? Array.Empty<IPAddress>() : ReadFallbackDns(pair.Key);
-                    policy = new RoutingPolicy(settings, ServerRules, upstreams, policyCall, direct.Index);
+                    configured = settings;
+                    rejectedAdapters = RejectedAdapters();
+                    policy = new RoutingPolicy(settings, ServerRules, upstreams, policyCall, rejectedAdapters);
                     var exceptions = new[] { new IPPrefix(IPAddress.Parse("127.0.0.0"), 8) }
                         .Concat(endpoints.Keys.Concat(networkDns).Select(IPPrefix.Host));
                     networks = policy.Networks(exceptions).ToDictionary(pair => pair.Key,
@@ -271,8 +277,8 @@ namespace Commutator
                     // Without a complete layout even a former direct exception may now be
                     // protected. Reapply every invalidated host when the next plan succeeds.
                     pendingPaths.UnionWith(bindings.Keys.Where(address => !endpoints.ContainsKey(address)));
-                    InstallPolicy(new FilterPolicy(0, 0, TunnelIndices(),
-                        new Dictionary<IPPrefix, uint>()), pendingPaths);
+                    RevokeAfterFailure(() => InstallPolicy(new FilterPolicy(0, 0, TunnelAdapters(),
+                        new Dictionary<IPPrefix, uint>()), pendingPaths));
                     throw;
                 }
                 fallbackIndex = PathIndex(policy.DecisionFor(policy.Fallback));
@@ -600,7 +606,7 @@ namespace Commutator
                     diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
                     return false;
                 }
-                if (server.Index == 0 || server.Index != upstream.Index ||
+                if (server.Index == 0 || server.Index != upstream.Index || !protection.IsCurrentAdapter(server.Index) ||
                     (upstream != direct && (!upstream.Connected || upstream.Index == direct.Index)))
                 {
                     diagnostics.RejectResolver(upstream.Index, server.Index);
@@ -729,17 +735,16 @@ namespace Commutator
             var changes = new Dictionary<IPAddress, AddressPath>();
             // A learned site may have used its network's route without needing
             // a host row. Close it before removing that route, even on the same VPN.
-            var withdrawn = reconfigure ? published.Networks.Where(pair =>
-            {
-                uint index;
-                return !networks.TryGetValue(pair.Key, out index) || index != pair.Value;
-            }).Select(pair => pair.Key).ToArray() : Array.Empty<IPPrefix>();
+            var transition = reconfigure ? ConfirmedPolicy().DuringChangeFrom(published) : null;
+            var withdrawn = reconfigure ? published.Networks.Where(pair => transition.Networks[pair.Key] != pair.Value)
+                .Select(pair => pair.Key).ToArray() : Array.Empty<IPPrefix>();
             var addresses = reconfigure ? bindings.Keys.AsEnumerable() : affected.Distinct();
             foreach (var address in addresses)
             {
                 var binding = bindings[address];
                 var wanted = HostPath(address, binding);
                 if (!Equals(wanted, binding.Path) || pendingPaths.Contains(address) ||
+                    (reconfigure && wanted != null && !IPPrefix.Host(address).IsIPv6 && !transition.SameGateway(published, wanted.Index)) ||
                     (wanted != null && wanted.Traffic && wanted.Index != 0 &&
                      (withdrawn.Any(prefix => prefix.Contains(address)) ||
                       !UsesExpectedRoute(address, wanted.Index, DnsFailure.AnswerRouteNotSelected))))
@@ -750,17 +755,31 @@ namespace Commutator
             pendingPaths.UnionWith(changes.Keys);
             try
             {
-                PublishPaths(reconfigure, changes);
+                PublishPaths(transition, changes);
             }
             catch
             {
                 // A failed transaction leaves the old permits intact. A later
                 // failure may instead have committed only some of the new ones.
                 // Revoke both before handing the error back to the caller.
-                protection.AllowDestinations(0, pendingPaths);
+                RevokeAfterFailure(() => protection.AllowDestinations(0, pendingPaths));
                 throw;
             }
             return changes.Count != 0;
+        }
+
+        private void RevokeAfterFailure(Action revoke)
+        {
+            if (protection == null) return;
+            try { revoke(); }
+            catch
+            {
+                // If WFP cannot even commit a denial, dropping the dynamic
+                // session leaves only the independent base guard in force.
+                policyReady = false;
+                RemoveProtection();
+                throw;
+            }
         }
 
         private void InstallPolicy(FilterPolicy next, IEnumerable<IPAddress> invalidate)
@@ -769,9 +788,18 @@ namespace Commutator
             published = next;
         }
 
-        private IEnumerable<uint> TunnelIndices()
+        private IEnumerable<DnsUpstream> TunnelAdapters()
         {
-            return upstreams.Values.Select(path => path.Index).Where(index => index != 0 && index != direct.Index).Distinct();
+            return upstreams.Values.Where(path => path.Index != 0 && path.Index != direct.Index);
+        }
+
+        private HashSet<uint> RejectedAdapters()
+        {
+            var rejected = new HashSet<uint> { 0, direct.Index };
+            foreach (var adapter in TunnelAdapters())
+                if (adapter.Connected && !protection.IsCurrentAdapter(adapter.Index))
+                    rejected.Add(adapter.Index);
+            return rejected;
         }
 
         private FilterPolicy ConfirmedPolicy()
@@ -789,19 +817,18 @@ namespace Commutator
                 var prefix = new IPPrefix(route.Address, route.Prefix);
                 if (confirmed.ContainsKey(prefix)) confirmed[prefix] = 0;
             }
-            return new FilterPolicy(v4, v6, TunnelIndices(), confirmed);
+            return new FilterPolicy(v4, v6, TunnelAdapters(), confirmed);
         }
 
-        private void PublishPaths(bool reconfigure, Dictionary<IPAddress, AddressPath> changes)
+        private void PublishPaths(FilterPolicy transition, Dictionary<IPAddress, AddressPath> changes)
         {
-            if (reconfigure)
+            if (transition != null)
             {
-                var transition = ConfirmedPolicy().DuringChangeFrom(published);
                 try { InstallPolicy(transition, changes.Keys); }
                 catch (OpenVpnSessionException)
                 {
                     // Retry only the closing transaction. No route has moved yet.
-                    InstallPolicy(transition, changes.Keys);
+                    RevokeAfterFailure(() => InstallPolicy(transition, changes.Keys));
                     throw;
                 }
                 ReplaceRoutes(changes);
@@ -908,6 +935,11 @@ namespace Commutator
             {
                 if (!policyReady)
                     return;
+                if (!rejectedAdapters.SetEquals(RejectedAdapters()))
+                {
+                    Configure(configured, upstreams);
+                    return;
+                }
                 // An existing flow may outlive the DNS query and a change of
                 // best route. Revoke the host permit even without another lookup.
                 foreach (var pair in bindings)
@@ -943,7 +975,7 @@ namespace Commutator
                 if (!bindings.Values.Any(binding => binding.Dns.HasLiveNames))
                     return;
                 var open = system.OpenConnections();
-                if (open == null)
+                if (open == null || !protection.AddUdpPeers(open))
                     return;
                 bool changed = false;
                 foreach (var pair in bindings.Where(pair => pair.Value.Dns.HasLiveNames))
@@ -1038,7 +1070,7 @@ namespace Commutator
             bool interfaceBound = false)
         {
             var selected = interfaceBound ? system.BestRouteOnInterface(address, index) : system.BestRoute(address);
-            if (selected.UsesAdapter(index, minimumPrefix))
+            if (selected.UsesAdapter(index, minimumPrefix) && protection.IsCurrentAdapter(index))
                 return true;
             diagnostics.RecordRoute(failure, index, address.AddressFamily == AddressFamily.InterNetworkV6,
                 minimumPrefix, selected);

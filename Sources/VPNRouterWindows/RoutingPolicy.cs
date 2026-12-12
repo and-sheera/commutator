@@ -101,7 +101,7 @@ namespace Commutator
 
         public RoutingPolicy(RoutingDirections settings, Func<string, DirectionRules> serverRules,
             IDictionary<string, DnsUpstream> tunnels = null, Func<string, object, object> call = null,
-            uint networkIndex = 0)
+            IEnumerable<uint> rejectedAdapters = null)
         {
             this.call = call ?? RoutingCore.Call;
             active = settings.Items.Where(item => item.Enabled).ToArray();
@@ -126,7 +126,7 @@ namespace Commutator
             // a direct exit, even for directions that allow fallback on outage.
             var ambiguous = new HashSet<uint>(tunnels.Values.Where(tunnel => tunnel.Connected)
                 .GroupBy(tunnel => tunnel.Index).Where(group => group.Count() > 1).Select(group => group.Key));
-            ambiguous.Add(networkIndex);
+            if (rejectedAdapters != null) ambiguous.UnionWith(rejectedAdapters);
             foreach (var direction in active.Concat(new RoutingDirection[] { null }))
             {
                 string id = direction == null ? "" : direction.Id;

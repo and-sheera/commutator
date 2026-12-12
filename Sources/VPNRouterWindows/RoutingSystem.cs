@@ -100,13 +100,26 @@ namespace Commutator
         public readonly uint Fallback, Fallback6;
         public readonly uint[] Tunnels;
         public readonly IReadOnlyDictionary<IPPrefix, uint> Networks;
+        private readonly Dictionary<uint, uint> gateways;
 
-        public FilterPolicy(uint fallback, uint fallback6, IEnumerable<uint> tunnels, IReadOnlyDictionary<IPPrefix, uint> networks)
+        public FilterPolicy(uint fallback, uint fallback6, IEnumerable<DnsUpstream> tunnels, IReadOnlyDictionary<IPPrefix, uint> networks)
+            : this(fallback, fallback6, tunnels.GroupBy(path => path.Index).ToDictionary(group => group.Key,
+                group => group.First().NextHop), networks) { }
+
+        private FilterPolicy(uint fallback, uint fallback6, Dictionary<uint, uint> gateways, IReadOnlyDictionary<IPPrefix, uint> networks)
         {
             Fallback = fallback;
             Fallback6 = fallback6;
-            Tunnels = tunnels.ToArray();
+            this.gateways = gateways;
+            Tunnels = gateways.Keys.ToArray();
             Networks = networks;
+        }
+
+        public bool SameGateway(FilterPolicy previous, uint index)
+        {
+            uint before, after;
+            return gateways.TryGetValue(index, out after) == previous.gateways.TryGetValue(index, out before) &&
+                before == after;
         }
 
         // A removed prefix must not drop through to the fallback until its
@@ -117,10 +130,11 @@ namespace Commutator
             {
                 uint before, after;
                 return previous.Networks.TryGetValue(prefix, out before) &&
-                    Networks.TryGetValue(prefix, out after) && before == after ? after : 0u;
+                    Networks.TryGetValue(prefix, out after) && before == after &&
+                    (prefix.IsIPv6 || SameGateway(previous, after)) ? after : 0u;
             });
-            return new FilterPolicy(Fallback == previous.Fallback ? Fallback : 0,
-                Fallback6 == previous.Fallback6 ? Fallback6 : 0, Tunnels, common);
+            return new FilterPolicy(Fallback == previous.Fallback && SameGateway(previous, Fallback) ? Fallback : 0,
+                Fallback6 == previous.Fallback6 ? Fallback6 : 0, gateways, common);
         }
     }
 
@@ -142,6 +156,8 @@ namespace Commutator
     {
         void Install(IPAddress[] networkDns, string proxyPath);
         Action AllowTransport(TransportPermission permission);
+        bool AddUdpPeers(ICollection<IPAddress> open);
+        bool IsCurrentAdapter(uint index);
         void SetPolicy(FilterPolicy policy, IEnumerable<IPAddress> invalidate);
         void ForgetDestinations(IEnumerable<IPAddress> addresses);
         void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false, bool allowTraffic = true);
