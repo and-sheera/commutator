@@ -1332,7 +1332,7 @@ export component DesktopWindow inherits Window {
                             }
                         }
                         // The list's edge moves, as the split view's divider on the Mac.
-                        Rectangle {
+                        route-divider := Rectangle {
                             width: 1px;
                             background: Palette.border;
                             TouchArea {
@@ -1340,7 +1340,7 @@ export component DesktopWindow inherits Window {
                                 mouse-cursor: col-resize;
                                 moved => {
                                     if self.pressed {
-                                        root.list-width = max(180px, min(400px, directions.width + self.mouse-x - self.pressed-x));
+                                        root.list-width = max(directions.min-width, min(400px, directions.width + self.mouse-x - self.pressed-x));
                                     }
                                 }
                             }

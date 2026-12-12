@@ -2848,6 +2848,29 @@ mod tests {
             settle();
         }
 
+        fn resize(&self, size: slint::LogicalSize) {
+            self.window.window().set_size(size);
+            settle();
+        }
+
+        fn press_key(&self, key: Key) {
+            let window = self.window.window();
+            window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            settle();
+        }
+
+        fn scroll_down(&self, over: ElementHandle, distance: f32) {
+            self.window
+                .window()
+                .dispatch_event(WindowEvent::PointerScrolled {
+                    position: over.absolute_position(),
+                    delta_x: 0.,
+                    delta_y: -distance,
+                });
+            settle();
+        }
+
         fn sync(&self) {
             settle();
             self.shell.sync_tray(&self.window, &self.tray);
@@ -5050,7 +5073,10 @@ mod tests {
         assert_eq!((work.vpn.as_str(), work.enabled), ("direct", true));
     }
 
-    fn assert_visible(window: &DesktopWindow, control: ElementHandle) {
+    const MIN_WINDOW: slint::LogicalSize = slint::LogicalSize::new(740., 520.);
+    const DEFAULT_WINDOW: slint::LogicalSize = slint::LogicalSize::new(1050., 650.);
+
+    fn assert_inside_window(window: &DesktopWindow, control: ElementHandle) {
         let bounds = window
             .window()
             .size()
@@ -5086,33 +5112,27 @@ mod tests {
         let page = |index| {
             window.set_page(index);
             settle();
-            assert_visible(window, switch(window, "Маршрутизация VPN"));
+            assert_inside_window(window, switch(window, "Маршрутизация VPN"));
         };
-        for (width, height) in [(740., 520.), (1050., 650.)] {
-            window
-                .window()
-                .set_size(slint::LogicalSize::new(width, height));
+        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+            harness.resize(size);
             page(0);
-            assert_visible(window, switch(window, name));
-            assert_visible(window, button(window, "Проверить"));
+            assert_inside_window(window, switch(window, name));
+            assert_inside_window(window, button(window, "Проверить"));
+            harness.scroll_down(button(window, "Проверить"), size.height);
+            assert_inside_window(window, button(window, "Проверить сайт"));
             page(1);
             window.set_dirty(true);
             harness.open_routes(0);
-            assert_route_actions_visible(window);
+            assert_route_actions_inside_window(window);
             element(window, name, AccessibleRole::ListItem)
                 .mock_single_click(slint::platform::PointerEventButton::Left);
-            window.window().dispatch_event(WindowEvent::KeyPressed {
-                text: Key::DownArrow.into(),
-            });
-            window.window().dispatch_event(WindowEvent::KeyReleased {
-                text: Key::DownArrow.into(),
-            });
-            settle();
+            harness.press_key(Key::DownArrow);
             assert_eq!(window.get_selected(), 1);
-            assert_route_actions_visible(window);
+            assert_route_actions_inside_window(window);
             page(2);
-            assert_visible(window, button(window, "Добавить VPN…"));
-            assert_visible(window, button(window, &format!("Удалить VPN «{name}»")));
+            assert_inside_window(window, button(window, "Добавить VPN…"));
+            assert_inside_window(window, button(window, &format!("Удалить VPN «{name}»")));
             page(3);
             let (login, tray) = if cfg!(windows) {
                 (
@@ -5122,16 +5142,29 @@ mod tests {
             } else {
                 ("Открывать при входе в macOS", "Показывать в строке меню")
             };
-            assert_visible(window, switch(window, login));
-            assert_visible(window, switch(window, tray));
+            assert_inside_window(window, switch(window, login));
+            assert_inside_window(window, switch(window, tray));
+            assert_inside_window(window, button(window, "Применить"));
+            window.set_show_traffic(false);
             page(4);
-            assert_visible(window, button(window, "Журнал"));
-            assert_visible(window, button(window, "Трафик"));
-            assert_visible(window, button(window, "Скопировать"));
+            assert_inside_window(window, button(window, "Журнал"));
+            assert_inside_window(window, button(window, "Трафик"));
+            assert_inside_window(window, button(window, "Скопировать"));
+            assert_inside_window(
+                window,
+                element(window, "Прокручивать к новым", AccessibleRole::Checkbox),
+            );
+            window.set_show_traffic(true);
+            settle();
+            assert_inside_window(
+                window,
+                element(window, "Записывать соединения", AccessibleRole::Checkbox),
+            );
+            assert_inside_window(window, button(window, "Очистить"));
         }
     }
 
-    fn assert_route_actions_visible(window: &DesktopWindow) {
+    fn assert_route_actions_inside_window(window: &DesktopWindow) {
         for label in [
             "Применить",
             "Отменить",
@@ -5140,107 +5173,98 @@ mod tests {
             "Добавить направление",
             "Удалить направление",
         ] {
-            assert_visible(window, button(window, label));
+            assert_inside_window(window, button(window, label));
         }
-        assert_visible(window, switch(window, "Направление включено"));
-        assert_visible(window, element(window, "VPN", AccessibleRole::Combobox));
+        assert_inside_window(window, switch(window, "Направление включено"));
+        assert_inside_window(window, element(window, "VPN", AccessibleRole::Combobox));
     }
 
     #[test]
     fn route_actions_fit_alongside_the_update() {
         let harness = Harness::new(state(false, json!([route("work", "Работа", true, "")])));
         let window = &harness.window;
-        window
-            .window()
-            .set_size(slint::LogicalSize::new(740., 520.));
+        harness.resize(MIN_WINDOW);
         window.set_update_phase("ready".into());
         window.set_update_version("1.2.3".into());
         window.set_routes_copied(true);
         harness.open_routes(0);
-        assert_route_actions_visible(window);
+        assert_route_actions_inside_window(window);
         let update = button(window, "Обновление 1.2.3 скачано");
         let list = element(window, "Направления", AccessibleRole::List);
         assert!(update.absolute_position().y + update.size().height <= list.absolute_position().y);
-        assert_visible(window, update);
+        assert_inside_window(window, update);
     }
 
     #[test]
     fn route_actions_survive_dragging_the_divider_and_resizing() {
         let harness = Harness::new(state(false, json!([route("work", "Работа", true, "")])));
         let window = &harness.window;
-        let resize = |width, height| {
-            window
-                .window()
-                .set_size(slint::LogicalSize::new(width, height));
-            settle();
-        };
-        resize(1050., 650.);
+        harness.resize(DEFAULT_WINDOW);
         harness.open_routes(0);
         let divider = || {
-            let list = element(window, "Направления", AccessibleRole::List);
-            let pos = list.absolute_position();
-            // Aim at the divider just beyond the list's right padding.
-            slint::LogicalPosition::new(
-                pos.x + list.size().width + 12.,
-                pos.y + list.size().height / 2.,
-            )
+            ElementHandle::find_by_element_id(window, "DesktopWindow::route-divider")
+                .next()
+                .expect("divider between the directions and the editor")
         };
+        let edge = || divider().absolute_position().x;
         let drag = |dx| {
-            let button = slint::platform::PointerEventButton::Left;
-            let mut position = divider();
-            window
-                .window()
-                .dispatch_event(WindowEvent::PointerMoved { position });
-            window
-                .window()
-                .dispatch_event(WindowEvent::PointerPressed { position, button });
-            position.x += dx;
-            window
-                .window()
-                .dispatch_event(WindowEvent::PointerMoved { position });
-            window
-                .window()
-                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            let handle = divider();
+            let mut target = handle.absolute_position();
+            target.x += dx;
+            target.y += handle.size().height / 2.;
+            handle.mock_drag(target, slint::platform::PointerEventButton::Left);
             settle();
-            assert_route_actions_visible(window);
+            assert_route_actions_inside_window(window);
         };
-        let initial = divider().x;
+        let initial = edge();
         drag(250.);
-        let wide = divider().x;
+        let wide = edge();
         assert!(wide > initial);
-        resize(740., 520.);
-        assert_route_actions_visible(window);
-        let narrow = divider().x;
+        harness.resize(MIN_WINDOW);
+        assert_route_actions_inside_window(window);
+        let narrow = edge();
         assert!(narrow < initial);
-        resize(1050., 650.);
-        assert_eq!(divider().x, wide);
-        resize(740., 520.);
+        harness.resize(DEFAULT_WINDOW);
+        assert_eq!(edge(), wide);
+        harness.resize(MIN_WINDOW);
         drag(-5.);
-        assert!(divider().x < narrow);
+        assert!(edge() < narrow);
         drag(250.);
-        assert_eq!(divider().x, narrow);
+        assert_eq!(edge(), narrow);
 
-        let position = field(window, "Название направления").absolute_position();
-        window
-            .window()
-            .dispatch_event(WindowEvent::PointerScrolled {
-                position,
-                delta_x: 0.,
-                delta_y: -180.,
-            });
-        settle();
+        let click = |control: ElementHandle| {
+            control.mock_single_click(slint::platform::PointerEventButton::Left);
+            settle();
+        };
+        click(button(window, "Вставить маршруты"));
+        assert_eq!(harness.next_request()["op"], "paste_routes");
+        harness.reply("paste_routes", json!({}));
+        click(switch(window, "Направление включено"));
+        assert!(!harness.draft()[0].enabled);
+        click(element(window, "VPN", AccessibleRole::Combobox));
+        harness.press_key(Key::UpArrow);
+        harness.press_key(Key::Return);
+        assert_eq!(harness.draft()[0].vpn, "direct");
+        click(button(window, "Отменить"));
+        assert!(harness.draft()[0].enabled);
+        assert_eq!(harness.draft()[0].vpn, "profile");
+
+        harness.scroll_down(field(window, "Название направления"), 180.);
         let block = switch(window, "Блокировать, если VPN отключился");
-        block.mock_single_click(slint::platform::PointerEventButton::Left);
-        settle();
+        click(block.clone());
         assert!(!harness.draft()[0].block);
-        assert_visible(window, block);
+        assert_inside_window(window, block);
         let rules = field(window, "Правила");
         assert!(
             rules.absolute_position().y + rules.size().height
                 <= button(window, "Применить").absolute_position().y
         );
-        assert_visible(window, rules);
-        assert_visible(window, button(window, "Применить"));
+        assert_inside_window(window, rules);
+        assert_inside_window(window, button(window, "Применить"));
+        click(button(window, "Применить"));
+        let request = harness.next_request();
+        assert_eq!(request["op"], "save_routes");
+        assert_eq!(request["routes"][0]["block"], false);
     }
 
     #[test]
@@ -5296,13 +5320,7 @@ mod tests {
         assert_eq!(order(), ["work", "home", "rest"]);
         assert_eq!(window.get_selected(), 1);
 
-        window.window().dispatch_event(WindowEvent::KeyPressed {
-            text: Key::DownArrow.into(),
-        });
-        window.window().dispatch_event(WindowEvent::KeyReleased {
-            text: Key::DownArrow.into(),
-        });
-        settle();
+        harness.press_key(Key::DownArrow);
         assert_eq!(window.get_selected(), 2, "an arrow alone only selects");
         assert_eq!(order(), ["work", "home", "rest"]);
     }
