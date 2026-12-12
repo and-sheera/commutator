@@ -130,6 +130,7 @@ try {
     Set-Content -LiteralPath "$package.sha256" -Encoding ASCII -Value "$hash  $packageName"
     if ($Test) {
         & (Join-Path $project 'Tests\VPNRouterWindowsTests\InstallerRollbackTests.ps1') | Out-Host
+        & (Join-Path $project 'Tests\VPNRouterWindowsTests\InstallerRemovalTests.ps1') | Out-Host
         & (Join-Path $project 'Tests\VPNRouterWindowsTests\InstallerPackageTests.ps1') -Package $package `
             -PayloadDirectory $payloadDirectory -CompilerLog $compilerLog -Publisher $branding.Publisher | Out-Host
     }

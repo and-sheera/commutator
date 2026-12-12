@@ -183,12 +183,33 @@ function Remove-Package([bool]$PreserveMaintenance = $false) {
     }
     $record = Get-ItemProperty -LiteralPath $packageKey
     $packageId = [guid]::ParseExact($record.PackageId, 'D')
-    if (Test-Path -LiteralPath (Join-Path $appDirectory "package-$packageId")) {
-        Assert-DesktopClosed
-        # Inno already shows this step and would repeat it in any subsequent error dialog.
-        if (-not $Quiet) { Write-Step 'Остановка и удаление Коммутатора…' }
-        $result = & $appSetup -Uninstall -PackageId $packageId
-        if ($result.RestartRequired) { $script:restart = $true }
+    if (Test-Path -LiteralPath $appDirectory) {
+        Assert-InstalledDirectory $appDirectory
+        $files = @(Get-ChildItem -LiteralPath $appDirectory -Force)
+        $markers = @($files | Where-Object Name -Like 'package-*')
+        if ($record.InstallLocation -ne $appDirectory -or $packageId -eq [guid]::Empty -or
+            $markers.Count -ne 1 -or $markers[0].Name -ne "package-$packageId" -or
+            $markers[0].PSIsContainer -or ($markers[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $markers[0].Length -ne 0) {
+            throw 'Не удалось подтвердить принадлежность папки Коммутатору. Восстановите исходную установку и повторите удаление.'
+        }
+        # A locked marker can outlive setup. Only finish that last step in an otherwise empty directory.
+        if ($files.Count -eq 1 -and !(Get-CimInstance Win32_Service -Filter "Name='$serviceName'")) {
+            [IO.File]::Delete($markers[0].FullName)
+            [IO.Directory]::Delete($appDirectory)
+        }
+        else {
+            Assert-PackageFile $appSetup
+            Assert-DesktopClosed
+            # Inno already shows this step and would repeat it in any subsequent error dialog.
+            if (-not $Quiet) { Write-Step 'Остановка и удаление Коммутатора…' }
+            $result = & $appSetup -Uninstall -PackageId $packageId
+            if ($result.RestartRequired) { $script:restart = $true }
+        }
+    }
+    # A previous attempt can have finished setup but failed to remove the package registration.
+    if ((Test-Path -LiteralPath $appDirectory) -or (Get-CimInstance Win32_Service -Filter "Name='$serviceName'")) {
+        throw 'Остались файлы или служба Коммутатора. Устраните причину ошибки и повторите удаление.'
     }
     # UAC can run the uninstaller under a different account from the operator.
     $startupCommand = '"{0}"' -f $desktopExe
@@ -202,11 +223,11 @@ function Remove-Package([bool]$PreserveMaintenance = $false) {
     foreach ($file in $licenses) {
         [IO.File]::Delete((Join-Path $maintenance $file))
     }
+    Remove-Item -LiteralPath $packageKey
     if (-not $PreserveMaintenance) {
         [IO.File]::Delete($maintenanceScript)
         [IO.Directory]::Delete($maintenance)
     }
-    Remove-Item -LiteralPath $packageKey
 }
 
 function Assert-SameEngineFiles([string]$Archive, [string[]]$Names, [string]$Directory) {
@@ -596,7 +617,7 @@ function Install-Package {
                 [IO.Directory]::Delete($maintenance)
             }
         }
-        catch { throw "$failure Откат не завершился. Откройте список установленных приложений Windows и повторите удаление. $_" }
+        catch { throw "$failure Откат не завершился. $_" }
         throw $failure
     }
 }

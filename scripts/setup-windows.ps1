@@ -135,6 +135,15 @@ function Remove-Installation {
         throw 'Каталог установки Коммутатора имеет неожиданный путь или тип.'
     }
 
+    $profiles = $null
+    if (Test-Path -LiteralPath $catalog) {
+        $profiles = Get-Item -LiteralPath $catalog -Force
+        if (-not $profiles.PSIsContainer -or $profiles.FullName -ne $catalog -or
+            ($profiles.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Каталог профилей Коммутатора имеет неожиданный путь или тип.'
+        }
+    }
+
     $registration = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
     if ($registration) {
         if ($registration.PathName -ne $serviceCommand) {
@@ -181,6 +190,10 @@ function Remove-Installation {
     if ($registration) {
         & $sc delete $serviceName | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось удалить регистрацию службы Коммутатора.' }
+        # Windows can defer deletion until the last open service handle is closed.
+        if (Get-CimInstance Win32_Service -Filter "Name='$serviceName'") {
+            throw 'Windows ещё не удалила службу Коммутатора. Перезагрузите компьютер и повторите удаление.'
+        }
     }
 
     # Keep identifiers in the file names so an interrupted write cannot leave a partial record.
@@ -231,24 +244,19 @@ function Remove-Installation {
     [IO.File]::Delete($stagedShortcut)
     # Keep the maintenance entry point available if a running window still locks the executable.
     [IO.File]::Delete($desktopExe)
+    # A partial profile deletion can remove tapctl. Never replay completed adapter work without it.
+    foreach ($record in ($tapRecords + $groupRecords + $driverRecords)) { [IO.File]::Delete($record.FullName) }
+    if ($profiles) { [IO.Directory]::Delete($profiles.FullName, $true) }
+    # A retry with remaining profiles still needs the recovery executable and its library.
     [IO.File]::Delete($exe)
     [IO.File]::Delete($routingLibrary)
-    if (Test-Path -LiteralPath $catalog) {
-        $profiles = Get-Item -LiteralPath $catalog -Force
-        if (-not $profiles.PSIsContainer -or $profiles.FullName -ne $catalog -or
-            ($profiles.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'Каталог профилей Коммутатора имеет неожиданный путь или тип.'
-        }
-        [IO.Directory]::Delete($profiles.FullName, $true)
-    }
-    foreach ($record in ($tapRecords + $groupRecords + $driverRecords)) { [IO.File]::Delete($record.FullName) }
     $packageMarker = Join-Path $install "package-$PackageId"
     $remaining = @(Get-ChildItem -LiteralPath $root.FullName -Force)
     if ($remaining | Where-Object { $_.FullName -notin $installedSetup, $packageMarker }) {
         throw 'В каталоге установки остались дополнительные файлы. Проверьте их и повторите удаление.'
     }
-    [IO.File]::Delete($packageMarker)
     [IO.File]::Delete($installedSetup)
+    [IO.File]::Delete($packageMarker)
     [IO.Directory]::Delete($root.FullName)
 }
 
@@ -385,8 +393,11 @@ try {
             if (-not (Test-Path -LiteralPath $installedSetup -PathType Leaf)) {
                 throw 'Установка, созданная этим пакетом, не найдена.'
             }
-            $markers = @(Get-ChildItem -LiteralPath $install -File -Filter 'package-*')
-            if ($markers -and $markers.Name -notcontains "package-$PackageId") {
+            $markers = @(Get-ChildItem -LiteralPath $install -Force -Filter 'package-*')
+            if (($markers -or $PackageId -ne [guid]::Empty) -and
+                ($markers.Count -ne 1 -or $markers[0].Name -ne "package-$PackageId" -or
+                $markers[0].PSIsContainer -or ($markers[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $markers[0].Length -ne 0)) {
                 throw 'Удалите Коммутатор через список установленных приложений Windows.'
             }
             Remove-Installation

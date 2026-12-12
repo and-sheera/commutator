@@ -68,13 +68,14 @@ exit $result
         @($branding.InnoDefines) $installer | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Failed to build the wizard fixture.' }
     $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $resultFile
-    foreach ($scenario in @(@(0, 0), @(3010, 3010), @(1, 3))) {
+    foreach ($scenario in @(@(0, 0), @(3010, 3010), @(1, 3), @(2, 3))) {
         $result, $expectedExit = $scenario
         $env:COMMUTATOR_WIZARD_TEST_RESULT = "$result"
         [IO.File]::Delete($log)
         [IO.File]::Delete($resultFile)
-        $process = Start-Process -FilePath $package -PassThru -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES',
-            '/NORESTART', '/RESTARTEXITCODE=3010', '/UPDATEVERSION=1.2.3.4', ('/LOG="{0}"' -f $log))
+        $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010', ('/LOG="{0}"' -f $log))
+        if ($result -ne 2) { $arguments += '/UPDATEVERSION=1.2.3.4' }
+        $process = Start-Process -FilePath $package -PassThru -ArgumentList $arguments -WindowStyle Hidden
         try {
             if (-not $process.WaitForExit(20000) -or $process.ExitCode -ne $expectedExit) {
                 if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 35 | Out-Host }
@@ -82,6 +83,14 @@ exit $result
             }
         }
         finally { $process.Dispose() }
+        if ($result -eq 2) {
+            $command = '-File "' + (Join-Path $stage 'windows-package.ps1') + '" -Uninstall'
+            if ([IO.File]::ReadAllText($resultFile) -or
+                !(Select-String -LiteralPath $log -Encoding UTF8 -SimpleMatch $command -Quiet)) {
+                throw 'Missing standalone cleanup command after failed first installation.'
+            }
+            continue
+        }
         if ([IO.File]::ReadAllText($resultFile) -ne '1.2.3.4') {
             throw 'The wizard did not invoke the embedded script with the update version.'
         }
@@ -99,7 +108,7 @@ exit $result
                 $env:COMMUTATOR_WIZARD_TEST_RESULT = "$uninstallResult"
                 $removeLog = Join-Path $stage 'uninstall.log'
                 [IO.File]::Delete($removeLog)
-                $remove = Start-Process -FilePath $uninstaller -PassThru -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES',
+                $remove = Start-Process -FilePath $uninstaller -PassThru -WindowStyle Hidden -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES',
                     '/NORESTART', ('/LOG="{0}"' -f $removeLog))
                 try {
                     if (-not $remove.WaitForExit(20000)) { throw 'The uninstaller launcher did not exit.' }

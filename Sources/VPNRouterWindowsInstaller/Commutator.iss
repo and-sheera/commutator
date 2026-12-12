@@ -98,6 +98,7 @@ Source: "{#PayloadDir}\*"; DestDir: "{tmp}"; Flags: dontcopy
 [Code]
 const
   RestartRequired = 3010;
+  ServiceDoesNotExist = 1060;
   PackageKey = 'SOFTWARE\Commutator';
   UninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator_is1';
 
@@ -213,6 +214,22 @@ begin
   Abort;
 end;
 
+function FirstInstallError(const Message: String): String;
+begin
+  Result := Message;
+  // Inno may not have saved its uninstall log or registered the application yet.
+  if not NewInstallation or not FileExists(MaintenanceScript) then
+    Exit;
+#ifndef WizardTest
+  if not RegKeyExists(HKLM64, PackageKey) then
+    Exit;
+#endif
+  Result := Message + #13#10#13#10 +
+    'Устраните причину ошибки. Чтобы завершить удаление, откройте Windows PowerShell от имени администратора и выполните команду.' + #13#10 +
+    'powershell.exe ' + PackageCommand(MaintenanceScript) + ' -Uninstall';
+  Log(Result);
+end;
+
 procedure ReportInstallOutput(const Line: String; Error, FirstLine: Boolean);
 begin
   if Line = '' then
@@ -264,7 +281,7 @@ begin
   begin
     if InstallOutput = '' then
       InstallOutput := 'Установка завершилась ошибкой (код ' + IntToStr(ExitCode) + ').';
-    FailInstallation(InstallOutput);
+    FailInstallation(FirstInstallError(InstallOutput));
   end;
   Applied := True;
 end;
@@ -273,7 +290,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
   begin
+#ifdef WizardTest
+    NewInstallation := ExpandConstant('{param:UPDATEVERSION|}') = '';
+#else
     NewInstallation := not RegKeyExists(HKLM64, PackageKey);
+#endif
     ApplyPackage;
   end
   else if CurStep = ssPostInstall then
@@ -288,7 +309,7 @@ begin
   if Applied and NewInstallation and not FinishedNativeInstall then
     if not Exec(PowerShellPath, PackageCommand(MaintenanceScript) + ' -Uninstall -Quiet',
       '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or ((ExitCode <> 0) and (ExitCode <> RestartRequired)) then
-      SuppressibleMsgBox('Не удалось отменить установку. Повторно запустите установщик.', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox(FirstInstallError('Не удалось отменить установку.'), mbError, MB_OK, IDOK);
 end;
 
 procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
@@ -313,8 +334,10 @@ begin
   // A retry can reach this point after PowerShell has already removed all installed application state.
   if not RegKeyExists(HKLM64, PackageKey) then
   begin
-    if DirExists(ExpandConstant('{commonpf64}\Commutator')) then
-      FailInstallation('Не удалось подтвердить, что файлы принадлежат установке Коммутатора.');
+    if DirExists(ExpandConstant('{commonpf64}\Commutator')) or FileExists(ExpandConstant('{commonpf64}\Commutator')) or
+      not Exec(ExpandConstant('{sys}\sc.exe'), 'query CommutatorRouting', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or
+      (ExitCode <> ServiceDoesNotExist) then
+      FailInstallation('Не удалось подтвердить удаление файлов и службы Коммутатора. Восстановите регистрацию пакета и повторите удаление.');
     Exit;
   end;
 #endif
