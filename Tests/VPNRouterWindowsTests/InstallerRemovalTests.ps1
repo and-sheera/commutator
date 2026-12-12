@@ -32,6 +32,12 @@ function Get-CimInstance($ClassName, $Filter) {
 }
 function Get-Service($Name) { $scm }
 function Start-Service($Name) { $scm.Status = 'Running' }
+function New-Object($ComObject) {
+    if ($ComObject -ne 'WScript.Shell') { throw 'Unexpected COM object.' }
+    $shell = [pscustomobject]@{}
+    $shell | Add-Member ScriptMethod CreateShortcut { @{ TargetPath = [IO.File]::ReadAllText($args[0]) } }
+    $shell
+}
 function Start-Process($FilePath, $ArgumentList, $WindowStyle, [switch]$Wait, [switch]$PassThru) {
     if ($FilePath -ne $exe -or $ArgumentList -ne '--recover-network' -or $scm.Status -ne 'Stopped') {
         throw 'Unexpected process launch.'
@@ -75,18 +81,29 @@ function Test-Removal($Case) {
     $scm | Add-Member ScriptMethod Dispose {}
     $scm | Add-Member ScriptMethod WaitForStatus { if ($this.Status -ne $args[0]) { throw 'Unexpected status.' } }
     $packageKey = 'test-package'
-    $id = [guid]::NewGuid()
-    $registry = @{ $packageKey = @{ PackageId = "$id"; InstallLocation = $install } }
+    $packageId = [guid]::NewGuid()
+    $sc = 'Invoke-TestServiceControl'
+    $registry = @{ $packageKey = @{ PackageId = "$packageId"; InstallLocation = $install } }
     $quiet = $true
     $null = [IO.Directory]::CreateDirectory($maintenance)
     [IO.File]::WriteAllText($maintenanceScript, 'maintenance')
-    if ($Case -eq 'Registry') {
+    if ($Case -in 'Registry', 'Maintenance', 'MaintenanceDirectory') {
         $scm.Registered = $false
-        $fault = 'Registry'
+        $fault = $Case
+        $lock = $null
+        $previous = [Environment]::CurrentDirectory
         $failure = $null
-        try { Remove-Package } catch { $failure = $_ }
-        if ("$failure" -ne 'Registry locked.' -or !$registry[$packageKey] -or ![IO.File]::Exists($maintenanceScript)) {
-            throw "Lost recovery after failed deregistration. $failure"
+        try {
+            if ($Case -eq 'Maintenance') { $lock = [IO.File]::OpenRead($maintenanceScript) }
+            if ($Case -eq 'MaintenanceDirectory') { [Environment]::CurrentDirectory = $maintenance }
+            try { Remove-Package } catch { $failure = $_ }
+        }
+        finally {
+            [Environment]::CurrentDirectory = $previous
+            if ($lock) { $lock.Dispose() }
+        }
+        if (!$failure -or !$registry[$packageKey] -or [IO.File]::ReadAllText($maintenanceScript) -ne 'maintenance') {
+            throw "$Case lost recovery after failed deregistration. $failure"
         }
         $fault = ''
         Remove-Package
@@ -97,15 +114,19 @@ function Test-Removal($Case) {
         $null = [IO.Directory]::CreateDirectory($catalog)
         [IO.File]::WriteAllText($appSetup, 'throw "Unexpected setup call."')
         [IO.File]::WriteAllText($exe, 'foreign')
-        $marker = Join-Path $install "package-$id"
+        $marker = Join-Path $install "package-$packageId"
         switch ($Case) {
             DirectoryOnly { $scm.Registered = $false }
             Wrong { [IO.File]::WriteAllText((Join-Path $install "package-$([guid]::NewGuid())"), '') }
+            Extra {
+                [IO.File]::WriteAllText($marker, '')
+                [IO.File]::WriteAllText((Join-Path $install "package-$([guid]::NewGuid())"), '')
+            }
             DirectoryMarker { $null = [IO.Directory]::CreateDirectory($marker) }
             Replaced { [IO.File]::WriteAllText($marker, 'foreign') }
         }
     }
-    if ($Case -in 'Missing', 'Wrong', 'DirectoryOnly', 'ServiceOnly', 'DirectoryMarker', 'Replaced') {
+    if ($Case -in 'Missing', 'Wrong', 'Extra', 'DirectoryOnly', 'ServiceOnly', 'DirectoryMarker', 'Replaced') {
         $failure = $null
         try { Remove-Package $true } catch { $failure = $_ }
         if (!$failure -or !$registry[$packageKey] -or ![IO.File]::Exists($maintenanceScript) -or
@@ -113,13 +134,23 @@ function Test-Removal($Case) {
             "$failure" -like '*Unexpected*') {
             throw "$Case lost registration, touched foreign files or reported success. $failure"
         }
+        if ($Case -ne 'ServiceOnly') {
+            $failure = $null
+            try { Remove-Installation } catch { $failure = $_ }
+            if ("$failure" -notlike '*принадлежность*' -or $scm.Status -ne 'Running' -or
+                [IO.File]::ReadAllText($exe) -ne 'foreign') {
+                throw "$Case bypassed the setup ownership check. $failure"
+            }
+        }
         return
     }
 
     $fault = $Case
-    $sc = 'Invoke-TestServiceControl'
     $routingLibrary = Join-Path $install 'commutator_routing.dll'
     $shortcut = Join-Path $work 'StartMenu.lnk'
+    $foreignShortcut = $Case -eq 'Profiles'
+    $target = if ($foreignShortcut) { 'other.exe' } else { $desktopExe }
+    [IO.File]::WriteAllText($shortcut, $target)
     $stagedShortcut = Join-Path $install 'Commutator.lnk'
     $adapters = [Collections.Generic.List[guid]]::new()
     $journal = Join-Path $catalog 'dns-policy.v1'
@@ -133,19 +164,30 @@ function Test-Removal($Case) {
     if ($Case -eq 'Profiles') { $lock = [IO.File]::OpenRead($profile) }
     if ($Case -eq 'Setup') { $lock = [IO.File]::OpenRead($appSetup) }
     if ($Case -eq 'Marker') { $lock = [IO.File]::OpenRead($marker) }
+    $previous = [Environment]::CurrentDirectory
     $failure = $null
-    try { Remove-Package $true } catch { $failure = $_ }
-    finally { if ($lock) { $lock.Dispose() } }
-    $filesRemoved = $Case -in 'Setup', 'Marker'
+    try {
+        if ($Case -eq 'Directory') { [Environment]::CurrentDirectory = $install }
+        try { Remove-Package $true } catch { $failure = $_ }
+    }
+    finally {
+        [Environment]::CurrentDirectory = $previous
+        if ($lock) { $lock.Dispose() }
+    }
+    $filesRemoved = $Case -in 'Setup', 'Marker', 'Directory'
     if (!$failure -or !$registry[$packageKey] -or ![IO.File]::Exists($maintenanceScript) -or
-        ![IO.File]::Exists($marker) -or ($Case -ne 'Marker' -and ![IO.File]::Exists($appSetup)) -or
+        ![IO.File]::Exists($marker) -or ($Case -notin 'Marker', 'Directory' -and ![IO.File]::Exists($appSetup)) -or
         [IO.File]::Exists($exe) -eq $filesRemoved -or [IO.File]::Exists($profile) -eq $filesRemoved -or
-        $scm.Registered -ne ($Case -notin 'Profiles', 'Setup', 'Marker') -or
+        $scm.Registered -ne (!$filesRemoved -and $Case -ne 'Profiles') -or
         $scm.Guard -ne ($Case -in 'DNS', 'WFP') -or [IO.File]::Exists($journal) -ne ($Case -eq 'DNS')) {
         throw "$Case did not leave a retryable installation. $scm $failure"
     }
     $fault = ''
     Remove-Package $true
+    if ([IO.File]::Exists($shortcut) -ne $foreignShortcut -or
+        ($foreignShortcut -and [IO.File]::ReadAllText($shortcut) -ne 'other.exe')) {
+        throw "$Case removed the wrong shortcut."
+    }
     if ($scm.Registered -or $scm.Guard -or $scm.Dns -ne '192.0.2.1' -or $registry[$packageKey] -or
         [IO.Directory]::Exists($install) -or ![IO.File]::Exists($maintenanceScript)) {
         throw "$Case failed to finish removal after retry."
@@ -154,8 +196,9 @@ function Test-Removal($Case) {
 
 $priorExitCode = $global:LASTEXITCODE
 try {
-    foreach ($case in 'Missing', 'Wrong', 'DirectoryOnly', 'ServiceOnly', 'DirectoryMarker', 'Replaced',
-        'DNS', 'WFP', 'Delete', 'Pending', 'Profiles', 'Registry', 'Setup', 'Marker') {
+    foreach ($case in 'Missing', 'Wrong', 'Extra', 'DirectoryOnly', 'ServiceOnly', 'DirectoryMarker', 'Replaced',
+        'DNS', 'WFP', 'Delete', 'Pending', 'Profiles', 'Registry', 'Setup', 'Marker', 'Directory',
+        'Maintenance', 'MaintenanceDirectory') {
         Test-Removal $case
     }
     'OK: package ownership, service removal, DNS, WFP, profiles and retry.'

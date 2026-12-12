@@ -175,6 +175,42 @@ if ($ApplyUpdate) {
     }
 }
 
+function Remove-PackageApplication([guid]$PackageId) {
+    Assert-InstalledDirectory $appDirectory
+    $files = @(Get-ChildItem -LiteralPath $appDirectory -Force)
+    $markers = @($files | Where-Object Name -Like 'package-*')
+    if ($PackageId -eq [guid]::Empty -or $markers.Count -ne 1 -or $markers[0].Name -ne "package-$PackageId" -or
+        $markers[0].PSIsContainer -or ($markers[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $markers[0].Length -ne 0) {
+        throw 'Не удалось подтвердить принадлежность папки Коммутатору. Восстановите исходную установку и повторите удаление.'
+    }
+    if ($files.Count -gt 1) {
+        Assert-PackageFile $appSetup
+        Assert-DesktopClosed
+        if (-not $Quiet) { Write-Step 'Остановка и удаление Коммутатора…' }
+        $result = & $appSetup -Uninstall -PackageId $PackageId
+        if ($result.RestartRequired) { $script:restart = $true }
+    }
+    # Older setup scripts remove the directory themselves.
+    if (!(Test-Path -LiteralPath $appDirectory)) { return }
+    Assert-InstalledDirectory $appDirectory
+    $remaining = @(Get-ChildItem -LiteralPath $appDirectory -Force)
+    if ($remaining.Count -ne 1 -or $remaining[0].FullName -ne $markers[0].FullName -or
+        (Get-CimInstance Win32_Service -Filter "Name='$serviceName'")) {
+        throw 'Остались файлы или служба Коммутатора. Повторите удаление.'
+    }
+    [IO.File]::Delete($markers[0].FullName)
+    try { [IO.Directory]::Delete($appDirectory) }
+    catch {
+        # A shell can hold an empty directory open after the last file has gone.
+        Assert-InstalledDirectory $appDirectory
+        if (!(Get-ChildItem -LiteralPath $appDirectory -Force)) {
+            [IO.File]::Open($markers[0].FullName, 'CreateNew').Dispose()
+        }
+        throw
+    }
+}
+
 function Remove-Package([bool]$PreserveMaintenance = $false) {
     Assert-InstalledDirectory $maintenance
     $licenses = 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt'
@@ -182,30 +218,9 @@ function Remove-Package([bool]$PreserveMaintenance = $false) {
         throw 'В каталоге обслуживания остались дополнительные файлы. Проверьте их и повторите удаление.'
     }
     $record = Get-ItemProperty -LiteralPath $packageKey
-    $packageId = [guid]::ParseExact($record.PackageId, 'D')
+    if ($record.InstallLocation -ne $appDirectory) { throw 'Путь установки Коммутатора не совпадает с зарегистрированным.' }
     if (Test-Path -LiteralPath $appDirectory) {
-        Assert-InstalledDirectory $appDirectory
-        $files = @(Get-ChildItem -LiteralPath $appDirectory -Force)
-        $markers = @($files | Where-Object Name -Like 'package-*')
-        if ($record.InstallLocation -ne $appDirectory -or $packageId -eq [guid]::Empty -or
-            $markers.Count -ne 1 -or $markers[0].Name -ne "package-$packageId" -or
-            $markers[0].PSIsContainer -or ($markers[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            $markers[0].Length -ne 0) {
-            throw 'Не удалось подтвердить принадлежность папки Коммутатору. Восстановите исходную установку и повторите удаление.'
-        }
-        # A locked marker can outlive setup. Only finish that last step in an otherwise empty directory.
-        if ($files.Count -eq 1 -and !(Get-CimInstance Win32_Service -Filter "Name='$serviceName'")) {
-            [IO.File]::Delete($markers[0].FullName)
-            [IO.Directory]::Delete($appDirectory)
-        }
-        else {
-            Assert-PackageFile $appSetup
-            Assert-DesktopClosed
-            # Inno already shows this step and would repeat it in any subsequent error dialog.
-            if (-not $Quiet) { Write-Step 'Остановка и удаление Коммутатора…' }
-            $result = & $appSetup -Uninstall -PackageId $packageId
-            if ($result.RestartRequired) { $script:restart = $true }
-        }
+        Remove-PackageApplication ([guid]::ParseExact($record.PackageId, 'D'))
     }
     # A previous attempt can have finished setup but failed to remove the package registration.
     if ((Test-Path -LiteralPath $appDirectory) -or (Get-CimInstance Win32_Service -Filter "Name='$serviceName'")) {
@@ -223,10 +238,27 @@ function Remove-Package([bool]$PreserveMaintenance = $false) {
     foreach ($file in $licenses) {
         [IO.File]::Delete((Join-Path $maintenance $file))
     }
-    Remove-Item -LiteralPath $packageKey
-    if (-not $PreserveMaintenance) {
-        [IO.File]::Delete($maintenanceScript)
+    if ($PreserveMaintenance) {
+        Remove-Item -LiteralPath $packageKey
+        return
+    }
+
+    # First-install rollback has no Inno entry point. Keep the script recoverable until deregistration.
+    Assert-PackageFile $maintenanceScript
+    $scriptBytes = [IO.File]::ReadAllBytes($maintenanceScript)
+    $permissions = [IO.Directory]::GetAccessControl($maintenance)
+    [IO.File]::Delete($maintenanceScript)
+    try {
         [IO.Directory]::Delete($maintenance)
+        Remove-Item -LiteralPath $packageKey
+    }
+    catch {
+        $null = [IO.Directory]::CreateDirectory($maintenance, $permissions)
+        Assert-InstalledDirectory $maintenance
+        $stream = [IO.File]::Open($maintenanceScript, 'CreateNew', 'Write', 'None')
+        try { $stream.Write($scriptBytes, 0, $scriptBytes.Length) }
+        finally { $stream.Dispose() }
+        throw
     }
 }
 

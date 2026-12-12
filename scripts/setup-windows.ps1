@@ -135,6 +135,17 @@ function Remove-Installation {
         throw 'Каталог установки Коммутатора имеет неожиданный путь или тип.'
     }
 
+    # Recheck ownership under the setup mutex. This script also ships separately in the manual ZIP.
+    if (!$Rollback) {
+        $markers = @(Get-ChildItem -LiteralPath $install -Force -Filter 'package-*')
+        if (($markers -or $PackageId -ne [guid]::Empty) -and
+            ($markers.Count -ne 1 -or $markers[0].Name -ne "package-$PackageId" -or
+            $markers[0].PSIsContainer -or ($markers[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $markers[0].Length -ne 0)) {
+            throw 'Не удалось подтвердить принадлежность папки Коммутатору. Используйте удаление из списка приложений Windows.'
+        }
+    }
+
     $profiles = $null
     if (Test-Path -LiteralPath $catalog) {
         $profiles = Get-Item -LiteralPath $catalog -Force
@@ -256,6 +267,8 @@ function Remove-Installation {
         throw 'В каталоге установки остались дополнительные файлы. Проверьте их и повторите удаление.'
     }
     [IO.File]::Delete($installedSetup)
+    # The package owner removes its marker and can restore it if the directory is locked.
+    if ($PackageId -ne [guid]::Empty -and (Test-Path -LiteralPath $packageMarker)) { return }
     [IO.File]::Delete($packageMarker)
     [IO.Directory]::Delete($root.FullName)
 }
@@ -393,15 +406,8 @@ try {
             if (-not (Test-Path -LiteralPath $installedSetup -PathType Leaf)) {
                 throw 'Установка, созданная этим пакетом, не найдена.'
             }
-            $markers = @(Get-ChildItem -LiteralPath $install -Force -Filter 'package-*')
-            if (($markers -or $PackageId -ne [guid]::Empty) -and
-                ($markers.Count -ne 1 -or $markers[0].Name -ne "package-$PackageId" -or
-                $markers[0].PSIsContainer -or ($markers[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                $markers[0].Length -ne 0)) {
-                throw 'Удалите Коммутатор через список установленных приложений Windows.'
-            }
             Remove-Installation
-            Write-Output 'Коммутатор удалён.'
+            if ($PackageId -eq [guid]::Empty) { Write-Output 'Коммутатор удалён.' }
         }
         elseif ($RestoreAdapters) { Restore-CommutatorTapAdapters }
         else { Install-Commutator }
