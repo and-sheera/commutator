@@ -589,10 +589,43 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     draft.texts[LegacyIDs.direct] = "new.test\n" + (draft.texts[LegacyIDs.direct] ?? "")
     let edited = try draft.applied(to: restored)
     #expect(edited.directions[0].rules.map(\.enabled) == [true, true, false, false, false, true])
-    restored.directions[0].rules[1].enabled = true
+    restored.directions[0].enableRule("private.work.test")
+    #expect(restored.directions[0].rules.map(\.enabled) == [true, true, false, false, true])
     let enabled = try IPCCodec.decoder.decode(RouterSettings.self, from: IPCCodec.encoder.encode(restored))
     let policy = try RuleSet(lists: enabled.activeDirections.map { ($0.id, $0.rules) })
     #expect(policy.classify(domain: "private.work.test") == .direction(LegacyIDs.direct))
+}
+
+@Test func returningFromFallbackKeepsDisabledExceptionsAfterRestart() throws {
+    let direct = LegacyIDs.direct
+    let old = try IPCCodec.encoder.encode([LegacyIDs.personal: "personal.test"])
+    var parked = try IPCCodec.decoder.decode(ParkedRules.self, from: old)
+    let unchanged = try IPCCodec.decoder.decode([UUID: String].self, from: IPCCodec.encoder.encode(parked))
+    #expect(unchanged == [LegacyIDs.personal: "personal.test"])
+    var settings = withVPNs()
+    settings.directions[0].rules = domains("work.test")
+    settings.directions[2].rules = [
+        .init(kind: .domain, value: "private.work.test", enabled: false),
+        .init(kind: .domain, value: "public.work.test"),
+        .init(kind: .domain, value: "public.work.test", enabled: false)
+    ]
+    settings.directions.swapAt(0, 2)
+    var draft = RoutingDraft(settings: settings, parked: parked.texts)
+    #expect(draft.texts[LegacyIDs.personal] == "personal.test")
+    draft.defaultDirection = direct
+    let applied = try draft.applied(to: settings, parked: parked)
+    parked.update(from: draft, replacing: settings)
+    #expect(applied.directions[0].rules.isEmpty)
+    let restarted = try IPCCodec.decoder.decode(RouterSettings.self, from: IPCCodec.encoder.encode(applied))
+    var saved = try IPCCodec.decoder.decode(ParkedRules.self, from: IPCCodec.encoder.encode(parked))
+    var back = RoutingDraft(settings: restarted, parked: saved.texts)
+    saved.update(from: back, replacing: restarted)
+    back.defaultDirection = LegacyIDs.personal
+    let restored = try back.applied(to: restarted, parked: saved)
+    #expect(restored.directions[0].rules.map(\.enabled) == [false, true, false])
+    let policy = try RuleSet(lists: restored.activeDirections.map { ($0.id, $0.rules) })
+    #expect(policy.classify(domain: "private.work.test") == .direction(LegacyIDs.work))
+    #expect(policy.classify(domain: "public.work.test") == .direction(direct))
 }
 
 @Test func preDirectionSettingsKeepDisabledRulesAfterAddingZones() throws {

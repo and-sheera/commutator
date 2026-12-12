@@ -74,6 +74,69 @@ public struct RuleSet: Sendable {
     }
 }
 
+extension Direction {
+    // The text editor carries no switches. Match duplicates in their old
+    // order, even after inserting a neighbouring line.
+    fileprivate var ruleSwitches: [String: [Bool]] {
+        guard rules.contains(where: { !$0.enabled }) else { return [:] }
+        return Dictionary(grouping: rules.reversed(), by: \.value).mapValues { $0.map(\.enabled) }
+    }
+
+    fileprivate mutating func restoreSwitches(_ switches: [String: [Bool]]) {
+        guard !switches.isEmpty else { return }
+        var remaining = switches
+        for index in rules.indices {
+            if let enabled = remaining[rules[index].value]?.popLast() {
+                rules[index].enabled = enabled
+            }
+        }
+    }
+
+    public mutating func enableRule(_ value: String) {
+        if let index = rules.firstIndex(where: { $0.value == value }) {
+            rules[index].enabled = true
+        }
+    }
+}
+
+/// Only the window keeps the paused list. Keep the old simple-parked
+/// representation whenever text alone can describe it.
+public struct ParkedRules: Codable, Sendable {
+    public private(set) var texts: [UUID: String] = [:]
+    fileprivate var switches: [UUID: [String: [Bool]]] = [:]
+
+    public init() {}
+
+    private enum Keys: String, CodingKey { case texts, switches }
+
+    public init(from decoder: Decoder) throws {
+        if let old = try? [UUID: String](from: decoder) {
+            texts = old
+            return
+        }
+        let values = try decoder.container(keyedBy: Keys.self)
+        texts = try values.decode([UUID: String].self, forKey: .texts)
+        switches = try values.decode([UUID: [String: [Bool]]].self, forKey: .switches)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        if switches.isEmpty { return try texts.encode(to: encoder) }
+        var values = encoder.container(keyedBy: Keys.self)
+        try values.encode(texts, forKey: .texts)
+        try values.encode(switches, forKey: .switches)
+    }
+
+    public mutating func update(from draft: RoutingDraft, replacing settings: RouterSettings) {
+        guard let id = draft.defaultDirection else { switches = [:]; return }
+        texts[id] = draft.texts[id] ?? ""
+        // Applying unrelated edits while the list is paused must keep its
+        // switches, since the daemon no longer has the corresponding rules.
+        guard id != settings.defaultDirection else { return }
+        let flags = settings.directions.first(where: { $0.id == id })?.ruleSwitches ?? [:]
+        switches = flags.isEmpty ? [:] : [id: flags]
+    }
+}
+
 /// «Маршруты» as the user edits them, and the form they take on the clipboard.
 /// Rules are text here; only «Применить» turns them into settings.
 public struct RoutingDraft: Equatable, Sendable {
@@ -101,21 +164,13 @@ public struct RoutingDraft: Equatable, Sendable {
     /// the first problem — in which case nothing changes. The rest's route takes
     /// no rules: they would only reorder what it gets anyway, and the page does
     /// not show them.
-    public func applied(to settings: RouterSettings) throws -> RouterSettings {
+    public func applied(to settings: RouterSettings, parked: ParkedRules = ParkedRules()) throws -> RouterSettings {
         var result = try RouterSettings(core: CoreCall.run("apply_draft", core(settings), as: CoreSettings.self))
-        // The text editor carries no switches. Inserting a neighbouring line
-        // must not reactivate an exception. Match duplicates in their old order.
         for index in result.directions.indices {
             let id = result.directions[index].id
-            guard let previous = settings.directions.first(where: { $0.id == id }),
-                  previous.rules.contains(where: { !$0.enabled }) else { continue }
-            var old = Dictionary(grouping: previous.rules.reversed(), by: \.value)
-            for position in result.directions[index].rules.indices {
-                let value = result.directions[index].rules[position].value
-                if let rule = old[value]?.popLast() {
-                    result.directions[index].rules[position].enabled = rule.enabled
-                }
-            }
+            let switches = id == settings.defaultDirection ? parked.switches[id]
+                : settings.directions.first(where: { $0.id == id })?.ruleSwitches
+            result.directions[index].restoreSwitches(switches ?? [:])
         }
         return result
     }

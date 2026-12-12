@@ -26,7 +26,7 @@ final class AppModel: ObservableObject {
     @Published var routing: RoutingDraft
     /// The list of the route that takes the rest: not applied (that route has
     /// no rules), but kept, so marking another route for the rest brings it back.
-    private var parked: [UUID: String]
+    private var parked: ParkedRules
     /// The route whose «Добавить новый VPN…» opened the add sheet; nil lets
     /// the new VPN find a route waiting for one.
     var adoptSlot: UUID?
@@ -140,7 +140,7 @@ final class AppModel: ObservableObject {
         if XPCClient.isDemo {
             settings = RouterSettings()
             routing = RoutingDraft(settings: RouterSettings())
-            parked = [:]
+            parked = ParkedRules()
             fillDemo()
             return
         }
@@ -149,17 +149,17 @@ final class AppModel: ObservableObject {
         defaults.removeObject(forKey: "simple-mode")
         defaults.removeObject(forKey: "router-settings-other")
         let stored = Self.loadSettings()
-        let kept = defaults.data(forKey: Self.parkedKey).flatMap { try? IPCCodec.decoder.decode([UUID: String].self, from: $0) } ?? [:]
+        let kept = defaults.data(forKey: Self.parkedKey).flatMap { try? IPCCodec.decoder.decode(ParkedRules.self, from: $0) } ?? ParkedRules()
         settings = stored
         parked = kept
-        routing = RoutingDraft(settings: stored, parked: kept)
+        routing = RoutingDraft(settings: stored, parked: kept.texts)
         Task { await bootstrap() }
     }
 
     private static let parkedKey = "simple-parked"
 
     /// The draft the applied settings read back as, the rest's list from what was kept aside.
-    private func freshDraft() -> RoutingDraft { RoutingDraft(settings: settings, parked: parked) }
+    private func freshDraft() -> RoutingDraft { RoutingDraft(settings: settings, parked: parked.texts) }
 
     private func fillDemo() {
         let since = Calendar.current.date(bySettingHour: 9, minute: 12, second: 0, of: Date()) ?? Date()
@@ -633,14 +633,14 @@ final class AppModel: ObservableObject {
 
     func saveRules() {
         do {
-            acceptRoutes(try routing.applied(to: settings), from: routing)
+            acceptRoutes(try routing.applied(to: settings, parked: parked), from: routing)
             applySettings()
         } catch { errorMessage = error.localizedDescription }
     }
 
     private func acceptRoutes(_ applied: RouterSettings, from draft: RoutingDraft) {
+        parked.update(from: draft, replacing: settings)
         settings = applied
-        if let id = applied.defaultDirection { parked[id] = draft.texts[id] ?? "" }
         routing = freshDraft()
     }
 
@@ -673,7 +673,7 @@ final class AppModel: ObservableObject {
     /// Why «Применить» would fail, said while the lists are still being typed.
     var rulesError: String? {
         guard rulesChanged else { return nil }
-        do { _ = try routing.applied(to: settings); return nil } catch { return error.localizedDescription }
+        do { _ = try routing.applied(to: settings, parked: parked); return nil } catch { return error.localizedDescription }
     }
 
     /// A site from «Трафик» or the route check, applied at once: the click is
@@ -687,11 +687,10 @@ final class AppModel: ObservableObject {
         let hadEdits = rulesChanged
         let edited = adding(routing)
         do {
-            var proposed = try adding(freshDraft()).applied(to: settings)
+            var proposed = try adding(freshDraft()).applied(to: settings, parked: parked)
             // Adding a site explicitly can re-enable that one saved exception.
-            if let index = proposed.directions.firstIndex(where: { $0.id == direction }),
-               let rule = proposed.directions[index].rules.firstIndex(where: { $0.value == host }) {
-                proposed.directions[index].rules[rule].enabled = true
+            if let index = proposed.directions.firstIndex(where: { $0.id == direction }) {
+                proposed.directions[index].enableRule(host)
             }
             settings = proposed
             routing = hadEdits ? edited : freshDraft()
@@ -1362,7 +1361,7 @@ final class AppModel: ObservableObject {
     }
 
     func applyDesktopRoutes(_ draft: RoutingDraft) async throws {
-        var proposed = try draft.applied(to: settings)
+        var proposed = try draft.applied(to: settings, parked: parked)
         // Preserve IDs and disabled flags for lists the editor did not change.
         let original = freshDraft()
         for index in proposed.directions.indices {
