@@ -46,7 +46,8 @@ namespace Commutator
 
         public void Record(DnsFailure stage, uint index = 0, long code = 0)
         {
-            Record(stage, index, code, "");
+            bool skipped = stage == DnsFailure.NoUpstream || stage == DnsFailure.NoResolvers || stage == DnsFailure.Busy;
+            Record(stage, index, code, skipped ? " socketInterface=none" : "");
         }
 
         public void RecordResolver(DnsFailure stage, uint index, long code, uint resolverIndex,

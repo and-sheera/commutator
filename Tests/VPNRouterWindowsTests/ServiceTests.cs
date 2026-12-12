@@ -2605,6 +2605,12 @@ namespace Commutator
                 onUdp = () => trial.Configure(11, sharedDns: true);
                 check(RoutingTrial.Work, 1, false, 2, "11 UDP");
                 trial.Configure(11);
+                // Removing a VPN endpoint also removes its direct DNS exception, even
+                // before the next Configure replaces the network resolver list.
+                var endpoint = trial.Session.ResolveEndpoints("192.0.2.8", CancellationToken.None).Single();
+                trial.Session.ReserveEndpoint(endpoint);
+                onUdp = () => trial.Session.ReleaseEndpoint(endpoint);
+                check(endpoint.ToString(), 1, false, 2, "7 UDP");
                 onUdp = () => { throw new IOException("private.work.test 198.51.100.53 secret"); };
                 check(RoutingTrial.Work, 1, false, 2, "11 UDP");
                 var log = string.Join(" ", trial.Diagnostics.Snapshot());
@@ -2635,9 +2641,14 @@ namespace Commutator
                 if (session.SelectUpstream(RoutingTrial.Work) != null || session.SelectUpstream("soft.test") != null)
                     throw new Exception("A live VPN without a resolver must not use the network DNS.");
                 Equal("VPN подключён · DNS VPN не настроен.", session.CheckConnection(work, CancellationToken.None));
+                Equal("VPN подключён · DNS VPN не настроен. · Интерфейс трафика 11, интерфейс DNS 11, " +
+                    "DNS-серверов доступно для запроса: 0 · Сокет DNS не использовался",
+                    session.CheckConnection(work, CancellationToken.None, true));
                 var query = DnsQuestion.AddressQuery(RoutingTrial.Work);
                 Equal("2", (session.Forwarder.Resolve(query, false, CancellationToken.None)[3] & 15).ToString());
                 Equal("0", requests.Count.ToString());
+                if (!trial.Diagnostics.Snapshot().Any(line => line.Contains("NoUpstream interface=11 code=0 socketInterface=none")))
+                    throw new Exception("A missing VPN resolver must retain its expected interface.");
 
                 string path = Path.Combine(trial.folder, "work.ovpn.dns");
                 File.WriteAllText(path, "127.0.0.1");
@@ -2672,7 +2683,10 @@ namespace Commutator
 
         private static void ChecksSharedResolverIsolation()
         {
-            using (var trial = new RoutingTrial())
+            using (var trial = new RoutingTrial(socketQuery: (address, index, query, tcp, stop) =>
+            {
+                throw new Exception("A SOCKS query must not use a DNS socket.");
+            }))
             {
                 trial.Configure(11, sharedDns: true);
                 var direct = trial.Session.SelectUpstream(RoutingTrial.Direct);
@@ -2693,6 +2707,27 @@ namespace Commutator
                 });
                 Equal("11", trial.Session.SelectUpstream(RoutingTrial.Work).Servers.Single().Index.ToString());
                 Equal("0", trial.Session.SelectUpstream("outside.test").Servers.Length.ToString());
+
+                // Each Xray tunnel reaches the same DNS address through its own SOCKS session.
+                var queried = new List<uint>();
+                foreach (var tunnel in new[] { work, second })
+                {
+                    tunnel.AdapterDns = Array.Empty<IPAddress>();
+                    tunnel.TunnelResolvers = new[] { new DnsServer(resolver, tunnel.Index, (address, query, stop) =>
+                    {
+                        queried.Add(tunnel.Index);
+                        return AnswerA(query, "127.0.0.1");
+                    }) };
+                }
+                trial.Session.Configure(settings, new Dictionary<string, DnsUpstream> {
+                    { "work.ovpn", work }, { "other.ovpn", second }
+                });
+                foreach (string name in new[] { RoutingTrial.Work, "outside.test" })
+                {
+                    var reply = trial.Session.Forwarder.Resolve(DnsQuestion.AddressQuery(name), false, CancellationToken.None);
+                    Equal("0", (reply[3] & 15).ToString());
+                }
+                Equal("11,12", string.Join(",", queried));
             }
         }
 
