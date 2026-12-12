@@ -1061,6 +1061,23 @@ impl Shell {
             .collect()
     }
 
+    fn begin_vpn_action(&self, window: &DesktopWindow, id: &str, pending: &[PendingCommand]) {
+        self.vpn_errors.borrow_mut().remove(id);
+        self.show_vpns(window, pending);
+    }
+
+    fn reconcile_vpns(&self, pending: &mut Vec<PendingCommand>) {
+        let profiles = self.vpns.borrow();
+        let exists = |id: &String| profiles.iter().any(|profile| profile.id == *id);
+        self.vpn_errors.borrow_mut().retain(|id, _| exists(id));
+        pending.retain_mut(|sent| {
+            // A refresh sent before this snapshot can still answer for its own profile,
+            // but its copy of the other profiles may include a VPN that was just deleted.
+            sent.profile_only = sent.operation == "refresh_subscription";
+            sent.vpn.as_ref().is_none_or(exists)
+        });
+    }
+
     /// The «VPN» page from what the client sent, the pings it keeps and the errors of actions.
     fn show_vpns(&self, window: &DesktopWindow, pending: &[PendingCommand]) {
         let clock = self.clock.get();
@@ -1075,6 +1092,10 @@ impl Shell {
                 let users = self.users_of(window, &data.id);
                 let names = users.iter().map(SharedString::as_str).collect::<Vec<_>>();
                 let subscription = view::Subscription::new(&data.quota, &data.announce, clock);
+                let busy = data.busy
+                    || pending
+                        .iter()
+                        .any(|sent| sent.vpn.as_ref() == Some(&data.id));
                 let servers = data
                     .servers
                     .iter()
@@ -1124,14 +1145,16 @@ impl Shell {
                         .map(|at| format!("Обновлена {}", clock.time(at)))
                         .unwrap_or_default()
                         .into(),
-                    busy: data.busy
-                        || pending
-                            .iter()
-                            .any(|sent| sent.vpn.as_ref() == Some(&data.id)),
+                    busy,
+                    // The service keeps the previous download error until the new one finishes.
                     error: errors
                         .get(&data.id)
-                        .cloned()
-                        .unwrap_or_else(|| data.error.clone())
+                        .map(String::as_str)
+                        .unwrap_or(if data.subscription && busy {
+                            ""
+                        } else {
+                            &data.error
+                        })
                         .into(),
                     ..data.clone().into_vpn(clock)
                 }
@@ -1753,10 +1776,19 @@ impl Shell {
         &self,
         window: &DesktopWindow,
         tray: &Tray,
-        operation: &str,
-        acted_on: Option<String>,
-        reply: Reply,
+        sent: PendingCommand,
+        mut reply: Reply,
     ) -> Next {
+        let operation = sent.operation.as_str();
+        let acted_on = sent.vpn;
+        if sent.profile_only
+            && let Some(state) = reply.state.take()
+            && let Some(id) = &acted_on
+            && let Some(updated) = state.profiles.into_iter().find(|vpn| vpn.id == *id)
+            && let Some(profile) = self.vpns.borrow_mut().iter_mut().find(|vpn| vpn.id == *id)
+        {
+            *profile = updated;
+        }
         let exit = match (self.exit_progress.get(), operation) {
             (ExitProgress::AwaitingReply, "set_routing") | (ExitProgress::Stopping, "poll") => {
                 Some(self.finish_exit(window, &reply))
@@ -2117,10 +2149,12 @@ fn lane(operation: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Default)]
 struct PendingCommand {
     number: u64,
     operation: String,
     vpn: Option<String>,
+    profile_only: bool,
 }
 
 /// Commands run one at a time on their own worker. A command sent while another runs waits in
@@ -2167,18 +2201,22 @@ impl Commands {
         let number = self.epoch.get() + 1;
         request["owner"] = json!(native_window_id(window));
         if self.tx.send((number, request)).is_ok() {
-            if let Some(id) = &vpn {
-                self.shell.vpn_errors.borrow_mut().remove(id);
-            }
-            self.in_flight.borrow_mut().push(PendingCommand {
+            let mut pending = self.in_flight.borrow_mut();
+            pending.push(PendingCommand {
                 number,
                 operation,
                 vpn,
+                profile_only: false,
             });
             self.epoch.set(number);
+            if let Some(id) = pending.last().and_then(|sent| sent.vpn.as_deref()) {
+                self.shell.begin_vpn_action(window, id, &pending);
+            }
+            drop(pending);
             self.show(window);
         } else {
             self.in_flight.borrow_mut().clear();
+            self.shell.show_vpns(window, &[]);
             self.show(window);
             window.set_online(false);
             window.set_error("Не удалось связаться с клиентом службы.".into());
@@ -2188,7 +2226,15 @@ impl Commands {
 
     fn receive(&self, window: &DesktopWindow, tray: &Tray, number: u64, reply: Reply) -> Next {
         if number == POLL {
-            return self.apply(window, tray, "poll", None, reply);
+            return self.apply(
+                window,
+                tray,
+                PendingCommand {
+                    operation: "poll".into(),
+                    ..Default::default()
+                },
+                reply,
+            );
         }
         let mut in_flight = self.in_flight.borrow_mut();
         let Some(index) = in_flight.iter().position(|sent| sent.number == number) else {
@@ -2197,43 +2243,33 @@ impl Commands {
         let sent = in_flight.remove(index);
         drop(in_flight);
         self.epoch.set(self.epoch.get() + 1);
-        self.apply(window, tray, &sent.operation, sent.vpn, reply)
+        self.apply(window, tray, sent, reply)
     }
 
     fn apply(
         &self,
         window: &DesktopWindow,
         tray: &Tray,
-        operation: &str,
-        vpn: Option<String>,
+        sent: PendingCommand,
         reply: Reply,
     ) -> Next {
-        let snapshot = reply.state.is_some();
+        let snapshot = reply.state.is_some() && !sent.profile_only;
         if reply.unavailable {
             self.in_flight
                 .borrow_mut()
                 .retain(|sent| sent.vpn.is_none());
         }
-        let next = self.shell.apply(window, tray, operation, vpn, reply);
+        let next = self.shell.apply(window, tray, sent, reply);
         if snapshot {
-            // A late reply can include a whole snapshot from before the profile was removed.
-            let profiles = self.shell.vpns.borrow();
-            let exists = |id: &String| profiles.iter().any(|profile| profile.id == *id);
-            self.in_flight
-                .borrow_mut()
-                .retain(|sent| sent.vpn.as_ref().is_none_or(exists));
-            self.shell
-                .vpn_errors
-                .borrow_mut()
-                .retain(|id, _| exists(id));
+            self.shell.reconcile_vpns(&mut self.in_flight.borrow_mut());
         }
+        self.shell.show_vpns(window, &self.in_flight.borrow());
         self.show(window);
         next
     }
 
     fn show(&self, window: &DesktopWindow) {
         let in_flight = self.in_flight.borrow();
-        self.shell.show_vpns(window, &in_flight);
         let running = |name| in_flight.iter().any(|sent| lane(&sent.operation) == name);
         window.set_command_busy(running(None));
         window.set_checking(running(Some("checking")));
@@ -2866,9 +2902,11 @@ mod tests {
             }
             // Some tests supply a follow-up reply without dispatching the returned Next::Send.
             let reply: Reply = serde_json::from_value(reply).unwrap();
-            let next = self
-                .commands
-                .apply(&self.window, &self.tray, operation, None, reply);
+            let sent = PendingCommand {
+                operation: operation.into(),
+                ..Default::default()
+            };
+            let next = self.commands.apply(&self.window, &self.tray, sent, reply);
             self.present(next)
         }
 
@@ -3653,6 +3691,30 @@ mod tests {
     }
 
     #[test]
+    fn subscription_refresh_waits_for_the_service_to_finish_only_that_profile() {
+        let harness = Harness::new(subscriptions());
+        let a = harness.refresh_subscription("a");
+        let mut downloading = subscriptions();
+        downloading["profiles"][0]["busy"] = json!(true);
+        harness.reply_to(a, json!({"state":downloading}));
+        assert!(harness.profile("a").busy);
+        harness.window.invoke_refresh_vpn("a".into());
+        assert!(harness.sent.try_recv().is_err());
+        let b = harness.refresh_subscription("b");
+        let mut failed = subscriptions();
+        failed["profiles"][0]["error"] = json!("Отказ А");
+        harness.reply("poll", json!({"state":failed}));
+        assert!(harness.profile("b").busy);
+        let retry = harness.refresh_subscription("a");
+        assert_eq!(harness.profile("a").error, "");
+        harness.reply_to(b, json!({"state":failed}));
+        assert_eq!(harness.profile("a").error, "");
+        assert!(harness.profile("a").busy);
+        harness.reply_to(retry, json!({"state":subscriptions()}));
+        assert!(!harness.profile("a").busy);
+    }
+
+    #[test]
     fn subscription_refresh_cannot_restore_a_removed_profile() {
         let harness = Harness::new(subscriptions());
         let a = harness.refresh_subscription("a");
@@ -3672,6 +3734,25 @@ mod tests {
         harness.reply("poll", json!({"state":{"profiles":[]}}));
         harness.reply("poll", json!({"state":subscriptions()}));
         assert_eq!(harness.profile("b").error, "");
+    }
+
+    #[test]
+    fn subscription_refresh_preserves_a_deletion_in_another_profiles_snapshot() {
+        let harness = Harness::new(subscriptions());
+        let a = harness.refresh_subscription("a");
+        let b = harness.refresh_subscription("b");
+        let mut remaining = subscriptions();
+        remaining["profiles"].as_array_mut().unwrap().remove(0);
+        harness.reply("poll", json!({"state":remaining}));
+        let mut earlier = subscriptions();
+        earlier["profiles"][1]["busy"] = json!(true);
+        harness.reply_to(b, json!({"state":earlier}));
+        assert_eq!(harness.window.get_profiles().row_count(), 1);
+        assert!(harness.profile("b").busy);
+        harness.reply_to(a, json!({"error":"Старый ответ"}));
+        assert_eq!(harness.window.get_error(), "");
+        harness.reply("poll", json!({"state":remaining}));
+        assert!(!harness.profile("b").busy);
     }
 
     #[test]
