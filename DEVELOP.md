@@ -493,21 +493,21 @@ if ($recovery.ExitCode -ne 0) { throw 'Проверьте остановку с�
 
 ### Автоматическая регрессия Windows
 
-Проверяйте один коммит из корня проекта в 64-разрядном Windows PowerShell. Используйте одну цель для Cargo, службы и установщика. Ниже приведены команды для GNU. Для MSVC замените `gnu` на `msvc`. Сверьте цель в `rustc -vV` со значением `-Target`.
+Проверяйте один коммит из корня проекта в 64-разрядном Windows PowerShell. Используйте одну цель для Cargo, службы и установщика. Ниже приведены команды для GNU. Для MSVC замените `gnu` на `msvc` во всех командах, включая сборку пакета.
 
 ```powershell
-cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore
-.\scripts\build-windows.ps1 -Test -Target x86_64-pc-windows-gnu
-cargo test --locked --manifest-path Sources/CommutatorDesktop/Cargo.toml --target-dir Build/Slint
+cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore --target x86_64-pc-windows-gnu
+powershell.exe -NoProfile -File .\scripts\build-windows.ps1 -Test -Target x86_64-pc-windows-gnu
+cargo test --locked --manifest-path Sources/CommutatorDesktop/Cargo.toml --target-dir Build/Slint --target x86_64-pc-windows-gnu
 ```
 
-Сборка службы запускает `ServiceTests.exe` и `DnsPolicyTests.ps1`. Затем [соберите пакет](#пакет-для-windows) с `-Test -DesktopTarget x86_64-pc-windows-gnu`. В сборку входят `InstallerRollbackTests.ps1`, `InstallerRemovalTests.ps1` и `InstallerPackageTests.ps1`. После успешной сборки запустите отдельно `InstallerUpdateTests.ps1` для полученного EXE и `Test-InstallerWizard.ps1` для подставной установки по командам из того же раздела.
+Сборка службы запускает `ServiceTests.exe` и `DnsPolicyTests.ps1`. Отдельный процесс PowerShell освобождает загруженный тестами `Commutator.exe` перед повторной сборкой. Затем [соберите пакет](#пакет-для-windows) с `-Test -DesktopTarget x86_64-pc-windows-gnu`. В сборку входят `InstallerRollbackTests.ps1`, `InstallerRemovalTests.ps1` и `InstallerPackageTests.ps1`. После успешной сборки запустите отдельно `InstallerUpdateTests.ps1` для полученного EXE и `Test-InstallerWizard.ps1` для подставной установки по командам из того же раздела.
 
 Запишите коммит, версии инструментов, цель, команды, результаты, версию и SHA-256 EXE. Проверки используют модель маршрутов и WFP, тестовый интерфейс Slint и подмену Authenticode при проверке обновления. Пакеты на интерфейсах, работу окна при разных масштабах и обновление подписанного приложения проверяйте отдельно на стенде.
 
 ### Проверки маршрутизации
 
-Ядро Rust и служба Windows читают одну [таблицу выбора направления](Sources/CommutatorRouting/tests/policy.json). Запустите Cargo по команде ниже и `scripts/build-windows.ps1 -Test` в Windows PowerShell. Сборка включает таблицу только в `ServiceTests.exe`. В `orders` для каждого порядка указаны направление для остатка (`none` означает отсутствие) и победитель для `api.dev.office.test`, `192.0.2.42` и `2001:db8:1::42`. Имя `outside.test` проверяет остаток. В `states` заданы доступность VPN, блокировка при обрыве и ожидаемый путь для каждого профиля (`null` означает блокировку). Шесть порядков, четыре варианта остатка и четыре состояния каждого из двух VPN дают 384 сочетания.
+Ядро Rust и служба Windows читают одну [таблицу выбора направления](Sources/CommutatorRouting/tests/policy.json). Обе проверки входят в [автоматическую регрессию Windows](#автоматическая-регрессия-windows). Сборка включает таблицу только в `ServiceTests.exe`. В `orders` для каждого порядка указаны направление для остатка (`none` означает отсутствие) и победитель для `api.dev.office.test`, `192.0.2.42` и `2001:db8:1::42`. Имя `outside.test` проверяет остаток. В `states` заданы доступность VPN, блокировка при обрыве и ожидаемый путь для каждого профиля (`null` означает блокировку). Шесть порядков, четыре варианта остатка и четыре состояния каждого из двух VPN дают 384 сочетания.
 
 После сборки с `-Test` команда `Build\Windows\ServiceTests.exe --routing-failures` отдельно запускает входящие в общий набор проверки отказов маршрутов и фильтров, смены интерфейса, опоздавшего ответа DNS и восстановления сеанса из журнала. `FakeRouting` сохраняет для выбранного адреса маршрут и разрешение после каждой операции. Тест сравнивает две последовательности с одинаковыми началом и концом, в одной на промежуточном шаге разрешён прямой выход. Перезапуск моделируется потерей динамических фильтров и созданием нового сеанса с прежней таблицей маршрутов. Проверка очистки журнала сама по себе не подтверждает непрерывность защиты.
 

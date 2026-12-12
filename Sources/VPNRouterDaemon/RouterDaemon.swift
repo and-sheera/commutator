@@ -1048,7 +1048,7 @@ actor RouterCoordinator {
                     traffic = RoutingPathState.tunnelDown.traffic(blockWhenDown: direction.blockWhenDown) == .direct ? "direct" : "blocked"
                 }
             }
-            // Keep the macOS fallback to network DNS when a connected tunnel has no resolver.
+            // On macOS, sites must still resolve when the connected VPN supplies no DNS server.
             switch DNSMessage.upstream(traffic: traffic, ownDNS: !own.isEmpty) {
             case "tunnel": return Self.failover(own)
             case "network": return network
