@@ -114,11 +114,10 @@ namespace Commutator
         {
             var operators = (SecurityIdentifier)new NTAccount(Environment.MachineName, LocalOperators.GroupName)
                 .Translate(typeof(SecurityIdentifier));
-            var members = LocalOperators.ReadMembers();
-            var pipe = RoutingPipe.Create(RoutingPipe.Name, operators, members);
+            var pipe = RoutingPipe.Create(RoutingPipe.Name, operators, LocalOperators.ReadMembers());
             try
             {
-                controller.RestoreNetwork(members, () => ClearNetwork(catalog, WaitForPendingOperation));
+                controller.RestoreNetwork(LocalOperators.IsMember, () => ClearNetwork(catalog, WaitForPendingOperation));
                 controller.ClearStaleProfileFiles();
                 // A failed native load must surface before Setup considers the service started.
                 using (RoutingCore.Create(0, -1)) { }

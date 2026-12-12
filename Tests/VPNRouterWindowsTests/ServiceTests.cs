@@ -19,6 +19,7 @@ namespace Commutator
         private static readonly SecurityIdentifier Alice = new SecurityIdentifier("S-1-5-21-1-2-3-1001");
         private static readonly SecurityIdentifier Bob = new SecurityIdentifier("S-1-5-21-1-2-3-1002");
 
+        // Single-operator scenarios all use the same authenticated caller.
         private static string[] Dispatch(this RoutingController service, string[] request)
         {
             return service.Dispatch(request, Alice);
@@ -29,6 +30,9 @@ namespace Commutator
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-operators" }))
             {
                 ForgetsUnownedLoginAfterBoot();
+                RejectsDamagedRoutingIntent();
+                ChecksOperatorAgainWhenNetworkReturns();
+                RestoresAnIndirectOperatorAfterMembershipIsConfirmed();
                 RestoresOnlyForTheOperatorWhoEnabledRouting();
                 DoesNotBorrowAnotherOperatorsLogin();
                 Console.WriteLine("OK: only the operator who enabled routing controls its boot policy.");
@@ -856,7 +860,7 @@ namespace Commutator
         // retried only on a different network.
         private static void ResumesAndRestartsLikeTheMac(string catalog)
         {
-            string boot = "boot-1", network = "net-a";
+            string boot = Guid.NewGuid().ToString("N"), network = "net-a";
             int runs = 0;
             bool failing = false;
             var ended = new System.Collections.Concurrent.ConcurrentBag<int>();
@@ -875,7 +879,7 @@ namespace Commutator
             Func<RoutingController> make = () =>
             {
                 var service = new RoutingController(catalog, run, bootId: () => boot, networkIdentity: () => network);
-                service.RestoreNetwork(new[] { Alice }, () => { });
+                service.RestoreNetwork(user => user == Alice, () => { });
                 return service;
             };
             Func<RoutingController, string> phase = item => item.Dispatch(new[] { "directions.status" })[0];
@@ -920,7 +924,7 @@ namespace Commutator
 
                 // A new boot without the window at login waits for «Включить».
                 service.BeginShutdown().GetAwaiter().GetResult();
-                boot = "boot-2";
+                boot = Guid.NewGuid().ToString("N");
                 service = next();
                 if (service.ResumeIfWanted().Result || File.Exists(enabled))
                     throw new Exception("A new boot must not start routing unseen.");
@@ -933,7 +937,7 @@ namespace Commutator
                 service.Dispatch(new[] { "directions.start" });
                 wait(() => runs == 5 && phase(service) == "active", "Routing did not start.");
                 service.BeginShutdown().GetAwaiter().GetResult();
-                boot = "boot-3";
+                boot = Guid.NewGuid().ToString("N");
                 service = next();
                 service.ResumeIfWanted();
                 wait(() => runs == 6 && phase(service) == "active", "The window at login brings routing back after a boot.");
@@ -1100,12 +1104,13 @@ namespace Commutator
         private static void ReportsFailedRoutingResume(string catalog)
         {
             // An update from an older service has only the current boot ID.
-            File.WriteAllText(Path.Combine(catalog, "routing-enabled"), "same-boot");
+            string boot = Guid.NewGuid().ToString("N");
+            File.WriteAllText(Path.Combine(catalog, "routing-enabled"), boot);
             var service = new RoutingController(catalog, (updates, stop, report) =>
             {
                 throw new OpenVpnSessionException("Synthetic network startup failure");
-            }, bootId: () => "same-boot", networkIdentity: () => "ethernet");
-            service.RestoreNetwork(new[] { Alice }, () => { });
+            }, bootId: () => boot, networkIdentity: () => "ethernet");
+            service.RestoreNetwork(user => user == Alice, () => { });
             var ready = service.ResumeSavedDirections();
             if (!ready.Wait(3000) || ready.Result)
                 throw new Exception("Routing startup failure was not reported.");
@@ -2747,9 +2752,9 @@ namespace Commutator
                 var controller = new RoutingController(folder, (updates, stop, report) => Task.FromResult(0),
                     bootId: () => "one", networkIdentity: () => "ethernet", setGuard: network.SetGuard);
                 network.ExpectExit(0);
-                Reject(() => controller.RestoreNetwork(new[] { Alice }, () => { throw new OpenVpnSessionException("Сбой очистки."); }));
+                Reject(() => controller.RestoreNetwork(user => user == Alice, () => { throw new OpenVpnSessionException("Сбой очистки."); }));
                 network.ExpectExit(0);
-                controller.RestoreNetwork(new[] { Alice }, () => network.ExpectExit(0));
+                controller.RestoreNetwork(user => user == Alice, () => network.ExpectExit(0));
                 network.ExpectExit(7);
             }
             finally { Directory.Delete(folder, true); }
@@ -2976,71 +2981,86 @@ namespace Commutator
             }
         }
 
-        private static RoutingController StartOperatorService(string folder, FakeRouting network, string boot,
-            params SecurityIdentifier[] members)
+        private sealed class OperatorTrial : IDisposable
         {
-            var controller = new RoutingController(folder, (updates, stop, report) =>
+            public readonly string Folder = Path.Combine(Path.GetTempPath(), "commutator-operators-" + Guid.NewGuid().ToString("N"));
+            public readonly FakeRouting Network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
+            public string Identity = "ethernet";
+            public SecurityIdentifier[] Members = { Alice, Bob };
+            public Func<SecurityIdentifier, bool?> Indirect = user => false;
+            private string boot = Guid.NewGuid().ToString("N");
+            private RoutingController service;
+
+            public OperatorTrial()
             {
-                updates.InitialPolicy.TrySetResult(true);
-                return Task.Delay(Timeout.Infinite, stop);
-            }, bootId: () => boot, networkIdentity: () => "ethernet", setGuard: network.SetGuard);
-            controller.RestoreNetwork(members, () => network.Record("restore"));
-            return controller;
+                Directory.CreateDirectory(Folder);
+            }
+
+            public RoutingController Restart(bool reboot = false)
+            {
+                if (service != null)
+                {
+                    var previous = Network.Guard;
+                    service.BeginShutdown().GetAwaiter().GetResult();
+                    if (previous != GuardMode.Off) Network.ExpectExit(0);
+                }
+                if (reboot) boot = Guid.NewGuid().ToString("N");
+                service = new RoutingController(Folder, (updates, stop, report) =>
+                {
+                    Network.Record("prepare");
+                    updates.InitialPolicy.TrySetResult(true);
+                    return Task.Delay(Timeout.Infinite, stop);
+                }, bootId: () => boot, networkIdentity: () => Identity, setGuard: Network.SetGuard);
+                service.RestoreNetwork(user => LocalOperators.IsMember(user, Members, Indirect), () => Network.Record("restore"));
+                return service;
+            }
+
+            public void Dispose()
+            {
+                if (service != null) service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(Folder, true);
+            }
         }
 
         private static void RestoresOnlyForTheOperatorWhoEnabledRouting()
         {
-            string folder = Path.Combine(Path.GetTempPath(), "commutator-operators-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(folder);
-            var network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
-            RoutingController service = null;
-            try
+            using (var trial = new OperatorTrial())
             {
-                service = StartOperatorService(folder, network, "one", Alice, Bob);
+                var network = trial.Network;
+                var service = trial.Restart();
                 service.Dispatch(new[] { "routing.launch-at-login", "1" }, Alice);
                 service.Dispatch(new[] { "directions.start" }, Alice);
                 service.Dispatch(new[] { "routing.launch-at-login", "0" }, Bob);
                 Equal("RestoreAtBoot", network.Guard.ToString());
-                service.BeginShutdown().GetAwaiter().GetResult();
-                service = StartOperatorService(folder, network, "two", Alice, Bob);
+                service = trial.Restart(reboot: true);
                 Reject(() => service.Dispatch(new[] { "directions.start" }, Bob));
                 Reject(() => service.Dispatch(new[] { "routing.launch-at-login", "0", Alice.Value }, Bob));
                 if (!service.ResumeIfWanted().Result)
                     throw new Exception("Bob opening the window cancelled Alice's VPN.");
-                service.BeginShutdown().GetAwaiter().GetResult();
-                service = StartOperatorService(folder, network, "two", Bob);
+                trial.Members = new[] { Bob };
+                service = trial.Restart();
                 network.ExpectExit(7);
                 if (service.ResumeIfWanted().Result || service.ResumeSavedDirections().Result)
                     throw new Exception("A revoked operator cannot restore VPN, including during an update.");
-            }
-            finally
-            {
-                if (service != null) service.BeginShutdown().GetAwaiter().GetResult();
-                Directory.Delete(folder, true);
             }
         }
 
         private static void DoesNotBorrowAnotherOperatorsLogin()
         {
-            string folder = Path.Combine(Path.GetTempPath(), "commutator-login-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(folder);
-            var network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
-            RoutingController service = null;
-            try
+            using (var trial = new OperatorTrial())
             {
-                service = StartOperatorService(folder, network, "one", Alice, Bob);
+                var network = trial.Network;
+                var service = trial.Restart();
                 service.Dispatch(new[] { "routing.launch-at-login", "0" }, Bob);
                 service.Dispatch(new[] { "routing.launch-at-login", "1" }, Alice);
                 service.Dispatch(new[] { "directions.start" }, Bob);
                 Equal("UntilReboot", network.Guard.ToString());
-                service.BeginShutdown().GetAwaiter().GetResult();
-                service = StartOperatorService(folder, network, "one", Alice, Bob);
+                service = trial.Restart();
                 if (!service.ResumeSavedDirections().Result)
                     throw new Exception("An update must resume the current boot's VPN.");
                 service.Dispatch(new[] { "routing.launch-at-login", "1" }, Alice);
                 Equal("UntilReboot", network.Guard.ToString());
-                service.BeginShutdown().GetAwaiter().GetResult();
-                service = StartOperatorService(folder, network, "two", Alice, Bob);
+                service = trial.Restart(reboot: true);
                 network.ExpectExit(7);
                 if (service.ResumeIfWanted().Result)
                     throw new Exception("Bob borrowed Alice's launch preference.");
@@ -3049,60 +3069,92 @@ namespace Commutator
                 Equal("RestoreAtBoot", network.Guard.ToString());
                 service.Dispatch(new[] { "directions.stop" }, Bob);
                 WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "off");
-                service.BeginShutdown().GetAwaiter().GetResult();
-                service = StartOperatorService(folder, network, "three", Alice, Bob);
+                service = trial.Restart(reboot: true);
                 if (service.ResumeIfWanted().Result || service.ResumeSavedDirections().Result)
                     throw new Exception("An explicit stop must cancel restoration for everyone.");
                 network.ExpectExit(7);
             }
-            finally
+        }
+
+        private static void RestoresAnIndirectOperatorAfterMembershipIsConfirmed()
+        {
+            using (var trial = new OperatorTrial())
             {
-                if (service != null) service.BeginShutdown().GetAwaiter().GetResult();
-                Directory.Delete(folder, true);
+                var network = trial.Network;
+                var service = trial.Restart();
+                service.Dispatch(new[] { "directions.start" }, Alice);
+                bool? membership = null;
+                var group = new SecurityIdentifier("S-1-5-21-1-2-3-2000");
+                trial.Members = new[] { group };
+                trial.Indirect = account => account == Alice ? membership : false;
+                service = trial.Restart();
+                if (service.ResumeIfWanted().Result) throw new Exception("Unconfirmed operator started VPN.");
+                network.ExpectExit(0);
+                membership = true;
+                if (!service.ResumeIfWanted().Result) throw new Exception("An indirect operator lost VPN on restart.");
+            }
+        }
+
+        private static void ChecksOperatorAgainWhenNetworkReturns()
+        {
+            using (var trial = new OperatorTrial())
+            {
+                var network = trial.Network;
+                var service = trial.Restart();
+                service.Dispatch(new[] { "routing.launch-at-login", "1" }, Alice);
+                service.Dispatch(new[] { "directions.start" }, Alice);
+                trial.Identity = null;
+                service = trial.Restart(reboot: true);
+                if (service.ResumeIfWanted().Result) throw new Exception("No network yet.");
+                network.ExpectExit(0);
+                trial.Members = new[] { Bob };
+                trial.Identity = "ethernet";
+                service.NetworkChanged();
+                Equal("off", service.Dispatch(new[] { "directions.status" }, Bob)[0]);
+                network.ExpectExit(7);
+            }
+        }
+
+        private static void RejectsDamagedRoutingIntent()
+        {
+            using (var trial = new OperatorTrial())
+            {
+                var network = trial.Network;
+                var service = trial.Restart();
+                service.Dispatch(new[] { "routing.launch-at-login", "1" }, Alice);
+                File.WriteAllText(Path.Combine(trial.Folder, "routing-enabled"), "truncated\n" + Alice.Value);
+                network.SetGuard(GuardMode.RestoreAtBoot);
+                service = trial.Restart(reboot: true);
+                if (service.ResumeIfWanted().Result)
+                    throw new Exception("A damaged boot ID was accepted as an earlier boot.");
+                network.ExpectExit(7);
             }
         }
 
         private static void ForgetsUnownedLoginAfterBoot()
         {
-            string folder = Path.Combine(Path.GetTempPath(), "commutator-login-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(folder);
-            try
+            using (var trial = new OperatorTrial())
             {
-                var network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
+                var network = trial.Network;
+                trial.Members = Array.Empty<SecurityIdentifier>();
                 network.SetGuard(GuardMode.RestoreAtBoot);
-                File.WriteAllText(Path.Combine(folder, "routing-enabled"), "previous");
-                File.WriteAllText(Path.Combine(folder, "launch-at-login"), "1");
-                var service = new RoutingController(folder, (updates, stop, report) => Task.FromResult(0),
-                    bootId: () => "current", networkIdentity: () => "ethernet", setGuard: network.SetGuard);
-                service.RestoreNetwork(Array.Empty<SecurityIdentifier>(), () => network.ExpectExit(0));
+                File.WriteAllText(Path.Combine(trial.Folder, "routing-enabled"), Guid.NewGuid().ToString("N"));
+                File.WriteAllText(Path.Combine(trial.Folder, "launch-at-login"), "1");
+                var service = trial.Restart(reboot: true);
+                if (network.History.Single(step => step.Operation == "restore").Exit != 0)
+                    throw new Exception("Stale protection was released before cleanup.");
                 network.ExpectExit(7);
                 if (service.ResumeIfWanted().Result)
                     throw new Exception("A legacy login marker cannot identify an operator.");
             }
-            finally { Directory.Delete(folder, true); }
         }
 
         private static void KeepsGuardUntilExplicitStop()
         {
-            string folder = Path.Combine(Path.GetTempPath(), "commutator-guard-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(folder);
-            var network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
-            string boot = "one";
-            Func<RoutingController> create = () =>
+            using (var trial = new OperatorTrial())
             {
-                var controller = new RoutingController(folder, (updates, stop, report) =>
-                {
-                    network.Record("prepare");
-                    updates.InitialPolicy.TrySetResult(true);
-                    return Task.Delay(Timeout.Infinite, stop);
-                }, bootId: () => boot, networkIdentity: () => "ethernet", setGuard: network.SetGuard);
-                controller.RestoreNetwork(new[] { Alice }, () => network.Record("restore"));
-                return controller;
-            };
-            RoutingController service = null;
-            try
-            {
-                service = create();
+                var network = trial.Network;
+                var service = trial.Restart();
                 service.StartSavedDirections(Alice).GetAwaiter().GetResult();
                 network.ExpectExit(0);
                 Equal("prepare", network.History.Last().Operation);
@@ -3113,9 +3165,7 @@ namespace Commutator
                     !blocked.Contains(new Guid("1e5c9fae-8a84-4135-a331-950b54229ecd")) ||
                     !blocked.Contains(new Guid("a3b3ab6b-3564-488c-9117-f34e82142763")))
                     throw new Exception("The guard must block both packet layers and all four ALE layers.");
-                service.BeginShutdown().GetAwaiter().GetResult();
-                network.ExpectExit(0);
-                service = create();
+                service = trial.Restart();
                 service.ResumeIfWanted().GetAwaiter().GetResult();
                 network.FailPersistence = true;
                 Reject(() => service.Dispatch(new[] { "routing.launch-at-login", "1" }));
@@ -3123,9 +3173,7 @@ namespace Commutator
                 network.FailPersistence = false;
                 service.Dispatch(new[] { "routing.launch-at-login", "1" });
                 Equal("RestoreAtBoot", network.Guard.ToString());
-                service.BeginShutdown().GetAwaiter().GetResult();
-                boot = "two";
-                service = create();
+                service = trial.Restart(reboot: true);
                 network.ExpectExit(0);
                 if (network.BaseFilters.Count != original.Length || !original.All(network.BaseFilters.ContainsKey))
                     throw new Exception("Restoring routing duplicated or replaced guard keys.");
@@ -3142,16 +3190,9 @@ namespace Commutator
                 network.ExpectExit(7);
                 service.Dispatch(new[] { "routing.launch-at-login", "0" });
                 service.StartSavedDirections(Alice).GetAwaiter().GetResult();
-                service.BeginShutdown().GetAwaiter().GetResult();
-                boot = "three";
-                service = create();
+                service = trial.Restart(reboot: true);
                 network.ExpectExit(7);
                 if (service.ResumeIfWanted().Result) throw new Exception("Unexpected resume.");
-            }
-            finally
-            {
-                if (service != null) service.BeginShutdown().GetAwaiter().GetResult();
-                Directory.Delete(folder, true);
             }
         }
 

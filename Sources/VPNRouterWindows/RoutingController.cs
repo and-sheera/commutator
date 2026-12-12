@@ -61,6 +61,7 @@ namespace Commutator
         private readonly Action<GuardMode> setGuard;
         private bool guarded, disabling;
         private SecurityIdentifier owner;
+        private Func<SecurityIdentifier, bool?> isOperator;
 
         public RoutingController(string catalog, RunDirections run,
             Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null,
@@ -80,9 +81,10 @@ namespace Commutator
             this.setGuard = setGuard;
         }
 
-        internal void RestoreNetwork(SecurityIdentifier[] members, Action cleanup)
+        internal void RestoreNetwork(Func<SecurityIdentifier, bool?> checkOperator, Action cleanup)
         {
-            ReadRoutingIntent(members);
+            isOperator = checkOperator;
+            ReadRoutingIntent();
             // A crash during an explicit stop may leave the guard but no enabled marker.
             // In that case stale routes and NRPT must be restored before opening the network.
             guarded = setGuard != null && File.Exists(EnabledPath);
@@ -109,21 +111,29 @@ namespace Commutator
             owner = user;
         }
 
-        private void ReadRoutingIntent(SecurityIdentifier[] members)
+        private void ClearRoutingIntent()
+        {
+            File.Delete(EnabledPath);
+            owner = null;
+        }
+
+        private void ReadRoutingIntent()
         {
             // The old machine-wide flag cannot identify the operator who enabled VPN.
             File.Delete(Path.Combine(catalog, "launch-at-login"));
             owner = null;
             if (!File.Exists(EnabledPath)) return;
             string[] fields = File.ReadAllLines(EnabledPath);
-            // Before logon there is no user token. Match a current member's canonical
-            // SID directly, never infer an owner from the next connected client.
             if (fields.Length == 2)
-                owner = members.FirstOrDefault(member => member.Value == fields[1]);
-            if (fields.Length == 0 || fields[0].Length == 0 || (fields.Length != 1 && owner == null))
             {
-                File.Delete(EnabledPath);
-                owner = null;
+                try { owner = new SecurityIdentifier(fields[1]); }
+                catch (ArgumentException) { }
+            }
+            Guid boot;
+            if (fields.Length == 0 || fields[0].Length != 32 || !Guid.TryParseExact(fields[0], "N", out boot)
+                || (fields.Length != 1 && (owner == null || owner.Value != fields[1] || isOperator(owner) == false)))
+            {
+                ClearRoutingIntent();
                 RecordEvent("VPN не включается сам — не удалось подтвердить оператора");
                 return;
             }
@@ -133,10 +143,21 @@ namespace Commutator
                 SaveRoutingIntent(owner);
             else
             {
-                File.Delete(EnabledPath);
-                owner = null;
+                ClearRoutingIntent();
                 RecordEvent("Новая загрузка Windows: VPN не включается сам — окно не открывается при входе");
             }
+        }
+
+        private bool CanResume()
+        {
+            if (!File.Exists(EnabledPath)) return false;
+            // An operator may have been removed while the service was waiting for a network.
+            if (owner == null || isOperator == null) return true;
+            bool? allowed = isOperator(owner);
+            if (allowed == false) Disable();
+            if (!allowed.HasValue)
+                message = "Не удалось проверить права оператора. Маршрутизация приостановлена.";
+            return allowed == true;
         }
 
         private static void WriteMarker(string path, string text)
@@ -166,7 +187,7 @@ namespace Commutator
         {
             lock (gate)
             {
-                if (shuttingDown || suspended || phase != Off || !File.Exists(EnabledPath))
+                if (shuttingDown || suspended || phase != Off || !CanResume())
                     return Task.FromResult(false);
                 string identity = networkIdentity();
                 if (identity == null)
@@ -670,7 +691,7 @@ namespace Commutator
         public Task<bool> ResumeSavedDirections()
         {
             lock (gate)
-                return File.Exists(EnabledPath) ? StartDirections(LoadResolvedDirections(), owner) : Task.FromResult(false);
+                return CanResume() ? StartDirections(LoadResolvedDirections(), owner) : Task.FromResult(false);
         }
 
         private string[] DeleteProfile(string id)
@@ -916,8 +937,7 @@ namespace Commutator
         {
             if (shuttingDown) return;
             resumeAfterStop = false;
-            File.Delete(EnabledPath);
-            owner = null;
+            ClearRoutingIntent();
             memory = new RoutingMemory();
             disabling = guarded;
             if (phase == Off && disabling)
