@@ -17,6 +17,24 @@ namespace Commutator
     {
         private static int Main(string[] args)
         {
+            // Run the pending isolation checks separately until each fix joins the main suite.
+            if (args.SequenceEqual(new[] { "--check-dns-isolation" }))
+                return ChecksSharedResolverIsolation() ? 0 : 1;
+            if (args.SequenceEqual(new[] { "--check-shared-ip" }))
+            {
+                bool directFirst = ChecksSharedAddressIsolation(RoutingTrial.Direct, RoutingTrial.Work);
+                bool workFirst = ChecksSharedAddressIsolation(RoutingTrial.Work, RoutingTrial.Direct);
+                return directFirst && workFirst ? 0 : 1;
+            }
+            if (args.Length == 0 || args.SequenceEqual(new[] { "--routing-failures" }))
+            {
+                DetectsDirectExitDuringHandoff();
+                RetriesFailedRouteAndFilterChanges();
+                RejectsLateAnswersAfterAdapterChange();
+                RestartsRoutingFromTheSavedJournal();
+                Console.WriteLine("OK: routing failures and transitions are checked without network access.");
+                if (args.Length != 0) return 0;
+            }
             RefreshesDesktopOverviewChecks();
             AddsOnlyTheCheckedDomainThroughTheDesktopClient();
             Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
@@ -1730,21 +1748,84 @@ namespace Commutator
             Equal("other.ovpn", RoutingPolicy.TrafficProfile(binding.DirectionFor(address, policy, connected, out named), connected));
         }
 
-        // Records what the session asks of Windows: routes as a table, filters as the last policy and
-        // per-address paths, so IPv6 can be checked without touching the machine.
+        private static void DetectsDirectExitDuringHandoff()
+        {
+            var host = IPAddress.Parse("203.0.113.42");
+            var row = new ManagedRoute { Address = host, Prefix = 32, Index = 11, NextHop = IPAddress.Any };
+            foreach (bool leak in new[] { false, true })
+            {
+                var system = new FakeRouting { Physical = 7, Watched = host };
+                system.Install(Array.Empty<IPAddress>(), null, null, null);
+                system.AddRoute(row);
+                system.AllowDestinations(11, new[] { host });
+                Equal("11", system.History.Last().Exit.ToString());
+                system.AllowDestinations(0, new[] { host });
+                system.RemoveOwnedRoute(row);
+                if (leak) system.AllowDestinations(7, new[] { host });
+                system.AllowDestinations(0, new[] { host });
+                system.AddRoute(row);
+                system.AllowDestinations(11, new[] { host });
+                Equal("11", system.History.Last().Exit.ToString());
+                var unsafeStep = system.History.FirstOrDefault(step => step.Direct);
+                Equal(leak ? "allow" : null, unsafeStep == null ? null : unsafeStep.Operation);
+            }
+        }
+
+        private sealed class RoutingStep
+        {
+            public DateTime At;
+            public string Operation, Permission;
+            public uint Selected, Physical, Error;
+            public IPAddress Address;
+            // A missing filter session leaves the selected route unrestricted. A control-only
+            // permission never grants access to the application whose path we are watching.
+            public uint Exit { get { return Permission == null || Permission == Selected.ToString() ? Selected : 0; } }
+            public bool Direct { get { return Exit != 0 && Exit == Physical; } }
+        }
+
         private sealed class FakeRouting : IRoutingSystem, IRoutingFilters
         {
+            public IPAddress Watched;
+            public IPAddress FailNextAdd, FailNextRemoval;
+            public bool FailNextPolicy;
+            public readonly List<RoutingStep> History = new List<RoutingStep>();
+            private bool installed;
             public DateTime Clock = new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
             public readonly HashSet<ManagedRoute> Routes = new HashSet<ManagedRoute>();
             public readonly Dictionary<IPAddress, string> Paths = new Dictionary<IPAddress, string>();
             public readonly HashSet<IPAddress> Open = new HashSet<IPAddress>();
             public FilterPolicy Policy;
-            public uint Physical;
+            private uint physical;
+            public uint Physical
+            {
+                get { return physical; }
+                set { physical = value; Record("network"); }
+            }
             public IPAddress RedirectedHost;
             public bool DropRedirectedHostRoute;
             public int CapturedRouteTables;
 
             public DateTime Now { get { return Clock; } }
+
+            private string PermissionFor(IPAddress host)
+            {
+                if (!installed) return null;
+                string path;
+                if (Paths.TryGetValue(host, out path)) return path;
+                if (Policy == null) return "0";
+                uint fallback = IPPrefix.Host(host).IsIPv6 ? Policy.Fallback6 : Policy.Fallback;
+                return Policy.Networks.Where(pair => pair.Key.Contains(host))
+                    .Select(pair => pair.Value).DefaultIfEmpty(fallback).Single().ToString();
+            }
+
+            // Snapshot after each operation, including those that change the default path
+            // without touching the watched host. Never reconstruct old steps from live tables.
+            public void Record(string operation, uint error = 0, IPAddress address = null)
+            {
+                if (Watched == null) return;
+                History.Add(new RoutingStep { At = Clock, Operation = operation, Error = error, Address = address, Physical = Physical,
+                    Selected = BestRoute(Watched).Index, Permission = PermissionFor(Watched) });
+            }
 
             public RouteSelection BestRoute(IPAddress address)
             {
@@ -1780,35 +1861,73 @@ namespace Commutator
             public bool RouteExists(ManagedRoute route) { return Routes.Contains(route); }
             public uint AddRoute(ManagedRoute route)
             {
+                if (route.Address.Equals(FailNextAdd))
+                {
+                    FailNextAdd = null;
+                    Record("add", 5, route.Address);
+                    return 5;
+                }
                 if (!DropRedirectedHostRoute || !route.Address.Equals(RedirectedHost))
                     Routes.Add(route);
+                Record("add", 0, route.Address);
                 return 0;
             }
-            public uint RemoveOwnedRoute(ManagedRoute route) { return Routes.Remove(route) ? 0u : 1168u; }
+            public uint RemoveOwnedRoute(ManagedRoute route)
+            {
+                if (route.Address.Equals(FailNextRemoval))
+                {
+                    FailNextRemoval = null;
+                    Record("remove", 5, route.Address);
+                    return 5;
+                }
+                bool removed = Routes.Remove(route);
+                Record("remove", removed ? 0u : 1168u, route.Address);
+                return removed ? 0u : 1168u;
+            }
             public ICollection<IPAddress> OpenConnections() { return Open; }
             public IRoutingFilters OpenFilters(uint networkIndex) { return this; }
 
-            public void Install(IPAddress[] networkDns, string openVpnPath, string amneziaPath, string proxyPath) { }
+            public void Install(IPAddress[] networkDns, string openVpnPath, string amneziaPath, string proxyPath)
+            {
+                installed = true;
+                Record("install");
+            }
             public void AllowTransport(string executable, bool udpOnly) { }
-            public void Close() { }
+            public void Close()
+            {
+                installed = false;
+                Paths.Clear();
+                Policy = null;
+                Record("close");
+            }
 
             public void SetPolicy(FilterPolicy policy, IEnumerable<IPAddress> invalidate)
             {
+                // A failed filter transaction leaves both the previous policy and host rules intact.
+                if (FailNextPolicy)
+                {
+                    FailNextPolicy = false;
+                    Record("policy", 5);
+                    throw new OpenVpnSessionException("Ошибка сетевой фильтрации Windows (0x00000005).");
+                }
                 Policy = policy;
                 foreach (var address in invalidate)
                     Paths[address] = "0";
+                Record("policy");
             }
 
             public void ForgetDestinations(IEnumerable<IPAddress> addresses)
             {
                 foreach (var address in addresses.ToArray())
                     Paths.Remove(address);
+                Record("forget");
             }
 
             public void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false, bool allowTraffic = true)
             {
                 foreach (var address in destinations.ToArray())
                     Paths[address] = index.ToString() + (allowTraffic ? "" : " control");
+                Record("allow");
             }
 
             public string Route(string destination)
@@ -1824,6 +1943,210 @@ namespace Commutator
             {
                 return string.Join(" ", Policy.Networks.Where(pair => pair.Key.IsIPv6).OrderBy(pair => pair.Key.ToString(), StringComparer.Ordinal)
                     .Select(pair => pair.Key + "=" + pair.Value));
+            }
+        }
+
+        private sealed class RoutingTrial : IDisposable
+        {
+            public const string Work = "private.work.test", Direct = "direct.test";
+            public readonly IPAddress Site = IPAddress.Parse("203.0.113.42");
+            private readonly IPAddress networkDns = IPAddress.Parse("192.0.2.53");
+            private readonly string folder = Path.Combine(Path.GetTempPath(), "commutator-routing-" + Guid.NewGuid().ToString("N"));
+            public readonly FakeRouting Network = new FakeRouting { Physical = 7 };
+            public SplitRoutingSession Session { get; private set; }
+
+            public RoutingTrial()
+            {
+                Network.Watched = Site;
+                Start();
+                Directory.CreateDirectory(folder);
+            }
+
+            private void Start()
+            {
+                var gateway = new IPv4Route { InterfaceIndex = Network.Physical,
+                    NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
+                Session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"), new[] { networkDns },
+                    new DnsDiagnostics(), Network);
+                Session.InstallProtection(null, null);
+            }
+
+            public void Restart()
+            {
+                // Losing the process drops dynamic filters but leaves the OS routes and journal.
+                // Calling StopAsync here would silently turn a crash into a graceful shutdown.
+                Network.Close();
+                SplitRoutingSession.ClearPreviousRoutes(folder, Network);
+                Start();
+            }
+
+            public void Advance(int seconds)
+            {
+                Network.Clock = Network.Clock.AddSeconds(seconds);
+                Network.Record("clock");
+            }
+
+            public void Configure(uint workIndex, bool sharedDns = false, bool connected = true)
+            {
+                var settings = new RoutingDirections("personal", new[]
+                {
+                    new RoutingDirection("direct", "Напрямую", true, "direct", Direct),
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
+                    new RoutingDirection("personal", "Личный", true, "personal.ovpn", "")
+                });
+                var work = new DnsUpstream(workIndex) { Connected = connected, SupportsIPv6 = true,
+                    AdapterDns = new[] { sharedDns ? networkDns : IPAddress.Parse("198.51.100.53") } };
+                Session.Configure(settings, new Dictionary<string, DnsUpstream>
+                {
+                    { "work.ovpn", work }, { "personal.ovpn", new DnsUpstream(12) { Connected = true } }
+                });
+            }
+
+            public void Answer(string name)
+            {
+                var deliver = HoldAnswer(name);
+                deliver();
+            }
+
+            // Hold the original resolver list across a policy change, just as the proxy does
+            // while waiting for an answer. No sockets or wall-clock delays participate.
+            public Action HoldAnswer(string name)
+            {
+                var upstream = Session.SelectUpstream(name);
+                if (upstream == null) throw new Exception("Test query blocked for " + name);
+                var servers = upstream.Servers;
+                if (servers.Length == 0) throw new Exception("No test resolver for " + name);
+                Network.Record("query", address: servers[0].Address);
+                return () =>
+                {
+                    try { Session.AcceptAnswers(name, upstream, servers, new[] { Site }); }
+                    catch (OpenVpnSessionException)
+                    {
+                        Network.Record("rejected");
+                        throw;
+                    }
+                    Network.Record("answered");
+                };
+            }
+
+            public void Dispose()
+            {
+                try { Session.StopAsync().GetAwaiter().GetResult(); }
+                finally
+                {
+                    Session.RemoveProtection();
+                    Directory.Delete(folder, true);
+                }
+            }
+        }
+
+        private static void RetriesFailedRouteAndFilterChanges()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var network = trial.Network;
+                trial.Configure(11);
+                network.FailNextAdd = trial.Site;
+                Reject(trial.HoldAnswer(RoutingTrial.Work));
+                Equal("", network.Route("203.0.113.42/32"));
+                Equal("0", network.Paths[trial.Site]);
+                trial.Answer(RoutingTrial.Work);
+                Equal("11", network.Paths[trial.Site]);
+
+                network.FailNextRemoval = trial.Site;
+                Reject(() => trial.Configure(13));
+                Equal("11 via 0.0.0.0", network.Route("203.0.113.42/32"));
+                Equal("0", network.Paths[trial.Site]);
+                trial.Configure(13);
+                Equal("13", network.History.Last().Exit.ToString());
+
+                network.FailNextPolicy = true;
+                Reject(() => trial.Configure(14));
+                Equal("13", network.History.Last().Exit.ToString());
+                trial.Configure(14);
+                Equal("14", network.History.Last().Exit.ToString());
+                // A retry can also report an already removed row (1168) from the same journal.
+                Equal("add,remove,policy", string.Join(",", network.History.Where(step => step.Error == 5).Select(step => step.Operation)));
+                if (network.History.Any(step => step.Direct)) throw new Exception("A retry allowed direct traffic.");
+            }
+        }
+
+        private static void RejectsLateAnswersAfterAdapterChange()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var network = trial.Network;
+                trial.Configure(11);
+                var late = trial.HoldAnswer(RoutingTrial.Work);
+                DateTime sent = network.Now;
+                trial.Advance(3);
+                trial.Configure(13);
+                Reject(late);
+                var rejected = network.History.Last();
+                Equal("rejected", rejected.Operation);
+                if (rejected.At != sent.AddSeconds(3) || network.Paths.ContainsKey(trial.Site) ||
+                    network.Routes.Any(route => route.Address.Equals(trial.Site)))
+                    throw new Exception("A stale DNS answer changed the new adapter's paths.");
+                trial.Answer(RoutingTrial.Work);
+                Equal("13", network.History.Last().Exit.ToString());
+                if (network.History.Any(step => step.Direct)) throw new Exception("A stale answer allowed direct traffic.");
+            }
+        }
+
+        private static void RestartsRoutingFromTheSavedJournal()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var network = trial.Network;
+                trial.Configure(11);
+                trial.Answer(RoutingTrial.Work);
+                Equal("11", network.History.Last().Exit.ToString());
+                network.Physical = 9;
+                trial.Restart();
+                if (!network.History.Any(step => step.Operation == "remove" && trial.Site.Equals(step.Address)) ||
+                    network.Routes.Count != 0 || network.Paths.Count != 0)
+                    throw new Exception("A replacement session must recover the previous routes before reconfiguration.");
+                trial.Configure(13);
+                trial.Answer(RoutingTrial.Work);
+                Equal("13", network.History.Last().Exit.ToString());
+                Equal("9", trial.Session.SelectUpstream(RoutingTrial.Direct).Servers.Single().Index.ToString());
+            }
+        }
+
+        private static bool ChecksSharedResolverIsolation()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                trial.Configure(11, sharedDns: true);
+                var direct = trial.Session.SelectUpstream(RoutingTrial.Direct);
+                Equal("7", direct.Servers.Single().Index.ToString());
+                var work = trial.Session.SelectUpstream(RoutingTrial.Work);
+                // The socket uses the individual server index, even if the group says 11.
+                if (work == null || work.Servers.Length == 0) return true;
+                bool safe = work.Index == 11 && work.Servers.All(server => server.Index == 11);
+                Console.WriteLine("Shared DNS 192.0.2.53: work upstream {0}, server interfaces {1}, expected 11 or refusal.",
+                    work.Index, string.Join(",", work.Servers.Select(server => server.Index)));
+                return safe;
+            }
+        }
+
+        private static bool ChecksSharedAddressIsolation(string first, string second)
+        {
+            using (var trial = new RoutingTrial())
+            {
+                trial.Configure(11);
+                trial.Answer(first);
+                Equal(first == RoutingTrial.Direct ? "7" : "11", trial.Network.History.Last().Exit.ToString());
+                var deliver = trial.HoldAnswer(second);
+                bool rejected = false;
+                try { deliver(); }
+                catch (OpenVpnSessionException) { rejected = true; }
+                var conflict = trial.Network.History.Last();
+                trial.Configure(11, connected: false);
+                var outage = trial.Network.History.Last();
+                Console.WriteLine("Shared IP {0} ({1} then {2}): {3}, permission {4}, after outage {5}. Expected refusal and block.",
+                    trial.Site, first, second, conflict.Operation, conflict.Permission, outage.Permission);
+                return rejected && conflict.Permission == "0" && outage.Permission == "0";
             }
         }
 
