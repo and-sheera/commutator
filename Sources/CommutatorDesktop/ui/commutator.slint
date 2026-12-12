@@ -998,14 +998,16 @@ export component DesktopWindow inherits Window {
         }
         Rectangle { width: 1px; background: Palette.border; }
         VerticalLayout {
-            HorizontalLayout {
-                min-height: 54px;
+            FlexboxLayout {
+                alignment: stretch;
+                cross-axis-alignment: center;
+                vertical-stretch: 0;
                 padding-left: root.content-inset;
                 padding-right: root.content-inset;
                 padding-top: 10px;
                 padding-bottom: 10px;
                 spacing: 8px;
-                Heading { text: root.pages[root.page]; font-size: 19px; horizontal-stretch: 1; }
+                Heading { text: root.pages[root.page]; font-size: 19px; horizontal-stretch: 1; min-height: 34px; }
                 if root.page == 1 && root.online: Button {
                     // Words, not an icon, as in the SwiftUI toolbar.
                     text: root.routes-copied ? "Скопировано в буфер обмена" : "Скопировать маршруты";
@@ -1219,8 +1221,11 @@ export component DesktopWindow inherits Window {
                 VerticalLayout {
                     HorizontalLayout {
                         vertical-stretch: 1;
-                        Rectangle {
-                            width: root.list-width;
+                        directions := Rectangle {
+                            min-width: 180px;
+                            max-width: root.list-width;
+                            preferred-width: root.list-width;
+                            horizontal-stretch: 0;
                             background: Palette.control-background;
                             VerticalLayout {
                                 padding: 12px;
@@ -1335,7 +1340,7 @@ export component DesktopWindow inherits Window {
                                 mouse-cursor: col-resize;
                                 moved => {
                                     if self.pressed {
-                                        root.list-width = max(180px, min(400px, root.list-width + self.mouse-x - self.pressed-x));
+                                        root.list-width = max(180px, min(400px, directions.width + self.mouse-x - self.pressed-x));
                                     }
                                 }
                             }

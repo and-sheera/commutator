@@ -5050,6 +5050,199 @@ mod tests {
         assert_eq!((work.vpn.as_str(), work.enabled), ("direct", true));
     }
 
+    fn assert_visible(window: &DesktopWindow, control: ElementHandle) {
+        let bounds = window
+            .window()
+            .size()
+            .to_logical(window.window().scale_factor());
+        let pos = control.absolute_position();
+        let size = control.size();
+        assert!(
+            pos.x >= 0.
+                && pos.y >= 0.
+                && size.width > 0.
+                && size.height > 0.
+                && pos.x + size.width <= bounds.width
+                && pos.y + size.height <= bounds.height,
+            "{:?} at {pos:?} with {size:?} outside {bounds:?}",
+            control.accessible_label()
+        );
+    }
+
+    #[test]
+    fn main_controls_fit_both_window_sizes() {
+        let name = "Рабочие сервисы и внутренние сайты московского представительства компании";
+        let mut snapshot = general_state();
+        snapshot["routes"] = json!([
+            route("work", name, true, ""),
+            route("home", "Дом", false, "")
+        ]);
+        snapshot["choices"][0]["name"] = json!(name);
+        snapshot["profiles"][0]["name"] = json!(name);
+        snapshot["checks_supported"] = json!(true);
+        snapshot["traffic_supported"] = json!(true);
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        let page = |index| {
+            window.set_page(index);
+            settle();
+            assert_visible(window, switch(window, "Маршрутизация VPN"));
+        };
+        for (width, height) in [(740., 520.), (1050., 650.)] {
+            window
+                .window()
+                .set_size(slint::LogicalSize::new(width, height));
+            page(0);
+            assert_visible(window, switch(window, name));
+            assert_visible(window, button(window, "Проверить"));
+            page(1);
+            window.set_dirty(true);
+            harness.open_routes(0);
+            assert_route_actions_visible(window);
+            element(window, name, AccessibleRole::ListItem)
+                .mock_single_click(slint::platform::PointerEventButton::Left);
+            window.window().dispatch_event(WindowEvent::KeyPressed {
+                text: Key::DownArrow.into(),
+            });
+            window.window().dispatch_event(WindowEvent::KeyReleased {
+                text: Key::DownArrow.into(),
+            });
+            settle();
+            assert_eq!(window.get_selected(), 1);
+            assert_route_actions_visible(window);
+            page(2);
+            assert_visible(window, button(window, "Добавить VPN…"));
+            assert_visible(window, button(window, &format!("Удалить VPN «{name}»")));
+            page(3);
+            let (login, tray) = if cfg!(windows) {
+                (
+                    "Открывать при входе в Windows",
+                    "Показывать в области уведомлений",
+                )
+            } else {
+                ("Открывать при входе в macOS", "Показывать в строке меню")
+            };
+            assert_visible(window, switch(window, login));
+            assert_visible(window, switch(window, tray));
+            page(4);
+            assert_visible(window, button(window, "Журнал"));
+            assert_visible(window, button(window, "Трафик"));
+            assert_visible(window, button(window, "Скопировать"));
+        }
+    }
+
+    fn assert_route_actions_visible(window: &DesktopWindow) {
+        for label in [
+            "Применить",
+            "Отменить",
+            "Скопировать маршруты",
+            "Вставить маршруты",
+            "Добавить направление",
+            "Удалить направление",
+        ] {
+            assert_visible(window, button(window, label));
+        }
+        assert_visible(window, switch(window, "Направление включено"));
+        assert_visible(window, element(window, "VPN", AccessibleRole::Combobox));
+    }
+
+    #[test]
+    fn route_actions_fit_alongside_the_update() {
+        let harness = Harness::new(state(false, json!([route("work", "Работа", true, "")])));
+        let window = &harness.window;
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(740., 520.));
+        window.set_update_phase("ready".into());
+        window.set_update_version("1.2.3".into());
+        window.set_routes_copied(true);
+        harness.open_routes(0);
+        assert_route_actions_visible(window);
+        let update = button(window, "Обновление 1.2.3 скачано");
+        let list = element(window, "Направления", AccessibleRole::List);
+        assert!(update.absolute_position().y + update.size().height <= list.absolute_position().y);
+        assert_visible(window, update);
+    }
+
+    #[test]
+    fn route_actions_survive_dragging_the_divider_and_resizing() {
+        let harness = Harness::new(state(false, json!([route("work", "Работа", true, "")])));
+        let window = &harness.window;
+        let resize = |width, height| {
+            window
+                .window()
+                .set_size(slint::LogicalSize::new(width, height));
+            settle();
+        };
+        resize(1050., 650.);
+        harness.open_routes(0);
+        let divider = || {
+            let list = element(window, "Направления", AccessibleRole::List);
+            let pos = list.absolute_position();
+            // Aim at the divider just beyond the list's right padding.
+            slint::LogicalPosition::new(
+                pos.x + list.size().width + 12.,
+                pos.y + list.size().height / 2.,
+            )
+        };
+        let drag = |dx| {
+            let button = slint::platform::PointerEventButton::Left;
+            let mut position = divider();
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            position.x += dx;
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            settle();
+            assert_route_actions_visible(window);
+        };
+        let initial = divider().x;
+        drag(250.);
+        let wide = divider().x;
+        assert!(wide > initial);
+        resize(740., 520.);
+        assert_route_actions_visible(window);
+        let narrow = divider().x;
+        assert!(narrow < initial);
+        resize(1050., 650.);
+        assert_eq!(divider().x, wide);
+        resize(740., 520.);
+        drag(-5.);
+        assert!(divider().x < narrow);
+        drag(250.);
+        assert_eq!(divider().x, narrow);
+
+        let position = field(window, "Название направления").absolute_position();
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.,
+                delta_y: -180.,
+            });
+        settle();
+        let block = switch(window, "Блокировать, если VPN отключился");
+        block.mock_single_click(slint::platform::PointerEventButton::Left);
+        settle();
+        assert!(!harness.draft()[0].block);
+        assert_visible(window, block);
+        let rules = field(window, "Правила");
+        assert!(
+            rules.absolute_position().y + rules.size().height
+                <= button(window, "Применить").absolute_position().y
+        );
+        assert_visible(window, rules);
+        assert_visible(window, button(window, "Применить"));
+    }
+
     #[test]
     fn directions_move_by_dragging_and_from_the_keyboard() {
         let harness = Harness::new(state(

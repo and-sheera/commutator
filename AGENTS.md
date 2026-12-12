@@ -12,6 +12,8 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 Для «Трафика» в Windows проверяйте TCP по IPv4 и IPv6, в том числе на адаптере без IPv4. Проверки — `ServiceTests.exe --check-traffic` и тесты Slint.
 
+После изменения раскладки Slint проверяйте пять страниц при 740×520 и 1050×650. На «Маршрутах» проверьте перетаскивание разделителя, прокрутку редактора и доступность кнопок при показе обновления. Проверки входят в `cargo test --locked --manifest-path Sources/CommutatorDesktop/Cargo.toml --target-dir Build/Slint`.
+
 Для инженерных навыков Matt Pocock читайте [Agent skills](CLAUDE.md#agent-skills).
 
 # Commands
