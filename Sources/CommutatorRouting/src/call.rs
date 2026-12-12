@@ -59,15 +59,6 @@ struct Upstream {
     own_dns: bool,
 }
 
-#[derive(Deserialize)]
-struct RouteRequest {
-    path: crate::Path,
-    family: u32,
-    block: bool,
-    ipv6: bool,
-    own_dns: bool,
-}
-
 fn bytes(text: &str) -> Result<Vec<u8>, String> {
     STANDARD.decode(text).map_err(|_| MALFORMED.to_owned())
 }
@@ -148,14 +139,7 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
             let request: Query = input(value)?;
             json!(STANDARD.encode(dns::query(&request.name, request.id)?))
         }
-        "route_decision" => {
-            let request: RouteRequest = input(value)?;
-            json!(
-                request
-                    .path
-                    .decide(request.family, request.block, request.ipv6, request.own_dns)
-            )
-        }
+        "route_decision" => json!(input::<crate::RouteRequest>(value)?.decide()),
         "dns_upstream" => {
             let request: Upstream = input(value)?;
             json!(dns::upstream(&request.traffic, request.own_dns)?)

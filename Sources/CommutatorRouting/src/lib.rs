@@ -21,7 +21,7 @@ pub use call::call;
 use network::Network;
 use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Path {
     Direct,
@@ -60,30 +60,35 @@ pub fn select_direction(matched: Option<usize>, fallback: Option<usize>) -> Opti
     matched.or(fallback)
 }
 
-impl Path {
+#[derive(Deserialize)]
+pub struct RouteRequest {
+    pub path: Path,
+    pub family: u32,
+    pub block: bool,
+    pub ipv6: bool,
+    pub own_dns: bool,
+}
+
+impl RouteRequest {
     /// Evaluate the selected direction. Family support matters only for a live tunnel:
     /// an explicit direct exit during an outage uses the ordinary network's capabilities.
-    pub fn decide(
-        &self,
-        family: u32,
-        block_when_down: bool,
-        supports_ipv6: bool,
-        own_dns: bool,
-    ) -> Decision {
-        let (traffic, reason) = match (family, self) {
-            (4 | 6, Self::Unavailable) => (Traffic::Blocked, Reason::Unassigned),
-            (4 | 6, Self::TunnelDown) => (self.traffic(block_when_down), Reason::Outage),
-            (6, Self::TunnelUp) if !supports_ipv6 => (Traffic::Blocked, Reason::NoIpv6),
-            (4 | 6, _) => (self.traffic(block_when_down), Reason::Normal),
+    pub fn decide(&self) -> Decision {
+        let (traffic, reason) = match (self.family, self.path) {
+            (4 | 6, Path::Unavailable) => (Traffic::Blocked, Reason::Unassigned),
+            (4 | 6, Path::TunnelDown) => (self.path.traffic(self.block), Reason::Outage),
+            (6, Path::TunnelUp) if !self.ipv6 => (Traffic::Blocked, Reason::NoIpv6),
+            (4 | 6, _) => (self.path.traffic(self.block), Reason::Normal),
             _ => (Traffic::Blocked, Reason::UnsupportedFamily),
         };
         Decision {
-            resolver: dns::Resolver::for_traffic(&traffic, own_dns),
+            resolver: dns::Resolver::for_traffic(&traffic, self.own_dns),
             traffic,
             reason,
         }
     }
+}
 
+impl Path {
     pub fn traffic(&self, block_when_down: bool) -> Traffic {
         match self {
             Self::Direct => Traffic::Direct,

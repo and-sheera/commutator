@@ -1,5 +1,5 @@
 use commutator_routing::{
-    NetworkClaims, Path, Policy, Traffic, call, dns::Resolver, network::Network,
+    NetworkClaims, Path, Policy, RouteRequest, Traffic, call, dns::Resolver, network::Network,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -41,14 +41,8 @@ fn decisions_distinguish_outages_from_unsupported_families() {
     let cases: Cases = serde_json::from_str(include_str!("policy.json")).unwrap();
     for mut example in cases.decisions {
         let expected = example.as_object_mut().unwrap().remove("expected").unwrap();
-        let path: Path = serde_json::from_value(example["path"].clone()).unwrap();
-        let decision = path.decide(
-            example["family"].as_u64().unwrap() as u32,
-            example["block"].as_bool().unwrap(),
-            example["ipv6"].as_bool().unwrap(),
-            example["own_dns"].as_bool().unwrap(),
-        );
-        assert_eq!(serde_json::json!(decision), expected);
+        let request: RouteRequest = serde_json::from_value(example.clone()).unwrap();
+        assert_eq!(serde_json::json!(request.decide()), expected);
         let reply: serde_json::Value =
             serde_json::from_str(&call("route_decision", &example.to_string())).unwrap();
         assert_eq!(reply["ok"], expected);
@@ -118,7 +112,14 @@ fn direction_order_and_outages_match_the_windows_examples() {
                         };
                         for family in [4, 6] {
                             let vpn = matches!(id, "work" | "personal");
-                            let decision = path.decide(family, block, vpn, vpn);
+                            let decision = RouteRequest {
+                                path,
+                                family,
+                                block,
+                                ipv6: vpn,
+                                own_dns: vpn,
+                            }
+                            .decide();
                             let actual = match decision.traffic {
                                 Traffic::Tunnel => Some(id),
                                 Traffic::Direct => Some("direct"),

@@ -384,7 +384,7 @@ namespace Commutator
                 trafficIndex = PathIndex(decision);
             }
             string connection = decision.Profile != RoutingDirections.Direct ? "VPN подключён" :
-                decision.Reason == "outage" ? "VPN недоступен, используется прямой выход" : "Прямой выход";
+                decision.Reason == RouteReason.Outage ? "VPN недоступен, используется прямой выход" : "Прямой выход";
             string dns = upstream == direct ? "DNS обычной сети" : "DNS VPN";
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
             {
@@ -470,11 +470,11 @@ namespace Commutator
                 string name = direction == null ? "" : "«" + direction.Name + "»";
                 uint index = PathIndex(decision);
                 string description = decision == RoutingDecision.Failed ? "заблокировано: не удалось определить путь" :
-                    decision.Reason == "no_ipv6" ? "заблокировано: VPN " + name + " не передаёт IPv6" :
-                    decision.Reason == "unassigned" ? "заблокировано: для " + name + " не выбран VPN" :
+                    decision.Reason == RouteReason.NoIPv6 ? "заблокировано: VPN " + name + " не передаёт IPv6" :
+                    decision.Reason == RouteReason.Unassigned ? "заблокировано: для " + name + " не выбран VPN" :
                     decision.Profile == null ? "заблокировано: VPN " + name + " недоступен" :
                     decision.Profile != RoutingDirections.Direct ? "через " + name :
-                    decision.Reason == "outage" ? "напрямую: VPN " + name + " недоступен" : "напрямую";
+                    decision.Reason == RouteReason.Outage ? "напрямую: VPN " + name + " недоступен" : "напрямую";
                 // Another site's name on this address stays out: the window says only that it
                 // is shared.
                 bool shared = host.Length != 0 && named && binding.Dns.HasOtherLiveName(host);
@@ -747,7 +747,7 @@ namespace Commutator
                 return false;
             bool named;
             var direction = binding.Dns.DirectionFor(address, policy, connected.Contains, out named);
-            return policy.DecisionFor(direction, true).Reason == "no_ipv6";
+            return policy.DecisionFor(direction, true).Reason == RouteReason.NoIPv6;
         }
 
         private void CheckRoute(ManagedRoute route)

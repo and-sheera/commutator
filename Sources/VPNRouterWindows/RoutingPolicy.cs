@@ -6,12 +6,15 @@ using System.Net;
 
 namespace Commutator
 {
+    internal enum RouteReason { Normal, Outage, Unassigned, NoIPv6, UnsupportedFamily, CoreError }
+
     internal sealed class RoutingDecision
     {
-        public readonly string Profile, Resolver, Reason;
-        public static readonly RoutingDecision Failed = new RoutingDecision(null, null, "core_error");
+        public readonly string Profile, Resolver;
+        public readonly RouteReason Reason;
+        public static readonly RoutingDecision Failed = new RoutingDecision(null, null, RouteReason.CoreError);
 
-        private RoutingDecision(string profile, string resolver, string reason)
+        private RoutingDecision(string profile, string resolver, RouteReason reason)
         {
             Profile = profile;
             Resolver = resolver;
@@ -21,7 +24,7 @@ namespace Commutator
         public DirectionHealth Health(bool dnsReady)
         {
             if (Profile == null) return DirectionHealth.Blocked;
-            if (Reason == "outage") return DirectionHealth.DirectFallback;
+            if (Reason == RouteReason.Outage) return DirectionHealth.DirectFallback;
             return dnsReady ? DirectionHealth.Ready : DirectionHealth.DnsUnavailable;
         }
 
@@ -47,16 +50,31 @@ namespace Commutator
                 !reply.TryGetValue("resolver", out resolver) || !reply.TryGetValue("reason", out reason))
                 return Failed;
             string why = reason as string;
-            if (Equals(traffic, "blocked") && Equals(resolver, "none") &&
-                (why == "outage" || why == "unassigned" || why == "no_ipv6" || why == "unsupported_family"))
-                return new RoutingDecision(null, null, why);
-            if (family != 4 && family != 6) return Failed;
-            if (Equals(traffic, "direct") && Equals(resolver, "network") &&
-                ((path == "direct" && why == "normal") || (path == "tunnel_down" && !block && why == "outage")))
-                return new RoutingDecision(RoutingDirections.Direct, RoutingDirections.Direct, why);
+            bool blocked = Equals(traffic, "blocked") && Equals(resolver, "none");
+            if (family != 4 && family != 6)
+                return blocked && why == "unsupported_family"
+                    ? new RoutingDecision(null, null, RouteReason.UnsupportedFamily) : Failed;
+            if (blocked)
+            {
+                if (why == "outage" && path == "tunnel_down" && block)
+                    return new RoutingDecision(null, null, RouteReason.Outage);
+                if (why == "unassigned" && path == "unavailable")
+                    return new RoutingDecision(null, null, RouteReason.Unassigned);
+                if (why == "no_ipv6" && family == 6 && path == "tunnel_up" && !input.ipv6)
+                    return new RoutingDecision(null, null, RouteReason.NoIPv6);
+                return Failed;
+            }
+            if (Equals(traffic, "direct") && Equals(resolver, "network"))
+            {
+                if (path == "direct" && why == "normal")
+                    return new RoutingDecision(RoutingDirections.Direct, RoutingDirections.Direct, RouteReason.Normal);
+                if (path == "tunnel_down" && !block && why == "outage")
+                    return new RoutingDecision(RoutingDirections.Direct, RoutingDirections.Direct, RouteReason.Outage);
+                return Failed;
+            }
             if (Equals(traffic, "tunnel") && why == "normal" && path == "tunnel_up" && tunnel.Index != 0 &&
                 (family == 4 || input.ipv6) && Equals(resolver, input.own_dns ? "tunnel" : "network"))
-                return new RoutingDecision(profile, Equals(resolver, "tunnel") ? profile : RoutingDirections.Direct, why);
+                return new RoutingDecision(profile, Equals(resolver, "tunnel") ? profile : RoutingDirections.Direct, RouteReason.Normal);
             return Failed;
         }
     }
@@ -176,13 +194,16 @@ namespace Commutator
         /// or a network of a higher direction: WFP filters need exact ranges.
         public IEnumerable<KeyValuePair<IPPrefix, RoutingDirection>> Networks(IEnumerable<IPPrefix> exceptions)
         {
-            var lanes = Enumerable.Range(0, active.Length)
+            var rules = Enumerable.Range(0, active.Length)
                 .Select(i => user[i].Networks.Concat(server[i].Networks).Select(IPPrefix.From)
-                    .Concat(user[i].Networks6).Concat(server[i].Networks6).Select(network => network.ToString()).ToArray())
+                    .Concat(user[i].Networks6).Concat(server[i].Networks6).ToArray())
                 .ToArray();
+            var excluded = exceptions.ToArray();
             var laid = call("layout_networks",
-                new { exceptions = exceptions.Select(network => network.ToString()).ToArray(), lanes = lanes }) as object[];
+                new { exceptions = excluded.Select(network => network.ToString()).ToArray(),
+                    lanes = rules.Select(lane => lane.Select(network => network.ToString()).ToArray()).ToArray() }) as object[];
             if (laid == null) throw new InvalidDataException();
+            var result = new Dictionary<IPPrefix, RoutingDirection>();
             foreach (var row in laid)
             {
                 var item = row as Dictionary<string, object>;
@@ -190,10 +211,58 @@ namespace Commutator
                 object prefix, lane;
                 if (item == null || !item.TryGetValue("network", out prefix) || !(prefix is string) ||
                     !IPPrefix.TryParse((string)prefix, out network) || !item.TryGetValue("lane", out lane) ||
-                    !(lane is int) || (int)lane < 0 || (int)lane >= active.Length)
+                    !(lane is int) || (int)lane < 0 || (int)lane >= active.Length ||
+                    core.MatchAddress(network.Address, -1) != (int)lane || result.ContainsKey(network))
                     throw new InvalidDataException();
-                yield return new KeyValuePair<IPPrefix, RoutingDirection>(network, active[(int)lane]);
+                result.Add(network, active[(int)lane]);
             }
+            // WFP must never receive overlapping permissions, even if the first address
+            // of each returned range has the correct owner.
+            var seen = new HashSet<IPPrefix>();
+            foreach (var prefix in result.Keys.OrderBy(network => network.Prefix))
+            {
+                if (Covers(seen, prefix)) throw new InvalidDataException();
+                seen.Add(prefix);
+            }
+            if (excluded.Any(prefix => Covers(seen, prefix))) throw new InvalidDataException();
+            var byDirection = result.ToLookup(pair => pair.Value, pair => pair.Key);
+            var covered = new HashSet<IPPrefix>();
+            foreach (var prefix in excluded) Cover(covered, prefix);
+            for (int i = 0; i < active.Length; i++)
+            {
+                var declared = new HashSet<IPPrefix>(rules[i]);
+                foreach (var prefix in byDirection[active[i]])
+                {
+                    if (!Covers(declared, prefix) || Covers(covered, prefix)) throw new InvalidDataException();
+                    Cover(covered, prefix);
+                }
+                // A lower direction or the fallback must never fill a hole in a higher one.
+                if (declared.Any(rule => !Covers(covered, rule))) throw new InvalidDataException();
+            }
+            return result;
+        }
+
+        // Fold sibling prefixes to prove coverage even when an exception splits a rule.
+        private static void Cover(HashSet<IPPrefix> covered, IPPrefix part)
+        {
+            while (covered.Add(part) && part.Prefix != 0)
+            {
+                int bit = part.Prefix - 1;
+                var bytes = part.Address.GetAddressBytes();
+                bytes[bit / 8] ^= (byte)(0x80 >> (bit % 8));
+                if (!covered.Contains(new IPPrefix(new IPAddress(bytes), part.Prefix))) break;
+                part = new IPPrefix(part.Address, (byte)bit);
+            }
+        }
+
+        private static bool Covers(HashSet<IPPrefix> covered, IPPrefix part)
+        {
+            while (!covered.Contains(part))
+            {
+                if (part.Prefix == 0) return false;
+                part = new IPPrefix(part.Address, (byte)(part.Prefix - 1));
+            }
+            return true;
         }
     }
 }

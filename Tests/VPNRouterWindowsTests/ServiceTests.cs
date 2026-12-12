@@ -1592,8 +1592,8 @@ namespace Commutator
                         CheckTrafficAndDns(expected[row.Value], policy.DecisionFor(filter, v6));
                         CheckTrafficAndDns(expected[row.Value], policy.DecisionFor(matched, v6));
                         CheckTrafficAndDns(expected[row.Key], policy.DecisionFor(outside, v6));
-                        Equal(reasons[row.Value], policy.DecisionFor(matched, v6).Reason);
-                        Equal(reasons[row.Key], policy.DecisionFor(outside, v6).Reason);
+                        Equal(reasons[row.Value], policy.DecisionFor(matched, v6).Reason.ToString().ToLowerInvariant());
+                        Equal(reasons[row.Key], policy.DecisionFor(outside, v6).Reason.ToString().ToLowerInvariant());
                     }
                     checkedCases++;
                 }
@@ -1613,7 +1613,7 @@ namespace Commutator
             string profile = expected == null || expected == "direct" ? expected : expected + ".ovpn";
             Equal(profile, decision.Profile);
             Equal(profile, decision.Resolver);
-            if (decision.Reason == "core_error") throw new Exception("Invalid core reply.");
+            if (decision == RoutingDecision.Failed) throw new Exception("Invalid core reply.");
         }
 
         private static void ChecksExtraDirectionsAndSharedProfiles()
@@ -2054,7 +2054,7 @@ namespace Commutator
                 Network.Record("clock");
             }
 
-            public void Configure(uint workIndex, bool sharedDns = false, bool connected = true)
+            public void Configure(uint workIndex, bool sharedDns = false, bool connected = true, bool supportsIPv6 = true)
             {
                 var settings = new RoutingDirections("personal", new[]
                 {
@@ -2062,7 +2062,7 @@ namespace Commutator
                     new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
                     new RoutingDirection("personal", "Личный", true, "personal.ovpn", "")
                 });
-                var work = new DnsUpstream(workIndex) { Connected = connected, SupportsIPv6 = true,
+                var work = new DnsUpstream(workIndex) { Connected = connected, SupportsIPv6 = supportsIPv6,
                     AdapterDns = new[] { sharedDns ? networkDns : IPAddress.Parse("198.51.100.53") } };
                 Session.Configure(settings, new Dictionary<string, DnsUpstream>
                 {
@@ -2220,6 +2220,9 @@ namespace Commutator
             {
                 if (operation != "route_decision") return RoutingCore.Call(operation, request);
                 var reply = (Dictionary<string, object>)RoutingCore.Call(operation, request);
+                // Corrupt only IPv6. Both families and DNS must close together.
+                if (failure == 4 && (string)reply["reason"] == "no_ipv6")
+                    reply["reason"] = "unsupported_family";
                 if ((string)reply["traffic"] != "tunnel") return reply;
                 switch (failure)
                 {
@@ -2238,9 +2241,9 @@ namespace Commutator
                 network.ExpectExit(11);
                 var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "");
                 Equal("Ready", session.DecisionFor(work).Health(true).ToString());
-                for (failure = 1; failure <= 3; failure++)
+                for (failure = 1; failure <= 4; failure++)
                 {
-                    trial.Configure(11);
+                    trial.Configure(11, supportsIPv6: failure != 4);
                     Equal("Blocked", session.DecisionFor(work).Health(true).ToString());
                     Equal("Не удалось определить путь. Трафик заблокирован.", session.CheckConnection(work, CancellationToken.None));
                     if (session.SelectUpstream(RoutingTrial.Work) != null)
@@ -2261,25 +2264,46 @@ namespace Commutator
 
         private static void RevokesOldPermissionsWhenLayoutFails()
         {
-            bool fail = false;
+            int failure = 0;
             using (var trial = new RoutingTrial((operation, request) =>
-                fail && operation == "layout_networks" ? null : RoutingCore.Call(operation, request)))
             {
-                trial.Configure(11);
-                trial.Answer(RoutingTrial.Direct);
-                trial.Network.ExpectExit(7);
-                fail = true;
-                try
+                var reply = RoutingCore.Call(operation, request);
+                if (operation != "layout_networks" || failure == 0) return reply;
+                if (failure == 1) return null;
+                var rows = (object[])reply;
+                if (failure == 2) return Array.Empty<object>();
+                var networks = rows.Cast<Dictionary<string, object>>().ToArray();
+                if (failure == 3) networks.Single(row => (int)row["lane"] == 0)["lane"] = 1;
+                if (failure == 4) networks.Single(row => (int)row["lane"] == 1)["network"] = "203.0.112.0/23";
+                return rows;
+            }))
+            {
+                var settings = new RoutingDirections("", new[] {
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", "203.0.113.0/24"),
+                    new RoutingDirection("direct", "Напрямую", true, "direct", "203.0.112.0/23")
+                });
+                var tunnels = new Dictionary<string, DnsUpstream> {
+                    { "work.ovpn", new DnsUpstream(11) { Connected = true } }
+                };
+                for (int fault = 1; fault <= 4; fault++)
                 {
+                    failure = 0;
                     trial.Configure(11);
-                    throw new Exception("A missing layout must not publish the new policy.");
+                    trial.Answer(RoutingTrial.Direct);
+                    trial.Network.ExpectExit(7);
+                    failure = fault;
+                    try
+                    {
+                        trial.Session.Configure(settings, tunnels);
+                        throw new Exception("An invalid layout must not publish the new policy.");
+                    }
+                    catch (InvalidDataException) { }
+                    trial.Network.ExpectExit(0);
+                    Equal("0", trial.Network.Policy.Fallback.ToString());
+                    if (trial.Session.SelectUpstream(RoutingTrial.Work) != null)
+                        throw new Exception("An invalid layout must not authorize DNS.");
                 }
-                catch (InvalidDataException) { }
-                trial.Network.ExpectExit(0);
-                Equal("0", trial.Network.Policy.Fallback.ToString());
-                if (trial.Session.SelectUpstream(RoutingTrial.Work) != null)
-                    throw new Exception("A missing layout must not authorize DNS.");
-                fail = false;
+                failure = 0;
                 trial.Configure(11);
                 trial.Network.ExpectExit(7);
             }
