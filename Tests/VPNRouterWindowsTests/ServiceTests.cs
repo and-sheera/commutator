@@ -55,6 +55,8 @@ namespace Commutator
                 Console.WriteLine("OK: directions keep existing tunnels, share profiles, preserve priority and persist the fallback.");
                 PersistsRoutingRulesAndOutagePolicy(catalog);
                 ChoosesDirectionsByPriority(catalog);
+                ChecksDirectionOrdersAndOutages();
+                Console.WriteLine("OK: every order of work, personal and direct keeps its priority and outage policy for DNS, IPv4 and IPv6.");
                 FollowsTheMacPolicyReference(catalog);
                 Console.WriteLine("OK: directions follow the Mac policy for nested networks, the rest, no direction for the rest and a direction without a VPN.");
                 ReadsOpenVpnRulesAcrossReconnects(catalog);
@@ -1291,14 +1293,14 @@ namespace Commutator
             }
             Equal(before, draft.ExportRoutes());
 
-            // A Mac export may carry IPv6 and links: kept as written, IPv6 is not applied while
-            // Windows blocks it.
+            // A Mac export keeps links intact in the draft and applies both address families.
             var mac = draft.ImportRoutes("# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\r\n[Работа]\n" +
                 "2001:db8::/32\n# пометка\nhttps://wiki.corp.example/page\n10.0.0.0/8\n");
             Equal("2001:db8::/32\nhttps://wiki.corp.example/page\n10.0.0.0/8", mac.Items[0].RuleText);
             var applied = DirectionRules.Parse(mac.Validated().Items[0].RuleText);
             Equal("wiki.corp.example", string.Join(",", applied.Domains));
             Equal("10.0.0.0/8", string.Join(",", applied.Networks.Select(network => network.ToString())));
+            Equal("2001:db8::/32", applied.Networks6.Single().ToString());
             Equal("3", applied.Count.ToString());
         }
 
@@ -1474,6 +1476,57 @@ namespace Commutator
             Equal("second", reordered.ForName("sub.office.test").Id);
             Equal("second", reordered.ForAddress(0xc000027f, new[] { "office.test", "cdn.test" }).Id);
             File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+        }
+
+        private static void ChecksDirectionOrdersAndOutages()
+        {
+            var ipv4 = IPAddress.Parse("192.0.2.42");
+            var ipv6 = IPAddress.Parse("2001:db8:1::42");
+            const string host = "api.dev.office.test";
+            foreach (bool blockWork in new[] { true, false })
+            foreach (bool blockPersonal in new[] { true, false })
+            {
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn",
+                    "office.test\n192.0.2.0/24\n2001:db8::/32", blockWork);
+                var personal = new RoutingDirection("personal", "Личный", true, "personal.ovpn",
+                    "dev.office.test\n192.0.2.0/25\n2001:db8:1::/48", blockPersonal);
+                var direct = new RoutingDirection("direct", "Напрямую", true, RoutingDirections.Direct,
+                    "api.dev.office.test\n192.0.2.42\n2001:db8:1::42");
+                var directions = new[] { work, personal, direct };
+                foreach (var first in directions)
+                foreach (var second in directions.Where(item => item != first))
+                foreach (var rest in directions.Concat(new RoutingDirection[] { null }))
+                {
+                    var third = directions.Single(item => item != first && item != second);
+                    var settings = new RoutingDirections(rest == null ? "" : rest.Id, new[] { first, second, third });
+                    var policy = new RoutingPolicy(settings, profile => DirectionRules.Empty);
+                    // The rest's parked rules cannot compete with an explicit match.
+                    var winner = first == rest ? second : first;
+                    var matched = policy.ForName(host);
+                    var outside = policy.ForName("outside.test");
+                    if (matched != winner || outside != rest)
+                        throw new Exception("A parked list or a more specific suffix displaced the first matching direction.");
+                    var filters = policy.Networks(Array.Empty<IPPrefix>()).ToArray();
+                    foreach (var address in new[] { ipv4, ipv6 })
+                    {
+                        Equal(winner.Id, policy.ForAddress(address, Array.Empty<string>()).Id);
+                        Equal(winner.Id, filters.Single(pair => pair.Key.Contains(address)).Value.Id);
+                    }
+                    foreach (bool workUp in new[] { true, false })
+                    foreach (bool personalUp in new[] { true, false })
+                    {
+                        Func<string, bool> connected = profile => profile == work.Profile ? workUp : personalUp;
+                        foreach (var target in new[] { matched, outside })
+                        {
+                            string expected = target == null || target == direct ? RoutingDirections.Direct :
+                                connected(target.Profile) ? target.Profile : target.BlockWhenDown ? null : RoutingDirections.Direct;
+                            string traffic = RoutingPolicy.TrafficProfile(target, connected);
+                            Equal(expected, traffic);
+                            Equal(expected, RoutingPolicy.ResolverProfile(traffic, profile => true));
+                        }
+                    }
+                }
+            }
         }
 
         private static void ImportsCompatibleOpenVpnClientOptions()
