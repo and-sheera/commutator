@@ -101,8 +101,11 @@ global Ink {
     out property <color> accent: dark ? #84caff : #075dbd;
     out property <color> selected: dark ? #243e5c : #deecff;
     out property <color> success: dark ? #56d9ad : #09815b;
+    out property <color> warning: dark ? #ffce55 : #995000;
+    out property <color> error: dark ? #ff9797 : #b32730;
     out property <color> rail: dark ? #20252e : #ffffff;
 }
+
 component Heading inherits Text {
     font-size: 16px;
     font-weight: FontWeight.semi-bold;
@@ -267,7 +270,7 @@ component StatusMark inherits Image {
     width: 16px;
     height: 16px;
     source: root.ok ? @image-url("check.svg") : @image-url("warning.svg");
-    colorize: root.ok ? Ink.success : Ink.dark ? #ffce55 : #a55a00;
+    colorize: root.ok ? Ink.success : Ink.warning;
     accessible-role: image;
     accessible-label: root.ok ? "Ответ получен" : "Ответа нет";
 }
@@ -605,7 +608,7 @@ component LogText inherits ScrollView {
 }
 
 component ErrorText inherits Text {
-    color: Ink.dark ? #ff9797 : #b32730;
+    color: Ink.error;
     wrap: word-wrap;
     vertical-alignment: center;
 }
@@ -659,11 +662,12 @@ component ModalTitle inherits HorizontalLayout {
 // The footer stays outside the viewport, including when a service error wraps to many lines.
 component ModalContent inherits ScrollView {
     in property <length> limit;
-    height: min(root.limit, body.preferred-height);
+    // Cupertino insets the viewport by two pixels on each side.
+    height: min(root.limit, body.preferred-height + 4px);
     content-width: self.visible-width;
     content-height: body.height;
     body := VerticalLayout {
-        width: root.visible-width - 12px;
+        width: root.visible-width - 20px;
         height: self.preferred-height;
         spacing: 12px;
         @children
@@ -699,6 +703,7 @@ export component Tray inherits SystemTrayIcon {
     callback check();
     callback exit-app();
     in property <bool> macos;
+    in property <bool> modal-open;
     pure callback menu-symbol(TrayState, color) -> image;
     icon: macos ? menu-symbol(state, Palette.foreground)
         : state == TrayState.protected ? @image-url("tray-on.svg")
@@ -717,7 +722,7 @@ export component Tray inherits SystemTrayIcon {
         }
         if root.error != "": MenuItem { title: root.error; enabled: false; }
         if root.error != "": MenuItem { title: "Скрыть"; activated => { root.dismiss-error(); } }
-        if root.error == "" && root.update != "": MenuItem { title: root.update; activated => { root.open-update(); } }
+        if root.error == "" && root.update != "": MenuItem { title: root.update; enabled: !root.modal-open; activated => { root.open-update(); } }
         MenuSeparator {}
         MenuItem { title: "Направления"; enabled: false; }
         for row in root.directions: MenuItem {
@@ -735,12 +740,14 @@ export component Tray inherits SystemTrayIcon {
         }
         if root.checks-supported: MenuItem { title: "Зарубежные сайты: " + root.foreign; enabled: false; }
         if root.checks-supported: MenuItem { title: "Российские сайты: " + root.domestic; enabled: false; }
-        if root.checks-supported: MenuItem { title: "Проверить ещё раз"; enabled: !root.checking; activated => { root.check(); } }
+        if root.checks-supported: MenuItem { title: "Проверить ещё раз"; enabled: !root.modal-open && !root.checking; activated => { root.check(); } }
         MenuSeparator {}
         MenuItem { title: "Открыть Коммутатор…"; activated => { root.open-window(); } }
         MenuItem { title: "Выйти"; activated => { root.exit-app(); } }
     }
 }
+
+export enum Sheet { closed, add, login, replace, rules, traffic, about }
 
 export component DesktopWindow inherits Window {
     title: "Коммутатор";
@@ -775,7 +782,7 @@ export component DesktopWindow inherits Window {
     in property <[string]> dialog-buttons;
     in property <bool> dialog-destructive;
     out property <bool> dialog-open: message-dialog.is-open;
-    out property <bool> modal-open: dialog-open || sheet != "";
+    out property <bool> modal-open: dialog-open || sheet != Sheet.closed;
     in property <[Route]> live-routes;
     in-out property <[Route]> routes;
     in-out property <string> fallback;
@@ -879,10 +886,11 @@ export component DesktopWindow inherits Window {
     in-out property <bool> routes-copied;
     private property <[Vpn]> server-choices: root.servers-for(root.choices, parent-id);
     private property <int> explicit-server: root.choice-index(root.server-choices, root.current.vpn);
-    in-out property <string> sheet;
-    private property <bool> help-open: sheet == "rules" || sheet == "traffic" || sheet == "about";
+    in-out property <Sheet> sheet;
+    private property <length> modal-content-limit: root.height - 160px;
+    private property <bool> help-open: sheet == Sheet.rules || sheet == Sheet.traffic || sheet == Sheet.about;
     changed sheet => {
-        if root.sheet == "" { sheet-popup.close(); }
+        if root.sheet == Sheet.closed { sheet-popup.close(); }
         else if !sheet-popup.is-open { sheet-popup.show(); }
     }
     // The direction «Добавить новый VPN…» was pressed for, which gets the VPN added.
@@ -972,7 +980,7 @@ export component DesktopWindow inherits Window {
     function add-vpn-for(direction: string) {
         root.sheet-direction = direction;
         root.sheet-error = "";
-        root.sheet = "add";
+        root.sheet = Sheet.add;
     }
 
     public function show-dialog() { message-dialog.show(); }
@@ -1011,7 +1019,7 @@ export component DesktopWindow inherits Window {
                 enabled: !root.modal-open;
                 activated => { root.open-page(3); }
             }
-            MenuItem { title: "О программе"; enabled: !root.modal-open; activated => { root.sheet = "about"; } }
+            MenuItem { title: "О программе"; enabled: !root.modal-open; activated => { root.sheet = Sheet.about; } }
         }
         Menu {
             title: "Маршруты";
@@ -1232,7 +1240,7 @@ export component DesktopWindow inherits Window {
                                     if row.enabled && row.warning != "": Text {
                                         text: row.warning;
                                         font-size: 12px;
-                                        color: #ff9500;
+                                        color: Ink.warning;
                                         wrap: word-wrap;
                                     }
                                 }
@@ -1403,6 +1411,8 @@ export component DesktopWindow inherits Window {
                                                 + (row.id == root.fallback ? "Остальной трафик" : "");
                                             height: row-text.preferred-height;
                                             border-radius: 5px;
+                                            border-color: Ink.accent;
+                                            border-width: route-list.has-focus && self.picked ? 1px : 0px;
                                             background: self.picked ? Ink.selected
                                                 : drop.has-drag ? Palette.border : transparent;
                                             accessible-role: list-item;
@@ -1459,12 +1469,12 @@ export component DesktopWindow inherits Window {
                                                     text: root.vpn-title(root.choices, row.vpn);
                                                     font-size: 12px;
                                                     overflow: elide;
-                                                    color: item.picked ? Ink.accent : Palette.foreground.with-alpha(0.65);
+                                                    color: item.picked ? Ink.accent : Ink.muted;
                                                 }
                                                 if item.notes != "": Text {
                                                     text: item.notes;
                                                     font-size: 12px;
-                                                    color: item.picked ? Ink.accent.with-alpha(0.65) : Palette.foreground.with-alpha(0.45);
+                                                    color: item.picked ? Ink.accent : Ink.muted;
                                                 }
                                             }
                                         }
@@ -1506,7 +1516,7 @@ export component DesktopWindow inherits Window {
                                 if root.rules-error != "": Text {
                                     text: root.rules-error;
                                     accessible-label: "Ошибка в правилах: " + root.rules-error;
-                                    color: #ff3b30;
+                                    color: Ink.error;
                                     wrap: word-wrap;
                                 }
                                 HorizontalLayout {
@@ -1603,7 +1613,7 @@ export component DesktopWindow inherits Window {
                                     Button {
                                         text: "?";
                                         accessible-label: "Как записывать";
-                                        clicked => { root.sheet = "rules"; }
+                                        clicked => { root.sheet = Sheet.rules; }
                                     }
                                 }
                                 if root.shows-custom-rules: DraftTextEdit {
@@ -1653,13 +1663,13 @@ export component DesktopWindow inherits Window {
                         spacing: 8px;
                         if root.rules-error != "": Text {
                             text: "Ошибка в правилах";
-                            color: #ff3b30;
+                            color: Ink.error;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }
                         if root.rules-error == "" && root.dirty: Text {
                             text: "Есть неприменённые изменения";
-                            color: #ff9500;
+                            color: Ink.warning;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }
@@ -1671,7 +1681,7 @@ export component DesktopWindow inherits Window {
                 Timer {
                     interval: 1ms;
                     running: root.format-help-requested;
-                    triggered => { root.format-help-requested = false; root.sheet = "rules"; }
+                    triggered => { root.format-help-requested = false; root.sheet = Sheet.rules; }
                 }
             }
             if root.page == 2 && !root.waiting-for-data && root.online && root.profiles.length == 0: VerticalLayout {
@@ -1773,7 +1783,7 @@ export component DesktopWindow inherits Window {
                                             if profile.sub-status != "" && profile.sub-expiry != "": Hint { text: "·"; }
                                             if profile.sub-expiry != "": Text {
                                                 text: profile.sub-expiry;
-                                                color: profile.sub-expiry-soon ? #ff9500 : Ink.muted;
+                                                color: profile.sub-expiry-soon ? Ink.warning : Ink.muted;
                                             }
                                         }
                                         if profile.sub-traffic != "": Hint { text: profile.sub-traffic; }
@@ -1797,7 +1807,7 @@ export component DesktopWindow inherits Window {
                                 Hint { colspan: 2; text: profile.announce; }
                             }
                             if profile.subscription && profile.warning != "": Row {
-                                Text { colspan: 2; text: profile.warning; color: #ff9500; wrap: word-wrap; }
+                                Text { colspan: 2; text: profile.warning; color: Ink.warning; wrap: word-wrap; }
                             }
                             if profile.kind == "xray": Row {
                                 Text { text: profile.servers-title; color: Palette.foreground; vertical-alignment: center; }
@@ -1833,7 +1843,7 @@ export component DesktopWindow inherits Window {
                                     root.replace-text = "";
                                     root.replace-title = profile.kind == "openvpn" ? "Профиль OpenVPN" : "Профиль AmneziaWG";
                                     root.sheet-error = "";
-                                    root.sheet = "replace";
+                                    root.sheet = Sheet.replace;
                                 }
                             }
                             Button {
@@ -2023,7 +2033,7 @@ export component DesktopWindow inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Button { text: "Очистить"; enabled: root.traffic-count > 0; clicked => { root.clear-traffic(); } }
-                    Button { text: "Как читать"; clicked => { root.sheet = "traffic"; } }
+                    Button { text: "Как читать"; clicked => { root.sheet = Sheet.traffic; } }
                 }
                 if root.show-traffic && root.traffic-count == 0: VerticalLayout {
                     vertical-stretch: 1;
@@ -2092,7 +2102,7 @@ export component DesktopWindow inherits Window {
                     padding: 24px;
                     spacing: 12px;
                     ModalContent {
-                        limit: root.height - 160px;
+                        limit: root.modal-content-limit;
                         ModalTitle { title: root.dialog-title; }
                         Hint { text: root.dialog-text; }
                     }
@@ -2127,11 +2137,11 @@ export component DesktopWindow inherits Window {
             Rectangle { background: Ink.scrim; }
             capture-key-pressed(event) => {
                 if event.text == Key.Escape {
-                    if root.help-open || !root.busy { root.sheet = ""; }
+                    if root.help-open || !root.busy { root.sheet = Sheet.closed; }
                     return accept;
                 }
                 // «Сохранить и применить» from the keyboard, as ⌘S in ProfileEditor.
-                if root.sheet == "replace" && (event.modifiers.control || event.modifiers.meta) && (event.text == "s" || event.text == "S") {
+                if root.sheet == Sheet.replace && (event.modifiers.control || event.modifiers.meta) && (event.text == "s" || event.text == "S") {
                     if root.online && !root.busy && root.replace-text != "" { root.sheet-error = ""; root.replace-profile(root.replace-id, root.replace-text); }
                     return accept;
                 }
@@ -2140,8 +2150,8 @@ export component DesktopWindow inherits Window {
             ModalCard {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                width: min(root.sheet == "about" ? 370px : root.sheet == "traffic" ? 632px
-                    : root.sheet == "rules" ? 482px : 536px, parent.width - 32px);
+                width: min(root.sheet == Sheet.about ? 370px : root.sheet == Sheet.traffic ? 632px
+                    : root.sheet == Sheet.rules ? 482px : 536px, parent.width - 32px);
                 height: sheet-body.preferred-height;
                 sheet-body := VerticalLayout {
                     padding: 20px;
@@ -2149,10 +2159,10 @@ export component DesktopWindow inherits Window {
                     if root.help-open: VerticalLayout {
                         spacing: 12px;
                         ModalContent {
-                            limit: root.height - 160px;
-                            if root.sheet == "rules": RulesHelp { mono-font: root.mono-font; }
-                            if root.sheet == "traffic": TrafficHelp { services: root.traffic-services; }
-                            if root.sheet == "about": VerticalLayout {
+                            limit: root.modal-content-limit;
+                            if root.sheet == Sheet.rules: RulesHelp { mono-font: root.mono-font; }
+                            if root.sheet == Sheet.traffic: TrafficHelp { services: root.traffic-services; }
+                            if root.sheet == Sheet.about: VerticalLayout {
                                 spacing: 10px;
                                 Image { source: @image-url("../../../Config/AppIcon.png"); height: 78px; }
                                 Heading { text: "Коммутатор"; font-size: 21px; horizontal-alignment: center; }
@@ -2164,13 +2174,13 @@ export component DesktopWindow inherits Window {
                         Divider {}
                         HorizontalLayout {
                             alignment: end;
-                            Button { text: "Закрыть"; clicked => { root.sheet = ""; } }
+                            Button { text: "Закрыть"; clicked => { root.sheet = Sheet.closed; } }
                         }
                     }
-                    if root.sheet == "add": VerticalLayout {
+                    if root.sheet == Sheet.add: VerticalLayout {
                         spacing: 12px;
                         ModalContent {
-                            limit: root.height - 160px;
+                            limit: root.modal-content-limit;
                             ModalTitle { title: "Новый VPN"; }
                             SectionBox {
                                 background: Ink.canvas;
@@ -2208,7 +2218,7 @@ export component DesktopWindow inherits Window {
                             spacing: 8px;
                             alignment: end;
                             if root.busy: BusySpinner { label: "Добавление"; }
-                            Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = ""; } }
+                            Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = Sheet.closed; } }
                             Button {
                                 text: "Добавить";
                                 primary: true;
@@ -2217,10 +2227,10 @@ export component DesktopWindow inherits Window {
                             }
                         }
                     }
-                    if root.sheet == "replace": VerticalLayout {
+                    if root.sheet == Sheet.replace: VerticalLayout {
                         spacing: 12px;
                         ModalContent {
-                            limit: root.height - 160px;
+                            limit: root.modal-content-limit;
                             ModalTitle { title: root.replace-title; }
                             TextEdit {
                                 text <=> root.replace-text;
@@ -2240,7 +2250,7 @@ export component DesktopWindow inherits Window {
                             Button { text: "Выбрать файл…"; enabled: root.online && !root.busy; clicked => { root.sheet-error = ""; root.replace-file(root.replace-id); } }
                             Rectangle { horizontal-stretch: 1; }
                             if root.busy: BusySpinner { label: "Сохранение"; }
-                            Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = ""; } }
+                            Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = Sheet.closed; } }
                             Button {
                                 text: "Сохранить и применить";
                                 primary: true;
@@ -2249,10 +2259,10 @@ export component DesktopWindow inherits Window {
                             }
                         }
                     }
-                    if root.sheet == "login": VerticalLayout {
+                    if root.sheet == Sheet.login: VerticalLayout {
                         spacing: 12px;
                         ModalContent {
-                            limit: root.height - 160px;
+                            limit: root.modal-content-limit;
                             ModalTitle { title: "Логин и пароль"; }
                             sheet-login := LineEdit { visible: root.login-needs-login; placeholder-text: "Логин"; accessible-label: "Логин"; enabled: !root.busy; }
                             sheet-password := LineEdit {
@@ -2272,7 +2282,7 @@ export component DesktopWindow inherits Window {
                             spacing: 8px;
                             alignment: end;
                             if root.busy: BusySpinner { label: "Сохранение"; }
-                            Button { text: "Позже"; enabled: !root.busy; clicked => { root.sheet = ""; } }
+                            Button { text: "Позже"; enabled: !root.busy; clicked => { root.sheet = Sheet.closed; } }
                             Button {
                                 text: "Сохранить";
                                 primary: true;

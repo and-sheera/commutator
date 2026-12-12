@@ -1342,7 +1342,7 @@ impl Shell {
 
     /// A VPN the client has stored: its login asked for next, then a direction for it.
     fn imported(&self, window: &DesktopWindow, imported: &Imported) -> Next {
-        let slot = if window.get_sheet() == "add" {
+        let slot = if window.get_sheet() == Sheet::Add {
             window.get_sheet_direction().to_string()
         } else {
             String::new()
@@ -1362,9 +1362,9 @@ impl Shell {
             window.set_login_needs_login(vpn.needs_login && !vpn.has_password);
             window.set_login_needs_key(vpn.needs_key_password && !vpn.has_key_password);
             window.set_sheet_error("".into());
-            window.set_sheet("login".into());
-        } else if window.get_sheet() == "add" {
-            window.set_sheet("".into());
+            window.set_sheet(Sheet::Login);
+        } else if window.get_sheet() == Sheet::Add {
+            window.set_sheet(Sheet::Closed);
         }
         self.adopt(window, imported, data.as_ref(), &slot)
     }
@@ -1510,22 +1510,22 @@ impl Shell {
         if window.get_dialog_open() {
             return Next::Nothing;
         }
-        let sheet = window.get_sheet();
-        if sheet == "replace" {
-            window.set_sheet_error("".into());
-            return Next::Send(
-                json!({"op": "replace_path", "id": window.get_replace_id().as_str(), "text": path}),
-            );
-        }
-        if (!sheet.is_empty() && sheet != "add") || (sheet.is_empty() && window.get_page() != 2) {
-            return Next::Nothing;
-        }
-        let direction = if sheet == "add" {
-            window.set_sheet_error("".into());
-            window.get_sheet_direction()
-        } else {
-            window.set_drop_error("".into());
-            SharedString::default()
+        let direction = match window.get_sheet() {
+            Sheet::Replace => {
+                window.set_sheet_error("".into());
+                return Next::Send(
+                    json!({"op":"replace_path", "id":window.get_replace_id().as_str(), "text":path}),
+                );
+            }
+            Sheet::Add => {
+                window.set_sheet_error("".into());
+                window.get_sheet_direction()
+            }
+            Sheet::Closed if window.get_page() == 2 => {
+                window.set_drop_error("".into());
+                SharedString::default()
+            }
+            _ => return Next::Nothing,
         };
         Next::Send(json!({"op": "import_path", "text": path, "direction": direction.as_str()}))
     }
@@ -1741,6 +1741,7 @@ impl Shell {
         }
         let online = window.get_online();
         let free = online && !window.get_busy() && !window.get_dirty() && !window.get_modal_open();
+        sync!(get_modal_open, set_modal_open, window.get_modal_open());
         sync!(get_status, set_status, window.get_status());
         sync!(get_running, set_running, window.get_running());
         sync!(
@@ -1955,26 +1956,28 @@ impl Shell {
             operation,
             "replace_profile" | "replace_file" | "replace_path"
         ) && !reply.unavailable
-            && window.get_sheet() == "replace"
+            && window.get_sheet() == Sheet::Replace
         {
             match &reply.error {
                 Some(error) => window.set_sheet_error(error.as_str().into()),
-                None if reply.replaced => window.set_sheet("".into()),
+                None if reply.replaced => window.set_sheet(Sheet::Closed),
                 None => {}
             }
         }
         let mut reply_error = reply.error.clone();
         let copied = operation == "copy_log" && !reply.unavailable && reply.error.is_none();
-        if operation.starts_with("replace_") && window.get_sheet() == "replace" {
+        if operation.starts_with("replace_") && window.get_sheet() == Sheet::Replace {
             reply_error = None;
         }
         if !reply.unavailable && (importing || acted_on.is_some()) {
             let sheet = window.get_sheet();
-            let login = sheet == "login"
+            let login = sheet == Sheet::Login
                 && operation == "save_credentials"
                 && acted_on.as_deref() == Some(window.get_login_id().as_str());
             match reply_error.take() {
-                Some(error) if importing && sheet == "add" => window.set_sheet_error(error.into()),
+                Some(error) if importing && sheet == Sheet::Add => {
+                    window.set_sheet_error(error.into())
+                }
                 Some(error) if importing => window.set_drop_error(error.into()),
                 Some(error) if login => window.set_sheet_error(error.into()),
                 Some(error) => {
@@ -1987,7 +1990,7 @@ impl Shell {
                         self.vpn_errors.borrow_mut().remove(id);
                     }
                     if login {
-                        window.set_sheet("".into());
+                        window.set_sheet(Sheet::Closed);
                     }
                 }
             }
@@ -2119,7 +2122,7 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
     });
     let (weak, commands) = (window.as_weak(), tx.clone());
     tray.on_toggle_routing(move |enabled| {
-        if let Some(window) = weak.upgrade() {
+        if let Some(window) = weak.upgrade().filter(|window| !window.get_modal_open()) {
             dispatch(
                 &window,
                 &commands,
@@ -2129,7 +2132,7 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
     });
     let (weak, toggling, commands) = (window.as_weak(), shell.clone(), tx.clone());
     tray.on_toggle_direction(move |id, enabled| {
-        if let Some(window) = weak.upgrade() {
+        if let Some(window) = weak.upgrade().filter(|window| !window.get_modal_open()) {
             follow(
                 toggling.toggle_direction(&window, &id, enabled),
                 &window,
@@ -2144,7 +2147,7 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
                 if errors.alerting.get() {
                     window.invoke_dialog_chosen(0);
                 }
-            } else {
+            } else if !window.get_modal_open() {
                 errors.dismiss_error(&window);
             }
         }
@@ -2167,7 +2170,7 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
     });
     let (weak, commands) = (window.as_weak(), tx.clone());
     tray.on_check(move || {
-        if let Some(window) = weak.upgrade() {
+        if let Some(window) = weak.upgrade().filter(|window| !window.get_modal_open()) {
             dispatch(&window, &commands, json!({"op": "check_connection"}));
         }
     });
@@ -3375,7 +3378,7 @@ mod tests {
             "import_link",
             json!({"state": with_vpn(only_work.clone(), new.clone()), "imported": {"id":"new","kind":"amneziawg"}}),
         );
-        assert_eq!(window.get_sheet(), "", "nothing more to ask");
+        assert_eq!(window.get_sheet(), Sheet::Closed, "nothing more to ask");
         let Next::Send(save) = next else {
             panic!("the direction must be applied at once")
         };
@@ -3588,7 +3591,7 @@ mod tests {
         let window = &harness.window;
         harness.tray.invoke_add_vpn_clicked();
         settle();
-        assert_eq!((window.get_page(), window.get_sheet().as_str()), (2, "add"));
+        assert_eq!((window.get_page(), window.get_sheet()), (2, Sheet::Add));
         button(window, "Выбрать файл…").invoke_accessible_default_action();
         assert_eq!(
             harness.next_request(),
@@ -3615,7 +3618,7 @@ mod tests {
         );
         assert_eq!(save["routes"][1]["id"], "home");
 
-        assert_eq!(window.get_sheet(), "login");
+        assert_eq!(window.get_sheet(), Sheet::Login);
         assert!(!exists(
             window,
             "Добавление",
@@ -3643,7 +3646,7 @@ mod tests {
         ));
         assert_eq!(
             window.get_sheet(),
-            "login",
+            Sheet::Login,
             "a failed login stays to be fixed"
         );
         assert_eq!(window.get_sheet_error(), "Служба не ответила");
@@ -3655,7 +3658,7 @@ mod tests {
         in_sheet(window, "Сохранить", AccessibleRole::Button).invoke_accessible_default_action();
         harness.next_request();
         harness.reply("save_credentials", json!({}));
-        assert_eq!(window.get_sheet(), "");
+        assert_eq!(window.get_sheet(), Sheet::Closed);
     }
 
     #[test]
@@ -3671,12 +3674,12 @@ mod tests {
         button(window, "Добавить").invoke_accessible_default_action();
         harness.next_request();
         harness.reply("import_link", json!({"error": "Ссылка не подходит"}));
-        assert_eq!(window.get_sheet(), "add");
+        assert_eq!(window.get_sheet(), Sheet::Add);
         assert!(exists(window, "Ссылка не подходит", AccessibleRole::Text));
         assert_eq!(window.get_error(), "");
         button(window, "Отмена").invoke_accessible_default_action();
         settle();
-        assert_eq!(window.get_sheet(), "");
+        assert_eq!(window.get_sheet(), Sheet::Closed);
     }
 
     #[test]
@@ -3952,12 +3955,12 @@ mod tests {
                 "state":snapshot, "imported":{"id":"office","kind":"openvpn"}
             }),
         );
-        assert_eq!(harness.window.get_sheet(), "login");
+        assert_eq!(harness.window.get_sheet(), Sheet::Login);
         harness.reply_to(a, json!({"error":"Отказ А"}));
         assert_eq!(harness.window.get_sheet_error(), "");
         assert_eq!(harness.profile("a").error, "Отказ А");
         harness.reply_to(b, json!({"state":snapshot}));
-        assert_eq!(harness.window.get_sheet(), "login");
+        assert_eq!(harness.window.get_sheet(), Sheet::Login);
     }
 
     #[test]
@@ -4899,7 +4902,7 @@ mod tests {
             .mock_single_click(slint::platform::PointerEventButton::Left);
         assert_eq!(window.get_page(), 2);
         harness.press_key(Key::Escape);
-        assert_eq!(window.get_sheet(), "");
+        assert_eq!(window.get_sheet(), Sheet::Closed);
         harness.press_key(Key::DownArrow);
         assert_eq!(window.get_page(), 3);
         assert!(harness.sent.try_recv().is_err());
@@ -4917,7 +4920,7 @@ mod tests {
         );
         button(window, "Заменить профиль «Офис»").invoke_accessible_default_action();
         settle();
-        assert_eq!(window.get_sheet(), "replace");
+        assert_eq!(window.get_sheet(), Sheet::Replace);
         assert!(exists(window, "Профиль OpenVPN", AccessibleRole::Text));
         button(window, "Сохранить и применить").invoke_accessible_default_action();
         assert!(harness.sent.try_recv().is_err(), "nothing to save yet");
@@ -4945,7 +4948,7 @@ mod tests {
         ));
         assert_eq!(
             window.get_sheet(),
-            "replace",
+            Sheet::Replace,
             "a refused profile stays to be fixed"
         );
         assert!(exists(
@@ -4962,7 +4965,7 @@ mod tests {
         button(window, "Сохранить и применить").invoke_accessible_default_action();
         harness.next_request();
         harness.reply("replace_profile", json!({"replaced": true}));
-        assert_eq!(window.get_sheet(), "");
+        assert_eq!(window.get_sheet(), Sheet::Closed);
     }
 
     #[test]
@@ -4981,7 +4984,7 @@ mod tests {
         harness.reply("replace_file", json!({}));
         assert_eq!(
             window.get_sheet(),
-            "replace",
+            Sheet::Replace,
             "a closed picker keeps the sheet"
         );
 
@@ -4991,7 +4994,7 @@ mod tests {
             json!({"op":"replace_path","id":"office","text":"C:\\office.ovpn"})
         );
         harness.reply("replace_path", json!({"replaced": true}));
-        assert_eq!(window.get_sheet(), "");
+        assert_eq!(window.get_sheet(), Sheet::Closed);
     }
 
     #[test]
@@ -5282,6 +5285,26 @@ mod tests {
             "VPN не добавлены",
             AccessibleRole::Text
         ));
+    }
+
+    #[test]
+    fn tray_commands_wait_until_the_modal_closes() {
+        let mut snapshot = state(true, json!([route("work", "Работа", true, "")]));
+        snapshot["checks_supported"] = json!(true);
+        let harness = Harness::new(snapshot);
+        let tray = &harness.tray;
+        harness.window.invoke_show_adding_vpn();
+        harness.sync();
+        assert!(!tray.get_can_toggle());
+        assert!(!tray.get_can_toggle_directions());
+        tray.invoke_check();
+        tray.invoke_toggle_routing(false);
+        tray.invoke_toggle_direction("work".into(), false);
+        assert!(harness.sent.try_recv().is_err());
+        harness.press_key(Key::Escape);
+        harness.sync();
+        tray.invoke_check();
+        assert_eq!(harness.next_request()["op"], "check_connection");
     }
 
     #[test]
@@ -6447,7 +6470,7 @@ mod tests {
         assert_eq!(window.get_page(), 2);
         assert_eq!(
             window.get_sheet(),
-            "add",
+            Sheet::Add,
             "the page opens with the sheet to add one"
         );
     }
@@ -6599,17 +6622,20 @@ mod tests {
             }
         }
         assert_inside_window(window, field(window, "Сайт или IP"));
-        for route in [
-            "",
-            "через «Очень длинное название рабочего направления для внутренних сервисов»",
+        for result in [
+            json!({"status":"Нет ответа"}),
+            json!({"status":"Проверено", "address":"198.51.100.17"}),
+            json!({"status":"Проверено", "route":"напрямую"}),
+            json!({"status":"Проверено", "address":"198.51.100.17",
+                "route":"через «Очень длинное название рабочего направления для внутренних сервисов»"}),
         ] {
-            snapshot["domestic_check"]["route"] = json!(route);
+            snapshot["domestic_check"] = result;
             harness.reply("poll", json!({"state":snapshot}));
-            assert!(position("Зарубежные сайты").y < position("Российские сайты").y);
+            for width in [929., 930., 1050.] {
+                harness.resize(slint::LogicalSize::new(width, 650.));
+                assert!(position("Зарубежные сайты").y < position("Российские сайты").y);
+            }
         }
-        snapshot["domestic_check"] = json!({"status":"Нет ответа"});
-        harness.reply("poll", json!({"state":snapshot}));
-        assert!(position("Зарубежные сайты").y < position("Российские сайты").y);
     }
 
     #[test]
