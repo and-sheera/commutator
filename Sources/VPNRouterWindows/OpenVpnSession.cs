@@ -290,10 +290,8 @@ namespace Commutator
                     foreach (var pair in pool.Items.Where(pair => pair.Value.Upstream.Connected))
                     {
                         var upstream = pair.Value.Upstream;
-                        if (upstream.HasOwnDns && upstream.Servers.Length == 0)
-                            states[pair.Key] = "Подключён · DNS VPN недоступен";
-                        else if (!upstream.HasOwnDns && !routing.HasNetworkDns)
-                            states[pair.Key] = "Подключён · Нет DNS обычной сети";
+                        if (upstream.Servers.Length == 0)
+                            states[pair.Key] = upstream.HasTunnelDns ? "Подключён · DNS VPN недоступен" : "Подключён · DNS VPN не настроен";
                         else
                             ready.Add(pair.Key);
                     }

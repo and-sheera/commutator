@@ -15,7 +15,8 @@
   "decisions": [
     {"path":"direct", "family":6, "block":true, "ipv6":false, "own_dns":false, "expected":{"traffic":"direct","resolver":"network","reason":"normal"}},
     {"path":"unavailable", "family":4, "block":false, "ipv6":false, "own_dns":false, "expected":{"traffic":"blocked","resolver":"none","reason":"unassigned"}},
-    {"path":"tunnel_up", "family":4, "block":true, "ipv6":false, "own_dns":false, "expected":{"traffic":"tunnel","resolver":"network","reason":"normal"}},
+    {"path":"tunnel_up", "family":4, "block":true, "ipv6":false, "own_dns":false, "expected":{"traffic":"tunnel","resolver":"none","reason":"normal"}},
+    {"path":"tunnel_up", "family":6, "block":false, "ipv6":true, "own_dns":false, "expected":{"traffic":"tunnel","resolver":"none","reason":"normal"}},
     {"path":"tunnel_up", "family":6, "block":false, "ipv6":true, "own_dns":true, "expected":{"traffic":"tunnel","resolver":"tunnel","reason":"normal"}},
     {"path":"tunnel_up", "family":6, "block":false, "ipv6":false, "own_dns":true, "expected":{"traffic":"blocked","resolver":"none","reason":"no_ipv6"}},
     {"path":"tunnel_down", "family":6, "block":true, "ipv6":false, "own_dns":true, "expected":{"traffic":"blocked","resolver":"none","reason":"outage"}},

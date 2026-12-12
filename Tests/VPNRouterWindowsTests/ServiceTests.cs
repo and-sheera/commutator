@@ -17,9 +17,14 @@ namespace Commutator
     {
         private static int Main(string[] args)
         {
-            // Run the pending isolation checks separately until each fix joins the main suite.
-            if (args.SequenceEqual(new[] { "--check-dns-isolation" }))
-                return ChecksSharedResolverIsolation() ? 0 : 1;
+            if (args.Length == 0 || args.SequenceEqual(new[] { "--check-dns-isolation" }))
+            {
+                ChecksSharedResolverIsolation();
+                RequiresExplicitTunnelDns();
+                ChecksDnsSocketIsolation();
+                Console.WriteLine("OK: protected DNS stays on its tunnel or fails closed.");
+                if (args.Length != 0) return 0;
+            }
             if (args.SequenceEqual(new[] { "--check-shared-ip" }))
             {
                 bool directFirst = ChecksSharedAddressIsolation(RoutingTrial.Direct, RoutingTrial.Work);
@@ -1493,7 +1498,7 @@ namespace Commutator
             Equal("direct", TestDecision(policy.ForName("cdn.test"), profile => false).Profile);
             var connectedWithoutDns = TestDecision(policy.ForName("office.test"), profile => true, false);
             Equal("work.ovpn", connectedWithoutDns.Profile);
-            Equal("direct", connectedWithoutDns.Resolver);
+            Equal(null, connectedWithoutDns.Resolver);
             Equal("work.ovpn", TestDecision(policy.ForName("office.test"), profile => true).Resolver);
             var networks = policy.Networks(new[] { IPPrefix.From(new IPv4Network(0xc0000201, 32)) }).ToArray();
             Equal("first", networks.Single(pair => pair.Key.Contains(0xc000027f)).Value.Id);
@@ -2056,15 +2061,18 @@ namespace Commutator
             public const string Work = "private.work.test", Direct = "direct.test";
             public readonly IPAddress Site = IPAddress.Parse("203.0.113.42");
             private readonly IPAddress networkDns = IPAddress.Parse("192.0.2.53");
-            private readonly string folder = Path.Combine(Path.GetTempPath(), "commutator-routing-" + Guid.NewGuid().ToString("N"));
+            internal readonly string folder = Path.Combine(Path.GetTempPath(), "commutator-routing-" + Guid.NewGuid().ToString("N"));
             public readonly FakeRouting Network = new FakeRouting { Physical = 7 };
             public SplitRoutingSession Session { get; private set; }
 
             private readonly Func<string, object, object> decide;
+            private readonly DnsSocketQuery socketQuery;
+            public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
 
-            public RoutingTrial(Func<string, object, object> decide = null)
+            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null)
             {
                 this.decide = decide;
+                this.socketQuery = socketQuery;
                 Network.Watched = Site;
                 Start();
                 Directory.CreateDirectory(folder);
@@ -2076,7 +2084,7 @@ namespace Commutator
                 var gateway = new IPv4Route { InterfaceIndex = Network.Physical,
                     NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
                 Session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"), new[] { networkDns },
-                    new DnsDiagnostics(), Network, decide);
+                    Diagnostics, Network, decide, socketQuery);
                 Session.InstallProtection();
             }
 
@@ -2550,7 +2558,119 @@ namespace Commutator
             }
         }
 
-        private static bool ChecksSharedResolverIsolation()
+        private static void ChecksDnsSocketIsolation()
+        {
+            var calls = new List<string>();
+            Action onUdp = () => { };
+            using (var trial = new RoutingTrial(socketQuery: (address, index, request, tcp, stop) =>
+            {
+                calls.Add(index + (tcp ? " TCP" : " UDP"));
+                if (!tcp) onUdp();
+                var reply = (byte[])request.Clone();
+                reply[2] = tcp ? (byte)0x81 : (byte)0x83;
+                reply[3] = 0x80;
+                return reply;
+            }))
+            {
+                Action<string, int, bool, int, string> check = (name, type, tcp, code, expected) =>
+                {
+                    calls.Clear();
+                    var query = DnsQuestion.AddressQuery(name);
+                    int end = 12;
+                    while (query[end] != 0) end += query[end] + 1;
+                    query[end + 2] = (byte)type;
+                    var reply = trial.Session.Forwarder.Resolve(query, tcp, CancellationToken.None);
+                    Equal(code.ToString(), (reply[3] & 15).ToString());
+                    Equal(expected, string.Join(", ", calls));
+                };
+                trial.Configure(11, sharedDns: true);
+                foreach (int type in new[] { 1, 28 })
+                {
+                    check(RoutingTrial.Work, type, false, 2, "");
+                    check(RoutingTrial.Work, type, true, 2, "");
+                    check(RoutingTrial.Direct, type, false, 0, "7 UDP, 7 TCP");
+                    check(RoutingTrial.Direct, type, true, 0, "7 TCP");
+                }
+                trial.Configure(11);
+                foreach (int type in new[] { 1, 28 })
+                    check(RoutingTrial.Work, type, false, 0, "11 UDP, 11 TCP");
+                var work = trial.Session.SelectUpstream(RoutingTrial.Work);
+                var resolver = work.Servers.Single().Address;
+                work.Servers = new[] { new DnsServer(resolver, 7) };
+                check(RoutingTrial.Work, 1, false, 2, "");
+                trial.Configure(11);
+                onUdp = () => trial.Network.RedirectedHost = resolver;
+                check(RoutingTrial.Work, 28, false, 2, "11 UDP");
+                trial.Network.RedirectedHost = null;
+                onUdp = () => trial.Configure(11, sharedDns: true);
+                check(RoutingTrial.Work, 1, false, 2, "11 UDP");
+                trial.Configure(11);
+                onUdp = () => { throw new IOException("private.work.test 198.51.100.53 secret"); };
+                check(RoutingTrial.Work, 1, false, 2, "11 UDP");
+                var log = string.Join(" ", trial.Diagnostics.Snapshot());
+                if (!log.Contains("candidateInterface=7 socketInterface=none") ||
+                    !log.Contains("ResolverIo interface=11") || !log.Contains("socketInterface=11") ||
+                    log.Contains("work.test") || log.Contains(resolver.ToString()) || log.Contains("secret"))
+                    throw new Exception("Missing or unsafe DNS diagnostics.");
+            }
+        }
+
+        private static void RequiresExplicitTunnelDns()
+        {
+            var requests = new List<string>();
+            using (var trial = new RoutingTrial(socketQuery: (address, index, request, tcp, stop) =>
+            {
+                requests.Add(address + " via " + index);
+                throw new IOException();
+            }))
+            {
+                var session = trial.Session;
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test");
+                var soft = new RoutingDirection("soft", "Проект", true, "work.ovpn", "soft.test", false);
+                var settings = new RoutingDirections("", new[] { work, soft });
+                var tunnel = new DnsUpstream(11) { Connected = true };
+                var tunnels = new Dictionary<string, DnsUpstream> { { work.Profile, tunnel } };
+                session.Configure(settings, tunnels);
+                Equal("work.ovpn", session.DecisionFor(work).Profile);
+                if (session.SelectUpstream(RoutingTrial.Work) != null || session.SelectUpstream("soft.test") != null)
+                    throw new Exception("A live VPN without a resolver must not use the network DNS.");
+                Equal("VPN подключён · DNS VPN не настроен.", session.CheckConnection(work, CancellationToken.None));
+                var query = DnsQuestion.AddressQuery(RoutingTrial.Work);
+                Equal("2", (session.Forwarder.Resolve(query, false, CancellationToken.None)[3] & 15).ToString());
+                Equal("0", requests.Count.ToString());
+
+                string path = Path.Combine(trial.folder, "work.ovpn.dns");
+                File.WriteAllText(path, "127.0.0.1");
+                session.Configure(settings, tunnels);
+                if (session.SelectUpstream(RoutingTrial.Work) != null) throw new Exception("Invalid backup DNS.");
+                var backup = IPAddress.Parse("198.51.100.54");
+                File.WriteAllText(path, backup.ToString());
+                session.Configure(settings, tunnels);
+                var server = session.SelectUpstream(RoutingTrial.Work).Servers.Single();
+                Equal("11", server.Index.ToString());
+                Equal(backup.ToString(), server.Address.ToString());
+                Equal("11 via 0.0.0.0", trial.Network.Route("198.51.100.54/32"));
+                Equal("2", (session.Forwarder.Resolve(query, false, CancellationToken.None)[3] & 15).ToString());
+                Equal("198.51.100.54 via 11", requests.Single());
+                if (!session.CheckConnection(work, CancellationToken.None, true).Contains("Интерфейс сокета DNS 11"))
+                    throw new Exception("Missing DNS socket interface.");
+                Equal("198.51.100.54 via 11", requests[1]);
+                trial.Network.RedirectedHost = backup;
+                session.Configure(settings, tunnels);
+                Equal("0", session.SelectUpstream("soft.test").Servers.Length.ToString());
+                Equal("7", session.SelectUpstream(RoutingTrial.Direct).Servers.Single().Index.ToString());
+
+                tunnel.AdapterDns = new[] { IPAddress.Parse("198.51.100.53") };
+                session.Configure(settings, tunnels);
+                Equal("198.51.100.53", tunnel.Servers.Single().Address.ToString());
+                tunnel.Connected = false;
+                session.Configure(settings, tunnels);
+                if (session.SelectUpstream(RoutingTrial.Work) != null) throw new Exception("Blocked VPN allowed DNS.");
+                Equal("7", session.SelectUpstream("soft.test").Servers.Single().Index.ToString());
+            }
+        }
+
+        private static void ChecksSharedResolverIsolation()
         {
             using (var trial = new RoutingTrial())
             {
@@ -2558,12 +2678,21 @@ namespace Commutator
                 var direct = trial.Session.SelectUpstream(RoutingTrial.Direct);
                 Equal("7", direct.Servers.Single().Index.ToString());
                 var work = trial.Session.SelectUpstream(RoutingTrial.Work);
-                // The socket uses the individual server index, even if the group says 11.
-                if (work == null || work.Servers.Length == 0) return true;
-                bool safe = work.Index == 11 && work.Servers.All(server => server.Index == 11);
-                Console.WriteLine("Shared DNS 192.0.2.53: work upstream {0}, server interfaces {1}, expected 11 or refusal.",
-                    work.Index, string.Join(",", work.Servers.Select(server => server.Index)));
-                return safe;
+                Equal("11", work.Index.ToString());
+                Equal("0", work.Servers.Length.ToString());
+
+                var resolver = IPAddress.Parse("198.51.100.53");
+                var second = new DnsUpstream(12) { Connected = true, AdapterDns = new[] { resolver } };
+                work.AdapterDns = new[] { resolver };
+                var settings = new RoutingDirections("other", new[] {
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test"),
+                    new RoutingDirection("other", "Другой", true, "other.ovpn", "")
+                });
+                trial.Session.Configure(settings, new Dictionary<string, DnsUpstream> {
+                    { "work.ovpn", work }, { "other.ovpn", second }
+                });
+                Equal("11", trial.Session.SelectUpstream(RoutingTrial.Work).Servers.Single().Index.ToString());
+                Equal("0", trial.Session.SelectUpstream("outside.test").Servers.Length.ToString());
             }
         }
 
@@ -2647,7 +2776,7 @@ namespace Commutator
             {
                 session.InstallProtection();
                 var rest = new RoutingDirection("rest", "Остальное", true, "work.ovpn", "");
-                var tunnel = new DnsUpstream(11) { Connected = true };
+                var tunnel = new DnsUpstream(11) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
                 session.Configure(new RoutingDirections("rest", new[] { rest }),
                     new[] { new KeyValuePair<string, DnsUpstream>("work.ovpn", tunnel) });
 
@@ -2688,8 +2817,8 @@ namespace Commutator
                 new DnsDiagnostics(), system);
             session.InstallProtection();
             // «Работа» has a VPN with IPv6, «Дом» one without, «Офис» one that is down.
-            var work = new DnsUpstream(11) { Connected = true, SupportsIPv6 = true };
-            var home = new DnsUpstream(12) { Connected = true };
+            var work = new DnsUpstream(11) { Connected = true, SupportsIPv6 = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
+            var home = new DnsUpstream(12) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } };
             var office = new DnsUpstream(13);
             var tunnels = new Dictionary<string, DnsUpstream> { { "work.ovpn", work }, { "home.ovpn", home }, { "office.ovpn", office } };
             Func<string, RoutingDirections> directions = fallback => new RoutingDirections(fallback, new[]
@@ -2930,7 +3059,7 @@ namespace Commutator
                 line.Contains("if=7/prefix=32") && line.Contains("if=25/prefix=1")))
                 throw new Exception("The resolver failure must preserve the /32 and /1 rows: " + string.Join(" | ", report));
             Equal("Прямой выход · DNS обычной сети не ответил на тестовый запрос. · " +
-                "Интерфейс трафика 7, интерфейс DNS 7, DNS-серверов доступно для запроса: 0",
+                "Интерфейс трафика 7, интерфейс DNS 7, DNS-серверов доступно для запроса: 0 · Сокет DNS не использовался",
                 session.CheckConnection(direct, CancellationToken.None, includeInterfaces: true));
 
             session.RetryRoutes();

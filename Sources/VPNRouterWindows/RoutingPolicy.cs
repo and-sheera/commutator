@@ -36,7 +36,7 @@ namespace Commutator
                 tunnel != null && tunnel.Connected ? "tunnel_up" : "tunnel_down";
             bool block = direction == null || direction.BlockWhenDown;
             var input = new { path, family, block, ipv6 = tunnel != null && tunnel.SupportsIPv6,
-                own_dns = tunnel != null && tunnel.HasOwnDns };
+                own_dns = tunnel != null && tunnel.HasTunnelDns };
             Dictionary<string, object> reply;
             try { reply = call("route_decision", input) as Dictionary<string, object>; }
             catch (OpenVpnSessionException) { return Failed; }
@@ -73,8 +73,8 @@ namespace Commutator
                 return Failed;
             }
             if (Equals(traffic, "tunnel") && why == "normal" && path == "tunnel_up" && tunnel.Index != 0 &&
-                (family == 4 || input.ipv6) && Equals(resolver, input.own_dns ? "tunnel" : "network"))
-                return new RoutingDecision(profile, Equals(resolver, "tunnel") ? profile : RoutingDirections.Direct, RouteReason.Normal);
+                (family == 4 || input.ipv6) && Equals(resolver, input.own_dns ? "tunnel" : "none"))
+                return new RoutingDecision(profile, input.own_dns ? profile : null, RouteReason.Normal);
             return Failed;
         }
     }

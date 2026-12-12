@@ -25,7 +25,7 @@ namespace Commutator
         private readonly IRoutingSystem system;
         private readonly IPv4Route gateway;
         private readonly IPAddress gateway4, gateway6;
-        private readonly string routeFile, routeFile6;
+        private readonly string catalog, routeFile, routeFile6;
         private readonly WindowsDnsPolicy dnsPolicy;
         private readonly DnsUpstream direct;
         private readonly IPAddress[] networkDns;
@@ -48,6 +48,7 @@ namespace Commutator
         private bool policyAttempted, reportedNoGateway6;
         private SplitDnsProxy proxy;
         private readonly DnsDiagnostics diagnostics;
+        internal readonly DnsForwarder Forwarder;
         private IRoutingFilters protection;
 
         private sealed class Binding
@@ -84,11 +85,14 @@ namespace Commutator
         }
 
         internal SplitRoutingSession(string catalog, IPv4Route gateway, IPAddress gateway6, IPAddress[] networkDns,
-            DnsDiagnostics diagnostics, IRoutingSystem system, Func<string, object, object> policyCall = null)
+            DnsDiagnostics diagnostics, IRoutingSystem system, Func<string, object, object> policyCall = null,
+            DnsSocketQuery socketQuery = null)
         {
             this.policyCall = policyCall;
+            this.catalog = catalog;
             this.system = system;
             this.diagnostics = diagnostics;
+            Forwarder = new DnsForwarder(this, diagnostics, socketQuery ?? SplitDnsProxy.QueryServer);
             this.gateway = gateway;
             gateway4 = new IPAddress((long)gateway.NextHop);
             this.gateway6 = gateway6;
@@ -205,18 +209,36 @@ namespace Commutator
 
         public async Task StartDnsAsync()
         {
-            proxy = new SplitDnsProxy(SelectUpstream, AcceptAnswers, diagnostics);
+            proxy = new SplitDnsProxy(Forwarder);
             policyAttempted = true;
             await dnsPolicy.StartAsync();
             if (!proxy.IsRunning)
                 throw new OpenVpnSessionException("Системный DNS Коммутатора остановился при настройке.");
         }
 
+        // Only an administrator can opt a specific profile into a fallback. Never infer
+        // a resolver from the physical network, another profile or the tunnel gateway.
+        private IPAddress[] ReadFallbackDns(string profile)
+        {
+            try
+            {
+                var file = new FileInfo(Path.Combine(catalog, Path.GetFileName(profile) + ".dns"));
+                uint address;
+                if (file.Exists && (file.Attributes & FileAttributes.ReparsePoint) == 0 && file.Length <= 64 &&
+                    IPv4Network.TryAddress(File.ReadAllText(file.FullName).Trim(), out address) &&
+                    IPv4Network.IsUnicast(address) && (address >> 16) != 0xa9fe)
+                    return new[] { new IPv4Network(address, 32).Address };
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return Array.Empty<IPAddress>();
+        }
+
         private DirectionRules ServerRules(string profile)
         {
             DnsUpstream upstream;
             if (!upstreams.TryGetValue(profile, out upstream)) return DirectionRules.Empty;
-            return new DirectionRules(upstream.ServerRules.Domains, upstream.ServerRules.Networks.Concat(upstream.AdapterDns
+            return new DirectionRules(upstream.ServerRules.Domains, upstream.ServerRules.Networks.Concat(upstream.RoutedDns
                 .Where(IsUnicast4).Select(address => new IPv4Network(IPv4Network.Number(address), 32))),
                 upstream.ServerRules.Networks6);
         }
@@ -226,11 +248,16 @@ namespace Commutator
             lock (gate)
             {
                 policyReady = false;
+                // Invalidate in-flight queries even for tunnels removed by this configuration.
+                foreach (var old in upstreams.Values)
+                    old.Servers = Array.Empty<DnsServer>();
                 upstreams = tunnels.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
                 connected = new HashSet<string>(upstreams.Where(pair => pair.Value.Connected).Select(pair => pair.Key),
                     upstreams.Comparer);
                 try
                 {
+                    foreach (var pair in upstreams)
+                        pair.Value.FallbackDns = pair.Value.HasOwnDns ? Array.Empty<IPAddress>() : ReadFallbackDns(pair.Key);
                     policy = new RoutingPolicy(settings, ServerRules, upstreams, policyCall);
                     var exceptions = new[] { new IPPrefix(IPAddress.Parse("127.0.0.0"), 8) }
                         .Concat(endpoints.Keys.Concat(networkDns).Select(IPPrefix.Host));
@@ -261,7 +288,7 @@ namespace Commutator
                     DnsUpstream upstream;
                     if (!upstreams.TryGetValue(direction.Profile, out upstream) || !upstream.Connected)
                         continue;
-                    foreach (var server in upstream.AdapterDns)
+                    foreach (var server in upstream.RoutedDns)
                         if (!resolvers.ContainsKey(server) && !endpoints.ContainsKey(server) && IsUnicast4(server) &&
                             PathIndex(policy.DecisionFor(policy.ForAddress(server, Array.Empty<string>()))) == upstream.Index)
                             resolvers.Add(server, upstream);
@@ -286,14 +313,26 @@ namespace Commutator
         {
             foreach (var upstream in upstreams.Values.Concat(new[] { direct }))
             {
-                var addresses = upstream == direct ? networkDns : upstream.Connected ? upstream.AdapterDns : Array.Empty<IPAddress>();
-                var servers = new List<DnsServer>(upstream.Connected ? upstream.TunnelResolvers : Array.Empty<DnsServer>());
+                var addresses = upstream == direct ? networkDns : upstream.Connected ? upstream.RoutedDns : Array.Empty<IPAddress>();
+                var servers = new List<DnsServer>();
+                if (upstream.Connected && upstream.Index != direct.Index)
+                    servers.AddRange(upstream.TunnelResolvers.Where(server =>
+                        server.TunnelQuery != null && server.Index == upstream.Index && server.Index != 0));
                 foreach (var address in addresses)
                 {
                     DnsUpstream owner;
-                    if (resolvers.TryGetValue(address, out owner) && bindings[address].Path.Resolver &&
-                        ResolverRouteIsUsable(address, owner.Index))
-                        servers.Add(new DnsServer(address, owner.Index));
+                    if (!resolvers.TryGetValue(address, out owner)) continue;
+                    // A host route grants one interface. Never lend its owner's socket to
+                    // another tunnel, even when both advertise the same resolver address.
+                    if (owner != upstream || (upstream != direct && upstream.Index == direct.Index))
+                    {
+                        diagnostics.RejectResolver(upstream.Index, owner.Index);
+                        continue;
+                    }
+                    var path = bindings[address].Path;
+                    if (path != null && path.Resolver && path.Index == upstream.Index &&
+                        ResolverRouteIsUsable(address, upstream.Index))
+                        servers.Add(new DnsServer(address, upstream.Index));
                 }
                 // The proxy holds this exact array during a query. Reusing the same tunnel and
                 // DNS addresses must not let an old answer bind hosts under a new policy.
@@ -381,6 +420,7 @@ namespace Commutator
         public string CheckConnection(RoutingDirection direction, CancellationToken stop, bool includeInterfaces = false)
         {
             DnsUpstream upstream;
+            DnsServer[] servers;
             RoutingDecision decision;
             RoutingPolicy checkedPolicy;
             uint trafficIndex;
@@ -393,9 +433,12 @@ namespace Commutator
                 if (decision == RoutingDecision.Failed)
                     return "Не удалось определить путь. Трафик заблокирован.";
                 upstream = Upstream(decision.Resolver);
+                if (upstream == null && decision.Profile != null)
+                    return "VPN подключён · DNS VPN не настроен.";
                 if (upstream == null)
                     return "VPN недоступен. Трафик заблокирован.";
                 trafficIndex = PathIndex(decision);
+                servers = upstream.Servers;
             }
             string connection = decision.Profile != RoutingDirections.Direct ? "VPN подключён" :
                 decision.Reason == RouteReason.Outage ? "VPN недоступен, используется прямой выход" : "Прямой выход";
@@ -403,18 +446,19 @@ namespace Commutator
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
             {
                 deadline.CancelAfter(1200);
-                int serverCount;
-                var result = SplitDnsProxy.CheckResolver(upstream, deadline.Token, out serverCount);
+                uint? socketIndex;
+                var result = Forwarder.CheckResolver(upstream, servers, deadline.Token, out socketIndex);
                 lock (gate)
                     if (!policyReady || policy != checkedPolicy) return "Маршрутизация сейчас меняется.";
-                if (stop.IsCancellationRequested || result == SplitDnsProxy.ProbeResult.Changed)
+                if (stop.IsCancellationRequested || result == DnsForwarder.ProbeResult.Changed)
                     return "Маршрутизация сейчас меняется.";
                 string interfaces = includeInterfaces ? string.Format(CultureInfo.InvariantCulture,
-                    " · Интерфейс трафика {0}, интерфейс DNS {1}, DNS-серверов доступно для запроса: {2}",
-                    trafficIndex, upstream.Index, serverCount) : "";
-                if (result == SplitDnsProxy.ProbeResult.Busy)
+                    " · Интерфейс трафика {0}, интерфейс DNS {1}, DNS-серверов доступно для запроса: {2} · {3}",
+                    trafficIndex, upstream.Index, servers.Length, socketIndex.HasValue
+                        ? "Интерфейс сокета DNS " + socketIndex.Value : "Сокет DNS не использовался") : "";
+                if (result == DnsForwarder.ProbeResult.Busy)
                     return connection + " · " + dns + " обрабатывает другие запросы. Повторите проверку." + interfaces;
-                return connection + " · " + dns + (result == SplitDnsProxy.ProbeResult.Answered
+                return connection + " · " + dns + (result == DnsForwarder.ProbeResult.Answered
                     ? " отвечает." : " не ответил на тестовый запрос.") + interfaces;
             }
         }
@@ -499,13 +543,44 @@ namespace Commutator
 
         internal DnsUpstream SelectUpstream(string name)
         {
+            DnsServer[] servers;
+            return SelectUpstream(name, out servers);
+        }
+
+        internal DnsUpstream SelectUpstream(string name, out DnsServer[] servers)
+        {
             lock (gate)
             {
-                if (!policyReady)
-                    return null;
-                if (IsEndpoint(name))
-                    return direct;
-                return Upstream(policy.DecisionFor(policy.ForName(name)).Resolver);
+                var upstream = !policyReady ? null : IsEndpoint(name) ? direct :
+                    Upstream(policy.DecisionFor(policy.ForName(name)).Resolver);
+                servers = upstream == null ? Array.Empty<DnsServer>() : upstream.Servers;
+                return upstream;
+            }
+        }
+
+        internal bool CanQuery(DnsUpstream upstream, DnsServer[] servers, DnsServer server)
+        {
+            lock (gate)
+            {
+                if (!policyReady || !ReferenceEquals(servers, upstream.Servers))
+                {
+                    diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
+                    return false;
+                }
+                if (server.Index == 0 || server.Index != upstream.Index ||
+                    (upstream != direct && (!upstream.Connected || upstream.Index == direct.Index)))
+                {
+                    diagnostics.RejectResolver(upstream.Index, server.Index);
+                    return false;
+                }
+                if (server.TunnelQuery != null)
+                    return upstream != direct && upstream.TunnelResolvers.Contains(server);
+                DnsUpstream owner;
+                Binding binding;
+                return resolvers.TryGetValue(server.Address, out owner) && owner == upstream &&
+                    bindings.TryGetValue(server.Address, out binding) && binding.Path != null &&
+                    binding.Path.Resolver && binding.Path.Index == server.Index &&
+                    ResolverRouteIsUsable(server.Address, server.Index);
             }
         }
 

@@ -38,8 +38,11 @@ namespace Commutator
         /// The tunnel carries IPv6: only then does its direction's IPv6 go into it rather than being blocked.
         public bool SupportsIPv6 { get; set; }
         public IPAddress[] AdapterDns = Array.Empty<IPAddress>();
+        public IPAddress[] FallbackDns = Array.Empty<IPAddress>();
         public DnsServer[] TunnelResolvers = Array.Empty<DnsServer>();
         public bool HasOwnDns { get { return AdapterDns.Length != 0 || TunnelResolvers.Length != 0; } }
+        public IPAddress[] RoutedDns { get { return HasOwnDns ? AdapterDns : FallbackDns; } }
+        public bool HasTunnelDns { get { return HasOwnDns || FallbackDns.Length != 0; } }
         public DirectionRules ServerRules = DirectionRules.Empty;
 
         public DnsUpstream(uint index) { Index = index; }
@@ -56,10 +59,138 @@ namespace Commutator
         public VpnEndpointDnsException() : base("Не удалось разрешить имя сервера VPN через обычную сеть.") { }
     }
 
-    internal sealed class SplitDnsProxy
+    internal delegate byte[] DnsSocketQuery(IPAddress address, uint index, byte[] request, bool tcp, CancellationToken stop);
+
+    internal sealed class DnsForwarder
     {
         internal enum ProbeResult { Answered, NoAnswer, Busy, Changed }
 
+        private readonly SplitRoutingSession routing;
+        private readonly DnsDiagnostics diagnostics;
+        private readonly DnsSocketQuery querySocket;
+
+        public DnsForwarder(SplitRoutingSession routing, DnsDiagnostics diagnostics, DnsSocketQuery querySocket)
+        {
+            this.routing = routing;
+            this.diagnostics = diagnostics;
+            this.querySocket = querySocket;
+        }
+
+        internal byte[] Resolve(byte[] query, bool overTcp, CancellationToken stop)
+        {
+            var question = DnsQuestion.Read(query);
+            if ((query[2] & 0x80) != 0)
+                throw new InvalidDataException();
+            DnsServer[] servers;
+            var upstream = routing.SelectUpstream(question.Name, out servers);
+            // A resolver that times out must leave capacity for the other directions.
+            if (upstream == null || !upstream.Requests.Wait(0))
+            {
+                diagnostics.Record(upstream == null ? DnsFailure.NoUpstream : DnsFailure.Busy,
+                    upstream == null ? 0 : upstream.Index);
+                return question.Failure(query);
+            }
+            try
+            {
+                uint? socketIndex;
+                return Exchange(upstream, servers, question, query, overTcp, false, stop, out socketIndex)
+                    ?? question.Failure(query);
+            }
+            finally { upstream.Requests.Release(); }
+        }
+
+        public ProbeResult CheckResolver(DnsUpstream upstream, DnsServer[] servers, CancellationToken stop, out uint? socketIndex)
+        {
+            socketIndex = null;
+            if (!upstream.Requests.Wait(0)) return ProbeResult.Busy;
+            try
+            {
+                // A probe never installs traffic routes for its test address.
+                var query = DnsQuestion.AddressQuery("example.org");
+                var reply = Exchange(upstream, servers, DnsQuestion.Read(query), query, false, true, stop, out socketIndex);
+                if (!ReferenceEquals(servers, upstream.Servers)) return ProbeResult.Changed;
+                return reply == null ? ProbeResult.NoAnswer : ProbeResult.Answered;
+            }
+            finally { upstream.Requests.Release(); }
+        }
+
+        private byte[] Exchange(DnsUpstream upstream, DnsServer[] servers, DnsQuestion question,
+            byte[] query, bool overTcp, bool probe, CancellationToken stop, out uint? socketIndex)
+        {
+            socketIndex = null;
+            if (servers.Length == 0)
+                diagnostics.Record(DnsFailure.NoResolvers, upstream.Index);
+            for (int attempt = 0; attempt < servers.Length; attempt++)
+            {
+                if (stop.IsCancellationRequested)
+                    break;
+                var server = servers[attempt];
+                var transport = server.TunnelQuery != null ? DnsTransport.Tunnel : overTcp ? DnsTransport.Tcp : DnsTransport.Udp;
+                try
+                {
+                    byte[] answer;
+                    while (true)
+                    {
+                        if (stop.IsCancellationRequested || !routing.CanQuery(upstream, servers, server))
+                            return null;
+                        socketIndex = server.TunnelQuery == null ? (uint?)server.Index : null;
+                        answer = server.TunnelQuery == null
+                            ? querySocket(server.Address, server.Index, query, transport == DnsTransport.Tcp, stop)
+                            : server.TunnelQuery(server.Address, query, stop);
+                        question.ValidateResponse(query, answer);
+                        if ((answer[2] & 2) == 0) break;
+                        if (transport != DnsTransport.Udp) throw new InvalidDataException();
+                        transport = DnsTransport.Tcp;
+                    }
+                    if (stop.IsCancellationRequested || !routing.CanQuery(upstream, servers, server))
+                        return null;
+                    if (probe)
+                    {
+                        if (question.IPv4Answers(answer).Length != 0) return answer;
+                        continue;
+                    }
+                    var addresses = question.Answers(answer);
+                    routing.AcceptAnswers(question.Name, upstream, servers, addresses);
+                    if (addresses.Length != 0)
+                        question.CapAnswerTtl(answer, DnsAddressBinding.Lifetime);
+                    return answer;
+                }
+                catch (IOException error)
+                {
+                    var socket = error.InnerException as SocketException;
+                    diagnostics.RecordResolver(DnsFailure.ResolverIo, upstream.Index,
+                        socket == null ? error.HResult : socket.NativeErrorCode,
+                        server.Index, transport, attempt + 1, servers.Length);
+                }
+                catch (InvalidDataException)
+                {
+                    diagnostics.RecordResolver(DnsFailure.InvalidReply, upstream.Index, 0,
+                        server.Index, transport, attempt + 1, servers.Length);
+                }
+                catch (SocketException error)
+                {
+                    diagnostics.RecordResolver(DnsFailure.Socket, upstream.Index, error.NativeErrorCode,
+                        server.Index, transport, attempt + 1, servers.Length);
+                }
+                catch (OpenVpnSessionException)
+                {
+                    diagnostics.RecordResolver(DnsFailure.AnswerRejected, upstream.Index, 0,
+                        server.Index, transport, attempt + 1, servers.Length);
+                }
+                catch (ObjectDisposedException) { }
+                catch (OperationCanceledException) { if (!stop.IsCancellationRequested) throw; }
+                catch (Win32Exception error)
+                {
+                    diagnostics.RecordResolver(DnsFailure.Windows, upstream.Index, error.NativeErrorCode,
+                        server.Index, transport, attempt + 1, servers.Length);
+                }
+            }
+            return null;
+        }
+    }
+
+    internal sealed class SplitDnsProxy
+    {
         private const int DnsPort = 53;
         internal const int TimeoutMilliseconds = 2000;
         private const int ConcurrentRequests = 256;
@@ -67,17 +198,12 @@ namespace Commutator
         private readonly UdpClient udp = new UdpClient(AddressFamily.InterNetwork);
         private readonly TcpListener tcp = new TcpListener(LocalEndpoint);
         private readonly Task udpLoop, tcpLoop;
-        private readonly Func<string, DnsUpstream> selectUpstream;
-        private readonly Action<string, DnsUpstream, DnsServer[], IPAddress[]> acceptAnswers;
-        private readonly DnsDiagnostics diagnostics;
+        private readonly DnsForwarder forwarder;
         private readonly CancellationTokenSource shutdown = new CancellationTokenSource();
 
-        public SplitDnsProxy(Func<string, DnsUpstream> selectUpstream,
-            Action<string, DnsUpstream, DnsServer[], IPAddress[]> acceptAnswers, DnsDiagnostics diagnostics)
+        public SplitDnsProxy(DnsForwarder forwarder)
         {
-            this.selectUpstream = selectUpstream;
-            this.acceptAnswers = acceptAnswers;
-            this.diagnostics = diagnostics;
+            this.forwarder = forwarder;
             try
             {
                 udp.ExclusiveAddressUse = true;
@@ -166,7 +292,7 @@ namespace Commutator
         {
             try
             {
-                var answer = Resolve(request.Buffer, false);
+                var answer = forwarder.Resolve(request.Buffer, false, shutdown.Token);
                 udp.Send(answer, answer.Length, request.RemoteEndPoint);
             }
             catch (InvalidDataException) { }
@@ -184,7 +310,7 @@ namespace Commutator
                     client.ReceiveTimeout = TimeoutMilliseconds;
                     client.SendTimeout = TimeoutMilliseconds;
                     using (var stream = client.GetStream())
-                        WriteFrame(stream, Resolve(ReadFrame(stream), true));
+                        WriteFrame(stream, forwarder.Resolve(ReadFrame(stream), true, shutdown.Token));
                 }
                 catch (IOException) { }
                 catch (InvalidDataException) { }
@@ -195,86 +321,6 @@ namespace Commutator
                     if (!shutdown.IsCancellationRequested)
                         throw;
                 }
-            }
-        }
-
-        private byte[] Resolve(byte[] query, bool overTcp)
-        {
-            var question = DnsQuestion.Read(query);
-            if ((query[2] & 0x80) != 0)
-                throw new InvalidDataException();
-            var upstream = selectUpstream(question.Name);
-            // A resolver that times out must leave capacity for the other directions.
-            if (upstream == null || !upstream.Requests.Wait(0))
-            {
-                diagnostics.Record(upstream == null ? DnsFailure.NoUpstream : DnsFailure.Busy,
-                    upstream == null ? 0 : upstream.Index);
-                return question.Failure(query);
-            }
-            try
-            {
-                var servers = upstream.Servers;
-                if (servers.Length == 0)
-                    diagnostics.Record(DnsFailure.NoResolvers, upstream.Index);
-                for (int attempt = 0; attempt < servers.Length; attempt++)
-                {
-                    if (shutdown.IsCancellationRequested)
-                        break;
-                    var server = servers[attempt];
-                    var transport = server.TunnelQuery != null ? DnsTransport.Tunnel : overTcp ? DnsTransport.Tcp : DnsTransport.Udp;
-                    try
-                    {
-                        byte[] answer = server.TunnelQuery == null
-                            ? QueryServer(server.Address, server.Index, query, overTcp, shutdown.Token)
-                            : server.TunnelQuery(server.Address, query, shutdown.Token);
-                        question.ValidateResponse(query, answer);
-                        if (shutdown.IsCancellationRequested)
-                            break;
-                        if (!ReferenceEquals(servers, upstream.Servers))
-                        {
-                            diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
-                            break;
-                        }
-                        var addresses = question.Answers(answer);
-                        acceptAnswers(question.Name, upstream, servers, addresses);
-                        if (addresses.Length != 0)
-                            question.CapAnswerTtl(answer, DnsAddressBinding.Lifetime);
-                        return answer;
-                    }
-                    catch (IOException error)
-                    {
-                        var socket = error.InnerException as SocketException;
-                        diagnostics.RecordResolver(DnsFailure.ResolverIo, upstream.Index,
-                            socket == null ? error.HResult : socket.NativeErrorCode,
-                            server.Index, transport, attempt + 1, servers.Length);
-                    }
-                    catch (InvalidDataException)
-                    {
-                        diagnostics.RecordResolver(DnsFailure.InvalidReply, upstream.Index, 0,
-                            server.Index, transport, attempt + 1, servers.Length);
-                    }
-                    catch (SocketException error)
-                    {
-                        diagnostics.RecordResolver(DnsFailure.Socket, upstream.Index, error.NativeErrorCode,
-                            server.Index, transport, attempt + 1, servers.Length);
-                    }
-                    catch (OpenVpnSessionException)
-                    {
-                        diagnostics.RecordResolver(DnsFailure.AnswerRejected, upstream.Index, 0,
-                            server.Index, transport, attempt + 1, servers.Length);
-                    }
-                    catch (ObjectDisposedException) { }
-                    catch (Win32Exception error)
-                    {
-                        diagnostics.RecordResolver(DnsFailure.Windows, upstream.Index, error.NativeErrorCode,
-                            server.Index, transport, attempt + 1, servers.Length);
-                    }
-                }
-                return question.Failure(query);
-            }
-            finally
-            {
-                upstream.Requests.Release();
             }
         }
 
@@ -294,29 +340,6 @@ namespace Commutator
             }
             stop.ThrowIfCancellationRequested();
             throw new VpnEndpointDnsException();
-        }
-
-        public static ProbeResult CheckResolver(DnsUpstream upstream, CancellationToken stop, out int serverCount)
-        {
-            if (!upstream.Requests.Wait(0))
-            {
-                serverCount = upstream.Servers.Length;
-                return ProbeResult.Busy;
-            }
-            try
-            {
-                // This probe uses only the selected resolver and never installs a traffic route.
-                var query = AddressQuery("example.org");
-                var question = DnsQuestion.Read(query);
-                var servers = upstream.Servers;
-                serverCount = servers.Length;
-                bool answered = servers.Any(server => !stop.IsCancellationRequested &&
-                    QueryAddresses(server, question, query, stop).Length != 0);
-                if (!ReferenceEquals(servers, upstream.Servers))
-                    return ProbeResult.Changed;
-                return answered && !stop.IsCancellationRequested ? ProbeResult.Answered : ProbeResult.NoAnswer;
-            }
-            finally { upstream.Requests.Release(); }
         }
 
         private static byte[] AddressQuery(string name)
@@ -348,7 +371,7 @@ namespace Commutator
             return Array.Empty<IPAddress>();
         }
 
-        private static byte[] QueryServer(IPAddress server, uint index, byte[] query, bool overTcp, CancellationToken stop)
+        internal static byte[] QueryServer(IPAddress server, uint index, byte[] query, bool overTcp, CancellationToken stop)
         {
             var endpoint = new IPEndPoint(server, DnsPort);
             if (overTcp)

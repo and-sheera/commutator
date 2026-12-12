@@ -333,19 +333,17 @@ impl Resolver {
         match traffic {
             crate::Traffic::Direct => Self::Network,
             crate::Traffic::Tunnel if own_dns => Self::Tunnel,
-            crate::Traffic::Tunnel => Self::Network,
-            crate::Traffic::Blocked => Self::None,
+            crate::Traffic::Tunnel | crate::Traffic::Blocked => Self::None,
         }
     }
 }
 
-/// Which resolver answers a name, given where its traffic goes: the network's own for direct
-/// traffic, the tunnel's for a tunnel that has one, and the network's for one that has none, or
-/// the route would not work at all. Blocked traffic gets no resolver: the proxy answers SERVFAIL
-/// rather than leak the name.
+/// The legacy macOS operation explicitly allows the network resolver when a live
+/// tunnel has none. Windows uses route_decision and requires DNS on the chosen path.
 pub fn upstream(traffic: &str, own_dns: bool) -> Result<&'static str, String> {
     let traffic = match traffic {
         "direct" => crate::Traffic::Direct,
+        "tunnel" if !own_dns => return Ok("network"),
         "tunnel" => crate::Traffic::Tunnel,
         "blocked" => crate::Traffic::Blocked,
         _ => return Err("Ядро Коммутатора получило повреждённый запрос.".into()),

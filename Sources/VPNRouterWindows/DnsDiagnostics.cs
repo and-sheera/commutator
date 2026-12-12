@@ -9,7 +9,7 @@ namespace Commutator
     {
         NoUpstream, Busy, NoResolvers, ResolverIo, InvalidReply, Socket, UpstreamChanged,
         AnswerRejected, Windows, AddressConflict, RouteConflict, AddRoute, RouteNotSelected,
-        ResolverRouteNotSelected, AnswerRouteNotSelected, AnswerBlocked, NoIPv6Gateway
+        ResolverRouteNotSelected, AnswerRouteNotSelected, AnswerBlocked, NoIPv6Gateway, ResolverMismatch
     }
 
     internal enum DnsTransport { Udp, Tcp, Tunnel }
@@ -53,7 +53,14 @@ namespace Commutator
             DnsTransport transport, int attempt, int servers)
         {
             Record(stage, index, code, string.Format(CultureInfo.InvariantCulture,
-                " resolverInterface={0} transport={1} resolver={2}/{3}", resolverIndex, transport, attempt, servers));
+                " resolverInterface={0} transport={1} resolver={2}/{3} socketInterface={4}", resolverIndex, transport,
+                attempt, servers, transport == DnsTransport.Tunnel ? "none" : resolverIndex.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        public void RejectResolver(uint expected, uint candidate)
+        {
+            Record(DnsFailure.ResolverMismatch, expected, 0, string.Format(CultureInfo.InvariantCulture,
+                " candidateInterface={0} socketInterface=none", candidate));
         }
 
         public void RecordRoute(DnsFailure stage, uint index, bool ipv6, int minimumPrefix, RouteSelection selected)
