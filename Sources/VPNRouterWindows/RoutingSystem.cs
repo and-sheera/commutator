@@ -108,6 +108,20 @@ namespace Commutator
             Tunnels = tunnels.ToArray();
             Networks = networks;
         }
+
+        // A removed prefix must not drop through to the fallback until its
+        // old route is gone. Overlapping parts of two layouts can only block.
+        public FilterPolicy DuringChangeFrom(FilterPolicy previous)
+        {
+            var common = previous.Networks.Keys.Union(Networks.Keys).ToDictionary(prefix => prefix, prefix =>
+            {
+                uint before, after;
+                return previous.Networks.TryGetValue(prefix, out before) &&
+                    Networks.TryGetValue(prefix, out after) && before == after ? after : 0u;
+            });
+            return new FilterPolicy(Fallback == previous.Fallback ? Fallback : 0,
+                Fallback6 == previous.Fallback6 ? Fallback6 : 0, Tunnels, common);
+        }
     }
 
     internal sealed class TransportPermission

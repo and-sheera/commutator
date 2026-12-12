@@ -17,6 +17,16 @@ namespace Commutator
     {
         private static int Main(string[] args)
         {
+            if (args.Length == 0 || args.SequenceEqual(new[] { "--check-packets" }))
+            {
+                ChecksPacketPaths();
+                ChecksPacketHandoff();
+                ChecksNetworkHandoff();
+                ChecksRemovedSiteNetwork();
+                ChecksPacketExceptions();
+                Console.WriteLine("OK: IPv4 and IPv6 packet paths for TCP, UDP and QUIC.");
+                if (args.Length != 0) return 0;
+            }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-dns-isolation" }))
             {
                 ChecksSharedResolverIsolation();
@@ -1862,6 +1872,8 @@ namespace Commutator
         {
             public IPAddress Watched;
             public IPAddress FailNextAdd, FailNextRemoval;
+            public IPAddress FailNextPermit;
+            public uint AddError = 5;
             public bool FailNextPolicy;
             public readonly List<RoutingStep> History = new List<RoutingStep>();
             private bool installed;
@@ -1909,6 +1921,60 @@ namespace Commutator
                         expected, step.Operation, step.Selected, step.Permission));
             }
 
+            private IEnumerable<LeakProtection.PathRule> RulesFor(IPAddress host)
+            {
+                FilterPermission path;
+                if (Paths.TryGetValue(host, out path))
+                    foreach (var rule in LeakProtection.PathRule.For(LeakProtection.HostWeight, path.Index.Value, !path.ControlOnly))
+                        yield return rule;
+                if (Policy == null) yield break;
+                foreach (var network in Policy.Networks.Where(pair => pair.Key.Contains(host)))
+                    foreach (var rule in LeakProtection.PathRule.For(LeakProtection.NetworkWeight, network.Value))
+                        yield return rule;
+                var fallback = IPPrefix.Host(host).IsIPv6 ? Policy.Fallback6 : Policy.Fallback;
+                foreach (var rule in LeakProtection.PathRule.For(LeakProtection.FallbackWeight, fallback))
+                    yield return rule;
+            }
+
+            // A socket keeps its original local interface, even when Windows
+            // selects a different outbound interface for its next datagram.
+            public bool CanSend(IPAddress host, uint source, uint outgoing, bool udp, int port,
+                string application = "browser.exe", bool system = false, bool repeat = false)
+            {
+                if (IPAddress.IsLoopback(host)) return true;
+                if (Policy != null && LeakProtection.LinkScope6.Any(prefix => prefix.Contains(host))) return true;
+                if (Policy != null && LeakProtection.UniqueLocal6.Contains(host) && !Paths.ContainsKey(host) &&
+                    !Policy.Networks.Keys.Any(prefix => prefix.Contains(host)) && outgoing == Physical && source == Physical) return true;
+                FilterPermission path;
+                if (Paths.TryGetValue(host, out path) && path.Index == 0) return false;
+                if (installed && system && source == Physical && BootstrapAllowed(application, host, port, udp))
+                    return outgoing == Physical;
+                if (system && application == Proxy && port == 53 && resolvers.Contains(host))
+                    return PermissionFor(host).Index == outgoing && source == outgoing;
+                if (port == 53) return false;
+                var matches = RulesFor(host).Where(rule => rule.Index == 0 ||
+                    (rule.Index == source && (!rule.Packet || rule.Index == outgoing))).OrderByDescending(rule => rule.Weight);
+                // Service-only destinations force ALE reauthorization. For an
+                // ordinary retransmission test the packet filter on its own.
+                if ((!repeat || path.ControlOnly) && matches.FirstOrDefault(rule => !rule.Packet).Index == 0) return false;
+                return matches.FirstOrDefault(rule => rule.Packet).Index != 0;
+            }
+
+            public void ExpectSitePackets(IPAddress host, uint permitted)
+            {
+                foreach (uint source in new uint[] { 7, 11, 12, 13, 25 })
+                foreach (uint outgoing in new uint[] { 7, 11, 12, 13, 25 })
+                foreach (var protocol in new[] { "TCP", "UDP", "QUIC" })
+                foreach (bool repeat in new[] { false, true })
+                {
+                    bool sent = CanSend(host, source, outgoing, protocol != "TCP", protocol == "UDP" ? 3478 : 443,
+                        repeat: repeat);
+                    if (sent != (source == permitted && outgoing == permitted))
+                        throw new Exception(string.Format("{0} to {1} from {2} via {3}: allowed={4}, expected path {5}.",
+                            protocol, host, source, outgoing, sent, permitted));
+                }
+            }
+
             private FilterPermission PermissionFor(IPAddress host)
             {
                 if (!installed) return Guard == GuardMode.Off ? default(FilterPermission) : new FilterPermission(0);
@@ -1917,7 +1983,7 @@ namespace Commutator
                 if (Policy == null) return new FilterPermission(0);
                 uint fallback = IPPrefix.Host(host).IsIPv6 ? Policy.Fallback6 : Policy.Fallback;
                 return new FilterPermission(Policy.Networks.Where(pair => pair.Key.Contains(host))
-                    .Select(pair => pair.Value).DefaultIfEmpty(fallback).Single());
+                    .Select(pair => pair.Value).Distinct().DefaultIfEmpty(fallback).Single());
             }
 
             // Snapshot after each operation, including those that change the default path
@@ -1970,7 +2036,7 @@ namespace Commutator
 
             public uint AddRoute(ManagedRoute route)
             {
-                uint result = ConsumeFailure(ref FailNextAdd, route) ? 5u : 0u;
+                uint result = ConsumeFailure(ref FailNextAdd, route) ? AddError : 0u;
                 if (result == 0 && (!DropRedirectedHostRoute || !route.Address.Equals(RedirectedHost)))
                     Routes.Add(route);
                 Record("add", result, route.Address);
@@ -1986,6 +2052,7 @@ namespace Commutator
             public IRoutingFilters OpenFilters(uint networkIndex) { return this; }
 
             private readonly List<TransportPermission> transports = new List<TransportPermission>();
+            private readonly HashSet<IPAddress> resolvers = new HashSet<IPAddress>();
             private IPAddress[] bootstrapDns;
             public string Proxy;
             public bool BootstrapAllowed(string app, IPAddress server, int port, bool udp)
@@ -2009,6 +2076,7 @@ namespace Commutator
             public void Close()
             {
                 transports.Clear();
+                resolvers.Clear();
                 installed = false;
                 Paths.Clear();
                 Policy = null;
@@ -2026,21 +2094,37 @@ namespace Commutator
                 }
                 Policy = policy;
                 foreach (var address in invalidate)
+                {
+                    resolvers.Remove(address);
                     Paths[address] = new FilterPermission(0);
+                }
                 Record("policy");
             }
 
             public void ForgetDestinations(IEnumerable<IPAddress> addresses)
             {
                 foreach (var address in addresses.ToArray())
+                {
+                    resolvers.Remove(address);
                     Paths.Remove(address);
+                }
                 Record("forget");
             }
 
             public void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false, bool allowTraffic = true)
             {
+                if (index != 0 && FailNextPermit != null && destinations.Contains(FailNextPermit))
+                {
+                    FailNextPermit = null;
+                    Record("allow", 5);
+                    throw new OpenVpnSessionException("Сбой разрешения WFP.");
+                }
                 foreach (var address in destinations.ToArray())
+                {
+                    if (resolver) resolvers.Add(address);
+                    else resolvers.Remove(address);
                     Paths[address] = new FilterPermission(index, allowTraffic);
+                }
                 Record("allow");
             }
 
@@ -2159,6 +2243,208 @@ namespace Commutator
                     Session.RemoveProtection();
                     Network.SetGuard(GuardMode.Off);
                     Directory.Delete(folder, true);
+                }
+            }
+        }
+
+        private static void ChecksPacketPaths()
+        {
+            foreach (var site in new[] { IPAddress.Parse("2001:db8::42"), IPAddress.Parse("203.0.113.42") })
+            using (var trial = new RoutingTrial())
+            {
+                var network = trial.Network;
+                network.Watched = site;
+                trial.Configure(11);
+                Action answer = () =>
+                {
+                    var server = trial.Session.SelectUpstream(RoutingTrial.Work);
+                    trial.Session.AcceptAnswers(RoutingTrial.Work, server, server.Servers, new[] { site });
+                };
+                network.RedirectedHost = site;
+                Reject(answer);
+                network.ExpectSitePackets(site, 0);
+                network.RedirectedHost = null;
+                trial.Session.RetryRoutes();
+                answer();
+                network.ExpectSitePackets(site, 11);
+
+                network.Open.Add(site);
+                network.RedirectedHost = site;
+                Reject(answer);
+                network.ExpectSitePackets(site, 0);
+                network.RedirectedHost = null;
+                trial.Session.RetryRoutes();
+                network.ExpectSitePackets(site, 11);
+            }
+        }
+
+        private static void ChecksPacketHandoff()
+        {
+            foreach (var site in new[] { IPAddress.Parse("203.0.113.42"), IPAddress.Parse("2001:db8::42") })
+            using (var trial = new RoutingTrial())
+            {
+                var session = trial.Session;
+                var network = trial.Network;
+                network.Watched = site;
+                trial.Configure(11);
+                var work = session.SelectUpstream(RoutingTrial.Work);
+                Action answer = () => session.AcceptAnswers(RoutingTrial.Work, work, work.Servers, new[] { site });
+                network.FailNextAdd = site;
+                Reject(answer);
+                network.ExpectSitePackets(site, 0);
+                network.FailNextAdd = site;
+                var other = session.SelectUpstream(RoutingTrial.Personal);
+                var unrelated = IPAddress.Parse("198.51.100.77");
+                session.AcceptAnswers(RoutingTrial.Personal, other, other.Servers, new[] { unrelated });
+                network.ExpectSitePackets(unrelated, 12);
+                network.ExpectSitePackets(site, 0);
+                network.AddError = 1168;
+                network.FailNextAdd = site;
+                session.RetryRoutes();
+                network.ExpectSitePackets(site, 0);
+                session.RetryRoutes();
+                network.ExpectSitePackets(site, 11);
+
+                network.Open.Add(site);
+                network.RedirectedHost = site;
+                session.RetryRoutes();
+                network.ExpectSitePackets(site, 0);
+                network.RedirectedHost = null;
+                session.RetryRoutes();
+                network.ExpectSitePackets(site, 11);
+
+                network.FailNextPolicy = true;
+                Reject(() => trial.Configure(13));
+                network.ExpectSitePackets(site, 0);
+                network.FailNextPermit = site;
+                Reject(() => trial.Configure(13));
+                network.ExpectSitePackets(site, 0);
+                trial.Configure(13);
+                network.ExpectSitePackets(site, 13);
+                trial.Configure(13, supportsIPv6: false);
+                network.ExpectSitePackets(site, IPPrefix.Host(site).IsIPv6 ? 0u : 13u);
+                foreach (uint reused in new uint[] { 7, 12 })
+                {
+                    trial.Configure(reused);
+                    network.ExpectSitePackets(site, 0);
+                    if (session.SelectUpstream(RoutingTrial.Work) != null)
+                        throw new Exception("A VPN cannot borrow the physical adapter or another VPN's adapter.");
+                }
+                trial.Configure(11);
+                network.ExpectSitePackets(site, 11);
+            }
+        }
+
+        private static void ChecksNetworkHandoff()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            foreach (bool fallback in new[] { false, true })
+            using (var trial = new RoutingTrial())
+            {
+                var network = trial.Network;
+                var site = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
+                network.Watched = site;
+                var prefix = ipv6 ? "2001:db8::/32" : "203.0.113.0/24";
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn", prefix);
+                var personal = new RoutingDirection("personal", "Личный", true, "personal.ovpn", prefix);
+                var tunnels = new Dictionary<string, DnsUpstream> {
+                    { work.Profile, new DnsUpstream(11) { Connected = true, SupportsIPv6 = true } },
+                    { personal.Profile, new DnsUpstream(12) { Connected = true, SupportsIPv6 = true } }
+                };
+                Action<RoutingDirection, RoutingDirection> configure = (first, second) =>
+                    trial.Session.Configure(fallback ? new RoutingDirections(first.Id, new[] { first })
+                        : new RoutingDirections("", new[] { first, second }), tunnels);
+                configure(work, personal);
+                network.ExpectSitePackets(site, 11);
+                int start = network.History.Count;
+                network.Open.Add(site);
+                network.AddError = 1168;
+                network.FailNextAdd = IPAddress.Parse(fallback ? (ipv6 ? "::" : "128.0.0.0") : prefix.Split('/')[0]);
+                configure(personal, work);
+                network.ExpectSitePackets(site, 0);
+                if (network.History.Skip(start).Any(step => step.Permission.Index != 0))
+                    throw new Exception("A route was not yet ready when its permission changed.");
+                trial.Session.RetryRoutes();
+                network.ExpectSitePackets(site, 12);
+                network.ExpectExit(12);
+                network.FailNextPolicy = true;
+                Reject(() => configure(work, personal));
+                network.ExpectSitePackets(site, 0);
+                configure(work, personal);
+                network.ExpectSitePackets(site, 11);
+            }
+        }
+
+        private static void ChecksRemovedSiteNetwork()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            using (var trial = new RoutingTrial())
+            {
+                var site = ipv6 ? IPAddress.Parse("2001:db8::42") : trial.Site;
+                var network = trial.Network;
+                network.Watched = site;
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn",
+                    "work.test\n" + (ipv6 ? "2001:db8::/32" : "203.0.113.0/24"));
+                trial.Session.Configure(new RoutingDirections("", new[] { work }), new Dictionary<string, DnsUpstream> {
+                    { work.Profile, new DnsUpstream(11) { Connected = true, SupportsIPv6 = true,
+                        AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } } }
+                });
+                var server = trial.Session.SelectUpstream(RoutingTrial.Work);
+                trial.Session.AcceptAnswers(RoutingTrial.Work, server, server.Servers, new[] { site });
+                network.ExpectSitePackets(site, 11);
+                network.Open.Add(site);
+                network.FailNextAdd = site;
+                network.AddError = 5;
+                trial.Configure(11);
+                network.ExpectSitePackets(site, 0);
+                trial.Session.RetryRoutes();
+                network.ExpectSitePackets(site, 11);
+            }
+        }
+
+        private static void ChecksPacketExceptions()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var session = trial.Session;
+                var network = trial.Network;
+                trial.Configure(11, supportsIPv6: false);
+                var work = session.SelectUpstream(RoutingTrial.Work);
+                foreach (string local in new[] { "169.254.1.1", "224.0.0.1", "fe80::1", "ff02::1" })
+                {
+                    var site = IPAddress.Parse(local);
+                    Reject(() => session.AcceptAnswers(RoutingTrial.Work, work, work.Servers, new[] { site }));
+                    if (network.Paths.ContainsKey(site)) throw new Exception("A link-scoped address received a host permit.");
+                }
+                foreach (string local in new[] { "127.0.0.1", "::1", "fe80::1", "ff02::1", "fd00::7" })
+                    if (!network.CanSend(IPAddress.Parse(local), 7, 7, true, 443))
+                        throw new Exception("Local traffic was blocked: " + local);
+
+                var v6 = IPAddress.Parse("fd00::7");
+                session.AcceptAnswers(RoutingTrial.Work, work, work.Servers, new[] { v6, trial.Site });
+                network.ExpectSitePackets(v6, 0);
+                network.ExpectSitePackets(trial.Site, 11);
+
+                var endpoint = IPAddress.Parse("192.0.2.8");
+                var release = session.ReserveTransport(new TransportPermission("wireguard.exe", endpoint, true));
+                network.ExpectSitePackets(endpoint, 0);
+                if (!network.CanSend(endpoint, 7, 7, true, 51820, "wireguard.exe", true) ||
+                    network.CanSend(endpoint, 7, 7, true, 51820, "wireguard.exe", false) ||
+                    network.CanSend(endpoint, 7, 7, false, 51820, "wireguard.exe", true))
+                    throw new Exception("A transport permit must be limited to the engine under LocalSystem.");
+                release();
+                network.ExpectSitePackets(endpoint, 0);
+
+                foreach (var server in new[] { work.Servers.Single(), session.SelectUpstream(RoutingTrial.Direct).Servers.Single() })
+                foreach (bool udp in new[] { false, true })
+                {
+                    var host = server.Address;
+                    uint index = server.Index;
+                    if (!network.CanSend(host, index, index, udp, 53, network.Proxy, true) ||
+                        network.CanSend(host, index, index, udp, 53, network.Proxy, false) ||
+                        network.CanSend(host, index, index, udp, 53, "browser.exe", true) ||
+                        network.CanSend(host, index, index, udp, 443, network.Proxy, true))
+                        throw new Exception("Only the DNS proxy may use a resolver exception.");
                 }
             }
         }
@@ -3184,6 +3470,11 @@ namespace Commutator
                 Equal(resolver.ToString(), server.Address.ToString());
                 Equal("7", server.Index.ToString());
                 Equal("7 control", system.Paths[resolver]);
+                system.ExpectSitePackets(resolver, 0);
+                foreach (bool udp in new[] { false, true })
+                    if (!system.CanSend(resolver, 7, 7, udp, 53, system.Proxy, true) ||
+                        system.CanSend(resolver, 7, 7, udp, 53) || system.CanSend(resolver, 7, 25, udp, 53, system.Proxy, true))
+                        throw new Exception("Only the DNS proxy on the physical adapter may use the gateway.");
                 Equal("0", diagnostics.Snapshot().Length.ToString());
 
                 // Even when two sites collide on the gateway, unrelated lookups

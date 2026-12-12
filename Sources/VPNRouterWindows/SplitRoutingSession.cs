@@ -37,6 +37,7 @@ namespace Commutator
         private readonly Dictionary<IPAddress, int> endpoints = new Dictionary<IPAddress, int>();
         private RoutingPolicy policy;
         private IReadOnlyDictionary<IPPrefix, uint> networks = new Dictionary<IPPrefix, uint>();
+        private FilterPolicy published = new FilterPolicy(0, 0, Array.Empty<uint>(), new Dictionary<IPPrefix, uint>());
         private Dictionary<IPAddress, DnsUpstream> resolvers = new Dictionary<IPAddress, DnsUpstream>();
         private readonly Dictionary<IPAddress, DateTime> resolverRouteSnapshots = new Dictionary<IPAddress, DateTime>();
         private readonly Dictionary<string, IPAddress[]> endpointNames = new Dictionary<string, IPAddress[]>(StringComparer.OrdinalIgnoreCase);
@@ -259,7 +260,7 @@ namespace Commutator
                 {
                     foreach (var pair in upstreams)
                         pair.Value.FallbackDns = pair.Value.HasOwnDns ? Array.Empty<IPAddress>() : ReadFallbackDns(pair.Key);
-                    policy = new RoutingPolicy(settings, ServerRules, upstreams, policyCall);
+                    policy = new RoutingPolicy(settings, ServerRules, upstreams, policyCall, direct.Index);
                     var exceptions = new[] { new IPPrefix(IPAddress.Parse("127.0.0.0"), 8) }
                         .Concat(endpoints.Keys.Concat(networkDns).Select(IPPrefix.Host));
                     networks = policy.Networks(exceptions).ToDictionary(pair => pair.Key,
@@ -270,7 +271,7 @@ namespace Commutator
                     // Without a complete layout even a former direct exception may now be
                     // protected. Reapply every invalidated host when the next plan succeeds.
                     pendingPaths.UnionWith(bindings.Keys.Where(address => !endpoints.ContainsKey(address)));
-                    protection.SetPolicy(new FilterPolicy(0, 0, upstreams.Values.Select(path => path.Index).Distinct(),
+                    InstallPolicy(new FilterPolicy(0, 0, TunnelIndices(),
                         new Dictionary<IPPrefix, uint>()), pendingPaths);
                     throw;
                 }
@@ -661,7 +662,8 @@ namespace Commutator
                 var distinct = answers.Where(address => endpoint
                     ? address.AddressFamily == AddressFamily.InterNetwork
                     : address.IsIPv4MappedToIPv6 || !IPAddress.IsLoopback(address)).Distinct().ToArray();
-                if (distinct.Any(address => !IsUnicast(address) || endpoints.ContainsKey(address) != endpoint))
+                if (distinct.Any(address => !IsUnicast(address) || endpoints.ContainsKey(address) != endpoint ||
+                    (!endpoint && IPv4LinkLocal.Contains(address))))
                 {
                     diagnostics.Record(DnsFailure.AddressConflict, upstream.Index);
                     throw new OpenVpnSessionException(RouteNotSelected);
@@ -682,21 +684,11 @@ namespace Commutator
                         diagnostics.Record(DnsFailure.AnswerBlocked, upstream.Index);
                         throw new OpenVpnSessionException(RouteNotSelected);
                     }
-                    // The filters already hold IPv6 to the chosen interface and block it elsewhere,
-                    // also when its VPN carries no IPv6: the client then falls back to IPv4.
-                    if (address.AddressFamily == AddressFamily.InterNetworkV6)
-                        continue;
-                    if (path.Index == 0)
-                    {
-                        diagnostics.Record(DnsFailure.AnswerBlocked, upstream.Index);
-                        throw new OpenVpnSessionException(RouteNotSelected);
-                    }
-                    if (!UsesExpectedRoute(address, path.Index, DnsFailure.AnswerRouteNotSelected))
-                        throw new OpenVpnSessionException(RouteNotSelected);
                 }
             }
         }
 
+        private static readonly IPPrefix IPv4LinkLocal = new IPPrefix(IPAddress.Parse("169.254.0.0"), 16);
         internal const string SharedAddressConflict = "conflict";
 
         private static string[] SharedAddressReply()
@@ -724,29 +716,96 @@ namespace Commutator
                 bool traffic = named && index == resolver.Index;
                 return new AddressPath(resolver.Index, true, traffic);
             }
-            return named ? new AddressPath(index, false, true) : null;
+            if (!named) return null;
+            // Only a VPN without IPv6 may return a blocked AAAA record. This
+            // lets the client use the corresponding A record without a timeout.
+            if (index == 0 && match.Decision.Reason != RouteReason.NoIPv6)
+                return AddressPath.Blocked;
+            return new AddressPath(index, false, true);
         }
 
         private bool ApplyPaths(bool reconfigure, IEnumerable<IPAddress> affected = null)
         {
             var changes = new Dictionary<IPAddress, AddressPath>();
-            var addresses = reconfigure ? bindings.Keys.AsEnumerable() : affected.Concat(pendingPaths).Distinct();
+            // A learned site may have used its network's route without needing
+            // a host row. Close it before removing that route, even on the same VPN.
+            var withdrawn = reconfigure ? published.Networks.Where(pair =>
+            {
+                uint index;
+                return !networks.TryGetValue(pair.Key, out index) || index != pair.Value;
+            }).Select(pair => pair.Key).ToArray() : Array.Empty<IPPrefix>();
+            var addresses = reconfigure ? bindings.Keys.AsEnumerable() : affected.Distinct();
             foreach (var address in addresses)
             {
                 var binding = bindings[address];
                 var wanted = HostPath(address, binding);
-                if (!Equals(wanted, binding.Path) || pendingPaths.Contains(address))
+                if (!Equals(wanted, binding.Path) || pendingPaths.Contains(address) ||
+                    (wanted != null && wanted.Traffic && wanted.Index != 0 &&
+                     (withdrawn.Any(prefix => prefix.Contains(address)) ||
+                      !UsesExpectedRoute(address, wanted.Index, DnsFailure.AnswerRouteNotSelected))))
                     changes.Add(address, wanted);
             }
             if (!reconfigure && changes.Count == 0)
                 return false;
             pendingPaths.UnionWith(changes.Keys);
+            try
+            {
+                PublishPaths(reconfigure, changes);
+            }
+            catch
+            {
+                // A failed transaction leaves the old permits intact. A later
+                // failure may instead have committed only some of the new ones.
+                // Revoke both before handing the error back to the caller.
+                protection.AllowDestinations(0, pendingPaths);
+                throw;
+            }
+            return changes.Count != 0;
+        }
 
+        private void InstallPolicy(FilterPolicy next, IEnumerable<IPAddress> invalidate)
+        {
+            protection.SetPolicy(next, invalidate);
+            published = next;
+        }
+
+        private IEnumerable<uint> TunnelIndices()
+        {
+            return upstreams.Values.Select(path => path.Index).Where(index => index != 0 && index != direct.Index).Distinct();
+        }
+
+        private FilterPolicy ConfirmedPolicy()
+        {
+            var confirmed = networks.ToDictionary(pair => pair.Key, pair =>
+                pair.Key.IsIPv6 && pair.Value == direct.Index && gateway6 == null ? 0u : pair.Value);
+            uint v4 = fallbackIndex, v6 = fallbackIndex6;
+            foreach (var route in retryRoutes)
+            {
+                if (route.Prefix == 1)
+                {
+                    if (route.IsIPv6) v6 = 0;
+                    else v4 = 0;
+                }
+                var prefix = new IPPrefix(route.Address, route.Prefix);
+                if (confirmed.ContainsKey(prefix)) confirmed[prefix] = 0;
+            }
+            return new FilterPolicy(v4, v6, TunnelIndices(), confirmed);
+        }
+
+        private void PublishPaths(bool reconfigure, Dictionary<IPAddress, AddressPath> changes)
+        {
             if (reconfigure)
             {
-                protection.SetPolicy(new FilterPolicy(fallbackIndex, fallbackIndex6,
-                    upstreams.Values.Select(path => path.Index).Distinct(), networks), changes.Keys);
+                var transition = ConfirmedPolicy().DuringChangeFrom(published);
+                try { InstallPolicy(transition, changes.Keys); }
+                catch (OpenVpnSessionException)
+                {
+                    // Retry only the closing transaction. No route has moved yet.
+                    InstallPolicy(transition, changes.Keys);
+                    throw;
+                }
                 ReplaceRoutes(changes);
+                InstallPolicy(ConfirmedPolicy(), Array.Empty<IPAddress>());
             }
             else
             {
@@ -758,15 +817,14 @@ namespace Commutator
             // granting a host permit can. Keep the block pending until Windows agrees.
             foreach (var address in changes.Keys.ToArray())
             {
-                var previous = bindings[address].Path;
-                if (previous == null || (previous.Index != 0 && previous.Traffic)) continue;
                 var next = changes[address];
                 // A resolver-only socket is checked on its bound interface by CanUseResolver.
                 if (next != null && !next.Traffic) continue;
                 uint index = next == null
                     ? PathIndex(policy.DecisionFor(policy.ForAddress(address), IPPrefix.Host(address).IsIPv6))
                     : next.Index;
-                if (index == 0 || UsesExpectedRoute(address, index, DnsFailure.RouteNotSelected)) continue;
+                if (index == 0 || (!retryRoutes.Any(route => route.IsHost && route.Address.Equals(address)) &&
+                    UsesExpectedRoute(address, index, DnsFailure.RouteNotSelected))) continue;
                 // A failed site check must not strand the DNS proxy behind the
                 // temporary block when its bound route to the gateway still works.
                 if (next != null && next.Resolver)
@@ -785,7 +843,6 @@ namespace Commutator
                     bindings[pair.Key].Path = pair.Value;
             }
             pendingPaths.ExceptWith(changes.Keys);
-            return changes.Count != 0;
         }
 
         private void ReplaceRoutes(Dictionary<IPAddress, AddressPath> changes)
@@ -851,9 +908,20 @@ namespace Commutator
             {
                 if (!policyReady)
                     return;
-                if (pendingPaths.Count != 0)
+                // An existing flow may outlive the DNS query and a change of
+                // best route. Revoke the host permit even without another lookup.
+                foreach (var pair in bindings)
                 {
-                    ApplyPaths(true);
+                    var path = pair.Value.Path;
+                    if (path != null && path.Traffic && path.Index != 0 &&
+                        !system.BestRoute(pair.Key).UsesAdapter(path.Index))
+                        pendingPaths.Add(pair.Key);
+                }
+                bool rebuild = retryRoutes.Any(route => !route.IsHost || networks.ContainsKey(IPPrefix.Host(route.Address))) ||
+                    pendingPaths.Any(address => !bindings[address].Dns.HasLiveNames);
+                if (pendingPaths.Count != 0 || rebuild)
+                {
+                    ApplyPaths(rebuild, pendingPaths);
                     UpdateResolvers();
                     return;
                 }
@@ -880,10 +948,10 @@ namespace Commutator
                 bool changed = false;
                 foreach (var pair in bindings.Where(pair => pair.Value.Dns.HasLiveNames))
                 {
-                    // A client may still hold a known address while its protected direction is down.
-                    // An IPv6 address blocked only because its VPN carries no IPv6 expires as usual.
-                    if (pair.Value.Path != null && pair.Value.Path.Index == 0 && pair.Value.Path.Traffic &&
-                        pair.Value.Dns.Resolve(pair.Key, policy).Decision.Reason != RouteReason.NoIPv6)
+                    // Outages retain their protection. A conflict still ages
+                    // independently so one expired name can release another.
+                    if (pair.Value.Path == AddressPath.Blocked &&
+                        pair.Value.Dns.Resolve(pair.Key, policy).Decision != RoutingDecision.Conflict)
                         continue;
                     changed |= pair.Value.Dns.Maintain(now, open.Contains(pair.Key));
                 }
@@ -956,12 +1024,14 @@ namespace Commutator
                 if (result != 0)
                 {
                     diagnostics.Record(DnsFailure.AddRoute, route.Index, result);
-                    if (result == NotFound || result == AlreadyExists)
-                        return false;
-                    throw new OpenVpnSessionException(RouteNotSelected);
+                    // Keep the failed destination closed and retry it without
+                    // suspending DNS and routing for the other directions.
+                    return false;
                 }
             }
-            return !route.IsHost || UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, 2, interfaceBound);
+            return route.IsHost
+                ? UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, 2, interfaceBound)
+                : system.RouteExists(route);
         }
 
         private bool UsesExpectedRoute(IPAddress address, uint index, DnsFailure failure, int minimumPrefix = 0,

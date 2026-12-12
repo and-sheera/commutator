@@ -100,7 +100,8 @@ namespace Commutator
         public readonly RoutingDirection Fallback;
 
         public RoutingPolicy(RoutingDirections settings, Func<string, DirectionRules> serverRules,
-            IDictionary<string, DnsUpstream> tunnels = null, Func<string, object, object> call = null)
+            IDictionary<string, DnsUpstream> tunnels = null, Func<string, object, object> call = null,
+            uint networkIndex = 0)
         {
             this.call = call ?? RoutingCore.Call;
             active = settings.Items.Where(item => item.Enabled).ToArray();
@@ -121,6 +122,11 @@ namespace Commutator
             // A saved draft only needs matching. A running session freezes both families
             // before publishing the policy, even when two directions share a mutable tunnel.
             if (tunnels == null) return;
+            // A recycled adapter number must never turn a tunnel decision into
+            // a direct exit, even for directions that allow fallback on outage.
+            var ambiguous = new HashSet<uint>(tunnels.Values.Where(tunnel => tunnel.Connected)
+                .GroupBy(tunnel => tunnel.Index).Where(group => group.Count() > 1).Select(group => group.Key));
+            ambiguous.Add(networkIndex);
             foreach (var direction in active.Concat(new RoutingDirection[] { null }))
             {
                 string id = direction == null ? "" : direction.Id;
@@ -128,7 +134,8 @@ namespace Commutator
                 if (direction != null) tunnels.TryGetValue(direction.Profile, out tunnel);
                 var v4 = RoutingDecision.Evaluate(direction, tunnel, 4, this.call);
                 var v6 = RoutingDecision.Evaluate(direction, tunnel, 6, this.call);
-                if (v4 == RoutingDecision.Failed || v6 == RoutingDecision.Failed)
+                if (v4 == RoutingDecision.Failed || v6 == RoutingDecision.Failed ||
+                    (tunnel != null && tunnel.Connected && ambiguous.Contains(tunnel.Index)))
                     v4 = v6 = RoutingDecision.Failed;
                 ipv4.Add(id, v4);
                 ipv6.Add(id, v6);

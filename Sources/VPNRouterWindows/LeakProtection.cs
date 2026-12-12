@@ -20,7 +20,7 @@ namespace Commutator
         private const uint UInt8 = 1, UInt16 = 2, UInt32 = 3, UInt64 = 4, ByteArray16 = 11, ByteBlob = 12,
             SecurityDescriptor = 14, V4Mask = 0x100, V6Mask = 0x101;
         private const uint DynamicSession = 1, LoopbackFlag = 1, ClearActionRight = 8, RpcAuthWinNT = 10;
-        internal const byte DefaultWeight = 0, UniqueLocalWeight = 1, FallbackWeight = 2, NetworkWeight = 3, HostWeight = 4,
+        internal const byte DefaultWeight = 0, UniqueLocalWeight = 1, FallbackWeight = 2, NetworkWeight = 4, HostWeight = 6,
             DnsBlockWeight = 8, EssentialWeight = 12, ClosedHostWeight = 13;
         /// Link-local and multicast never leave the link, whatever interface carries them.
         internal static readonly IPPrefix[] LinkScope6 =
@@ -55,6 +55,7 @@ namespace Commutator
         private const uint Persistent = 1, FilterMissing = 0x80320003, SublayerMissing = 0x80320007;
         private readonly uint networkIndex;
         private readonly ulong networkLuid;
+        private string proxyPath;
         private readonly Dictionary<uint, AdapterGuard> guardedAdapters = new Dictionary<uint, AdapterGuard>();
         private readonly List<ulong> policy = new List<ulong>();
         private readonly Dictionary<IPAddress, ulong[]> paths = new Dictionary<IPAddress, ulong[]>();
@@ -181,7 +182,7 @@ namespace Commutator
             return bytes;
         }
 
-        private Condition ProxyUser()
+        private Condition SystemUser()
         {
             var bytes = DnsProxyAccess();
             var blob = new Blob { Size = (uint)bytes.Length, Data = Buffer(bytes) };
@@ -193,48 +194,45 @@ namespace Commutator
 
         public void Install(IPAddress[] networkDns, string proxyPath)
         {
-            IntPtr dnsProxy = IntPtr.Zero;
-            try
+            this.proxyPath = proxyPath;
+            Update(() =>
             {
-                Check(FwpmGetAppIdFromFileName0(proxyPath, out dnsProxy));
-                Update(() =>
+                foreach (var server in networkDns)
                 {
-                    foreach (Guid ale in AleLayers)
-                    {
-                        foreach (var server in networkDns)
-                            Add(ale, EssentialWeight, Permit, Number(LocalInterface, networkLuid), Address(server),
-                                Scalar(RemotePort, UInt16, DnsPort), Pointer(AppId, ByteBlob, dnsProxy), ProxyUser());
-                        Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
-                    }
-                    foreach (var server in networkDns)
-                        Add(OutboundPacketV4, EssentialWeight, Permit, Scalar(InterfaceIndex, UInt32, networkIndex), Address(server));
-                    foreach (Guid ale in AleLayers6)
-                        Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
-                });
-            }
-            finally
-            {
-                if (dnsProxy != IntPtr.Zero)
-                    FwpmFreeMemory0(ref dnsProxy);
-            }
+                    AllowService(proxyPath, server, networkLuid, dns: true);
+                    Add(OutboundPacketV4, EssentialWeight, Permit, Scalar(InterfaceIndex, UInt32, networkIndex),
+                        Number(LocalInterface, networkLuid), Address(server));
+                }
+                foreach (Guid ale in AleLayers.Concat(AleLayers6))
+                    Add(ale, DnsBlockWeight, Block, Scalar(RemotePort, UInt16, DnsPort));
+            });
         }
 
         public Action AllowTransport(TransportPermission permission)
         {
+            ulong[] ids = null;
+            Update(() => ids = AllowService(permission.Executable, permission.Endpoint, networkLuid,
+                udpOnly: permission.UdpOnly));
+            return () => Update(() => Delete(ids));
+        }
+
+        private ulong[] AllowService(string executable, IPAddress address, ulong luid, bool dns = false, bool udpOnly = false)
+        {
             IntPtr application = IntPtr.Zero;
             try
             {
-                Check(FwpmGetAppIdFromFileName0(permission.Executable, out application));
+                Check(FwpmGetAppIdFromFileName0(executable, out application));
                 var ids = new List<ulong>();
-                Update(() =>
+                foreach (Guid layer in AleLayers)
                 {
-                    var conditions = new List<Condition> { Number(LocalInterface, networkLuid),
-                        Pointer(AppId, ByteBlob, application), Address(permission.Endpoint) };
-                    if (permission.UdpOnly) conditions.Add(Scalar(Protocol, UInt8, (uint)ProtocolType.Udp));
-                    foreach (Guid layer in AleLayers)
-                        ids.Add(Add(layer, EssentialWeight, Permit, conditions.ToArray()));
-                });
-                return () => Update(() => Delete(ids));
+                    // Add frees the security descriptor after each native call.
+                    var conditions = new List<Condition> { Number(LocalInterface, luid), Address(address),
+                        Pointer(AppId, ByteBlob, application), SystemUser() };
+                    if (dns) conditions.Add(Scalar(RemotePort, UInt16, DnsPort));
+                    if (udpOnly) conditions.Add(Scalar(Protocol, UInt8, (uint)ProtocolType.Udp));
+                    ids.Add(Add(layer, EssentialWeight, Permit, conditions.ToArray()));
+                }
+                return ids.ToArray();
             }
             finally
             {
@@ -243,13 +241,55 @@ namespace Commutator
             }
         }
 
-        private void AddFallback(List<ulong> filters, uint index, bool ipv6)
+        // A specific destination needs its own deny below its permit, otherwise
+        // another adapter can match a broader rule on ALE reauthorization.
+        // Keep the two in separate WFP weight ranges.
+        internal struct PathRule
         {
-            if (index == 0) return;
-            filters.Add(Add(Packet(ipv6), FallbackWeight, Permit, Scalar(InterfaceIndex, UInt32, index)));
-            ulong luid = Luid(index);
-            foreach (Guid layer in Ale(ipv6))
-                filters.Add(Add(layer, FallbackWeight, Permit, Number(LocalInterface, luid)));
+            public readonly byte Weight;
+            public readonly uint Index;
+            public readonly bool Packet;
+
+            private PathRule(byte weight, uint index, bool packet)
+            {
+                Weight = weight;
+                Index = index;
+                Packet = packet;
+            }
+
+            public static IEnumerable<PathRule> For(byte weight, uint index, bool traffic = true)
+            {
+                if (weight != FallbackWeight)
+                {
+                    if (index == 0 && weight == HostWeight) weight = ClosedHostWeight;
+                    yield return new PathRule(weight, 0, false);
+                    yield return new PathRule(weight, 0, true);
+                }
+                if (index == 0) yield break;
+                if (traffic) yield return new PathRule((byte)(weight + 1), index, false);
+                yield return new PathRule((byte)(weight + 1), index, true);
+            }
+        }
+
+        private IEnumerable<ulong> AddRules(bool v6, IEnumerable<PathRule> rules, Func<Condition> destination = null)
+        {
+            foreach (var rule in rules)
+            {
+                ulong luid = rule.Index == 0 ? 0 : Luid(rule.Index);
+                foreach (Guid layer in rule.Packet ? new[] { Packet(v6) } : Ale(v6))
+                {
+                    var conditions = new List<Condition>();
+                    if (destination != null) conditions.Add(destination());
+                    if (rule.Index != 0)
+                    {
+                        // The source address belongs to the original socket. Check
+                        // the current outbound interface independently on every packet.
+                        conditions.Add(Number(LocalInterface, luid));
+                        if (rule.Packet) conditions.Add(Scalar(InterfaceIndex, UInt32, rule.Index));
+                    }
+                    yield return Add(layer, rule.Weight, rule.Index == 0 ? Block : Permit, conditions.ToArray());
+                }
+            }
         }
 
         public void SetPolicy(FilterPolicy target, IEnumerable<IPAddress> invalidate)
@@ -281,23 +321,10 @@ namespace Commutator
                     foreach (var scope in LinkScope6) next.Add(Add(layer, EssentialWeight, Permit, Address(scope)));
                     next.Add(Add(layer, UniqueLocalWeight, Permit, Address(UniqueLocal6)));
                 }
-                AddFallback(next, fallback, false);
-                AddFallback(next, fallback6, true);
+                next.AddRange(AddRules(false, PathRule.For(FallbackWeight, fallback)));
+                next.AddRange(AddRules(true, PathRule.For(FallbackWeight, fallback6)));
                 foreach (var pair in networks)
-                {
-                    bool v6 = pair.Key.IsIPv6;
-                    if (pair.Value != 0)
-                    {
-                        ulong luid = Luid(pair.Value);
-                        foreach (Guid ale in Ale(v6))
-                            next.Add(Add(ale, NetworkWeight, Permit, Address(pair.Key), Number(LocalInterface, luid)));
-                        next.Add(Add(Packet(v6), NetworkWeight, Permit, Address(pair.Key),
-                            Scalar(InterfaceIndex, UInt32, pair.Value)));
-                    }
-                    next.Add(pair.Value == 0
-                        ? Add(Packet(v6), NetworkWeight, Block, Address(pair.Key))
-                        : Add(Packet(v6), NetworkWeight, Block, Address(pair.Key), Scalar(InterfaceIndex, UInt32, pair.Value, NotEqual)));
-                }
+                    next.AddRange(AddRules(pair.Key.IsIPv6, PathRule.For(NetworkWeight, pair.Value), () => Address(pair.Key)));
                 // Keep the source guard until the adapter disappears, including while a removed tunnel is closing.
                 foreach (var adapter in adapters.Where(pair => !guards.ContainsKey(pair.Key)))
                     guards.Add(adapter.Key, new AdapterGuard
@@ -373,33 +400,16 @@ namespace Commutator
         private IEnumerable<ulong> AddPath(IPAddress address, uint index, bool resolver, bool allowTraffic)
         {
             bool v6 = address.AddressFamily == AddressFamily.InterNetworkV6;
-            if (index == 0)
-            {
-                // Invalidation must also outweigh the bootstrap packet permit for network DNS.
-                foreach (Guid ale in Ale(v6))
-                    yield return Add(ale, ClosedHostWeight, Block, Address(address));
-                yield return Add(Packet(v6), ClosedHostWeight, Block, Address(address));
-                yield break;
-            }
-            ulong luid = Luid(index);
-            foreach (Guid ale in Ale(v6))
-            {
-                if (allowTraffic)
-                    yield return Add(ale, HostWeight, Permit, Number(LocalInterface, luid), Address(address));
-                else
-                    yield return Add(ale, HostWeight, Block, Address(address));
-                if (resolver && index != networkIndex)
-                    yield return Add(ale, EssentialWeight, Permit, Number(LocalInterface, luid), Address(address),
-                        Scalar(RemotePort, UInt16, DnsPort));
-            }
+            foreach (ulong id in AddRules(v6, PathRule.For(HostWeight, index, allowTraffic), () => Address(address)))
+                yield return id;
+            if (index == 0) yield break;
+            if (resolver && index != networkIndex)
+                foreach (ulong id in AllowService(proxyPath, address, Luid(index), dns: true)) yield return id;
             // ALE restricts new connections. The IP layer cannot distinguish DNS
             // from previously authorized site traffic on the same adapter.
             if (resolver && !allowTraffic && !v6)
                 yield return Add(OutboundTransportV4, HostWeight, Block, Address(address),
                     Scalar(RemotePort, UInt16, DnsPort, NotEqual));
-            yield return Add(Packet(v6), HostWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
-            // This also blocks previously authorized flows when the chosen path changes.
-            yield return Add(Packet(v6), HostWeight, Block, Address(address), Scalar(InterfaceIndex, UInt32, index, NotEqual));
         }
 
         private static Guid[] Ale(bool v6) { return v6 ? AleLayers6 : AleLayers; }
