@@ -35,10 +35,11 @@ UninstallDisplayName=Коммутатор
 UninstallDisplayIcon={commonpf64}\Commutator\CommutatorDesktop.exe
 #ifdef WizardTest
 CreateUninstallRegKey=no
-UninstallFilesDir={#WizardTestDirectory}\Uninstall
+  #define RemovalDir WizardTestDirectory + "\Uninstall"
 #else
-UninstallFilesDir={commonpf64}\Commutator Uninstall
+  #define RemovalDir "{commonpf64}\Commutator Uninstall"
 #endif
+UninstallFilesDir={#RemovalDir}
 DisableStartupPrompt=yes
 DisableWelcomePage=no
 DisableReadyPage=yes
@@ -48,10 +49,15 @@ DirExistsWarning=no
 DisableProgramGroupPage=yes
 CloseApplications=no
 RestartApplications=no
+#ifdef WizardTestDark
+WizardStyle=modern windows11 dark
+WizardImageFile={#BrandingDir}\WizardDark-*.png
+#else
 WizardStyle=modern windows11 dynamic
-WizardSizePercent=100
 WizardImageFile={#BrandingDir}\WizardLight-*.png
 WizardImageFileDynamicDark={#BrandingDir}\WizardDark-*.png
+#endif
+WizardSizePercent=100
 WizardSmallImageFile={#BrandingDir}\WizardSmall-*.png
 SetupArchitecture=x64
 ArchitecturesAllowed=x64os
@@ -94,6 +100,8 @@ Type: dirifempty; Name: "{commonpf64}\Commutator Maintenance"
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{tmp}"; Flags: dontcopy
+Source: "{#BrandingDir}\WizardLight-430.png"; DestDir: "{#RemovalDir}"; Check: NeedsUninstaller; Flags: ignoreversion
+Source: "{#BrandingDir}\WizardDark-430.png"; DestDir: "{#RemovalDir}"; Check: NeedsUninstaller; Flags: ignoreversion
 
 [Code]
 const
@@ -101,6 +109,7 @@ const
   ServiceDoesNotExist = 1060;
   PackageKey = 'SOFTWARE\Commutator';
   UninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator_is1';
+  SettingsArgs = ' /SILENT /NORESTART /CONFIRM=1';
 
 var
   Applying: Boolean;
@@ -110,6 +119,7 @@ var
   RestartAfterSetup: Boolean;
   RestartAfterUninstall: Boolean;
   InstallOutput: String;
+  CreateUninstaller: Boolean;
 
 function CreateWindowsMutex(Attributes: NativeUInt; InitialOwner: LongBool; const Name: String): NativeUInt;
   external 'CreateMutexW@kernel32.dll stdcall';
@@ -130,8 +140,24 @@ begin
 end;
 
 function InitializeSetup: Boolean;
+var
+  Command: String;
+#ifdef WizardTest
+  SavedArgs: AnsiString;
+#endif
 begin
   Result := AcquireOperationLock;
+  if not Result then Exit;
+#ifdef WizardTest
+  LoadStringFromFile('{#WizardTestDirectory}\settings.txt', SavedArgs);
+  Command := '"{#RemovalDir}\unins000.exe"' + String(SavedArgs);
+#else
+  RegQueryStringValue(HKLM64, UninstallKey, 'UninstallString', Command);
+#endif
+  if Copy(Command, Length(Command) - Length(SettingsArgs) + 1, Length(SettingsArgs)) = SettingsArgs then
+    Delete(Command, Length(Command) - Length(SettingsArgs) + 1, Length(SettingsArgs));
+  Command := RemoveQuotes(Command);
+  CreateUninstaller := not FileExists(Command) or not FileExists(ChangeFileExt(Command, '.dat'));
 end;
 
 function InitializeUninstall: Boolean;
@@ -140,18 +166,8 @@ begin
 end;
 
 function NeedsUninstaller: Boolean;
-#ifndef WizardTest
-var
-  Command: String;
-#endif
 begin
-#ifdef WizardTest
-  Result := not FileExists('{#WizardTestDirectory}\Uninstall\unins000.exe') or
-    not FileExists('{#WizardTestDirectory}\Uninstall\unins000.dat');
-#else
-  Result := not RegQueryStringValue(HKLM64, UninstallKey, 'UninstallString', Command) or
-    not FileExists(RemoveQuotes(Command)) or not FileExists(ChangeFileExt(RemoveQuotes(Command), '.dat'));
-#endif
+  Result := CreateUninstaller;
 end;
 
 function PowerShellPath: String;
@@ -205,7 +221,9 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   // With the ready page skipped, Inno still labels the last action as Next.
   if CurPageID = wpWelcome then
-    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall)
+  else if CurPageID = wpFinished then
+    WizardForm.NextButton.Left := WizardForm.CancelButton.Left + WizardForm.CancelButton.Width - WizardForm.NextButton.Width;
 end;
 
 procedure FailInstallation(const Message: String);
@@ -234,8 +252,10 @@ procedure ReportInstallOutput(const Line: String; Error, FirstLine: Boolean);
 begin
   if Line = '' then
     Exit;
-  // Inno delivers standard output and standard error together.
-  if InstallOutput <> '' then
+  // The removal script writes its failure last. Do not repeat progress in the error dialog.
+  if IsUninstaller then
+    InstallOutput := ''
+  else if InstallOutput <> '' then
     InstallOutput := InstallOutput + #13#10;
   InstallOutput := InstallOutput + Line;
   if not Error then
@@ -298,7 +318,21 @@ begin
     ApplyPackage;
   end
   else if CurStep = ssPostInstall then
+  begin
     FinishedNativeInstall := True;
+    // Only the matching new uninstaller understands our confirmation switch.
+    // A previous uninstall log must keep its original, interactive command.
+    if CreateUninstaller then
+    begin
+#ifdef WizardTest
+      SaveStringToFile('{#WizardTestDirectory}\settings.txt', SettingsArgs, False);
+#else
+      if not RegWriteStringValue(HKLM64, UninstallKey, 'UninstallString',
+        '"' + ExpandConstant('{uninstallexe}') + '"' + SettingsArgs) then
+        Log('Keeping the default interactive Inno uninstall command.');
+#endif
+    end;
+  end;
 end;
 
 procedure DeinitializeSetup;
@@ -324,10 +358,17 @@ begin
   Result := RestartAfterSetup;
 end;
 
+#include "Removal.iss"
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ExitCode: Integer;
 begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    ShowRemovalResult;
+    Exit;
+  end;
   if CurUninstallStep <> usUninstall then
     Exit;
 #ifndef WizardTest
@@ -337,31 +378,26 @@ begin
     if DirExists(ExpandConstant('{commonpf64}\Commutator')) or FileExists(ExpandConstant('{commonpf64}\Commutator')) or
       not Exec(ExpandConstant('{sys}\sc.exe'), 'query CommutatorRouting', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or
       (ExitCode <> ServiceDoesNotExist) then
-      FailInstallation('Не удалось подтвердить удаление файлов и службы Коммутатора. Восстановите регистрацию пакета и повторите удаление.');
+      RemovalError(1, 'Не удалось подтвердить удаление файлов и службы Коммутатора. Восстановите регистрацию пакета и повторите удаление.');
     Exit;
   end;
 #endif
   InstallOutput := '';
   UninstallProgressForm.StatusLabel.Caption := 'Остановка службы и удаление компонентов…';
-  // The script reports no percentage, so show activity the same way as the install wizard.
-  UninstallProgressForm.ProgressBar.Style := npbstMarquee;
-  try
-    if not ExecAndLogOutput(PowerShellPath, PackageCommand(MaintenanceScript) + ' -Uninstall -Quiet -KeepMaintenance',
-      '', SW_HIDE, ewWaitUntilTerminated, ExitCode, @ReportInstallOutput) then
-      FailInstallation('Не удалось запустить сценарий удаления. ' + SysErrorMessage(ExitCode));
-  finally
-    UninstallProgressForm.ProgressBar.Style := npbstNormal;
-  end;
+  if not ExecAndLogOutput(PowerShellPath, PackageCommand(MaintenanceScript) + ' -Uninstall -Quiet -KeepMaintenance',
+    '', SW_HIDE, ewWaitUntilTerminated, ExitCode, @ReportInstallOutput) then
+    RemovalError(1, 'Не удалось запустить сценарий удаления. ' + SysErrorMessage(ExitCode));
   RestartAfterUninstall := ExitCode = RestartRequired;
   if (ExitCode <> 0) and not RestartAfterUninstall then
   begin
     if InstallOutput = '' then
       InstallOutput := 'Не удалось удалить Коммутатор (код ' + IntToStr(ExitCode) + ').';
-    FailInstallation(InstallOutput);
+    RemovalError(ExitCode, InstallOutput);
   end;
+  UninstallProgressForm.StatusLabel.Caption := 'Удаление файлов мастера…';
 end;
 
 function UninstallNeedRestart: Boolean;
 begin
-  Result := RestartAfterUninstall;
+  Result := RestartAfterUninstall and not RemovalInteractive;
 end;

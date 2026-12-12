@@ -70,8 +70,18 @@ function Write-Step([string]$Message) {
 function Assert-DesktopClosed {
     if (Get-CimInstance Win32_Process -Filter "SessionId <> 0 AND (Name='Commutator.exe' OR Name='CommutatorDesktop.exe')" |
         Where-Object { $_.ExecutablePath -in $appExe, $desktopExe }) {
-        throw 'Коммутатор ещё открыт. Выберите «Выйти» в меню значка рядом с часами и повторите попытку.'
+        $failure = [InvalidOperationException]::new('Коммутатор ещё открыт. Выберите «Выйти» в меню значка рядом с часами и повторите попытку.')
+        $failure.Data['DesktopOpen'] = $true
+        throw $failure
     }
+}
+
+function Get-RemovalErrorCode([Exception]$Failure) {
+    if ($Failure.Data['DesktopOpen']) { return 32 }
+    # A locked profile or file after service removal leaves a retryable partial installation.
+    if ($Failure.GetBaseException() -is [IO.IOException] -and
+        !(Get-CimInstance Win32_Service -Filter "Name='$serviceName'")) { return 145 }
+    return 1
 }
 
 function Assert-InstalledDirectory([string]$Path) {
@@ -187,7 +197,7 @@ function Remove-PackageApplication([guid]$PackageId) {
     if ($files.Count -gt 1) {
         Assert-PackageFile $appSetup
         Assert-DesktopClosed
-        if (-not $Quiet) { Write-Step 'Остановка и удаление Коммутатора…' }
+        Write-Step 'Останавливаем службу и восстанавливаем настройки сети…'
         $result = & $appSetup -Uninstall -PackageId $PackageId
         if ($result.RestartRequired) { $script:restart = $true }
     }
@@ -197,7 +207,7 @@ function Remove-PackageApplication([guid]$PackageId) {
     $remaining = @(Get-ChildItem -LiteralPath $appDirectory -Force)
     if ($remaining.Count -ne 1 -or $remaining[0].FullName -ne $markers[0].FullName -or
         (Get-CimInstance Win32_Service -Filter "Name='$serviceName'")) {
-        throw 'Остались файлы или служба Коммутатора. Повторите удаление.'
+        throw [IO.IOException]::new('Остались файлы или служба Коммутатора. Повторите удаление.')
     }
     [IO.File]::Delete($markers[0].FullName)
     try { [IO.Directory]::Delete($appDirectory) }
@@ -212,6 +222,7 @@ function Remove-PackageApplication([guid]$PackageId) {
 }
 
 function Remove-Package([bool]$PreserveMaintenance = $false) {
+    if ($PreserveMaintenance) { Write-Step 'Проверяем установку Коммутатора…' }
     Assert-InstalledDirectory $maintenance
     $licenses = 'LICENSE', 'LICENSE-Slint.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt'
     if (Get-ChildItem -LiteralPath $maintenance -Force | Where-Object { $_.Name -notin ($licenses + 'windows-package.ps1') }) {
@@ -226,6 +237,7 @@ function Remove-Package([bool]$PreserveMaintenance = $false) {
     if ((Test-Path -LiteralPath $appDirectory) -or (Get-CimInstance Win32_Service -Filter "Name='$serviceName'")) {
         throw 'Остались файлы или служба Коммутатора. Устраните причину ошибки и повторите удаление.'
     }
+    if ($PreserveMaintenance) { Write-Step 'Удаляем настройки автозапуска и файлы обслуживания…' }
     # UAC can run the uninstaller under a different account from the operator.
     $startupCommand = '"{0}"' -f $desktopExe
     foreach ($profile in Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue) {
@@ -671,6 +683,7 @@ catch {
     if ($restart) { $message += ' Windows требует перезагрузку для завершения изменений драйверов.' }
     if ($Install -or $Quiet) { [Console]::Error.WriteLine($message) }
     else { $null = [Windows.Forms.MessageBox]::Show($message, 'Удаление Коммутатора', 'OK', 'Error') }
+    if ($Uninstall -and $KeepMaintenance) { exit (Get-RemovalErrorCode $_.Exception) }
     exit 1
 }
 finally { $mutex.Dispose() }

@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory)][string]$InnoCompiler)
+﻿param([Parameter(Mandatory)][string]$InnoCompiler, [string]$CaptureDirectory, [switch]$Dark)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -14,7 +14,7 @@ $log = Join-Path $stage 'wizard.log'
 $priorResult = $env:COMMUTATOR_WIZARD_TEST_RESULT
 $priorEvidence = $env:COMMUTATOR_WIZARD_TEST_EVIDENCE
 
-Add-Type -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -24,6 +24,39 @@ public static class InstallerTestWindow
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
     private delegate bool Visit(IntPtr window, IntPtr param);
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, Visit visit, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(Visit visit, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, [Out] int[] bounds);
+    [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr window, IntPtr dc, int flags);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static void Capture(IntPtr window, string path) {
+        var rect = new int[4];
+        if (!GetWindowRect(window, rect)) throw new Exception("Missing fixture window.");
+        using (var image = new System.Drawing.Bitmap(rect[2]-rect[0], rect[3]-rect[1])) {
+            using (var graphics = System.Drawing.Graphics.FromImage(image)) {
+                var dc = graphics.GetHdc();
+                try { if (!PrintWindow(window, dc, 2)) throw new Exception("Cannot render fixture."); }
+                finally { graphics.ReleaseHdc(dc); }
+            }
+            image.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+        }
+    }
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ThreadInfo {
+        public int size, flags;
+        public IntPtr active, focus, capture, menu, move, caret;
+        public int left, top, right, bottom;
+    }
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref ThreadInfo info);
+    public static void Enter(IntPtr wizard, string expected) {
+        var info = new ThreadInfo { size = Marshal.SizeOf(typeof(ThreadInfo)) };
+        int pid;
+        if (!GetGUIThreadInfo(GetWindowThreadProcessId(wizard, out pid), ref info) ||
+            info.focus == IntPtr.Zero || info.focus != Find(wizard, expected))
+            throw new Exception("Initial focus must be on " + expected);
+        PostMessage(info.focus, 0x0100, new IntPtr(13), IntPtr.Zero);
+        PostMessage(info.focus, 0x0101, new IntPtr(13), IntPtr.Zero);
+    }
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
     public static string VisibleText(IntPtr wizard) {
@@ -36,9 +69,143 @@ public static class InstallerTestWindow
         }, IntPtr.Zero);
         return result.ToString();
     }
+    public static IntPtr Find(IntPtr parent, string caption) {
+        IntPtr found = IntPtr.Zero;
+        Visit match = delegate(IntPtr window, IntPtr param) {
+            var text = new StringBuilder(512);
+            var rect = new int[4];
+            if (parent == IntPtr.Zero && (!GetWindowRect(window, rect) || rect[2] <= rect[0] || rect[3] <= rect[1])) return true;
+            if (IsWindowVisible(window) && GetWindowText(window, text, text.Capacity) > 0 &&
+                (parent == IntPtr.Zero ? text.ToString().Contains(caption) : text.ToString().Replace("&", "") == caption)) {
+                found = window;
+                return false;
+            }
+            return true;
+        };
+        if (parent == IntPtr.Zero) EnumWindows(match, IntPtr.Zero);
+        else EnumChildWindows(parent, match, IntPtr.Zero);
+        return found;
+    }
+    public static int RightMargin(IntPtr wizard, string caption) {
+        var bounds = new int[4];
+        var button = new int[4];
+        if (!GetWindowRect(wizard, bounds) || !GetWindowRect(Find(wizard, caption), button))
+            throw new Exception("Missing button: " + caption);
+        return bounds[2] - button[2];
+    }
+    public static void Click(IntPtr wizard, string caption) {
+        var button = Find(wizard, caption);
+        if (button == IntPtr.Zero || !PostMessage(button, 0x00F5, IntPtr.Zero, IntPtr.Zero))
+            throw new Exception("Cannot click " + caption);
+    }
+    public static void StopFixture(string id) {
+        var window = Find(IntPtr.Zero, id);
+        int pid;
+        if (window != IntPtr.Zero && GetWindowThreadProcessId(window, out pid) != 0)
+            using (var process = System.Diagnostics.Process.GetProcessById(pid)) { process.Kill(); process.WaitForExit(); }
+    }
     public static bool Close(IntPtr wizard) { return PostMessage(wizard, 0x0010, IntPtr.Zero, IntPtr.Zero); }
 }
 '@
+if ($CaptureDirectory) {
+    $null = [IO.Directory]::CreateDirectory($CaptureDirectory)
+    $null = [InstallerTestWindow]::SetProcessDPIAware()
+}
+
+function Wait-Page([string]$Caption) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 50
+        $window = [InstallerTestWindow]::Find([IntPtr]::Zero, $caseId)
+        if ($window -ne [IntPtr]::Zero) {
+            $text = [InstallerTestWindow]::VisibleText($window)
+            if ($text.Contains($Caption)) {
+                if ($CaptureDirectory) { [InstallerTestWindow]::Capture($window, (Join-Path $CaptureDirectory (($Caption -replace '\?', '') + '.png'))) }
+                return $window
+            }
+        }
+    } while ($timer.Elapsed.TotalSeconds -lt 12 -and
+        (!$launcher.HasExited -or !(Select-String -LiteralPath $log -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)))
+    if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 18 | Out-Host }
+    throw "Expected '$Caption'. Last page: $text"
+}
+
+function Test-RemovalPage([string]$Source, [int]$Result, [string]$Expected) {
+    $env:COMMUTATOR_WIZARD_TEST_RESULT = "$Result"
+    [IO.File]::Delete($resultFile)
+    $arguments = @('/SILENT', ('/LOG="{0}"' -f $log))
+    if ($Source -eq 'Settings') {
+        $arguments = @([IO.File]::ReadAllText("$stage\settings.txt").Trim(), ('/LOG="{0}"' -f $log))
+    }
+    $launcher = Start-Process -FilePath $uninstaller -PassThru -ArgumentList $arguments
+    try {
+        if ($Source -eq 'Settings') {
+            $window = Wait-Page 'Удалить Коммутатор?'
+            $text = [InstallerTestWindow]::VisibleText($window)
+            foreach ($warning in 'VPN отключится', 'профили VPN', 'сохранённые пароли', 'настройки', 'правила маршрутизации') {
+                if ($text -notlike "*$warning*") { throw "Missing warning: $warning" }
+            }
+            $margin = [InstallerTestWindow]::RightMargin($window, 'Отмена')
+            if ($Expected -eq 'cancel') {
+                [InstallerTestWindow]::Enter($window, 'Отмена')
+                if (!$launcher.WaitForExit(5000) -or (Test-Path -LiteralPath $resultFile)) { throw 'Enter must cancel removal.' }
+                return
+            }
+            [InstallerTestWindow]::Click($window, 'Удалить')
+        }
+        $window = Wait-Page 'Проверка удаления'
+        if ([InstallerTestWindow]::VisibleText($window) -match 'Отмена|Закрыть|Удалить Коммутатор') { throw 'Unexpected action during removal.' }
+        if ($Expected) {
+            $window = Wait-Page $Expected
+            $text = [InstallerTestWindow]::VisibleText($window)
+            if ($Result -eq 3010) {
+                if ($text -notmatch 'Сохраните открытые документы' -or $text -notmatch 'Перезагрузить') { throw $text }
+                [InstallerTestWindow]::Enter($window, 'Позже')
+            } else {
+                if (($Result -eq 32 -and $text -notmatch '«Выйти»') -or
+                    ($Result -eq 1 -and ($text -notmatch 'Служба не ответила' -or $text -match 'Проверка удаления')) -or
+                    ($Result -eq 145 -and $text -match 'Коммутатор удалён') -or
+                    ($Source -eq 'Settings' -and [InstallerTestWindow]::RightMargin($window, 'Закрыть') -ne $margin)) { throw $text }
+                [InstallerTestWindow]::Click($window, 'Закрыть')
+            }
+        }
+        if (!$launcher.WaitForExit(5000) -or ($launcher.ExitCode -eq 0) -ne ($Result -in 0,3010) -or
+            [IO.File]::ReadAllText($resultFile) -ne 'uninstall') { throw "Unexpected removal result: $Source $Result" }
+    } finally {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($timer.Elapsed.TotalSeconds -lt 5 -and
+            !(Select-String -LiteralPath $log -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 50
+        }
+        if (!(Select-String -LiteralPath $log -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)) {
+            [InstallerTestWindow]::StopFixture($caseId)
+            throw "Removal did not finish: $Source $Result"
+        }
+        $launcher.Dispose()
+    }
+}
+
+function Test-Finish([int]$Result) {
+    $env:COMMUTATOR_WIZARD_TEST_RESULT = "$Result"
+    $arguments = @('/NORESTART', ('/LOG="{0}"' -f $log))
+    if ($Result -eq 3010) { $arguments += '/UPDATEVERSION=1.2.3.4' }
+    $launcher = Start-Process -FilePath $package -PassThru -ArgumentList $arguments
+    try {
+        $window = Wait-Page 'Установить'
+        $margin = [InstallerTestWindow]::RightMargin($window, 'Отмена')
+        [InstallerTestWindow]::Click($window, 'Установить')
+        $window = Wait-Page 'Завершить'
+        if ([InstallerTestWindow]::RightMargin($window, 'Завершить') -ne $margin) {
+            throw 'Finish must align with the welcome page Cancel button.'
+        }
+        [InstallerTestWindow]::Click($window, 'Завершить')
+        if (!$launcher.WaitForExit(5000) -or $launcher.ExitCode -ne 0) { throw 'Finish failed.' }
+    }
+    finally {
+        if (!$launcher.HasExited) { [InstallerTestWindow]::StopFixture($caseId); $null = $launcher.WaitForExit(5000) }
+        $launcher.Dispose()
+    }
+}
 
 try {
     Set-Content -LiteralPath (Join-Path $payload 'packet.txt') -Encoding Ascii -Value 'offline-fixture'
@@ -48,7 +215,9 @@ $ErrorActionPreference = 'Stop'
 if ($Uninstall -and $Quiet -and $KeepMaintenance) {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     [Console]::WriteLine('Проверка удаления')
-    [IO.File]::WriteAllText($env:COMMUTATOR_WIZARD_TEST_EVIDENCE, 'uninstall')
+    [IO.File]::AppendAllText($env:COMMUTATOR_WIZARD_TEST_EVIDENCE, 'uninstall')
+    Start-Sleep -Milliseconds 700
+    if ($env:COMMUTATOR_WIZARD_TEST_RESULT -eq 1) { [Console]::Error.WriteLine('Служба не ответила.') }
     exit ([int]$env:COMMUTATOR_WIZARD_TEST_RESULT)
 }
 if (-not $Install -or -not (Test-Path -LiteralPath $PublisherSource -PathType Leaf) -or
@@ -64,10 +233,37 @@ exit $result
 '@
     Copy-Item -LiteralPath (Join-Path $payload 'windows-package.ps1') -Destination $stage
     $branding = & (Join-Path $root 'scripts\windows-branding.ps1') -OutputDirectory (Join-Path $stage 'Branding')
-    & $compiler /Q "/O$stage" "/DWizardTest=$caseId" "/DWizardTestDirectory=$stage" /DPackageVersion=1.2.3.4 "/DPayloadDir=$payload" `
+    $theme = @()
+    if ($Dark) { $theme += '/DWizardTestDark' }
+    & $compiler /Q @theme "/O$stage" "/DWizardTest=$caseId" "/DWizardTestDirectory=$stage" /DPackageVersion=1.2.3.4 "/DPayloadDir=$payload" `
         @($branding.InnoDefines) $installer | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Failed to build the wizard fixture.' }
     $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $resultFile
+    $uninstaller = Join-Path $stage 'Uninstall\unins000.exe'
+    Test-Finish 0
+    $pair = @($uninstaller, [IO.Path]::ChangeExtension($uninstaller, '.dat'))
+    $before = (Get-FileHash -LiteralPath $pair).Hash
+    Test-Finish 3010
+    if (Compare-Object $before (Get-FileHash -LiteralPath $pair).Hash) { throw 'Update replaced the uninstaller.' }
+    # Older copies have no arguments. Adding /SILENT to them would bypass confirmation entirely.
+    $settings = Join-Path $stage 'settings.txt'
+    $currentArgs = [IO.File]::ReadAllText($settings)
+    if ($currentArgs -cne ' /SILENT /NORESTART /CONFIRM=1') { throw 'Unexpected Settings command.' }
+    [IO.File]::WriteAllText($settings, '')
+    Test-Finish 3010
+    if ([IO.File]::ReadAllText($settings) -or (Compare-Object $before (Get-FileHash -LiteralPath $pair).Hash)) {
+        throw 'Update changed the legacy interactive command or uninstaller.'
+    }
+    [IO.File]::WriteAllText($settings, $currentArgs)
+    Test-RemovalPage Settings 0 'cancel'
+    Test-RemovalPage Settings 32 'Коммутатор ещё открыт'
+    Test-RemovalPage General 1 'Удаление прервано'
+    Test-RemovalPage Settings 145 'Остались файлы'
+    Test-RemovalPage Settings 0 'Коммутатор удалён'
+    Test-Finish 0
+    Test-RemovalPage General 3010 'Нужна перезагрузка'
+    Test-Finish 0
+    Test-RemovalPage General 0 ''
     foreach ($scenario in @(@(0, 0), @(3010, 3010), @(1, 3), @(2, 3))) {
         $result, $expectedExit = $scenario
         $env:COMMUTATOR_WIZARD_TEST_RESULT = "$result"
@@ -100,11 +296,11 @@ exit $result
             throw 'The wizard did not report the backend progress or error.'
         }
         if ($result -in 0, 3010) {
-            $uninstaller = Join-Path $stage 'Uninstall\unins000.exe'
             if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
                 throw 'Successful installation did not write the native uninstaller.'
             }
             foreach ($uninstallResult in 1, 0) {
+                [IO.File]::Delete($resultFile)
                 $env:COMMUTATOR_WIZARD_TEST_RESULT = "$uninstallResult"
                 $removeLog = Join-Path $stage 'uninstall.log'
                 [IO.File]::Delete($removeLog)
@@ -118,7 +314,7 @@ exit $result
                         -not (Select-String -LiteralPath $removeLog -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)) {
                         Start-Sleep -Milliseconds 50
                     }
-                    if (($remove.ExitCode -eq 0) -ne ($uninstallResult -eq 0) -or
+                    if (($remove.ExitCode -eq 0) -ne ($uninstallResult -eq 0) -or !(Test-Path -LiteralPath $resultFile) -or
                         [IO.File]::ReadAllText($resultFile) -ne 'uninstall' -or
                         (Test-Path -LiteralPath $uninstaller) -ne ($uninstallResult -ne 0)) {
                         if (Test-Path -LiteralPath $removeLog) { Get-Content -LiteralPath $removeLog -Tail 30 | Out-Host }
@@ -159,13 +355,18 @@ exit $result
         if ($wizard) { $wizard.Dispose() }
         $cancel.Dispose()
     }
-    'OK: Inno installation, progress, reboot, error, cancel and retryable native uninstallation.'
+    'OK: Inno installation, aligned Finish, retained uninstaller, removal from Settings and General, cancel, progress, restart and retry.'
+}
+catch {
+    Write-Host $_.ScriptStackTrace
+    throw
 }
 finally {
     $env:COMMUTATOR_WIZARD_TEST_RESULT = $priorResult
     $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $priorEvidence
     foreach ($file in [IO.Directory]::EnumerateFiles($payload)) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($payload)
+    if (Test-Path -LiteralPath "$stage\App") { [IO.Directory]::Delete("$stage\App") }
     foreach ($directory in (Join-Path $stage 'Uninstall'), (Join-Path $stage 'Branding')) {
         if (Test-Path -LiteralPath $directory) {
             foreach ($file in [IO.Directory]::EnumerateFiles($directory)) { [IO.File]::Delete($file) }

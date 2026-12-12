@@ -264,7 +264,7 @@ function Remove-Installation {
     $packageMarker = Join-Path $install "package-$PackageId"
     $remaining = @(Get-ChildItem -LiteralPath $root.FullName -Force)
     if ($remaining | Where-Object { $_.FullName -notin $installedSetup, $packageMarker }) {
-        throw 'В каталоге установки остались дополнительные файлы. Проверьте их и повторите удаление.'
+        throw [IO.IOException]::new('В каталоге установки остались дополнительные файлы. Проверьте их и повторите удаление.')
     }
     [IO.File]::Delete($installedSetup)
     # The package owner removes its marker and can restore it if the directory is locked.

@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -108,7 +109,9 @@ namespace Commutator
                 !String.Equals(installLocation.TrimEnd('\\'), baseDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
                 return null;
             string expected = Path.Combine(programFiles, "Commutator Uninstall", "unins000.exe");
-            return String.Equals(command.Trim().Trim('"'), expected, StringComparison.OrdinalIgnoreCase) ? expected : null;
+            string quoted = "\"" + expected + "\"";
+            return new[] { expected, quoted, quoted + " /SILENT /NORESTART /CONFIRM=1" }
+                .Contains(command.Trim(), StringComparer.OrdinalIgnoreCase) ? expected : null;
         }
 
         // Null for a copy the package did not install, such as the stand's ZIP.
@@ -161,7 +164,60 @@ namespace Commutator
         }
 
         internal const string Question = "Удалить Коммутатор?";
-        internal const string Consequences = "VPN выключится, сеть вернётся в состояние до установки. Удалятся приложение, системный компонент, профили и настройки.";
+        internal const string Consequences = "VPN отключится. Мастер удалит приложение и системную службу.\n\n" +
+            "Вы потеряете профили VPN, сохранённые пароли, настройки и правила маршрутизации на этом компьютере.\n\n" +
+            "Отменить удаление после запуска нельзя.";
+
+        internal static Form Confirmation(string directory)
+        {
+            var dialog = new Form {
+                Text = "Удаление — Коммутатор", FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false,
+                Font = SystemFonts.MessageBoxFont, AutoScaleMode = AutoScaleMode.Dpi,
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
+            };
+            dialog.SuspendLayout();
+            var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, RowCount = 2, Margin = Padding.Empty };
+            var message = new TableLayoutPanel { AutoSize = true, Padding = new Padding(12, 16, 12, 16), ColumnCount = 1 };
+            message.Controls.Add(new Label { AutoSize = true, Text = Question, Margin = new Padding(3, 0, 3, 20),
+                Font = new Font(dialog.Font.FontFamily, dialog.Font.Size * 1.55f, FontStyle.Bold) });
+            message.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size(365, 0), Text = Consequences });
+            layout.Controls.Add(message, 1, 0);
+            // Older uninstallers have no wizard artwork. The warning must still be usable.
+            bool dark = !SystemInformation.HighContrast && Object.Equals(Registry.GetValue(
+                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1), 0);
+            if (dark) { dialog.BackColor = Color.FromArgb(32, 32, 32); dialog.ForeColor = Color.White; }
+            string image = Path.Combine(directory, dark ? "WizardDark-430.png" : "WizardLight-430.png");
+            try
+            {
+                if (File.Exists(image))
+                {
+                    using (var source = Image.FromFile(image))
+                    {
+                        var picture = new Bitmap(source);
+                        dialog.Disposed += delegate { picture.Dispose(); };
+                        layout.Controls.Add(new PictureBox { Image = picture, Size = new Size(202, 387),
+                            SizeMode = PictureBoxSizeMode.StretchImage, Margin = Padding.Empty }, 0, 0);
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (ArgumentException) { }
+            catch (OutOfMemoryException) { } // GDI+ reports invalid images this way.
+            var actions = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true,
+                Dock = DockStyle.Fill, Padding = new Padding(9) };
+            var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, FlatStyle = FlatStyle.System, AutoSize = true, TabIndex = 0 };
+            var remove = new Button { Text = "Удалить", DialogResult = DialogResult.OK, FlatStyle = FlatStyle.System, AutoSize = true, TabIndex = 1 };
+            actions.Controls.AddRange(new Control[] { cancel, remove });
+            layout.Controls.Add(actions, 0, 1);
+            layout.SetColumnSpan(actions, 2);
+            dialog.Controls.Add(layout);
+            dialog.AcceptButton = dialog.CancelButton = cancel;
+            dialog.ActiveControl = cancel;
+            dialog.AutoScaleDimensions = new SizeF(96, 96);
+            dialog.ResumeLayout(true);
+            return dialog;
+        }
 
         // True once the uninstaller runs: the window quits so its files can go.
         public static bool Start(IWin32Window owner)
@@ -169,9 +225,9 @@ namespace Commutator
             string path = Installed();
             if (path == null)
                 throw new OpenVpnSessionException("Удалить из окна можно копию, установленную пакетом. Откройте «Параметры» → «Приложения».");
-            if (MessageBox.Show(owner, Question + "\n\n" + Consequences, "Коммутатор", MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
-                return false;
+            using (var dialog = Confirmation(Path.GetDirectoryName(path)))
+                if (dialog.ShowDialog(owner) != DialogResult.OK)
+                    return false;
             // The question was asked here: the uninstaller shows only its progress.
             var start = new ProcessStartInfo(path, "/SILENT") { UseShellExecute = true, Verb = "runas" };
             try

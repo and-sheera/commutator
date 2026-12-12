@@ -395,11 +395,32 @@ namespace Commutator
             const string app = @"C:\Program Files\Commutator\";
             const string uninstaller = @"C:\Program Files\Commutator Uninstall\unins000.exe";
             Equal(uninstaller, WindowsUninstaller.Find("\"" + uninstaller + "\"", @"C:\Program Files\Commutator", app, programFiles));
+            const string registered = "\"" + uninstaller + "\" /SILENT /NORESTART /CONFIRM=1";
+            Equal(uninstaller, WindowsUninstaller.Find(registered, app, app, programFiles));
+            if (WindowsUninstaller.Find(registered + " /EXTRA", app, app, programFiles) != null ||
+                WindowsUninstaller.Find(registered, app, @"C:\Stand", programFiles) != null ||
+                WindowsUninstaller.Find(registered.Replace("Program Files", "Users\\Public"), app, app, programFiles) != null)
+                throw new Exception("Only the exact Settings command for this copy is allowed.");
             if (WindowsUninstaller.Find("\"" + uninstaller + "\"", @"C:\Program Files\Commutator", @"C:\Stand\Commutator\", programFiles) != null ||
                 WindowsUninstaller.Find(@"C:\Users\Public\unins000.exe", @"C:\Program Files\Commutator", app, programFiles) != null ||
                 WindowsUninstaller.Find("", @"C:\Program Files\Commutator", app, programFiles) != null)
                 throw new Exception("Another copy's or another path's uninstaller must not run elevated.");
             Equal("Удалить Коммутатор?", WindowsUninstaller.Question);
+            foreach (string warning in new[] { "VPN отключится", "профили VPN", "сохранённые пароли", "настройки", "правила маршрутизации" })
+                if (!WindowsUninstaller.Consequences.Contains(warning))
+                    throw new Exception("Missing uninstall warning: " + warning);
+            // A WinForms context on the test runner would strand later async continuations without a message loop.
+            var context = SynchronizationContext.Current;
+            try
+            {
+                using (var dialog = WindowsUninstaller.Confirmation(AppDomain.CurrentDomain.BaseDirectory))
+                {
+                    if (dialog.AcceptButton != dialog.CancelButton || dialog.CancelButton.DialogResult != System.Windows.Forms.DialogResult.Cancel)
+                        throw new Exception("Enter and Escape must cancel removal by default.");
+                    Equal("Отмена", ((System.Windows.Forms.Button)dialog.CancelButton).Text);
+                }
+            }
+            finally { SynchronizationContext.SetSynchronizationContext(context); }
 
             // A folder an operator can change would let UAC run their file.
             if (!WindowsUninstaller.AdministratorsOnly(Environment.SystemDirectory))

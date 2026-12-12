@@ -66,9 +66,9 @@ function Assert-Installed([version]$Version) {
 }
 
 function Get-Uninstaller($Record) {
-    $expected = '^"' + [regex]::Escape($uninstallDirectory) + '\\unins[0-9]{3}\.exe"$'
+    $expected = '^"(' + [regex]::Escape($uninstallDirectory) + '\\unins[0-9]{3}\.exe)" /SILENT /NORESTART /CONFIRM=1$'
     if ($Record.UninstallString -notmatch $expected) { throw 'Installed Apps does not point to the native uninstaller.' }
-    $Record.UninstallString.Trim('"')
+    $Matches[1]
 }
 
 function Start-Setup([string]$Path, [string[]]$Arguments) {

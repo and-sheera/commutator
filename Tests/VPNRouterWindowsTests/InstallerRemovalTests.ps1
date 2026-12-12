@@ -26,7 +26,10 @@ function Remove-Item($LiteralPath) {
     $registry.Remove($LiteralPath)
 }
 function Get-CimInstance($ClassName, $Filter) {
-    if ($ClassName -eq 'Win32_Process') { return }
+    if ($ClassName -eq 'Win32_Process') {
+        if ($fault -eq 'Open') { @{ ExecutablePath = $desktopExe } }
+        return
+    }
     if ($ClassName -ne 'Win32_Service' -or $Filter -ne "Name='$serviceName'") { throw 'Unexpected system query.' }
     if ($scm.Registered) { @{ PathName = $serviceCommand; State = $scm.Status; ExitCode = 0 } }
 }
@@ -175,11 +178,17 @@ function Test-Removal($Case) {
         if ($lock) { $lock.Dispose() }
     }
     $filesRemoved = $Case -in 'Setup', 'Marker', 'Directory'
+    $code = Get-RemovalErrorCode $failure.Exception
+    if (($Case -eq 'Open' -and $code -ne 32) -or
+        ($Case -in 'Setup', 'Marker', 'Profiles', 'Directory' -and $code -ne 145) -or
+        ($Case -in 'DNS', 'WFP', 'Delete', 'Pending' -and $code -ne 1)) {
+        throw "Unexpected removal status for $Case ($code)."
+    }
     if (!$failure -or !$registry[$packageKey] -or ![IO.File]::Exists($maintenanceScript) -or
         ![IO.File]::Exists($marker) -or ($Case -notin 'Marker', 'Directory' -and ![IO.File]::Exists($appSetup)) -or
         [IO.File]::Exists($exe) -eq $filesRemoved -or [IO.File]::Exists($profile) -eq $filesRemoved -or
         $scm.Registered -ne (!$filesRemoved -and $Case -ne 'Profiles') -or
-        $scm.Guard -ne ($Case -in 'DNS', 'WFP') -or [IO.File]::Exists($journal) -ne ($Case -eq 'DNS')) {
+        $scm.Guard -ne ($Case -in 'Open', 'DNS', 'WFP') -or [IO.File]::Exists($journal) -ne ($Case -in 'Open', 'DNS')) {
         throw "$Case did not leave a retryable installation. $scm $failure"
     }
     $fault = ''
@@ -197,7 +206,7 @@ function Test-Removal($Case) {
 $priorExitCode = $global:LASTEXITCODE
 try {
     foreach ($case in 'Missing', 'Wrong', 'Extra', 'DirectoryOnly', 'ServiceOnly', 'DirectoryMarker', 'Replaced',
-        'DNS', 'WFP', 'Delete', 'Pending', 'Profiles', 'Registry', 'Setup', 'Marker', 'Directory',
+        'Open', 'DNS', 'WFP', 'Delete', 'Pending', 'Profiles', 'Registry', 'Setup', 'Marker', 'Directory',
         'Maintenance', 'MaintenanceDirectory') {
         Test-Removal $case
     }
