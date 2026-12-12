@@ -1048,7 +1048,7 @@ actor RouterCoordinator {
                     traffic = RoutingPathState.tunnelDown.traffic(blockWhenDown: direction.blockWhenDown) == .direct ? "direct" : "blocked"
                 }
             }
-            // The core's rule, as on Windows: no resolver of its own means the network's.
+            // Keep the macOS fallback to network DNS when a connected tunnel has no resolver.
             switch DNSMessage.upstream(traffic: traffic, ownDNS: !own.isEmpty) {
             case "tunnel": return Self.failover(own)
             case "network": return network
