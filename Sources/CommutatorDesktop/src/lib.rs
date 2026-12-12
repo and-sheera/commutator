@@ -90,6 +90,16 @@ impl From<&Route> for Direction {
     }
 }
 
+/// Match the core's comparison of trimmed, case-insensitive direction names.
+fn free_direction_name(base: &str, routes: impl Iterator<Item = Route>) -> SharedString {
+    let taken: HashSet<_> = routes.map(|row| row.name.trim().to_lowercase()).collect();
+    std::iter::once(base.to_owned())
+        .chain((2..).map(|i| format!("{base} {i}")))
+        .find(|name| !taken.contains(&name.to_lowercase()))
+        .unwrap()
+        .into()
+}
+
 /// Why «Применить» would fail, worked out by the same core the service applies the draft with.
 fn rules_error(routes: &ModelRc<Route>, fallback: &str) -> String {
     // Tracked, so the window's binding recomputes as the draft is edited.
@@ -1402,7 +1412,8 @@ impl Shell {
             return self.apply_now(
                 window,
                 |row| {
-                    if row.id != waiting {
+                    // The saved slot can still be empty after the user chose a VPN in the draft.
+                    if row.id != waiting || !row.vpn.is_empty() {
                         return false;
                     }
                     set(row);
@@ -1423,7 +1434,8 @@ impl Shell {
         if openvpn && !runs_openvpn {
             let work = Route {
                 id: uuid::Uuid::new_v4().to_string().into(),
-                name: "Работа".into(),
+                // apply_now inserts the same direction into the saved list and any pending draft.
+                name: free_direction_name("Работа", live.into_iter().chain(self.draft.iter())),
                 vpn: target.as_str().into(),
                 enabled: true,
                 block: true,
@@ -1669,22 +1681,7 @@ impl Shell {
     /// it into effect.
     fn add_direction(&self, window: &DesktopWindow) {
         let draft = &*self.draft;
-        // Names must differ, and a second «+» should not land on an error.
-        let taken = draft
-            .iter()
-            .map(|row| row.name.trim().to_lowercase())
-            .collect::<Vec<_>>();
-        let base = "Новое направление";
-        let name = (1..)
-            .map(|i| {
-                if i == 1 {
-                    base.to_owned()
-                } else {
-                    format!("{base} {i}")
-                }
-            })
-            .find(|name| !taken.contains(&name.to_lowercase()))
-            .unwrap();
+        let name = free_direction_name("Новое направление", draft.iter());
         let vpn = window.get_vpn_choices().row_data(0).map_or_else(
             || "direct".into(),
             |vpn| {
@@ -1698,7 +1695,7 @@ impl Shell {
         let id = uuid::Uuid::new_v4().to_string();
         draft.push(Route {
             id: id.into(),
-            name: name.into(),
+            name,
             vpn,
             enabled: true,
             block: true,
@@ -3414,6 +3411,116 @@ mod tests {
         assert_eq!((draft[0].vpn.as_str(), draft[0].enabled), ("new", true));
         assert_eq!(draft[1].name, "Дом", "the waiting edit stays");
         assert!(window.get_dirty());
+    }
+
+    fn import_openvpn(harness: &Harness, mut snapshot: Value) -> Value {
+        let window = &harness.window;
+        harness.tray.invoke_add_vpn_clicked();
+        settle();
+        button(window, "Выбрать файл…").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"import_file","direction":""})
+        );
+        snapshot["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"office","name":"Офис","kind":"openvpn"}));
+        snapshot["choices"] = snapshot["profiles"].clone();
+        let Next::Send(save) = harness.reply(
+            "import_file",
+            json!({"state":snapshot,"imported":{"id":"office","kind":"openvpn"}}),
+        ) else {
+            panic!("the first OpenVPN needs a direction");
+        };
+        assert_eq!(save["op"], "save_routes");
+        save
+    }
+
+    #[test]
+    fn openvpn_import_after_two_wireguards_applies_a_free_name_above_the_existing_routes() {
+        let routes = json!([
+            route("work", "рАБОТа", true, "work.example"),
+            {"id":"home","name":"Личный","vpn":"wg2","enabled":true,"block":true,"rules":""},
+            {"id":"direct","name":"РАБОТА 2","vpn":"direct","enabled":true,"block":false,"rules":".ru"}
+        ]);
+        let mut snapshot = state(false, routes.clone());
+        snapshot["fallback"] = json!("home");
+        snapshot["profiles"] = json!([
+            {"id":"profile","name":"WG 1","kind":"amneziawg"},
+            {"id":"wg2","name":"WG 2","kind":"amneziawg"}
+        ]);
+        snapshot["choices"] = snapshot["profiles"].clone();
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        let save = import_openvpn(&harness, snapshot);
+        assert_eq!(save["fallback"], "home");
+        let rows: Vec<RouteData> = serde_json::from_value(save["routes"].clone()).unwrap();
+        assert_eq!(
+            window.invoke_check_rules(model(rows.into_iter().map(Route::from)), "home".into()),
+            ""
+        );
+        let saved = save["routes"].as_array().unwrap();
+        assert_eq!(saved[0]["name"], "Работа 3");
+        assert_eq!(saved[0]["vpn"], "office");
+        assert_eq!(saved[0]["enabled"], true);
+        assert_eq!(&saved[1..], routes.as_array().unwrap());
+    }
+
+    #[test]
+    fn openvpn_import_reserves_draft_names_and_keeps_edits_and_profile_on_refusal() {
+        let snapshot = state(
+            false,
+            json!([route("work", "Работа", true, "work.example")]),
+        );
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        harness.open_routes(0);
+        field(window, "Название направления").set_accessible_value("  работа 2  ");
+        settle();
+        let edits = harness.draft();
+
+        let save = import_openvpn(&harness, snapshot);
+        assert_eq!(save["routes"][1]["name"], "Работа");
+        assert_eq!(save["routes"][0]["name"], "Работа 3");
+        assert_eq!(
+            harness.reply("save_routes", json!({"error":"Отказ"})),
+            Next::Dialog(ask("Ошибка", "Отказ", &["OK"], false))
+        );
+        assert!(window.get_profiles().iter().any(|vpn| vpn.id == "office"));
+        assert_eq!(harness.overview(0).vpn, "profile");
+        assert!(window.get_dirty());
+        let draft = harness.draft();
+        assert_eq!(&draft[1..], edits.as_slice());
+        assert_eq!(draft[0].vpn, "office");
+        assert_eq!(window.get_rules_error(), "");
+    }
+
+    #[test]
+    fn openvpn_import_fills_a_saved_empty_direction_without_overwriting_a_draft_choice() {
+        let mut snapshot = state(
+            false,
+            json!([
+                {"id":"home","name":"Личный","vpn":"","enabled":false,"block":true,"rules":""},
+                {"id":"work","name":"Офис","vpn":"","enabled":false,"block":true,"rules":"work.example"}
+            ]),
+        );
+        snapshot["fallback"] = json!("home");
+        let harness = Harness::new(snapshot.clone());
+        harness.open_routes(1);
+        harness.window.invoke_pick_vpn(1);
+        settle();
+        assert_eq!(harness.draft()[1].vpn, "profile");
+
+        let save = import_openvpn(&harness, snapshot.clone());
+        let mut expected = snapshot["routes"].clone();
+        expected[1]["vpn"] = json!("office");
+        expected[1]["enabled"] = json!(true);
+        assert_eq!(save["routes"], expected);
+        assert_eq!(save["fallback"], "home");
+        harness.reply("save_routes", json!({"error":"Отказ"}));
+        assert_eq!(harness.draft()[1].vpn, "profile");
+        assert!(harness.window.get_dirty());
     }
 
     #[test]
