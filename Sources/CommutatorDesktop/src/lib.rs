@@ -822,7 +822,7 @@ fn follow(next: Next, window: &DesktopWindow, commands: &Commands) {
 /// «Проверить сайт»'s answer under the field.
 fn show_site(window: &DesktopWindow, site: &SiteCheck) {
     window.set_site_line(site.line().into());
-    window.set_site_ok(site.connected);
+    window.set_site_ok(site.confirmed());
     window.set_site_note(site.note().into());
 }
 
@@ -3051,6 +3051,40 @@ mod tests {
         assert_eq!(window.get_status(), "Работает");
         assert_eq!(window.get_error(), "");
         assert!(switch(window, "Работа").accessible_enabled().unwrap());
+    }
+
+    #[test]
+    fn windows_shows_the_applied_traffic_state_even_if_the_switch_differs() {
+        let mut snapshot = state(true, json!([route("work", "Работа", true, "")]));
+        snapshot["phase"] = json!("starting");
+        snapshot["routes"][0]["tunnel"] = json!({
+            "phase":"connecting", "traffic":"подключение · трафик заблокирован"
+        });
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        assert!(window.get_summary().contains("трафик заблокирован"));
+        assert!(harness.overview(0).detail.contains("трафик заблокирован"));
+        snapshot["phase"] = json!("degraded");
+        for (phase, reason) in [
+            ("reconnecting", "VPN недоступен · трафик заблокирован"),
+            ("reconnecting", "VPN недоступен · разрешён прямой выход"),
+            ("error", "DNS недоступен"),
+            ("connecting", "маршрут не подтверждён · трафик заблокирован"),
+        ] {
+            snapshot["routes"][0]["tunnel"] = json!({"phase":phase,"traffic":reason});
+            harness.reply("poll", json!({"state":snapshot}));
+            assert_eq!(window.get_summary(), format!("«Работа»: {reason}"));
+            assert_eq!(harness.overview(0).detail, format!("Профиль · {reason}"));
+        }
+        snapshot["phase"] = json!("protected");
+        snapshot["routes"][0]["tunnel"] = json!({"phase":"connected"});
+        harness.reply("poll", json!({"state":snapshot}));
+        assert_eq!(harness.overview(0).detail, "Профиль · подключён");
+        snapshot["phase"] = json!("off");
+        snapshot["running"] = json!(false);
+        harness.reply("poll", json!({"state":snapshot}));
+        assert_eq!(window.get_summary(), "Трафик идёт без VPN");
+        assert!(!harness.overview(0).detail.contains("подключён"));
     }
 
     #[test]
@@ -5721,6 +5755,47 @@ mod tests {
             !exists(window, "· проверено в 14:05", AccessibleRole::Text),
             "no time while the check runs"
         );
+    }
+
+    #[test]
+    fn windows_site_check_separates_rules_from_tcp() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        let mut site = json!({
+            "host":"site.org","address":"203.0.113.7","connected":false,
+            "via":"через «Работа»",
+            "path":{"direction":"Работа","rule":"site.org",
+                    "dns":"DNS VPN · интерфейс 11","dns_query":"нет наблюдения"}
+        });
+        harness.reply("check_site", json!({"site":site}));
+        assert!(
+            window
+                .get_site_line()
+                .contains("соединение не установилось")
+        );
+        assert!(!window.get_site_line().contains("таблице"));
+        let note = window.get_site_note();
+        assert!(note.contains("По правилам — через «Работа»"));
+        assert!(note.contains("Правило — site.org"));
+        assert!(note.contains("DNS VPN · интерфейс 11"));
+        assert!(note.contains("нет наблюдения"));
+        assert!(!window.get_site_ok());
+        site["connected"] = json!(true);
+        site["path"]["expected"] = json!(11);
+        harness.reply("check_site", json!({"site":site}));
+        assert!(window.get_site_line().contains("интерфейс не определён"));
+        assert!(!window.get_site_ok());
+        site["path"]["actual"] = json!(7);
+        site["path"]["adapter"] = json!("Wi-Fi");
+        harness.reply("check_site", json!({"site":site}));
+        assert!(window.get_site_line().contains("интерфейс 7 (Wi-Fi)"));
+        assert!(window.get_site_line().contains("ожидался интерфейс 11"));
+        assert!(!window.get_site_ok());
+        site["path"]["actual"] = json!(11);
+        site["path"]["adapter"] = json!("tun");
+        harness.reply("check_site", json!({"site":site}));
+        assert!(window.get_site_line().contains("интерфейс 11 (tun)"));
+        assert!(window.get_site_ok());
     }
 
     #[test]

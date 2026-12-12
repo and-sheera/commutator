@@ -27,6 +27,14 @@ namespace Commutator
 
         private static int Main(string[] args)
         {
+            if (args.Length == 0 || args.SequenceEqual(new[] { "--check-diagnostics" }))
+            {
+                ExplainsSitePolicyAndDns();
+                RequiresConfirmedDirections();
+                ReportsACheckedSiteToTheWindow();
+                Console.WriteLine("OK: site diagnostics separate policy, DNS and TCP.");
+                if (args.Length != 0) return 0;
+            }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-operators" }))
             {
                 ForgetsUnownedLoginAfterBoot();
@@ -97,7 +105,6 @@ namespace Commutator
             RefreshesDesktopOverviewChecks();
             AddsOnlyTheCheckedDomainThroughTheDesktopClient();
             Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
-            ReportsACheckedSiteToTheWindow();
             DescribesSavedVpnsAndTheirActions();
             Console.WriteLine("OK: the VPN page gets servers, login state, subscription and pings, and its actions reach the service.");
             PingsAListOneServerAtATime();
@@ -467,6 +474,86 @@ namespace Commutator
             Equal("2", DesktopClient.Answer(System.Windows.Forms.DialogResult.Cancel, 3).ToString());
         }
 
+        private static void RequiresConfirmedDirections()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var settings = new RoutingDirections("work", new[] {
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", "") });
+                File.WriteAllText(Path.Combine(trial.folder, "work.ovpn"), "");
+                var started = new TaskCompletionSource<Action<DirectionHealth>>();
+                var service = new RoutingController(trial.folder, (updates, stop, status) =>
+                {
+                    status("Starting", Array.Empty<string>());
+                    started.SetResult(health =>
+                    {
+                        updates.Applied = updates.Current;
+                        updates.Health = new Dictionary<string, DirectionHealth> { { "work", health } };
+                        status("State", new[] { "work", "Private detail" });
+                    });
+                    return Task.Delay(Timeout.Infinite, stop);
+                }, bootId: () => "one", networkIdentity: () => "ethernet", setGuard: trial.Network.SetGuard);
+                try
+                {
+                    service.Dispatch(settings.Fields("directions.apply.v2"));
+                    service.Dispatch(new[] { "directions.start" });
+                    var report = started.Task.GetAwaiter().GetResult();
+                    Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
+                    Equal("Starting", desktop()[2]);
+                    Equal("Guarded", desktop()[6]);
+                    report(DirectionHealth.Ready);
+                    Equal("Connected", desktop()[2]);
+                    Equal("Ready", desktop()[6]);
+                    service.Dispatch(settings.Fields("directions.apply.v2"));
+                    Equal("Starting", desktop()[2]);
+                    Equal("Connecting", desktop()[6]);
+                    report(DirectionHealth.Blocked);
+                    Equal("Disconnected", desktop()[2]);
+                    Equal("Blocked", desktop()[6]);
+                    report(DirectionHealth.DirectFallback);
+                    Equal("DirectFallback", desktop()[6]);
+                    service.Dispatch(new[] { "directions.stop" });
+                    WaitUntil(() => desktop()[2] == "Off");
+                    Equal("напрямую: VPN выключен", service.Dispatch(new[] { "directions.site-route", "", "203.0.113.42" })[0]);
+                }
+                finally { service.BeginShutdown().GetAwaiter().GetResult(); }
+            }
+        }
+
+        private static void ExplainsSitePolicyAndDns()
+        {
+            using (var trial = new RoutingTrial(socketQuery: (ip, index, request, tcp, stop) =>
+                AnswerA(request, "203.0.113.42")))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                Func<string> describe = () => string.Join("|", session.DescribeSite(RoutingTrial.Work, trial.Site.ToString()));
+                Equal("через «Личный»|12||Личный|остальной трафик|DNS VPN · интерфейс 11|нет наблюдения", describe());
+                session.Forwarder.Resolve(DnsQuestion.AddressQuery(RoutingTrial.Work), false, CancellationToken.None);
+                Equal("через «Работа»|11||Работа|work.test|DNS VPN · интерфейс 11|интерфейс 11", describe());
+                trial.Configure(13);
+                Equal("через «Работа»|13||Работа|work.test|DNS VPN · интерфейс 13|нет наблюдения", describe());
+                var client = new DesktopClient(fields => session.DescribeSite(fields[1], fields[2]), uri => null);
+                client.ResolveHost = name => new[] { trial.Site };
+                client.ConnectSite = ip => new DesktopClient.SiteConnection { Index = 7, Adapter = "Wi-Fi", Milliseconds = 42 };
+                Func<string> check = () => client.Reply("{\"op\":\"check_site\",\"text\":\"private.work.test\"}");
+                var site = (Dictionary<string, object>)new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(check())["site"];
+                var path = (Dictionary<string, object>)site["path"];
+                Equal("13|7|Wi-Fi|42", string.Join("|", path["expected"], path["actual"], path["adapter"], site["milliseconds"]));
+                Reject(trial.HoldAnswer(RoutingTrial.Direct));
+                client.ResolveHost = name => Array.Empty<IPAddress>();
+                string conflict = check();
+                if (!conflict.Contains("общем IP") || !conflict.Contains("work.test") ||
+                    !conflict.Contains("интерфейс 13") || conflict.Contains(RoutingTrial.Direct))
+                    throw new Exception("Explain the conflict for this name alone: " + conflict);
+                trial.Configure(13, sharedDns: true);
+                if (!check().Contains("DNS недоступен"))
+                    throw new Exception("A resolver without a usable path is unavailable.");
+                if (trial.Diagnostics.Snapshot().Any(line => line.Contains(".test") || line.Contains("203.0.113")))
+                    throw new Exception("Site diagnostics escaped into the log.");
+            }
+        }
+
         private static void ReportsACheckedSiteToTheWindow()
         {
             string[] asked = null;
@@ -485,7 +572,7 @@ namespace Commutator
                 }
             }, uri => { throw new IOException("offline"); });
             var json = new JavaScriptSerializer();
-            // A documentation address: nothing answers on it, so the way is the rules' alone.
+            client.ConnectSite = address => null;
             var reply = json.Deserialize<Dictionary<string, object>>(
                 client.Reply("{\"op\":\"check_site\",\"text\":\" 192.0.2.1 \"}"));
             var site = (Dictionary<string, object>)reply["site"];
@@ -493,6 +580,8 @@ namespace Commutator
             Equal("192.0.2.1", (string)site["address"]);
             Equal("False", site["connected"].ToString());
             Equal("через «Работа»", (string)site["via"]);
+            if (!site.ContainsKey("path"))
+                throw new Exception("Windows policy must not be presented as an OS route.");
             Equal("True", site["shared"].ToString());
             if (site["milliseconds"] != null)
                 throw new Exception("A site that did not answer has no time.");
@@ -981,6 +1070,8 @@ namespace Commutator
             var service = new RoutingController(catalog, async (updates, stop, status) =>
             {
                 var baseline = routes;
+                updates.Applied = updates.Current;
+                updates.Health = updates.Current.Items.Where(item => item.Enabled).ToDictionary(item => item.Id, item => DirectionHealth.Ready);
                 status("Ready", Array.Empty<string>());
                 try { await Task.Delay(Timeout.Infinite, stop); }
                 catch (OperationCanceledException) { }
@@ -1027,6 +1118,8 @@ namespace Commutator
             {
                 if (Interlocked.Increment(ref starts) == 2 || dnsUnavailable)
                     SplitDnsProxy.ResolveEndpoints("vpn.example", 7, Array.Empty<IPAddress>(), stop);
+                updates.Applied = updates.Current;
+                updates.Health = updates.Current.Items.Where(item => item.Enabled).ToDictionary(item => item.Id, item => DirectionHealth.Ready);
                 status("Ready", Array.Empty<string>());
                 updates.InitialPolicy.TrySetResult(true);
                 try { await Task.Delay(Timeout.Infinite, stop); }
@@ -2462,10 +2555,12 @@ namespace Commutator
                 network.FailNextAdd = IPAddress.Parse(fallback ? (ipv6 ? "::" : "128.0.0.0") : prefix.Split('/')[0]);
                 configure(personal, work);
                 network.ExpectSitePackets(site, 0);
+                Equal("заблокировано: маршрут ещё не подтверждён", trial.Session.DescribeSite("", site.ToString())[0]);
                 if (network.History.Skip(start).Any(step => step.Permission.Index != 0))
                     throw new Exception("A route was not yet ready when its permission changed.");
                 trial.Session.RetryRoutes();
                 network.ExpectSitePackets(site, 12);
+                Equal("через «Личный»", trial.Session.DescribeSite("", site.ToString())[0]);
                 network.ExpectExit(12);
                 network.FailNextPolicy = true;
                 Reject(() => configure(work, personal));
@@ -4774,6 +4869,7 @@ namespace Commutator
             var service = new RoutingController(catalog, async (updates, stop, status) =>
             {
                 updates.Diagnostics.Record(DnsFailure.NoResolvers, 17);
+                updates.Applied = updates.Current;
                 updates.Health = new Dictionary<string, DirectionHealth> { { "personal", DirectionHealth.Ready } };
                 status("private-server.example 198.51.100.8 sample-password", new[] { "personal", "private-site.example" });
                 await Task.Delay(Timeout.Infinite, stop);

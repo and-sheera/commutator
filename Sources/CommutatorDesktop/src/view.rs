@@ -329,6 +329,8 @@ impl TunnelPhase {
 #[serde(default)]
 pub struct Tunnel {
     pub phase: TunnelPhase,
+    /// Windows reports the applied policy separately from the saved switch.
+    pub traffic: Option<String>,
     /// Why it failed, in the service's words.
     pub message: Option<String>,
     /// Unix seconds of the last phase change.
@@ -532,6 +534,12 @@ impl Row<'_> {
     }
 
     fn state(&self, routing_on: bool, clock: Clock) -> Option<String> {
+        if self.enabled
+            && routing_on
+            && let Some(reason) = self.traffic()
+        {
+            return Some(reason.to_owned());
+        }
         if !self.enabled || self.broken || self.direct() {
             return None;
         }
@@ -554,6 +562,10 @@ impl Row<'_> {
         })
     }
 
+    fn traffic(&self) -> Option<&str> {
+        self.tunnel?.traffic.as_deref()
+    }
+
     /// A tunnel that failed: the row offers the log.
     pub fn shows_log(&self) -> bool {
         self.enabled
@@ -566,6 +578,19 @@ impl Row<'_> {
 
 /// What the state means for traffic, under the directions.
 pub fn summary(phase: Phase, running: bool, rows: &[Row], message: &str) -> String {
+    if matches!(phase, Phase::Starting | Phase::Degraded) {
+        let applied = rows
+            .iter()
+            .filter(|row| row.enabled)
+            .filter_map(|row| {
+                row.traffic()
+                    .map(|reason| format!("«{}»: {reason}", row.name))
+            })
+            .collect::<Vec<_>>();
+        if !applied.is_empty() {
+            return applied.join(", ");
+        }
+    }
     match phase {
         Phase::Off => "Трафик идёт без VPN".into(),
         Phase::Starting => "Подключение VPN…".into(),
@@ -765,10 +790,10 @@ impl Subscription {
 pub struct SiteCheck {
     pub host: String,
     pub address: String,
-    /// false: nothing answered, and `via` is the routing table's account instead of the
-    /// connection's.
+    /// Only macOS consults the routing table when TCP fails.
     pub connected: bool,
     pub via: String,
+    pub path: Option<SitePath>,
     pub milliseconds: Option<i64>,
     /// Another site also resolved to this address.
     pub shared: bool,
@@ -776,9 +801,38 @@ pub struct SiteCheck {
     pub shared_with: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SitePath {
+    expected: u32,
+    actual: u32,
+    adapter: String,
+    direction: String,
+    rule: String,
+    dns: String,
+    dns_query: String,
+}
+
 impl SiteCheck {
+    pub fn confirmed(&self) -> bool {
+        self.connected
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|path| path.actual != 0 && path.actual == path.expected)
+    }
+
     /// The line under the field, as RouteCheckRow words it.
     pub fn line(&self) -> String {
+        if self.path.is_some() && !self.connected {
+            if self.address.is_empty() {
+                return format!("{} — DNS не вернул адрес", self.host);
+            }
+            return format!(
+                "{} → {} · соединение не установилось",
+                self.host, self.address
+            );
+        }
         if !self.connected {
             return format!(
                 "{} → {}: соединение не установилось. По таблице маршрутов — {}.",
@@ -791,11 +845,53 @@ impl SiteCheck {
             .milliseconds
             .map(|ms| format!(" · {ms} мс"))
             .unwrap_or_default();
+        if let Some(path) = &self.path {
+            let observed = match path.actual {
+                0 => "интерфейс не определён".into(),
+                index if path.adapter.is_empty() => format!("интерфейс {index}"),
+                index => format!("интерфейс {index} ({})", path.adapter),
+            };
+            let warning = if path.expected == 0 {
+                " · путь не подтверждён".into()
+            } else if path.actual != path.expected {
+                format!(" · ожидался интерфейс {}", path.expected)
+            } else {
+                String::new()
+            };
+            return format!(
+                "{} → {} · TCP — {observed}{time}{warning}",
+                self.host, self.address
+            );
+        }
         format!("{} → {} · {}{time}", self.host, self.address, self.via)
     }
 
     /// How sharing a CDN address affects the route on this platform.
     pub fn note(&self) -> String {
+        if let Some(path) = &self.path {
+            let mut lines = vec![format!("По правилам — {}", self.via)];
+            if !path.direction.is_empty() && !self.via.contains(&format!("«{}»", path.direction))
+            {
+                lines.push(format!("Направление — «{}»", path.direction));
+            }
+            if !path.rule.is_empty() {
+                lines.push(format!("Правило — {}", path.rule));
+            }
+            lines.push(if path.dns_query.is_empty() {
+                path.dns.clone()
+            } else {
+                format!(
+                    "{} · Последний запрос DNS с ответом — {}",
+                    path.dns, path.dns_query
+                )
+            });
+            if self.shared {
+                lines.push(
+                    "У нескольких сайтов общий IP. При разных путях этот адрес блокируется.".into(),
+                );
+            }
+            return lines.join("\n");
+        }
         if !self.connected || !(self.shared || !self.shared_with.is_empty()) {
             return String::new();
         }

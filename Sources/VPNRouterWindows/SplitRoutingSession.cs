@@ -60,6 +60,7 @@ namespace Commutator
         {
             public AddressPath Path;
             public readonly DnsAddressBinding Dns;
+            public Dictionary<string, string> Queries;
             public Binding(DnsAddressBinding dns = null) { Dns = dns ?? new DnsAddressBinding(); }
         }
 
@@ -271,6 +272,7 @@ namespace Commutator
             lock (gate)
             {
                 policyReady = false;
+                foreach (var binding in bindings.Values) binding.Queries = null;
                 if (retired || protection == null)
                     throw new OpenVpnSessionException("Сеанс сетевой фильтрации Windows остановлен.");
                 // Invalidate in-flight queries even for tunnels removed by this configuration.
@@ -421,6 +423,37 @@ namespace Commutator
                 return policyReady ? policy.DecisionFor(direction) : RoutingDecision.Failed;
         }
 
+        // A running engine and usable DNS do not confirm a route still
+        // withheld by the filters. Leave unaffected directions alone.
+        internal HashSet<RoutingDirection> PendingDirections()
+        {
+            lock (gate)
+            {
+                var pending = new HashSet<RoutingDirection>();
+                if (!policyReady) return pending;
+                foreach (var route in retryRoutes)
+                {
+                    if (route.Prefix == 1) pending.Add(policy.Fallback);
+                    else if (networks.ContainsKey(new IPPrefix(route.Address, route.Prefix)))
+                        pending.Add(policy.ForAddress(route.Address));
+                }
+                foreach (var address in pendingPaths)
+                {
+                    Binding binding;
+                    if (bindings.TryGetValue(address, out binding))
+                        pending.Add(binding.Dns.Resolve(address, policy).Direction);
+                }
+                return pending;
+            }
+        }
+
+        private bool StaticPathBlocked(IPAddress address, bool ipv6)
+        {
+            foreach (var pair in published.Networks)
+                if (pair.Key.Contains(address)) return pair.Value == 0;
+            return (ipv6 ? published.Fallback6 : published.Fallback) == 0;
+        }
+
         private DnsUpstream Upstream(string profile)
         {
             return profile == null ? null : profile == RoutingDirections.Direct ? direct : upstreams[profile];
@@ -559,21 +592,24 @@ namespace Commutator
                     foreach (var pair in bindings.Where(item => item.Value.Dns.HasLiveName(host)))
                     {
                         if (pair.Value.Dns.Resolve(pair.Key, policy).Decision == RoutingDecision.Conflict)
-                            return SharedAddressReply();
+                            return SharedAddressReply(host, pair.Key, pair.Value);
+                        if (pendingPaths.Contains(pair.Key)) binding = pair.Value;
                     }
                     direction = policy.ForName(host);
+                    if (binding != null)
+                        return SiteReply("заблокировано: маршрут ещё не подтверждён", 0, "", host, null, direction, binding);
                 }
                 else if (bindings.TryGetValue(address, out binding))
                 {
                     var match = binding.Dns.Resolve(address, policy);
                     if (match.Decision == RoutingDecision.Conflict)
-                        return SharedAddressReply();
+                        return SharedAddressReply(host, address, binding);
                     if (match.Decision == RoutingDecision.Failed)
-                        return new[] { "заблокировано: не удалось определить путь", "" };
+                        return SiteReply("заблокировано: не удалось определить путь", 0, "", host, address, null, binding);
                     if (pendingPaths.Contains(address))
-                        return new[] { "заблокировано: маршрут ещё не подтверждён", "" };
+                        return SiteReply("заблокировано: маршрут ещё не подтверждён", 0, "", host, address, match.Direction, binding);
                     if (binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
-                        return new[] { "адрес зарезервирован для DNS", "" };
+                        return SiteReply("адрес зарезервирован для DNS", 0, "", host, address, match.Direction, binding);
                     direction = match.Direction;
                     named = match.Named;
                 }
@@ -584,6 +620,9 @@ namespace Commutator
                 var decision = policy.DecisionFor(direction, ipv6);
                 string name = direction == null ? "" : "«" + direction.Name + "»";
                 uint index = PathIndex(decision);
+                if (address != null && index != 0 && (binding == null || binding.Path == null) &&
+                    StaticPathBlocked(address, ipv6))
+                    return SiteReply("заблокировано: маршрут ещё не подтверждён", 0, "", host, address, direction, binding);
                 string description = decision == RoutingDecision.Failed ? "заблокировано: не удалось определить путь" :
                     decision.Reason == RouteReason.NoIPv6 ? "заблокировано: VPN " + name + " не передаёт IPv6" :
                     decision.Reason == RouteReason.Unassigned ? "заблокировано: для " + name + " не выбран VPN" :
@@ -593,9 +632,29 @@ namespace Commutator
                 // Another site's name on this address stays out: the window says only that it
                 // is shared.
                 bool shared = host.Length != 0 && named && binding.Dns.HasOtherLiveName(host);
-                return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture),
-                    shared ? "shared" : "" };
+                return SiteReply(description, index, shared ? "shared" : "", host, address, direction, binding);
             }
+        }
+
+        private string[] SiteReply(string description, uint index, string status, string host,
+            IPAddress address, RoutingDirection direction, Binding binding)
+        {
+            bool live = binding != null && binding.Dns.HasLiveName(host);
+            string rule = policy.DescribeRule(direction, host, address, live || address == null);
+            string dns = "DNS не требуется", query = "нет наблюдения";
+            if (host.Length != 0)
+            {
+                var selection = SelectDns(host);
+                var resolver = selection.Upstream;
+                dns = resolver == null || selection.Servers.Length == 0 ? "DNS недоступен" :
+                    resolver == direct ? "DNS обычной сети" : "DNS VPN";
+                if (selection.ExpectedIndex != 0)
+                    dns += " · интерфейс " + selection.ExpectedIndex;
+                if (live && binding.Queries != null && binding.Queries.ContainsKey(host))
+                    query = binding.Queries[host];
+            }
+            return new[] { description, index == 0 ? "" : index.ToString(CultureInfo.InvariantCulture),
+                status, direction == null ? "" : direction.Name, rule, dns, query };
         }
 
         internal DnsUpstream SelectUpstream(string name)
@@ -671,7 +730,8 @@ namespace Commutator
             return binding;
         }
 
-        internal void AcceptAnswers(string name, DnsUpstream upstream, DnsServer[] servers, IPAddress[] answers)
+        internal void AcceptAnswers(string name, DnsUpstream upstream, DnsServer[] servers, IPAddress[] answers,
+            DnsServer? answeredBy = null)
         {
             lock (gate)
             {
@@ -698,7 +758,19 @@ namespace Commutator
 
                 var now = system.Now;
                 foreach (var address in distinct)
-                    GetBinding(address).Dns.Observe(name, now);
+                {
+                    var binding = GetBinding(address);
+                    binding.Dns.Observe(name, now);
+                    // This evidence belongs to a validated reply, not to the
+                    // selected resolver or a socket that failed to bind.
+                    if (answeredBy.HasValue)
+                    {
+                        if (binding.Queries == null)
+                            binding.Queries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        binding.Queries[name] = answeredBy.Value.TunnelQuery == null
+                            ? "интерфейс " + answeredBy.Value.Index : "через VPN без отдельного сокета DNS";
+                    }
+                }
                 if (distinct.Length != 0 && ApplyPaths(false, distinct))
                     UpdateResolvers();
                 foreach (var address in distinct)
@@ -716,10 +788,11 @@ namespace Commutator
         private static readonly IPPrefix IPv4LinkLocal = new IPPrefix(IPAddress.Parse("169.254.0.0"), 16);
         internal const string SharedAddressConflict = "conflict";
 
-        private static string[] SharedAddressReply()
+        private string[] SharedAddressReply(string host, IPAddress address, Binding binding)
         {
-            return new[] { "заблокировано: сайтам на общем IP нужны разные пути. " +
-                "Недоступны все сайты на этом адресе, даже из направления «Напрямую»", "", SharedAddressConflict };
+            return SiteReply("заблокировано: сайтам на общем IP нужны разные пути. " +
+                "Недоступны все сайты на этом адресе, даже из направления «Напрямую»", 0, SharedAddressConflict,
+                host, address, host.Length == 0 ? null : policy.ForAddress(address, host), binding);
         }
 
         private AddressPath HostPath(IPAddress address, Binding binding)

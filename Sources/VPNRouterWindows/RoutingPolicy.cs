@@ -157,6 +157,27 @@ namespace Commutator
             return DirectionAt(core.Select(core.MatchDomain(name)));
         }
 
+        // Explain only the winner chosen by the core. Never look up or print
+        // another site's domain to explain a shared address.
+        public string DescribeRule(RoutingDirection direction, string host, IPAddress address, bool named)
+        {
+            if (direction == null) return "остальной трафик";
+            int rank = Array.IndexOf(active, direction);
+            foreach (var rules in new[] { user[rank], server[rank] })
+            {
+                string source = rules == server[rank] ? "OpenVPN · " : "";
+                if (named)
+                    foreach (var domain in rules.Domains)
+                        if (host == domain || host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase))
+                            return source + domain;
+                if (address != null)
+                    foreach (var network in rules.Networks.Select(IPPrefix.From).Concat(rules.Networks6))
+                        if (network.Contains(address))
+                            return source + network;
+            }
+            return direction == Fallback ? "остальной трафик" : "DNS-привязка адреса";
+        }
+
         public RoutingDecision DecisionFor(RoutingDirection direction, bool isIPv6 = false)
         {
             RoutingDecision decision;

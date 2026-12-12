@@ -307,7 +307,10 @@ namespace Commutator
                     }
                     var enabled = applied.Items.Where(item => item.Enabled).ToArray();
                     var decisions = enabled.ToDictionary(item => item.Id, routing.DecisionFor);
+                    var pending = routing.PendingDirections();
                     var health = enabled.ToDictionary(item => item.Id, item =>
+                        decisions[item.Id] == RoutingDecision.Failed ? DirectionHealth.Failed :
+                        pending.Contains(item) ? DirectionHealth.Pending :
                         decisions[item.Id].Health(ready.Contains(item.Profile)), StringComparer.Ordinal);
                     var rest = enabled.FirstOrDefault(item => item.Id == applied.Fallback);
                     bool restReady = routing.DecisionFor(rest).Health(ready.Contains(applied.FallbackProfile)) == DirectionHealth.Ready;
@@ -327,6 +330,7 @@ namespace Commutator
                             {
                                 if (!states.TryGetValue(item.Profile, out state))
                                     state = "Нет подключения";
+                                if (health[item.Id] == DirectionHealth.Pending) state = "Часть маршрутов не подтверждена · Трафик по ним заблокирован";
                                 if (health[item.Id] == DirectionHealth.Blocked) state += " · Трафик заблокирован";
                                 if (health[item.Id] == DirectionHealth.DirectFallback) state += " · Прямой выход";
                             }

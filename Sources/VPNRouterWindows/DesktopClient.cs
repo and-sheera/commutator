@@ -35,6 +35,15 @@ namespace Commutator
         private readonly int parentId;
         private readonly Func<string[], string[]> pipe;
         private readonly OverviewChecks overview;
+        internal Func<string, IPAddress[]> ResolveHost = ResolveSite;
+        internal Func<IPAddress, SiteConnection> ConnectSite = Connect;
+
+        internal sealed class SiteConnection
+        {
+            public long Milliseconds;
+            public uint Index;
+            public string Adapter = "";
+        }
         // Where Windows starts the window at login; tests point it elsewhere.
         internal string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValue = "Commutator";
@@ -555,66 +564,84 @@ namespace Commutator
                 if (host.Length == 0 || !host.Contains("."))
                     throw new OpenVpnSessionException("Укажите полное имя сайта или IP-адрес.");
             }
-            var addresses = literal == null ? ResolveSite(host) : new[] { literal };
-            string label = literal == null ? host : literal.ToString();
-            if (addresses.Length == 0)
+            var addresses = literal == null ? ResolveHost(host) : new[] { literal };
+            IPAddress tested = addresses.FirstOrDefault();
+            SiteConnection connection = null;
+            foreach (var address in addresses.Distinct().Take(3))
             {
-                var decision = Send("directions.site-route", host, "");
-                if (decision.Length > 2 && decision[2] == SplitRoutingSession.SharedAddressConflict)
-                    throw new OpenVpnSessionException(label + " — " + decision[0] + ".");
-                throw new OpenVpnSessionException("DNS не вернул адрес для " + label + ".");
+                connection = ConnectSite(address);
+                if (connection == null) continue;
+                tested = address;
+                break;
             }
 
-            IPAddress tested = addresses[0], source = null;
-            long? milliseconds = null;
-            foreach (var address in addresses.Distinct().Take(3))
+            string ip = tested == null ? "" : tested.ToString();
+            var decision = Send("directions.site-route", host, ip);
+            uint expected;
+            UInt32.TryParse(decision[1], out expected);
+            var path = new
+            {
+                expected,
+                actual = connection == null ? 0 : connection.Index,
+                adapter = connection == null ? "" : connection.Adapter,
+                direction = decision.ElementAtOrDefault(3) ?? "",
+                rule = decision.ElementAtOrDefault(4) ?? "",
+                dns = decision.ElementAtOrDefault(5) ?? (literal == null ? "Назначение DNS неизвестно" : "DNS не требуется"),
+                dns_query = literal == null ? decision.ElementAtOrDefault(6) ?? "нет наблюдения" : ""
+            };
+            return new ClientReply { site_rule_host = host, site = new
+            {
+                host = literal == null ? host : ip, address = ip, connected = connection != null,
+                via = decision[0], path, milliseconds = connection == null ? (long?)null : connection.Milliseconds,
+                shared = decision.ElementAtOrDefault(2) == "shared"
+            } };
+        }
+
+        private static SiteConnection Connect(IPAddress address)
+        {
+            try
             {
                 using (var connection = new TcpClient(address.AddressFamily))
                 {
-                    try
+                    var watch = Stopwatch.StartNew();
+                    var pending = connection.BeginConnect(address, 443, null, null);
+                    using (var ready = pending.AsyncWaitHandle)
                     {
-                        var watch = Stopwatch.StartNew();
-                        var pending = connection.BeginConnect(address, 443, null, null);
-                        using (var ready = pending.AsyncWaitHandle)
-                        {
-                            if (!ready.WaitOne(1200))
-                                continue;
-                            connection.EndConnect(pending);
-                        }
-                        milliseconds = watch.ElapsedMilliseconds;
-                        tested = address;
-                        source = ((IPEndPoint)connection.Client.LocalEndPoint).Address;
-                        break;
+                        if (!ready.WaitOne(1200)) return null;
+                        connection.EndConnect(pending);
                     }
-                    catch (SocketException) { }
+                    var result = new SiteConnection { Milliseconds = watch.ElapsedMilliseconds };
+                    var adapter = SourceAdapter(((IPEndPoint)connection.Client.LocalEndPoint).Address);
+                    if (adapter != null)
+                    {
+                        result.Adapter = adapter.Name;
+                        result.Index = (uint)Math.Max(0, AdapterIndex(adapter));
+                    }
+                    return result;
                 }
             }
-            bool shared;
-            string via = DescribeSiteRoute(host, tested, source, out shared);
-            // The macOS window's RouteCheck: the line under the field is worded by the window.
-            return new ClientReply { site_rule_host = host, site = new { host = label, address = tested.ToString(),
-                connected = source != null, via, milliseconds, shared } };
+            catch (SocketException) { return null; }
+        }
+
+        private static NetworkInterface SourceAdapter(IPAddress source)
+        {
+            // A local address shared by several adapters proves no particular path.
+            try
+            {
+                var matches = NetworkInterface.GetAllNetworkInterfaces().Where(candidate =>
+                    candidate.GetIPProperties().UnicastAddresses.Any(entry => entry.Address.Equals(source))).Take(2).ToArray();
+                return matches.Length == 1 ? matches[0] : null;
+            }
+            catch (NetworkInformationException) { return null; }
         }
 
         private string DescribeSiteRoute(string host, IPAddress address, IPAddress source)
         {
-            bool shared;
-            return DescribeSiteRoute(host, address, source, out shared);
-        }
-
-        // The way as the macOS window names it: the rules' way and the adapter the connection
-        // took, or both when they differ. Without a connection, the rules alone say it.
-        private string DescribeSiteRoute(string host, IPAddress address, IPAddress source, out bool shared)
-        {
             var decision = Send("directions.site-route", host, address.ToString());
-            shared = decision.Length > 2 && decision[2] == "shared";
-            if (source == null)
-                return decision[0];
-            var adapter = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(candidate =>
-                candidate.GetIPProperties().UnicastAddresses.Any(entry => entry.Address.Equals(source)));
+            var adapter = SourceAdapter(source);
             uint expected;
             if (adapter == null)
-                return "локальный адрес " + source + ", по правилам — " + decision[0];
+                return "интерфейс не определён, по правилам — " + decision[0];
             if (UInt32.TryParse(decision[1], out expected) && AdapterIndex(adapter) == expected)
                 return decision[0] + " (" + adapter.Name + ")";
             return "интерфейс «" + adapter.Name + "», по правилам — " + decision[0];
@@ -665,12 +692,14 @@ namespace Commutator
         {
             switch (state.Health)
             {
-                case "Connecting": return new { phase = "connecting" };
+                case "Guarded": return new { phase = "connecting", traffic = "подключение · трафик заблокирован" };
+                case "Pending": return new { phase = "connecting", traffic = "неподтверждённые маршруты заблокированы" };
+                case "Connecting": return new { phase = "connecting", traffic = "применение настроек · путь не подтверждён" };
                 case "Ready": return new { phase = "connected" };
-                case "Blocked":
-                case "DirectFallback": return new { phase = "reconnecting" };
-                case "DnsUnavailable": return new { phase = "error", message = "DNS недоступен" };
-                case "Failed": return new { phase = "error", message = state.Detail };
+                case "Blocked": return new { phase = "reconnecting", traffic = "VPN недоступен · трафик заблокирован" };
+                case "DirectFallback": return new { phase = "reconnecting", traffic = "VPN недоступен · разрешён прямой выход" };
+                case "DnsUnavailable": return new { phase = "error", traffic = "DNS недоступен" };
+                case "Failed": return new { phase = "error", traffic = state.Detail };
                 default: return null;
             }
         }

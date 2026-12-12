@@ -201,7 +201,7 @@ namespace Commutator
         }
     }
 
-    internal enum DirectionHealth { Connecting, Ready, DnsUnavailable, Blocked, DirectFallback, Failed }
+    internal enum DirectionHealth { Connecting, Guarded, Pending, Ready, DnsUnavailable, Blocked, DirectFallback, Failed }
     internal enum RoutingHealth { Initial, Offline, Off, Starting, Connected, Partial, Disconnected, Stopping, Cleanup, Failed }
 
     // Kept only until the user's explicit stop. No routes, adapter indices,

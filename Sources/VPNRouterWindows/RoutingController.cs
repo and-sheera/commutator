@@ -34,7 +34,8 @@ namespace Commutator
         private string latestStateEvent;
         private IReadOnlyDictionary<string, DirectionRules> serverRules = new Dictionary<string, DirectionRules>();
         private IReadOnlyDictionary<string, DirectionHealth> directionHealth = new Dictionary<string, DirectionHealth>();
-        private bool directionDegraded, reported;
+        private bool directionDegraded;
+        private RoutingDirections reportedSettings;
         private string[] directionStates = Array.Empty<string>();
         private string phase = Off, message = OffMessage;
 
@@ -471,7 +472,7 @@ namespace Commutator
             directionUpdates = new RoutingUpdates(settings, memory);
             directionHealth = directionUpdates.Health;
             directionDegraded = false;
-            reported = false;
+            reportedSettings = null;
             dnsDiagnostics = directionUpdates.Diagnostics;
             stateEvents.Clear();
             latestStateEvent = null;
@@ -491,7 +492,7 @@ namespace Commutator
                         directionStates = states;
                         directionHealth = updates.Health;
                         directionDegraded = updates.Degraded;
-                        reported = true;
+                        reportedSettings = updates.Applied;
                         serverRules = updates.ServerRules;
                         RecordState();
                     }
@@ -1127,6 +1128,8 @@ namespace Commutator
         {
             switch (health)
             {
+                case DirectionHealth.Guarded: return "подключение · трафик заблокирован";
+                case DirectionHealth.Pending: return "не все маршруты подтверждены";
                 case DirectionHealth.Ready: return "подключён";
                 case DirectionHealth.DnsUnavailable: return "DNS недоступен";
                 case DirectionHealth.Blocked: return "трафик заблокирован";
@@ -1145,7 +1148,10 @@ namespace Commutator
                 return RoutingHealth.Cleanup;
             if (phase == Stopping)
                 return RoutingHealth.Stopping;
-            if (!reported)
+            // A status from the previous settings cannot confirm the new path,
+            // even when a direction kept its ID across the edit.
+            if (reportedSettings != directionUpdates.Current || reportedSettings.Items.Any(item =>
+                item.Enabled && !directionHealth.ContainsKey(item.Id)))
                 return RoutingHealth.Starting;
             var health = directionHealth.Values;
             if (directionDegraded || health.Any(state => state != DirectionHealth.Ready))
@@ -1157,7 +1163,16 @@ namespace Commutator
         private string[] DesktopStatus()
         {
             var status = DirectionSnapshot();
-            return status.Take(2).Concat(new[] { DesktopHealth().ToString(), subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) })
+            var health = DesktopHealth();
+            var header = status.Take(2).Concat(new[] { health.ToString(), subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) });
+            if (health == RoutingHealth.Starting)
+            {
+                var pending = guarded && reportedSettings == null ? DirectionHealth.Guarded : DirectionHealth.Connecting;
+                return header.Concat(directionUpdates.Current.Items.Where(item => item.Enabled)
+                    .SelectMany(item => new[] { item.Id, "", pending.ToString() })).ToArray();
+            }
+            if (phase != Active) return header.ToArray();
+            return header
                 .Concat(Enumerable.Range(0, (status.Length - 2) / 2).SelectMany(index =>
                 {
                     int offset = 2 + index * 2;

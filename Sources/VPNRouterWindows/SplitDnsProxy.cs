@@ -177,7 +177,7 @@ namespace Commutator
                         continue;
                     }
                     var addresses = question.Answers(answer);
-                    routing.AcceptAnswers(question.Name, upstream, servers, addresses);
+                    routing.AcceptAnswers(question.Name, upstream, servers, addresses, server);
                     if (addresses.Length != 0)
                         question.CapAnswerTtl(answer, DnsAddressBinding.Lifetime);
                     return answer;
