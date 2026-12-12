@@ -560,7 +560,7 @@ namespace Commutator
             if (addresses.Length == 0)
             {
                 var decision = Send("directions.site-route", host, "");
-                if (decision.Length > 2 && decision[2] == "conflict")
+                if (decision.Length > 2 && decision[2] == SplitRoutingSession.SharedAddressConflict)
                     throw new OpenVpnSessionException(label + " — " + decision[0] + ".");
                 throw new OpenVpnSessionException("DNS не вернул адрес для " + label + ".");
             }

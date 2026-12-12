@@ -59,7 +59,7 @@ namespace Commutator
 
         private sealed class AddressPath : IEquatable<AddressPath>
         {
-            public static readonly AddressPath Conflict = new AddressPath(0, false, false);
+            public static readonly AddressPath Blocked = new AddressPath(0, false, false);
             public readonly uint Index;
             public readonly bool Resolver, Traffic;
 
@@ -344,7 +344,8 @@ namespace Commutator
             }
             Binding binding;
             return bindings.TryGetValue(address, out binding) && binding.Path != null &&
-                binding.Path.Resolver && binding.Path.Index == upstream.Index &&
+                (binding.Path.Resolver || (upstream == direct && endpoints.ContainsKey(address))) &&
+                binding.Path.Index == upstream.Index &&
                 ResolverRouteIsUsable(address, upstream.Index);
         }
 
@@ -529,19 +530,24 @@ namespace Commutator
                 if (address == null)
                 {
                     // A conflicting lookup returned SERVFAIL, so the client only has the name.
-                    if (bindings.Values.Any(item => item.Path == AddressPath.Conflict && item.Dns.HasLiveName(host)))
-                        return new[] { SharedAddressMessage, "", "conflict" };
+                    foreach (var pair in bindings.Where(item => item.Value.Dns.HasLiveName(host)))
+                    {
+                        if (pair.Value.Dns.Resolve(pair.Key, policy).Decision == RoutingDecision.Conflict)
+                            return SharedAddressReply();
+                    }
                     direction = policy.ForName(host);
                 }
                 else if (bindings.TryGetValue(address, out binding))
                 {
-                    if (binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
-                        return new[] { "адрес зарезервирован для DNS", "" };
                     var match = binding.Dns.Resolve(address, policy);
                     if (match.Decision == RoutingDecision.Conflict)
-                        return new[] { SharedAddressMessage, "", "conflict" };
+                        return SharedAddressReply();
+                    if (match.Decision == RoutingDecision.Failed)
+                        return new[] { "заблокировано: не удалось определить путь", "" };
                     if (pendingPaths.Contains(address))
                         return new[] { "заблокировано: маршрут ещё не подтверждён", "" };
+                    if (binding.Path != null && binding.Path.Resolver && !binding.Path.Traffic)
+                        return new[] { "адрес зарезервирован для DNS", "" };
                     direction = match.Direction;
                     named = match.Named;
                 }
@@ -691,19 +697,25 @@ namespace Commutator
             }
         }
 
-        private const string SharedAddressMessage =
-            "заблокировано: сайтам на общем IP нужны разные пути. Недоступны все сайты на этом адресе, даже из направления «Напрямую»";
+        internal const string SharedAddressConflict = "conflict";
+
+        private static string[] SharedAddressReply()
+        {
+            return new[] { "заблокировано: сайтам на общем IP нужны разные пути. " +
+                "Недоступны все сайты на этом адресе, даже из направления «Напрямую»", "", SharedAddressConflict };
+        }
 
         private AddressPath HostPath(IPAddress address, Binding binding)
         {
             if (endpoints.ContainsKey(address))
-                return new AddressPath(direct.Index, networkDns.Contains(address), false);
+                return new AddressPath(direct.Index, false, false);
             var match = binding.Dns.Resolve(address, policy);
-            if (match.Decision == RoutingDecision.Conflict)
-                return AddressPath.Conflict;
+            DnsUpstream resolver;
+            if (match.Decision == RoutingDecision.Conflict || match.Decision == RoutingDecision.Failed)
+                return resolvers.TryGetValue(address, out resolver)
+                    ? new AddressPath(resolver.Index, true, false) : AddressPath.Blocked;
             bool named = match.Named;
             uint index = PathIndex(match.Decision);
-            DnsUpstream resolver;
             if (resolvers.TryGetValue(address, out resolver) &&
                 (resolver == direct || !named || index == resolver.Index))
             {
@@ -747,12 +759,19 @@ namespace Commutator
             foreach (var address in changes.Keys.ToArray())
             {
                 var previous = bindings[address].Path;
-                if (previous == null || previous.Index != 0) continue;
+                if (previous == null || (previous.Index != 0 && previous.Traffic)) continue;
                 var next = changes[address];
+                // A resolver-only socket is checked on its bound interface by CanUseResolver.
+                if (next != null && !next.Traffic) continue;
                 uint index = next == null
                     ? PathIndex(policy.DecisionFor(policy.ForAddress(address), IPPrefix.Host(address).IsIPv6))
                     : next.Index;
-                if (index != 0 && !UsesExpectedRoute(address, index, DnsFailure.RouteNotSelected))
+                if (index == 0 || UsesExpectedRoute(address, index, DnsFailure.RouteNotSelected)) continue;
+                // A failed site check must not strand the DNS proxy behind the
+                // temporary block when its bound route to the gateway still works.
+                if (next != null && next.Resolver)
+                    changes[address] = new AddressPath(index, true, false);
+                else
                     changes.Remove(address);
             }
             protection.ForgetDestinations(changes.Where(pair => pair.Value == null).Select(pair => pair.Key));

@@ -21,7 +21,7 @@ namespace Commutator
             SecurityDescriptor = 14, V4Mask = 0x100, V6Mask = 0x101;
         private const uint DynamicSession = 1, LoopbackFlag = 1, ClearActionRight = 8, RpcAuthWinNT = 10;
         internal const byte DefaultWeight = 0, UniqueLocalWeight = 1, FallbackWeight = 2, NetworkWeight = 3, HostWeight = 4,
-            DnsBlockWeight = 8, EssentialWeight = 12;
+            DnsBlockWeight = 8, EssentialWeight = 12, ClosedHostWeight = 13;
         /// Link-local and multicast never leave the link, whatever interface carries them.
         internal static readonly IPPrefix[] LinkScope6 =
             { new IPPrefix(IPAddress.Parse("fe80::"), 10), new IPPrefix(IPAddress.Parse("ff00::"), 8) };
@@ -35,6 +35,7 @@ namespace Commutator
         private static readonly Guid Receive6 = new Guid("a3b42c97-9f04-4672-b87e-cee9c483257f");
         private static readonly Guid OutboundPacketV4 = new Guid("1e5c9fae-8a84-4135-a331-950b54229ecd");
         private static readonly Guid OutboundPacketV6 = new Guid("a3b3ab6b-3564-488c-9117-f34e82142763");
+        private static readonly Guid OutboundTransportV4 = new Guid("09e61aea-d214-46e2-9b21-b26b0b2f28c8");
         private static readonly Guid AppId = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
         private static readonly Guid UserId = new Guid("af043a0a-b34d-4f86-979c-c90371af6e66");
         private static readonly Guid Flags = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
@@ -372,24 +373,33 @@ namespace Commutator
         private IEnumerable<ulong> AddPath(IPAddress address, uint index, bool resolver, bool allowTraffic)
         {
             bool v6 = address.AddressFamily == AddressFamily.InterNetworkV6;
-            if (index != 0)
+            if (index == 0)
             {
-                ulong luid = Luid(index);
+                // Invalidation must also outweigh the bootstrap packet permit for network DNS.
                 foreach (Guid ale in Ale(v6))
-                {
-                    if (allowTraffic)
-                        yield return Add(ale, HostWeight, Permit, Number(LocalInterface, luid), Address(address));
-                    else
-                        yield return Add(ale, HostWeight, Block, Address(address));
-                    if (resolver && index != networkIndex)
-                        yield return Add(ale, EssentialWeight, Permit, Number(LocalInterface, luid), Address(address),
-                            Scalar(RemotePort, UInt16, DnsPort));
-                }
-                yield return Add(Packet(v6), HostWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
+                    yield return Add(ale, ClosedHostWeight, Block, Address(address));
+                yield return Add(Packet(v6), ClosedHostWeight, Block, Address(address));
+                yield break;
             }
+            ulong luid = Luid(index);
+            foreach (Guid ale in Ale(v6))
+            {
+                if (allowTraffic)
+                    yield return Add(ale, HostWeight, Permit, Number(LocalInterface, luid), Address(address));
+                else
+                    yield return Add(ale, HostWeight, Block, Address(address));
+                if (resolver && index != networkIndex)
+                    yield return Add(ale, EssentialWeight, Permit, Number(LocalInterface, luid), Address(address),
+                        Scalar(RemotePort, UInt16, DnsPort));
+            }
+            // ALE restricts new connections. The IP layer cannot distinguish DNS
+            // from previously authorized site traffic on the same adapter.
+            if (resolver && !allowTraffic && !v6)
+                yield return Add(OutboundTransportV4, HostWeight, Block, Address(address),
+                    Scalar(RemotePort, UInt16, DnsPort, NotEqual));
+            yield return Add(Packet(v6), HostWeight, Permit, Address(address), Scalar(InterfaceIndex, UInt32, index));
             // This also blocks previously authorized flows when the chosen path changes.
-            yield return index == 0 ? Add(Packet(v6), HostWeight, Block, Address(address)) :
-                Add(Packet(v6), HostWeight, Block, Address(address), Scalar(InterfaceIndex, UInt32, index, NotEqual));
+            yield return Add(Packet(v6), HostWeight, Block, Address(address), Scalar(InterfaceIndex, UInt32, index, NotEqual));
         }
 
         private static Guid[] Ale(bool v6) { return v6 ? AleLayers6 : AleLayers; }

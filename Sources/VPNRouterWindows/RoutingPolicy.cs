@@ -38,12 +38,7 @@ namespace Commutator
             bool block = direction == null || direction.BlockWhenDown;
             var input = new { path, family, block, ipv6 = tunnel != null && tunnel.SupportsIPv6,
                 own_dns = tunnel != null && tunnel.HasTunnelDns };
-            Dictionary<string, object> reply;
-            try { reply = call("route_decision", input) as Dictionary<string, object>; }
-            catch (OpenVpnSessionException) { return Failed; }
-            catch (InvalidDataException) { return Failed; }
-            catch (ArgumentException) { return Failed; }
-            catch (InvalidOperationException) { return Failed; }
+            var reply = RoutingPolicy.TryDecision(call, "route_decision", input) as Dictionary<string, object>;
 
             // A missing, old or malformed reply cannot grant an ordinary exit to a VPN.
             object traffic, resolver, reason;
@@ -140,6 +135,16 @@ namespace Commutator
             }
         }
 
+        // A missing decision is never an implicit direct exit.
+        internal static object TryDecision(Func<string, object, object> call, string operation, object input)
+        {
+            try { return call(operation, input); }
+            catch (OpenVpnSessionException) { return null; }
+            catch (InvalidDataException) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+        }
+
         public RoutingDirection ForName(string name)
         {
             return DirectionAt(core.Select(core.MatchDomain(name)));
@@ -159,7 +164,12 @@ namespace Commutator
 
         public RoutingDirection ForAddress(IPAddress address, string name = null)
         {
-            return DirectionAt(core.Select(core.MatchAddress(address, name == null ? -1 : core.MatchDomain(name))));
+            return DirectionAt(AddressRank(address, name));
+        }
+
+        private int AddressRank(IPAddress address, string name)
+        {
+            return core.Select(core.MatchAddress(address, name == null ? -1 : core.MatchDomain(name)));
         }
 
         public AddressMatch ForKnownAddress(IPAddress address, IEnumerable<string> live, IEnumerable<string> expired)
@@ -170,14 +180,14 @@ namespace Commutator
             var ranks = new HashSet<int>();
             foreach (string name in live)
             {
-                int rank = core.Select(core.MatchAddress(address, core.MatchDomain(name)));
+                int rank = AddressRank(address, name);
                 ranks.Add(rank < 0 ? active.Length : rank);
             }
             int network = core.MatchAddress(address, -1);
             bool unclaimed = ranks.Count == 0 && network < 0;
             foreach (string name in expired)
             {
-                int rank = core.Select(core.MatchAddress(address, core.MatchDomain(name)));
+                int rank = AddressRank(address, name);
                 var decision = DecisionFor(DirectionAt(rank), ipv6);
                 // A remembered block must survive a new answer for a different site.
                 if (rank >= 0 && decision.Reason == RouteReason.Outage && (unclaimed || decision.Profile == null))
@@ -197,15 +207,11 @@ namespace Commutator
                     string profile = DecisionFor(owner(rank), ipv6).Profile;
                     return new { rank, path = profile == null ? null : profile.ToUpperInvariant() };
                 }).ToArray();
-                object result;
-                try { result = call("address_owner", claims); }
-                catch (OpenVpnSessionException) { result = null; }
-                catch (InvalidDataException) { result = null; }
-                catch (ArgumentException) { result = null; }
-                catch (InvalidOperationException) { result = null; }
-                if (!(result is int) || (int)result != ranks.Min() ||
-                    claims.Any(claim => !String.Equals(claim.path, claims[0].path, StringComparison.OrdinalIgnoreCase)))
+                object result = TryDecision(call, "address_owner", claims);
+                if (Equals(result, "conflict"))
                     return new AddressMatch(null, RoutingDecision.Conflict, true);
+                if (!(result is int) || (int)result != ranks.Min() || claims.Any(claim => claim.path != claims[0].path))
+                    return new AddressMatch(null, RoutingDecision.Failed, true);
                 winner = (int)result;
             }
             var selected = owner(winner);

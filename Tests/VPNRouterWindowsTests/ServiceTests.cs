@@ -28,6 +28,8 @@ namespace Commutator
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-shared-ip" }))
             {
                 ChecksSharedAddressIsolation();
+                ChecksConflictOnResolver();
+                ChecksInvalidAddressOwner();
                 ChecksConflictRecovery();
                 ChecksSharedAddressRuleChanges();
                 Console.WriteLine("OK: conflicting A and AAAA answers block the address before SERVFAIL.");
@@ -2775,6 +2777,60 @@ namespace Commutator
                 trial.Configure(11, connected: false);
                 if (network.History.Skip(start).Any(step => step.Permission.Index != 0))
                     throw new Exception("A shared address remained accessible: " + first + " / " + second);
+
+                // Neither site asks again. The old flow ends, but the fallback
+                // still has to be verified before forgetting the host block.
+                trial.Configure(11);
+                network.Open.Clear();
+                network.RedirectedHost = site;
+                trial.Advance(61);
+                trial.Session.MaintainBindings();
+                Equal("0", network.Paths[site]);
+                network.RedirectedHost = null;
+                trial.Session.RetryRoutes();
+                network.ExpectExit(12);
+                if (network.Paths.ContainsKey(site))
+                    throw new Exception("The expired conflict still overrides the fallback.");
+            }
+        }
+
+        private static void ChecksConflictOnResolver()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var session = trial.Session;
+                var network = trial.Network;
+                trial.Configure(11);
+                var direct = session.SelectUpstream(RoutingTrial.Direct);
+                var work = session.SelectUpstream(RoutingTrial.Work);
+                var resolver = direct.Servers.Single().Address;
+                network.Watched = resolver;
+                session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { resolver });
+                network.ExpectExit(7);
+                network.Open.Add(resolver);
+                Reject(() => session.AcceptAnswers(RoutingTrial.Work, work, work.Servers, new[] { resolver }));
+                network.ExpectExit(0);
+                Equal("7 control", network.Paths[resolver]);
+                Equal("conflict", session.DescribeSite("", resolver.ToString())[2]);
+                Equal("7", direct.Servers.Single().Index.ToString());
+                network.Open.Clear();
+                trial.Advance(61);
+                session.MaintainBindings();
+                Equal("7 control", network.Paths[resolver]);
+                Equal("7", direct.Servers.Single().Index.ToString());
+            }
+        }
+
+        private static void ChecksInvalidAddressOwner()
+        {
+            using (var trial = new RoutingTrial((operation, request) =>
+                operation == "address_owner" ? null : RoutingCore.Call(operation, request)))
+            {
+                trial.Configure(11);
+                trial.Answer(RoutingTrial.Work);
+                Reject(trial.HoldAnswer(RoutingTrial.Direct));
+                trial.Network.ExpectExit(0);
+                Equal("заблокировано: не удалось определить путь", trial.Session.DescribeSite("", trial.Site.ToString())[0]);
             }
         }
 
@@ -2830,6 +2886,8 @@ namespace Commutator
                 trial.Advance(31);
                 trial.Session.MaintainBindings();
                 Equal("0", network.Paths[trial.Site]);
+                if (trial.Session.DescribeSite(RoutingTrial.Work, "")[0].Contains("общем IP"))
+                    throw new Exception("An unconfirmed route is no longer a shared address conflict.");
                 network.RedirectedHost = null;
                 trial.Session.RetryRoutes();
                 network.ExpectExit(11);
@@ -3114,7 +3172,9 @@ namespace Commutator
                 var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "direct.test");
                 var rest = new RoutingDirection("rest", "Личный", true, "rest.conf", "");
                 var settings = new RoutingDirections("rest", new[] { direct, rest });
-                var tunnels = new[] { new KeyValuePair<string, DnsUpstream>("rest.conf", new DnsUpstream(25) { Connected = true }) };
+                var tunnels = new[] { new KeyValuePair<string, DnsUpstream>("rest.conf", new DnsUpstream(25) {
+                    Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") }
+                }) };
                 session.Configure(settings, tunnels);
 
                 Equal("7 via 0.0.0.0", system.Route("192.0.2.1/32"));
@@ -3125,6 +3185,18 @@ namespace Commutator
                 Equal("7", server.Index.ToString());
                 Equal("7 control", system.Paths[resolver]);
                 Equal("0", diagnostics.Snapshot().Length.ToString());
+
+                // Even when two sites collide on the gateway, unrelated lookups
+                // must still reach the DNS socket bound to the physical adapter.
+                var personal = session.SelectUpstream("personal.test");
+                Reject(() => session.AcceptAnswers("direct.test", upstream, upstream.Servers, new[] { resolver }));
+                Equal("7 control", system.Paths[resolver]);
+                Reject(() => session.AcceptAnswers("personal.test", personal, personal.Servers, new[] { resolver }));
+                Equal("7 control", system.Paths[resolver]);
+                Equal("7", upstream.Servers.Single().Index.ToString());
+                system.Clock = system.Clock.AddSeconds(61);
+                session.MaintainBindings();
+                Equal("7", upstream.Servers.Single().Index.ToString());
 
                 system.Routes.RemoveWhere(route => route.Address.Equals(resolver));
                 system.DropRedirectedHostRoute = true;
