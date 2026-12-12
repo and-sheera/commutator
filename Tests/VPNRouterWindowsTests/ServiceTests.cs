@@ -4,7 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
-using System.Net.Sockets;
+using System.Net.NetworkInformation;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -32,7 +32,13 @@ namespace Commutator
             {
                 RecordsBothTcpTables();
                 SkipsLocalAndDuplicateTraffic();
-                Console.WriteLine("OK: TCP traffic over IPv4 and IPv6.");
+                RecordsConnectionsWithTheirRoutes();
+                string trafficCatalog = Path.Combine(Path.GetTempPath(), "commutator-traffic-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(trafficCatalog);
+                try { KeepsTrafficInMemoryAndOutOfTheReport(trafficCatalog); }
+                finally { Directory.Delete(trafficCatalog, true); }
+                ReportsRecordedTrafficToTheWindow();
+                Console.WriteLine("OK: «Трафик» records TCP over IPv4 and IPv6 with owner and route, in memory and out of the log.");
                 if (args.Length != 0) return 0;
             }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-diagnostics" }))
@@ -181,10 +187,6 @@ namespace Commutator
                 ChecksEachDirectionThroughItsOwnResolver(catalog);
                 ChecksTheServerOnlyWhereTheEngineCan(catalog);
                 Console.WriteLine("OK: a direction's check names its way and its DNS, and the server check is offered only for Xray.");
-                RecordsConnectionsWithTheirRoutes();
-                KeepsTrafficInMemoryAndOutOfTheReport(catalog);
-                ReportsRecordedTrafficToTheWindow();
-                Console.WriteLine("OK: «Трафик» records connections with their owner, name and route, in memory and out of the log.");
                 ReportsBothTunnelsAndRetriesCleanup(catalog);
                 Console.WriteLine("OK: both tunnel states are visible and the desktop can turn routing off after a cleanup failure.");
                 ReportsStartupErrorAfterRollback(catalog);
@@ -4735,15 +4737,23 @@ namespace Commutator
 
         private static TrafficMonitor FakeTraffic(List<string> asked)
         {
-            var ethernet = new TrafficInterface { Index = 5, Name = "Ethernet", Addresses = new[] { IPAddress.Parse("192.168.1.5") } };
-            var vpn4 = new TrafficInterface { Index = 20, Tunnel = true, Addresses = new[] { IPAddress.Parse("10.8.0.2") } };
-            var vpn6 = new TrafficInterface { Index = 40, Tunnel = true, Addresses = new[] { IPAddress.Parse("fd00::2") } };
-            var other = new TrafficInterface { Index = 30, Name = "Другой VPN", Tunnel = true, Addresses = new[] { IPAddress.Parse("10.9.0.2") } };
+            var adapters = new[]
+            {
+                new TrafficAdapter { Name = "Ethernet", Addresses = new[] { IPAddress.Parse("192.168.1.5") },
+                    Supports = family => family == NetworkInterfaceComponent.IPv4, IPv4Index = () => 5 },
+                new TrafficAdapter { Tunnel = true, Addresses = new[] { IPAddress.Parse("10.8.0.2") },
+                    Supports = family => family == NetworkInterfaceComponent.IPv4, IPv4Index = () => 20 },
+                new TrafficAdapter { Tunnel = true, Addresses = new[] { IPAddress.Parse("fd00::2") },
+                    Supports = family => family == NetworkInterfaceComponent.IPv6, IPv6Index = () => 40,
+                    IPv4Index = () => { throw new Exception("IPv6-only adapter has no IPv4 properties."); } },
+                new TrafficAdapter { Name = "Другой VPN", Tunnel = true,
+                    Addresses = new[] { IPAddress.Parse("10.9.0.2"), IPAddress.Parse("fd00::3") },
+                    Supports = family => true, IPv4Index = () => 30, IPv6Index = () => 30 }
+            };
             return new TrafficMonitor(
                 pid => pid == 4 ? new TrafficOwner { App = "System", System = true } :
                     new TrafficOwner { App = "Safari", Path = @"C:\Program Files\Safari\safari.exe" },
-                local => SystemTraffic.InterfaceOf(local, family => family == AddressFamily.InterNetworkV6
-                    ? new[] { vpn6 } : new[] { ethernet, vpn4, other }),
+                () => adapters,
                 (address, found) =>
                 {
                     asked.Add(address.ToString());
@@ -4780,6 +4790,8 @@ namespace Commutator
                 if (tableClass != 5 || (family != 2 && family != 23))
                     throw new Exception("Expected a TCP table with owners.");
                 byte[] bytes = family == 2 ? ipv4 : ipv6;
+                if (bytes == null)
+                    return 50;
                 if (table == IntPtr.Zero || size < bytes.Length)
                 {
                     size = bytes.Length;
@@ -4790,26 +4802,29 @@ namespace Commutator
             };
         }
 
+        private static readonly byte[] Tcp4Sample = {
+            1,0,0,0,
+            5,0,0,0, 192,168,1,5, 192,1,0,0, 192,0,2,8, 1,187,0,0, 100,0,0,0
+        };
+
         private static void RecordsBothTcpTables()
         {
             // MIB_TCPROW_OWNER_PID and MIB_TCP6ROW_OWNER_PID have different field orders.
-            byte[] ipv4 = {
-                1,0,0,0,
-                5,0,0,0, 192,168,1,5, 192,1,0,0, 192,0,2,8, 1,187,0,0, 100,0,0,0
-            };
             byte[] ipv6 = {
                 1,0,0,0,
                 0xfd,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2, 0,0,0,0, 192,2,0,0,
                 0x20,1,0xd,0xb8,0,0,0,0,0,0,0,0,0,0,0,9, 0,0,0,0, 32,251,0,0,
                 3,0,0,0, 45,1,0,0
             };
-            var sample = SystemTraffic.Connections(TcpTables(ipv4, ipv6));
+            var sample = SystemTraffic.Connections(TcpTables(Tcp4Sample, ipv6));
             var monitor = FakeTraffic(new List<string>());
             monitor.Record(sample, Routes(true, 20, 40), DateTime.UtcNow);
             var rows = TrafficRows(monitor.Fields());
             Equal("2", rows.Length.ToString());
             Equal("100|Safari|443|Напрямую (Ethernet)", DescribeTraffic(rows.Single(row => row[7] == "192.0.2.8")));
             Equal("301|Safari|8443|Дом", DescribeTraffic(rows.Single(row => row[7] == "2001:db8::9")));
+            Equal("2001:db8::9", SystemTraffic.Connections(TcpTables(null, ipv6)).Single().Remote.ToString());
+            Equal("192.0.2.8", SystemTraffic.Connections(TcpTables(Tcp4Sample, null)).Single().Remote.ToString());
         }
 
         private static string DescribeTraffic(string[] row)
@@ -4819,15 +4834,11 @@ namespace Commutator
 
         private static void SkipsLocalAndDuplicateTraffic()
         {
-            byte[] ipv4 = {
-                1,0,0,0,
-                5,0,0,0, 192,168,1,5, 192,1,0,0, 192,0,2,8, 1,187,0,0, 100,0,0,0
-            };
             byte[] ipv6;
             using (var buffer = new MemoryStream())
             using (var table = new BinaryWriter(buffer))
             {
-                var peers = new[] { "::ffff:192.0.2.8", "::ffff:127.0.0.1", "::", "::1", "fe80::1", "fd00::2", "2001:db8::1" };
+                var peers = new[] { "::ffff:192.0.2.8", "::ffff:127.0.0.1", "::", "::1", "fe80::1", "fd00::2", "fd00::3", "2001:db8::1" };
                 table.Write(peers.Length);
                 foreach (string peer in peers)
                 {
@@ -4845,7 +4856,7 @@ namespace Commutator
             }
             var asked = new List<string>();
             var monitor = FakeTraffic(asked);
-            var sample = SystemTraffic.Connections(TcpTables(ipv4, ipv6));
+            var sample = SystemTraffic.Connections(TcpTables(Tcp4Sample, ipv6));
             monitor.Record(sample, Routes(true), DateTime.UtcNow);
             Equal("192.0.2.8", String.Join("|", TrafficRows(monitor.Fields()).Select(row => row[7])));
             Equal("192.0.2.8", String.Join("|", asked));

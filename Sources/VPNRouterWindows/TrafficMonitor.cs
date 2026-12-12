@@ -33,7 +33,16 @@ namespace Commutator
         public uint Index;
         public string Name = "";
         public bool Tunnel;
-        public IEnumerable<IPAddress> Addresses;
+    }
+
+    // Both endpoints must be checked against the same snapshot of local addresses.
+    internal sealed class TrafficAdapter
+    {
+        public IPAddress[] Addresses;
+        public string Name = "";
+        public bool Tunnel;
+        public Func<NetworkInterfaceComponent, bool> Supports;
+        public Func<int> IPv4Index, IPv6Index;
     }
 
     // What the routing session knows at a sample: the directions behind each tunnel interface,
@@ -69,7 +78,7 @@ namespace Commutator
         private static readonly TimeSpan Quiet = TimeSpan.FromMinutes(5);
         private readonly object gate = new object();
         private readonly Func<int, TrafficOwner> owners;
-        private readonly Func<IPAddress, TrafficInterface> interfaces;
+        private readonly Func<IEnumerable<TrafficAdapter>> adapters;
         private readonly Action<IPAddress, Action<string>> lookupReverse;
         private readonly int ownPid;
         private readonly List<TrafficEntry> entries = new List<TrafficEntry>();
@@ -81,18 +90,18 @@ namespace Commutator
         private readonly Dictionary<uint, string> tunnels = new Dictionary<uint, string>();
         private bool firstSample = true;
 
-        public TrafficMonitor(Func<int, TrafficOwner> owners, Func<IPAddress, TrafficInterface> interfaces,
+        public TrafficMonitor(Func<int, TrafficOwner> owners, Func<IEnumerable<TrafficAdapter>> adapters,
             Action<IPAddress, Action<string>> lookupReverse, int ownPid)
         {
             this.owners = owners;
-            this.interfaces = interfaces;
+            this.adapters = adapters;
             this.lookupReverse = lookupReverse;
             this.ownPid = ownPid;
         }
 
         public static TrafficMonitor ForSystem()
         {
-            return new TrafficMonitor(SystemTraffic.Owner, SystemTraffic.InterfaceOf, SystemTraffic.LookupReverse,
+            return new TrafficMonitor(SystemTraffic.Owner, SystemTraffic.Adapters, SystemTraffic.LookupReverse,
                 Process.GetCurrentProcess().Id);
         }
 
@@ -134,11 +143,12 @@ namespace Commutator
                 var owned = new Dictionary<int, TrafficOwner>();
                 var fresh = new List<TrafficEntry>();
                 var faces = new Dictionary<IPAddress, TrafficInterface>();
+                var snapshot = adapters().ToArray();
+                var localAddresses = new HashSet<IPAddress>(snapshot.SelectMany(adapter => adapter.Addresses));
                 foreach (var connection in sample)
                 {
-                    TrafficInterface face;
-                    if (!faces.TryGetValue(connection.Local, out face))
-                        faces[connection.Local] = face = interfaces(connection.Local);
+                    if (localAddresses.Contains(connection.Remote))
+                        continue;
                     string key = connection.Pid + "|" + connection.Remote + "|" + connection.Port + "|" + connection.Local;
                     // A long-lived connection is in every sample; it is news the first time, and
                     // again only after five quiet minutes.
@@ -147,6 +157,9 @@ namespace Commutator
                     lastSeen[key] = now;
                     if (known && now - seen < Quiet)
                         continue;
+                    TrafficInterface face;
+                    if (!faces.TryGetValue(connection.Local, out face))
+                        faces[connection.Local] = face = SystemTraffic.InterfaceOf(connection.Local, snapshot);
                     TrafficOwner owner;
                     if (!owned.TryGetValue(connection.Pid, out owner))
                         owned[connection.Pid] = owner = owners(connection.Pid);
@@ -298,24 +311,11 @@ namespace Commutator
                         return;
                     for (int i = 0; i < count; i++)
                     {
-                        // MIB_TCP6ROW_OWNER_PID puts state after both scoped endpoints.
-                        // MIB_TCPROW_OWNER_PID starts with state. Both end with the PID.
                         IntPtr row = table + 4 + i * stride;
-                        int state = Marshal.ReadInt32(row, v6 ? 48 : 0);
-                        if (state != Established && state != SynSent)
-                            continue;
-                        var remote = v6 ? Address6(row + 24) : new IPAddress((uint)Marshal.ReadInt32(row + 12));
-                        var local = v6 ? Address6(row) : new IPAddress((uint)Marshal.ReadInt32(row + 4));
-                        if (!SplitRoutingSession.IsUnicast(remote) || local.Equals(remote))
-                            continue;
-                        IntPtr port = row + (v6 ? 44 : 16);
-                        found.Add(new TrafficConnection
-                        {
-                            Local = local,
-                            Remote = remote,
-                            Port = (Marshal.ReadByte(port) << 8) | Marshal.ReadByte(port + 1),
-                            Pid = Marshal.ReadInt32(row + (stride - 4))
-                        });
+                        var connection = v6 ? Tcp6Row(row) : Tcp4Row(row);
+                        if (connection != null && SplitRoutingSession.IsUnicast(connection.Remote) &&
+                            !connection.Local.Equals(connection.Remote))
+                            found.Add(connection);
                     }
                     return;
                 }
@@ -324,6 +324,41 @@ namespace Commutator
                     Marshal.FreeHGlobal(table);
                 }
             }
+        }
+
+        // MIB_TCPROW_OWNER_PID starts with state.
+        private static TrafficConnection Tcp4Row(IntPtr row)
+        {
+            int state = Marshal.ReadInt32(row);
+            if (state != Established && state != SynSent)
+                return null;
+            return new TrafficConnection
+            {
+                Local = new IPAddress((uint)Marshal.ReadInt32(row + 4)),
+                Remote = new IPAddress((uint)Marshal.ReadInt32(row + 12)),
+                Port = Port(row + 16),
+                Pid = Marshal.ReadInt32(row + 20)
+            };
+        }
+
+        // MIB_TCP6ROW_OWNER_PID puts state after both scoped endpoints.
+        private static TrafficConnection Tcp6Row(IntPtr row)
+        {
+            int state = Marshal.ReadInt32(row + 48);
+            if (state != Established && state != SynSent)
+                return null;
+            return new TrafficConnection
+            {
+                Local = Address6(row),
+                Remote = Address6(row + 24),
+                Port = Port(row + 44),
+                Pid = Marshal.ReadInt32(row + 52)
+            };
+        }
+
+        private static int Port(IntPtr field)
+        {
+            return (Marshal.ReadByte(field) << 8) | Marshal.ReadByte(field + 1);
         }
 
         private static IPAddress Address6(IntPtr endpoint)
@@ -386,36 +421,42 @@ namespace Commutator
             };
         }
 
-        public static TrafficInterface InterfaceOf(IPAddress local)
+        public static TrafficInterface InterfaceOf(IPAddress local, IEnumerable<TrafficAdapter> adapters)
         {
-            return InterfaceOf(local, Interfaces);
-        }
-
-        internal static TrafficInterface InterfaceOf(IPAddress local, Func<AddressFamily, IEnumerable<TrafficInterface>> interfaces)
-        {
-            return interfaces(local.AddressFamily).FirstOrDefault(face => face.Addresses.Contains(local));
-        }
-
-        private static IEnumerable<TrafficInterface> Interfaces(AddressFamily family)
-        {
-            bool v6 = family == AddressFamily.InterNetworkV6;
-            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            bool v6 = local.AddressFamily == AddressFamily.InterNetworkV6;
+            foreach (var adapter in adapters)
             {
-                if (!adapter.Supports(v6 ? NetworkInterfaceComponent.IPv6 : NetworkInterfaceComponent.IPv4))
+                if (!adapter.Addresses.Contains(local) ||
+                    !adapter.Supports(v6 ? NetworkInterfaceComponent.IPv6 : NetworkInterfaceComponent.IPv4))
                     continue;
-                IPInterfaceProperties properties;
-                int index;
                 try
                 {
-                    properties = adapter.GetIPProperties();
-                    index = v6 ? properties.GetIPv6Properties().Index : properties.GetIPv4Properties().Index;
+                    return new TrafficInterface
+                    {
+                        Index = (uint)(v6 ? adapter.IPv6Index() : adapter.IPv4Index()),
+                        Name = adapter.Name,
+                        Tunnel = adapter.Tunnel
+                    };
                 }
                 catch (NetworkInformationException) { continue; }
+            }
+            return null;
+        }
+
+        public static IEnumerable<TrafficAdapter> Adapters()
+        {
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                IPInterfaceProperties properties;
+                try { properties = adapter.GetIPProperties(); }
+                catch (NetworkInformationException) { continue; }
                 string description = adapter.Description ?? "";
-                yield return new TrafficInterface
+                yield return new TrafficAdapter
                 {
-                    Addresses = properties.UnicastAddresses.Select(entry => entry.Address),
-                    Index = (uint)index,
+                    Addresses = properties.UnicastAddresses.Select(entry => entry.Address).ToArray(),
+                    Supports = adapter.Supports,
+                    IPv4Index = () => properties.GetIPv4Properties().Index,
+                    IPv6Index = () => properties.GetIPv6Properties().Index,
                     Name = adapter.Name,
                     // Another VPN program's adapter, as an utun on the Mac.
                     Tunnel = adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
