@@ -1361,11 +1361,11 @@ impl Shell {
             return Next::Nothing;
         }
         let live = window.get_live_routes().iter().collect::<Vec<_>>();
-        let set = |row: &mut Route| {
-            row.vpn = target.as_str().into();
-            row.enabled = true;
-        };
         if !slot.is_empty() {
+            let set = |row: &mut Route| {
+                row.vpn = target.as_str().into();
+                row.enabled = true;
+            };
             let Some(old) = live
                 .iter()
                 .find(|row| row.id == slot)
@@ -1408,15 +1408,19 @@ impl Shell {
                 .find(|row| row.vpn.is_empty() && row.id == fallback)
                 .or_else(|| live.iter().find(|row| row.vpn.is_empty()))
         };
-        if let Some(waiting) = waiting.map(|row| row.id.clone()) {
+        if let Some(waiting) = waiting {
             return self.apply_now(
                 window,
                 |row| {
                     // The saved slot can still be empty after the user chose a VPN in the draft.
-                    if row.id != waiting || !row.vpn.is_empty() {
+                    if row.id != waiting.id || !row.vpn.is_empty() {
                         return false;
                     }
-                    set(row);
+                    row.vpn = target.as_str().into();
+                    // A switch changed in the draft takes precedence over automatic activation.
+                    if row.enabled == waiting.enabled {
+                        row.enabled = true;
+                    }
                     true
                 },
                 None,
@@ -3422,11 +3426,10 @@ mod tests {
             harness.next_request(),
             json!({"op":"import_file","direction":""})
         );
-        snapshot["profiles"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":"office","name":"Офис","kind":"openvpn"}));
-        snapshot["choices"] = snapshot["profiles"].clone();
+        let office = json!({"id":"office","name":"Офис","kind":"openvpn"});
+        for list in ["profiles", "choices"] {
+            snapshot[list].as_array_mut().unwrap().push(office.clone());
+        }
         let Next::Send(save) = harness.reply(
             "import_file",
             json!({"state":snapshot,"imported":{"id":"office","kind":"openvpn"}}),
@@ -3520,6 +3523,29 @@ mod tests {
         assert_eq!(save["fallback"], "home");
         harness.reply("save_routes", json!({"error":"Отказ"}));
         assert_eq!(harness.draft()[1].vpn, "profile");
+        assert!(harness.window.get_dirty());
+    }
+
+    #[test]
+    fn openvpn_import_keeps_a_pending_switch_off_when_saving_fails() {
+        let snapshot = state(
+            false,
+            json!([
+                {"id":"work","name":"Работа","vpn":"","enabled":true,"block":true,"rules":""}
+            ]),
+        );
+        let harness = Harness::new(snapshot.clone());
+        harness.open_routes(0);
+        switch(&harness.window, "Направление включено").invoke_accessible_default_action();
+        settle();
+        assert!(!harness.draft()[0].enabled);
+
+        let save = import_openvpn(&harness, snapshot);
+        assert_eq!(save["routes"][0]["enabled"], true);
+        assert_eq!(save["routes"][0]["vpn"], "office");
+        harness.reply("save_routes", json!({"error":"Отказ"}));
+        assert!(harness.overview(0).enabled);
+        assert!(!harness.draft()[0].enabled);
         assert!(harness.window.get_dirty());
     }
 
