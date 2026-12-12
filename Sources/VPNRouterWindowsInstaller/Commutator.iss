@@ -264,8 +264,6 @@ begin
   begin
     if InstallOutput = '' then
       InstallOutput := 'Установка завершилась ошибкой (код ' + IntToStr(ExitCode) + ').';
-    if UpdateVersion <> '' then
-      InstallOutput := InstallOutput + #13#10 + 'Откройте «Коммутатор» из меню «Пуск».';
     FailInstallation(InstallOutput);
   end;
   Applied := True;

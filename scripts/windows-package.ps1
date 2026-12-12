@@ -245,11 +245,11 @@ function Start-InstalledService($Handle, [bool]$Resume) {
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     do {
         $state = [IO.File]::ReadAllText($routingUpdate)
-        if ($state -eq 'restored') { return }
         $Handle.Refresh()
         if ($state -eq 'failed' -or $Handle.Status -ne 'Running') {
             throw 'Служба не смогла восстановить маршрутизацию.'
         }
+        if ($state -eq 'restored') { return }
         Start-Sleep -Milliseconds 250
     } while ($elapsed.Elapsed -lt [TimeSpan]::FromMinutes(5))
     throw 'Служба не подтвердила восстановление маршрутизации.'
@@ -265,6 +265,38 @@ function Stop-InstalledService($Handle) {
     }
     if ($Handle.Status -notin 'Stopped', 'StopPending') { $Handle.Stop() }
     $Handle.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+}
+
+function Set-PackageFile([string]$Source, [string]$Destination) {
+    # Stage on the destination volume. Even rollback must leave the backup intact.
+    $temporary = $Destination + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::Copy($Source, $temporary)
+        if (![IO.File]::Exists($Destination)) {
+            [IO.File]::Move($temporary, $Destination)
+            return
+        }
+        # As in AtomicFile.Commit, scanners briefly hold newly installed files during rollback.
+        for ($delay = 10; ; $delay *= 2) {
+            try {
+                [IO.File]::Replace($temporary, $Destination, [NullString]::Value)
+                return
+            }
+            catch [IO.IOException] {
+                if ($delay -gt 320 -or ($_.Exception.HResult -band 0xffff) -notin 32, 33, 1175) { throw }
+                Start-Sleep -Milliseconds $delay
+            }
+        }
+    }
+    catch {
+        [IO.File]::Delete($temporary)
+        throw
+    }
+}
+
+function Get-LegacyRoutingRollback {
+    $candidate = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Commutator.exe')))
+    $candidate.GetType('Commutator.LegacyRoutingRollback', $true)
 }
 
 function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publisher, [string]$Rollback) {
@@ -305,7 +337,6 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     $link.IconLocation = "$appExe,0"
     $link.Save()
     $updates = [ordered]@{
-        'Commutator.exe' = $appExe
         'commutator_routing.dll' = Join-Path $appDirectory 'commutator_routing.dll'
         'CommutatorDesktop.exe' = $desktopExe
         'Commutator.lnk' = $shortcut
@@ -316,6 +347,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         'THIRD_PARTY_NOTICES.md' = Join-Path $maintenance 'THIRD_PARTY_NOTICES.md'
         'THIRD_PARTY_LICENSES.txt' = Join-Path $maintenance 'THIRD_PARTY_LICENSES.txt'
     }
+    $backups = @{}
     foreach ($name in $updates.Keys) {
         $path = $updates[$name]
         if (Test-Path -LiteralPath $path) {
@@ -323,7 +355,8 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 throw "Неожиданный тип файла $name."
             }
-            [IO.File]::Copy($path, (Join-Path $Rollback $name))
+            $backups[$name] = Join-Path $Rollback $name
+            [IO.File]::Copy($path, $backups[$name])
         }
     }
 
@@ -331,11 +364,26 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     $changed = [Collections.Generic.List[string]]::new()
     $restartOld = $service.State -eq 'Running'
     $captureRouting = $restartOld -and $null -ne $UpdateVersion
+    $enabledPath = Join-Path $profilesDirectory 'routing-enabled'
+    $legacy = $backups.ContainsKey('setup-windows.ps1') -and
+        -not [IO.File]::ReadAllText($backups['setup-windows.ps1']).Contains('--recover-network')
+    $handoff = $null
+    $savedExe = Join-Path $Rollback 'Commutator.exe'
+    $keep = Join-Path $Rollback 'KeepRollback'
+    $withdrawn = $false
     $candidateStarted = $false
+    $publishing = $false
     $resume = $false
+    # Reserve the backup before any changes, even if a later error leaves the disk full.
+    [IO.File]::WriteAllText($keep, '')
     $handle = Get-Service -Name $serviceName
     try {
         if ($captureRouting) { [IO.File]::WriteAllText($routingUpdate, 'prepare') }
+        # A legacy service loses all its filters on stop, even before the first file swap.
+        if ($legacy -and (Test-Path -LiteralPath $enabledPath -PathType Leaf)) {
+            $handoff = Get-LegacyRoutingRollback
+            $handoff::Protect()
+        }
         Stop-InstalledService $handle
         if ($captureRouting) {
             $state = [IO.File]::ReadAllText($routingUpdate)
@@ -343,32 +391,49 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             $resume = $state -eq 'active'
         }
         $stopped = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
-        if ($stopped.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $profilesDirectory 'dns-policy.v1'))) {
+        # A manual retry can find the service stopped and the previous routing intent still protected.
+        if (Test-Path -LiteralPath $enabledPath -PathType Leaf) { $resume = $true }
+        if ($stopped.State -ne 'Stopped' -or $stopped.ExitCode -ne 0 -or
+            (Test-Path -LiteralPath (Join-Path $profilesDirectory 'dns-policy.v1'))) {
             throw 'Служба не подтвердила штатную остановку. Повторите после восстановления сети.'
         }
         Assert-DesktopClosed
-        foreach ($name in $updates.Keys) {
-            $changed.Add($name)
-            [IO.File]::Copy((Join-Path $PSScriptRoot $name), $updates[$name], $true)
+        # Both SCM and the desktop use this entry point. Publish it last in either direction.
+        if (Test-Path -LiteralPath $appExe) {
+            $file = Get-Item -LiteralPath $appExe -Force
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Неожиданный тип файла Commutator.exe.'
+            }
+            [IO.File]::Move($appExe, $savedExe)
+            $withdrawn = $true
         }
+        foreach ($name in $updates.Keys) {
+            Set-PackageFile (Join-Path $PSScriptRoot $name) $updates[$name]
+            $changed.Add($name)
+        }
+        Set-PackageFile (Join-Path $PSScriptRoot 'Commutator.exe') $appExe
         $candidateStarted = $true
         Start-InstalledService $handle $resume
+        $publishing = $true
         Set-ItemProperty -LiteralPath $packageKey -Name DisplayVersion -Value $Version
         Set-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher -Value $Publisher
         if ($uninstallRecord) {
             Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $Version
         }
+        [IO.File]::Delete($keep)
     }
     catch {
         $failure = $_
         try {
-            if ($changed.Count) {
+            if ($candidateStarted) {
                 Stop-InstalledService $handle
-                foreach ($name in $changed) {
-                    $backup = Join-Path $Rollback $name
-                    if (Test-Path -LiteralPath $backup) { [IO.File]::Copy($backup, $updates[$name], $true) }
-                    else { [IO.File]::Delete($updates[$name]) }
-                }
+                [IO.File]::Delete($appExe)
+            }
+            foreach ($name in $changed) {
+                if ($backups.ContainsKey($name)) { Set-PackageFile $backups[$name] $updates[$name] }
+                else { [IO.File]::Delete($updates[$name]) }
+            }
+            if ($publishing) {
                 Set-ItemProperty -LiteralPath $packageKey -Name DisplayVersion -Value $Record.DisplayVersion
                 if ($uninstallRecord) {
                     Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $uninstallRecord.DisplayVersion
@@ -380,29 +445,30 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
                 }
                 else { Set-ItemProperty -LiteralPath $packageKey -Name UpdatePublisher -Value $Record.UpdatePublisher }
             }
+            if ($withdrawn) { Set-PackageFile $savedExe $appExe }
+            if (![IO.File]::Exists($appExe)) { throw 'Файл службы отсутствует.' }
             $handle.Refresh()
             if ($restartOld -and $handle.Status -eq 'Stopped') {
-                # The previous setup script and service have just been restored together.
-                # Older services have their own dynamic sublayer and cannot retire the new guard.
-                if ($candidateStarted -and (Test-Path -LiteralPath (Join-Path $profilesDirectory 'routing-enabled')) -and
-                    -not [IO.File]::ReadAllText($appSetup).Contains('--recover-network')) {
-                    $candidate = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Commutator.exe')))
-                    $handoff = $candidate.GetType('Commutator.LegacyRoutingRollback', $true)
+                if ($legacy -and (Test-Path -LiteralPath $enabledPath -PathType Leaf)) {
+                    if (!$handoff) { $handoff = Get-LegacyRoutingRollback }
                     $captureRouting = $true
                     $handoff::Resume([Action]{ Start-InstalledService $handle $true })
                 }
                 else { Start-InstalledService $handle $resume }
             }
+            elseif ($restartOld -and ($handoff -or $handle.Status -ne 'Running')) {
+                throw 'Служба не подтвердила восстановление после остановки.'
+            }
+            [IO.File]::Delete($keep)
         }
         catch {
-            [IO.File]::WriteAllText((Join-Path $Rollback 'KeepRollback'), '')
-            throw "$failure Откат обновления не завершился: $_. Резервные копии сохранены в $Rollback."
+            throw "$failure Откат обновления не завершился. $_ Резервные копии сохранены в $Rollback. Устраните причину ошибки и повторно запустите установщик."
         }
-        throw "$failure Прежняя версия сохранена."
+        throw "$failure Прежняя версия сохранена. Откройте «Коммутатор» из меню «Пуск»."
     }
     finally {
         $handle.Dispose()
-        if ($captureRouting) { Remove-Item -LiteralPath $routingUpdate -Force -ErrorAction SilentlyContinue }
+        if ($captureRouting -or $resume) { Remove-Item -LiteralPath $routingUpdate -Force -ErrorAction SilentlyContinue }
     }
 }
 

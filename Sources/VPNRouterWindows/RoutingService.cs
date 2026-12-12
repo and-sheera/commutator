@@ -16,13 +16,18 @@ namespace Commutator
     // sublayer. Keep it blocked until its own dynamic filters have been acknowledged.
     public static class LegacyRoutingRollback
     {
+        public static void Protect()
+        {
+            // This legacy service has neither an owner SID nor a way to remove a
+            // persistent guard on the next boot if rollback itself is interrupted.
+            LeakProtection.SetGuard(GuardMode.UntilReboot);
+        }
+
         public static void Resume(Action waitForPolicy)
         {
             string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Commutator");
             string executable = Path.Combine(directory, "Commutator.exe");
-            // This legacy service has neither an owner SID nor a way to remove a
-            // persistent guard on the next boot if rollback itself is interrupted.
-            LeakProtection.SetGuard(GuardMode.UntilReboot);
+            Protect();
             var gateway = WindowsIPv4.ReadRoutes().Single(route => route.Mask == 0 && route.NextHop != 0);
             var dns = SplitRoutingSession.NetworkDnsOf(gateway.InterfaceIndex);
             ResumeWithDns(new LeakProtection(gateway.InterfaceIndex), dns, executable, waitForPolicy, LeakProtection.SetGuard);
