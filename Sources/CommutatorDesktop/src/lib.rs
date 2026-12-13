@@ -4493,7 +4493,7 @@ mod tests {
             "Системный компонент…",
             AccessibleRole::Button
         ));
-        assert!(exists(window, "1.2.3", AccessibleRole::Text), "«Версия»");
+        assert!(exists(window, "Версия 1.2.3", AccessibleRole::Text));
         assert!(exists(
             window,
             "Без этого после перезагрузки Windows VPN выключен, пока вы не откроете приложение",
@@ -4592,7 +4592,7 @@ mod tests {
         );
         assert!(exists(
             window,
-            "Удалит приложение, системный компонент, профили и настройки и вернёт сеть в состояние до установки.",
+            "Вместе с приложением удалятся профили, настройки и системный компонент. Сеть вернётся в состояние до установки.",
             AccessibleRole::Text
         ));
         harness.reply("manage", json!({"state": state(false, json!([]))}));
@@ -6107,6 +6107,59 @@ mod tests {
 
     const MIN_WINDOW: slint::LogicalSize = slint::LogicalSize::new(740., 520.);
     const DEFAULT_WINDOW: slint::LogicalSize = slint::LogicalSize::new(1050., 650.);
+
+    #[test]
+    fn extra_editor_height_goes_to_rules() {
+        let mut direct = route("direct", "Напрямую", true, "");
+        direct["vpn"] = json!("direct");
+        let harness = Harness::new(state(false, json!([direct])));
+        harness.open_routes(0);
+        let window = &harness.window;
+        let measure = |height| {
+            harness.resize(slint::LogicalSize::new(DEFAULT_WINDOW.width, height));
+            let title = element(window, "Для остального трафика", AccessibleRole::Text);
+            let detail = element(
+                window,
+                &switch(window, "Для остального трафика")
+                    .accessible_description()
+                    .unwrap(),
+                AccessibleRole::Text,
+            );
+            let gap =
+                detail.absolute_position().y - title.absolute_position().y - title.size().height;
+            assert!((0.0..=4.0).contains(&gap), "unexpected gap {gap}");
+            let rules = field(window, "Правила");
+            (rules.absolute_position().y, rules.size().height)
+        };
+        let (top, height) = measure(DEFAULT_WINDOW.height);
+        let (tall_top, tall_height) = measure(DEFAULT_WINDOW.height + 300.);
+        assert_eq!(top, tall_top);
+        assert!(tall_height > height);
+    }
+
+    #[test]
+    fn general_actions_share_a_column_when_details_wrap() {
+        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+            let harness = Harness::new(general_state());
+            let window = &harness.window;
+            harness.resize(size);
+            window.set_page(3);
+            window.set_update_message("Установлена последняя версия".into());
+            settle();
+            harness.scroll_down(button(window, "Применить"), size.height);
+            let check = button(window, "Проверить сейчас");
+            let remove = button(window, "Удалить Коммутатор…");
+            assert_eq!(check.absolute_position().x, remove.absolute_position().x);
+            assert_eq!(check.size(), remove.size());
+            assert_inside_window(window, check);
+            assert_inside_window(window, remove);
+            window.set_uninstall_supported(false);
+            settle();
+            assert!(exists(window, "Обновления", AccessibleRole::Text));
+            assert!(!exists(window, "Удаление приложения", AccessibleRole::Text));
+            assert_inside_window(window, button(window, "Проверить сейчас"));
+        }
+    }
 
     fn assert_inside_window(window: &DesktopWindow, control: ElementHandle) {
         let bounds = window
