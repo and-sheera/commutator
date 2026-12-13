@@ -476,7 +476,8 @@ namespace Commutator
             directionDegraded = false;
             reportedSettings = null;
             dnsDiagnostics = directionUpdates.Diagnostics;
-            stateEvents.Clear();
+            // ResumeIfWanted supplies the network identity after recording why routing restarted.
+            if (identity == null) stateEvents.Clear();
             latestStateEvent = null;
             RecordState();
             stop = new CancellationTokenSource();

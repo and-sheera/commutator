@@ -72,6 +72,7 @@ namespace Commutator
                 ChecksOperatorAgainWhenNetworkReturns();
                 RestoresAnIndirectOperatorAfterMembershipIsConfirmed();
                 RestoresOnlyForTheOperatorWhoEnabledRouting();
+                KeepsRecoveryEventsUntilManualStart();
                 DoesNotBorrowAnotherOperatorsLogin();
                 Console.WriteLine("OK: only the operator who enabled routing controls its boot policy.");
                 if (args.Length != 0) return 0;
@@ -3617,6 +3618,10 @@ namespace Commutator
                 service.NetworkChanged();
                 cleanup.TrySetResult(true);
                 WaitUntil(() => starts == (int)HandoffStage.Replacement && service.Dispatch(new[] { "directions.status" })[1] == "Ready");
+                var report = service.Dispatch(new[] { "directions.diagnostic-report" });
+                if (report.Count(line => line.Contains("Изменилась сеть: перезапуск маршрутизации")) != 1 ||
+                    report.Count(line => line.Contains("Восстановление включённой маршрутизации")) != 1)
+                    throw new Exception("Network change and automatic recovery must survive the new session.");
                 lateStatus();
                 Equal("Ready", service.Dispatch(new[] { "directions.status" })[1]);
                 Reject(lateAnswer);
@@ -3638,6 +3643,8 @@ namespace Commutator
                 identity = "restored";
                 service.NetworkChanged();
                 WaitUntil(() => starts == (int)HandoffStage.Reconnected && service.Dispatch(new[] { "directions.status" })[1] == "Ready");
+                if (!service.Dispatch(new[] { "directions.diagnostic-report" }).Any(line => line.Contains("Пропала сеть")))
+                    throw new Exception("Network loss is missing after recovery.");
                 network.ExpectExit(14);
                 service.SetSuspended(true);
                 WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
@@ -3811,6 +3818,23 @@ namespace Commutator
                 network.ExpectExit(7);
                 if (service.ResumeIfWanted().Result || service.ResumeSavedDirections().Result)
                     throw new Exception("A revoked operator cannot restore VPN, including during an update.");
+            }
+        }
+
+        private static void KeepsRecoveryEventsUntilManualStart()
+        {
+            using (var trial = new OperatorTrial())
+            {
+                trial.Restart().StartSavedDirections(Alice).GetAwaiter().GetResult();
+                var service = trial.Restart();
+                Func<bool> hasRecovery = () => service.Dispatch(new[] { "directions.diagnostic-report" })
+                    .Any(line => line.Contains("Восстановление включённой маршрутизации"));
+                if (!service.ResumeIfWanted().Result || !hasRecovery())
+                    throw new Exception("Service restart is missing from the diagnostic report.");
+                service.Dispatch(new[] { "directions.stop" }, Alice);
+                WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "off");
+                service.StartSavedDirections(Bob).GetAwaiter().GetResult();
+                if (hasRecovery()) throw new Exception("A manual start kept the previous operator's history.");
             }
         }
 
