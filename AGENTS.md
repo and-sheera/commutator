@@ -28,6 +28,8 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 В Windows уведомления и подсказка трея используют подтверждённый `tunnel.outcome` из снимка клиента. Не подставляйте сохранённый переключатель или сообщения службы. Нажатие открывает «Обзор» без команд VPN и потери черновика. Проверки Slint — `notice` и `tray_icon`. При изменении регистрации проверяйте `InstallerNotificationTests.ps1`, `InstallerRollbackTests.ps1` и `InstallerRemovalTests.ps1` из `Tests/VPNRouterWindowsTests`. Живые баннеры и перезапуск Explorer проверяйте на отдельных ВМ.
 
+В Windows проверяйте вставку в правила, логин и пароли на обеих раскладках тестами Slint `clipboard_`. Для уведомлений отличайте отсутствие записи настроек отправителя до первого баннера от явного запрета Windows. Проверка — `notice_missing_sender_settings`.
+
 # Commands
 Для отдельной приёмки macOS на Mac выполните `zsh scripts/build-routing-core-macos.sh swift build` и `make test`. Приложение собирает `make app`, пакет — `make installer`.
 Общее ядро маршрутизации — Rust 1.95+. Запустите `cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore`.

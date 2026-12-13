@@ -505,7 +505,13 @@ if ($recovery.ExitCode -ne 0) { throw 'Проверьте остановку с�
 
 ## Тесты
 
+### Вставка текста в Windows
+
+Slint 1.19.1 распознаёт сочетания редактирования по латинским буквам. Для нелатинских символов с одним Ctrl обработчик winit передаёт Slint клавиши A, C, V, X, Y и Z по их физическому положению. Вставкой и ограничениями для паролей управляет сам виджет. Тесты `clipboard_` используют буфер тестовой платформы Slint.
+
 ### Уведомления и трей Windows
+
+При наличии ярлыка до первого уведомления `ToastNotifier.Setting()` может вернуть `ERROR_NOT_FOUND` (`0x80070490`). В этом случае оболочка передаёт баннер в `Show`, а Windows применяет системные настройки. При явном запрете или другой ошибке чтения оболочка пропускает отправку.
 
 В сеансе оператора оболочка отправляет `ToastGeneric` через [ToastNotificationManager](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.toastnotificationmanager) с идентификатором `Commutator.Desktop`. Запрет уведомлений и ошибки WinRT не вызывают диалога. При установке и обновлении `windows-package.ps1` записывает AppUserModelID и ToastActivatorCLSID в [ярлык «Пуска»](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid). CLSID нужен для сохранения уведомления в центре уведомлений. Оба действия используют протокол `commutator-overview:open`. Команда в `HKLM\SOFTWARE\Classes\commutator-overview` запускает только установленный `CommutatorDesktop.exe --overview`. При повторном запуске событие сеанса открывает «Обзор» в существующем окне. При откате снимается добавленная регистрация, при удалении проверяется принадлежность команды.
 

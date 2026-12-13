@@ -9,6 +9,8 @@ use commutator_routing::settings::{self, Direction, Exit, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use slint::winit_030::WinitWindowAccessor;
+#[cfg(windows)]
+use slint::winit_030::winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use slint::{
     ComponentHandle, DataTransfer, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode,
     VecModel,
@@ -2848,6 +2850,28 @@ const DRAGGED: &str = "commutator-direction:";
 /// The rules are written in the system's monospaced font, as in the SwiftUI editor.
 const MONO_FONT: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
 
+// Slint matches editing shortcuts by Latin text. On a Russian layout the key
+// in the V position produces «м». Keep Latin layouts' own bindings intact.
+#[cfg(windows)]
+fn editing_shortcut(
+    modifiers: ModifiersState,
+    key: PhysicalKey,
+    text: &str,
+) -> Option<&'static str> {
+    if modifiers != ModifiersState::CONTROL || text.is_ascii() {
+        return None;
+    }
+    match key {
+        PhysicalKey::Code(KeyCode::KeyA) => Some("a"),
+        PhysicalKey::Code(KeyCode::KeyC) => Some("c"),
+        PhysicalKey::Code(KeyCode::KeyV) => Some("v"),
+        PhysicalKey::Code(KeyCode::KeyX) => Some("x"),
+        PhysicalKey::Code(KeyCode::KeyY) => Some("y"),
+        PhysicalKey::Code(KeyCode::KeyZ) => Some("z"),
+        _ => None,
+    }
+}
+
 pub fn run(
     backend: impl Backend,
     check_activation: impl Fn() -> Option<Activation> + 'static,
@@ -2867,9 +2891,36 @@ pub fn run(
         use slint::winit_030::EventResult;
         use slint::winit_030::winit::event::WindowEvent as Winit;
         let weak = window.as_weak();
+        #[cfg(windows)]
+        let mut modifiers = ModifiersState::empty();
         window.window().on_winit_window_event(move |_, event| {
             if let Some(window) = weak.upgrade() {
                 match event {
+                    #[cfg(windows)]
+                    Winit::ModifiersChanged(keys) => modifiers = keys.state(),
+                    #[cfg(windows)]
+                    Winit::Focused(false) => modifiers = ModifiersState::empty(),
+                    #[cfg(windows)]
+                    Winit::KeyboardInput {
+                        event,
+                        is_synthetic: false,
+                        ..
+                    } => {
+                        use slint::platform::WindowEvent;
+                        if let Some(text) = event
+                            .logical_key
+                            .to_text()
+                            .and_then(|text| editing_shortcut(modifiers, event.physical_key, text))
+                        {
+                            let text = text.into();
+                            window.window().dispatch_event(if event.state.is_pressed() {
+                                WindowEvent::KeyPressed { text }
+                            } else {
+                                WindowEvent::KeyReleased { text }
+                            });
+                            return EventResult::PreventDefault;
+                        }
+                    }
                     Winit::HoveredFile(_) => window.set_drop_targeted(true),
                     Winit::HoveredFileCancelled => window.set_drop_targeted(false),
                     Winit::DroppedFile(path) => {
@@ -6605,6 +6656,71 @@ mod tests {
         element(window, "VPN", AccessibleRole::ListItem).invoke_accessible_default_action();
         settle();
         assert_eq!(window.get_page(), 2, "nothing to ask without edits");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_shortcuts_leave_typing_altgr_and_latin_layouts_alone() {
+        let key = KeyCode::KeyV.into();
+        let ctrl = ModifiersState::CONTROL;
+        assert_eq!(editing_shortcut(ModifiersState::empty(), key, "м"), None);
+        assert_eq!(editing_shortcut(ctrl | ModifiersState::ALT, key, "м"), None);
+        assert_eq!(
+            editing_shortcut(ctrl | ModifiersState::SHIFT, key, "М"),
+            None
+        );
+        assert_eq!(editing_shortcut(ctrl, key, "k"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_paste_in_rules_and_password() {
+        let harness = Harness::new(state(false, json!([route("work", "Работа", true, "")])));
+        let window = &harness.window;
+        harness.resize(slint::LogicalSize::new(1100.0, 760.0));
+        harness.open_routes(0);
+        let rules = field(window, "Правила");
+        rules.set_accessible_value("test.example");
+        settle();
+        rules.mock_single_click(slint::platform::PointerEventButton::Left);
+        let ctrl = |code: KeyCode, key: &str| {
+            let key = editing_shortcut(ModifiersState::CONTROL, code.into(), key).unwrap_or(key);
+            let w = window.window();
+            w.dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Control.into(),
+            });
+            w.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            w.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            w.dispatch_event(WindowEvent::KeyReleased {
+                text: Key::Control.into(),
+            });
+            settle();
+        };
+        ctrl(KeyCode::KeyA, "a");
+        ctrl(KeyCode::KeyX, "x");
+        assert_eq!(harness.draft()[0].rules, "");
+        ctrl(KeyCode::KeyV, "v");
+        assert_eq!(harness.draft()[0].rules, "test.example");
+        ctrl(KeyCode::KeyA, "ф");
+        ctrl(KeyCode::KeyX, "ч");
+        ctrl(KeyCode::KeyV, "м");
+        assert_eq!(harness.draft()[0].rules, "test.example");
+        ctrl(KeyCode::KeyA, "ф");
+        ctrl(KeyCode::KeyC, "с");
+        window.set_login_needs_login(true);
+        window.set_login_needs_key(true);
+        window.set_sheet(Sheet::Login);
+        settle();
+        for label in ["Логин", "Пароль", "Пароль ключа"] {
+            in_sheet(window, label, AccessibleRole::TextInput)
+                .mock_single_click(slint::platform::PointerEventButton::Left);
+            ctrl(KeyCode::KeyV, "М");
+        }
+        in_sheet(window, "Сохранить", AccessibleRole::Button).invoke_accessible_default_action();
+        let request = harness.next_request();
+        for field in ["username", "password", "key_password"] {
+            assert_eq!(request[field], "test.example", "{field}");
+        }
     }
 
     #[test]

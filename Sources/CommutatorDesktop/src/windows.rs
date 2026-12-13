@@ -103,6 +103,7 @@ mod notice {
     use windows::UI::Notifications::{
         NotificationSetting, ToastNotification, ToastNotificationManager,
     };
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     use windows::core::Result;
 
@@ -137,15 +138,41 @@ mod notice {
         result
     }
 
+    fn enabled(setting: Result<NotificationSetting>) -> Result<bool> {
+        // Before the first toast, Windows can have a Start shortcut but no settings
+        // entry for this sender. Let Show apply system policy in that case.
+        match setting {
+            Ok(value) => Ok(value == NotificationSetting::Enabled),
+            Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     fn post(banner: &Notice) -> Result<()> {
         let notifier =
             ToastNotificationManager::CreateToastNotifierWithId(&"Commutator.Desktop".into())?;
-        if notifier.Setting()? == NotificationSetting::Enabled {
+        if enabled(notifier.Setting())? {
             let document = XmlDocument::new()?;
             document.LoadXml(&xml(banner).into())?;
             notifier.Show(&ToastNotification::CreateToastNotification(&document)?)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn notice_missing_sender_settings_allow_the_first_toast_but_denials_still_apply() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        assert!(enabled(Err(ERROR_NOT_FOUND.into())).unwrap());
+        assert!(enabled(Ok(NotificationSetting::Enabled)).unwrap());
+        for disabled in [
+            NotificationSetting::DisabledForApplication,
+            NotificationSetting::DisabledForUser,
+            NotificationSetting::DisabledByGroupPolicy,
+            NotificationSetting::DisabledByManifest,
+        ] {
+            assert!(!enabled(Ok(disabled)).unwrap());
+        }
+        assert!(enabled(Err(ERROR_ACCESS_DENIED.into())).is_err());
     }
 }
 
