@@ -24,6 +24,8 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 Для инженерных навыков Matt Pocock читайте [Agent skills](CLAUDE.md#agent-skills).
 
+В Windows уведомления и подсказка трея используют подтверждённый `tunnel.outcome` из снимка клиента. Не подставляйте сохранённый переключатель или сообщения службы. Нажатие открывает «Обзор» без команд VPN и потери черновика. Проверки Slint — `notice` и `tray_icon`. При изменении регистрации проверяйте `InstallerNotificationTests.ps1`, `InstallerRollbackTests.ps1` и `InstallerRemovalTests.ps1` из `Tests/VPNRouterWindowsTests`. Живые баннеры и перезапуск Explorer проверяйте на отдельных ВМ.
+
 # Commands
 Для отдельной приёмки macOS на Mac выполните `zsh scripts/build-routing-core-macos.sh swift build` и `make test`. Приложение собирает `make app`, пакет — `make installer`.
 Общее ядро маршрутизации — Rust 1.95+. Запустите `cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore`.

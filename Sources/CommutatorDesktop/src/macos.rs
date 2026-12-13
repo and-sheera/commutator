@@ -32,5 +32,5 @@ impl Backend for Bridge {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn commutator_desktop_run(request: Request) -> bool {
-    crate::run(Bridge(request), || false).is_ok()
+    crate::run(Bridge(request), || None).is_ok()
 }

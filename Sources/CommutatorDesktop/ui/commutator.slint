@@ -705,12 +705,11 @@ export component Tray inherits SystemTrayIcon {
     in property <bool> macos;
     in property <bool> modal-open;
     pure callback menu-symbol(TrayState, color) -> image;
-    icon: macos ? menu-symbol(state, Palette.foreground)
-        : state == TrayState.protected ? @image-url("tray-on.svg")
-        : state == TrayState.transition ? @image-url("tray-transition.svg")
-        : state == TrayState.degraded ? @image-url("tray-degraded.svg")
-        : state == TrayState.off ? @image-url("tray-off.svg") : @image-url("tray-unavailable.svg");
-    tooltip: "Коммутатор: " + status;
+    pure callback tray-icon(TrayState) -> image;
+    icon: macos ? menu-symbol(state, Palette.foreground) : tray-icon(state);
+    in property <string> consequence;
+    out property <string> tip: "Коммутатор: " + status + (macos || consequence == "" ? "" : " · " + consequence);
+    tooltip: tip;
     clicked => { open-window(); }
     Menu {
         MenuItem {

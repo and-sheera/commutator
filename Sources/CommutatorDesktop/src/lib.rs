@@ -19,7 +19,9 @@ slint::include_modules!();
 mod link;
 #[cfg(target_os = "macos")]
 mod macos;
+mod notice;
 mod view;
+pub use notice::Notice;
 
 pub use link::Link;
 use view::{Clock, Errors, Phase, Quota, Row, SiteCheck, Tunnel};
@@ -603,9 +605,10 @@ impl Reply {
 pub trait Backend: Send + Sync + 'static {
     fn request(&self, request: Value) -> Reply;
 
-    /// Shows a notice from the system, on the UI thread. macOS leaves it to the app's own model,
-    /// which posts the same notice through the Notification Center.
-    fn notify(&self, _title: &str, _body: &str) {}
+    /// macOS leaves delivery to the app's own model.
+    fn notify(&self, _notice: Notice) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 // The poll lane has at most one outstanding request. Commands use the epoch at dispatch.
@@ -700,10 +703,9 @@ struct Shell {
     /// The settings switch writes tray-visible itself, so the icon's actual state is kept here.
     tray_shown: Cell<bool>,
     errors: RefCell<Errors>,
-    /// The last routing phase seen, so a notice goes out only when it changes.
-    phase: Cell<Option<Phase>>,
+    last_status: RefCell<Option<notice::Status>>,
     /// A notice for the system to show, taken by the event loop.
-    notice: RefCell<Option<(String, String)>>,
+    notice: RefCell<Option<Notice>>,
     exit_progress: Cell<ExitProgress>,
     /// The question put to the user, waiting for the answer.
     question: RefCell<Option<Question>>,
@@ -858,7 +860,7 @@ impl Shell {
             saved_fallback: RefCell::default(),
             tray_shown: Cell::new(tray_shown),
             errors: RefCell::default(),
-            phase: Cell::default(),
+            last_status: RefCell::default(),
             notice: RefCell::default(),
             exit_progress: Cell::default(),
             question: RefCell::default(),
@@ -1829,11 +1831,7 @@ impl Shell {
                 offset: state.utc_offset,
             };
             let (routes, summary) = present(&state, clock);
-            if let Some(notice) =
-                view::notification(self.phase.replace(Some(state.phase)), state.phase, &summary)
-            {
-                self.notice.replace(Some(notice));
-            }
+            self.observe_status(tray, notice::Status::from(&state));
             self.errors.borrow_mut().routing(
                 (state.phase == Phase::Error && !state.message.is_empty())
                     .then(|| state.message.clone()),
@@ -1996,6 +1994,7 @@ impl Shell {
             }
         }
         if reply.unavailable {
+            self.observe_status(tray, notice::Status::default());
             window.set_online(false);
             window.set_routing_transition(false);
             window.set_status("Служба недоступна".into());
@@ -2110,10 +2109,26 @@ fn menu_symbol(state: TrayState, foreground: slint::Color) -> slint::Image {
     slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded menu symbol")
 }
 
+// Slint takes one image, and its embedded SVG loader cannot resolve relative file paths.
+fn tray_icon(state: TrayState) -> slint::Image {
+    use base64::prelude::*;
+    let template = match state {
+        TrayState::Off => include_str!("../ui/tray-off.svg"),
+        TrayState::Transition => include_str!("../ui/tray-transition.svg"),
+        TrayState::Protected => include_str!("../ui/tray-on.svg"),
+        TrayState::Degraded => include_str!("../ui/tray-degraded.svg"),
+        TrayState::Error => include_str!("../ui/tray-unavailable.svg"),
+    };
+    let art = BASE64_STANDARD.encode(include_bytes!("../../../Config/AppIcon.png"));
+    let svg = template.replace("AppIcon.png", &format!("data:image/png;base64,{art}"));
+    slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded tray icon")
+}
+
 /// Connects the tray menu. Its commands go out at once, like the window's.
 fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Commands) {
     let weak = window.as_weak();
     tray.on_menu_symbol(menu_symbol);
+    tray.on_tray_icon(tray_icon);
     tray.set_macos(cfg!(target_os = "macos"));
     tray.on_open_window(move || {
         if let Some(window) = weak.upgrade() {
@@ -2384,6 +2399,19 @@ fn native_window_id(window: &DesktopWindow) -> isize {
 #[cfg(not(windows))]
 fn native_window_id(_: &DesktopWindow) -> isize {
     0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Activation {
+    Window,
+    Overview,
+}
+
+fn activate(window: &DesktopWindow, activation: Activation) {
+    if activation == Activation::Overview {
+        window.set_page(0);
+    }
+    show_window(window);
 }
 
 fn show_window(window: &DesktopWindow) {
@@ -2714,7 +2742,7 @@ const MONO_FONT: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
 
 pub fn run(
     backend: impl Backend,
-    check_activation: impl Fn() -> bool + 'static,
+    check_activation: impl Fn() -> Option<Activation> + 'static,
 ) -> Result<(), slint::PlatformError> {
     let window = DesktopWindow::new()?;
     window.set_mono_font(MONO_FONT.into());
@@ -2764,8 +2792,8 @@ pub fn run(
     let updates = Timer::default();
     updates.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         if let (Some(window), Some(tray)) = (weak.upgrade(), weak_tray.upgrade()) {
-            if check_activation() {
-                show_window(&window);
+            if let Some(activation) = check_activation() {
+                activate(&window, activation);
             }
             while let Ok((number, reply)) = reply_rx.try_recv() {
                 if number == POLL {
@@ -2777,9 +2805,7 @@ pub fn run(
                 let next = action_tx.receive(&window, &tray, number, reply);
                 follow(next, &window, &action_tx);
             }
-            if let Some((title, body)) = shell.notice.take() {
-                backend.notify(&title, &body);
-            }
+            shell.deliver_notice(|notice| backend.notify(notice));
             shell.sync_tray(&window, &tray);
         }
     });
@@ -5183,6 +5209,10 @@ mod tests {
     #[test]
     fn tray_icon_follows_the_confirmed_phase_even_during_switching() {
         let harness = Harness::new(state(false, json!([])));
+        let initial = Tray::new().unwrap();
+        initial.on_tray_icon(tray_icon);
+        assert_eq!(initial.get_state(), TrayState::Transition);
+        assert!(initial.get_tip().contains("Подключение к службе"));
         for (phase, expected) in [
             ("off", TrayState::Off),
             ("starting", TrayState::Transition),
@@ -5197,6 +5227,22 @@ mod tests {
                 snapshot["phase"] = json!(phase);
                 harness.reply("poll", json!({"state": snapshot}));
                 assert_eq!(harness.tray.get_state(), expected, "{phase}, {running}");
+                assert!(
+                    harness
+                        .tray
+                        .get_tip()
+                        .contains(harness.window.get_status().as_str())
+                );
+                let icon = harness.tray.invoke_tray_icon(expected).to_rgba8().unwrap();
+                assert_eq!((icon.width(), icon.height()), (48, 48));
+                assert!(
+                    icon.as_bytes()
+                        .chunks_exact(4)
+                        .take(48 * 14)
+                        .filter(|p| p[3] > 128)
+                        .count()
+                        > 200
+                );
                 let symbol = harness
                     .tray
                     .invoke_menu_symbol(expected, slint::Color::from_rgb_u8(32, 32, 32));
@@ -6305,6 +6351,156 @@ mod tests {
     }
 
     #[test]
+    fn notice_hidden_tray_failure_and_activation_leave_the_draft_and_vpn_alone() {
+        let mut snapshot = state(true, json!([route("work", "Работа", true, "work.example")]));
+        snapshot["tray_visible"] = json!(false);
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        harness.open_routes(0);
+        field(window, "Правила").set_accessible_value("edited.example");
+        settle();
+        let draft = harness.draft();
+        snapshot["phase"] = json!("degraded");
+        snapshot["routes"][0]["tunnel"] = json!({"phase":"reconnecting","outcome":"blocked"});
+        snapshot["message"] = json!("secret.example");
+        harness.reply("poll", json!({"state":snapshot}));
+        assert!(!window.get_tray_visible());
+        let mut attempts = 0;
+        for _ in 0..2 {
+            harness.shell.deliver_notice(|notice| {
+                attempts += 1;
+                assert!(notice.problem && !notice.body.contains("secret"));
+                Err("disabled")
+            });
+        }
+        assert_eq!(attempts, 1);
+        assert!(!window.get_dialog_open());
+        window.hide().unwrap();
+        for _ in 0..2 {
+            activate(window, Activation::Overview);
+            assert!(window.window().is_visible());
+            assert_eq!(window.get_page(), 0);
+            assert!(window.get_dirty() && window.get_running());
+            assert_eq!(harness.draft(), draft);
+            assert!(harness.sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn notice_and_tray_icon_describe_mixed_outages_recovery_and_service_loss() {
+        let harness = Harness::new(state(true, json!([])));
+        let mut down = state(
+            true,
+            json!([
+                route("work", "Работа", true, ""),
+                route("home", "Дом", true, ""),
+            ]),
+        );
+        down["phase"] = json!("degraded");
+        down["routes"][0]["tunnel"] = json!({"phase":"reconnecting", "outcome":"blocked"});
+        down["routes"][1]["tunnel"] = json!({"phase":"reconnecting", "outcome":"direct"});
+        harness.reply("poll", json!({"state":down}));
+        let notice = harness.shell.notice.take().unwrap();
+        for expected in [
+            "🔒 «Работа» — трафик заблокирован",
+            "⚠ «Дом» — выход без VPN разрешён",
+        ] {
+            assert!(notice.body.contains(expected), "{}", notice.body);
+            assert!(harness.tray.get_tip().contains(expected));
+        }
+        down["routes"][1]["tunnel"] = json!({"phase":"connected"});
+        down["routes"][0]["tunnel"] =
+            json!({"phase":"error", "message":"secret", "outcome":"future"});
+        harness.reply("poll", json!({"state":down}));
+        assert_eq!(
+            harness.shell.notice.take().unwrap().title,
+            "«Работа» — путь не подтверждён"
+        );
+        for phase in ["starting", "starting"] {
+            down["phase"] = json!(phase);
+            harness.reply("poll", json!({"state":down}));
+            assert_eq!(harness.shell.notice.take(), None);
+        }
+        harness.reply("poll", json!({"state":state(true, json!([]))}));
+        assert_eq!(
+            harness.shell.notice.take().unwrap().title,
+            "VPN восстановлен"
+        );
+        harness.reply("poll", json!({"unavailable":true, "error":"secret"}));
+        assert_eq!(
+            harness.shell.notice.take().unwrap().title,
+            "Служба недоступна"
+        );
+        assert_eq!(harness.tray.get_tip(), "Коммутатор: Служба недоступна");
+        harness.reply("poll", json!({"unavailable":true}));
+        assert_eq!(harness.shell.notice.take(), None);
+        down["phase"] = json!("stopping");
+        harness.reply("poll", json!({"state":down}));
+        assert_eq!(harness.shell.notice.take(), None);
+        harness.reply("poll", json!({"state":state(false, json!([]))}));
+        assert_eq!(harness.shell.notice.take().unwrap().title, "VPN выключен");
+    }
+
+    #[test]
+    fn notice_and_tray_icon_limit_long_names_and_keep_every_outcome() {
+        let mut down = state(true, json!([]));
+        down["phase"] = json!("degraded");
+        let name = format!("A<&>\n{}", "🦊".repeat(55));
+        for id in 0..128 {
+            let mut row = route(&id.to_string(), &name, true, "");
+            row["tunnel"] = json!({"phase":"reconnecting", "outcome": if id == 127 {"direct"} else {"blocked"}});
+            down["routes"].as_array_mut().unwrap().push(row);
+        }
+        let harness = Harness::new(state(true, json!([])));
+        harness.reply("poll", json!({"state":down}));
+        let tip = harness.tray.get_tip();
+        assert!(tip.encode_utf16().count() <= 127);
+        assert!(tip.contains("127") && tip.contains("без VPN"));
+        let body = harness.shell.notice.take().unwrap().body;
+        assert!(body.contains("127") && body.contains("без VPN") && body.len() < 500);
+        down["routes"].as_array_mut().unwrap().truncate(1);
+        harness.reply("poll", json!({"state":down}));
+        let title = harness.shell.notice.take().unwrap().title;
+        assert!(
+            title.contains("A<&>")
+                && !title.contains('\n')
+                && title.ends_with("трафик заблокирован")
+        );
+        assert!(harness.tray.get_tip().encode_utf16().count() <= 127);
+    }
+
+    #[test]
+    fn notice_follows_applied_outcome_even_without_a_phase_change() {
+        let harness = Harness::new(state(true, json!([])));
+        let mut down = state(
+            true,
+            json!([route("work", "Работа", true, "secret.example")]),
+        );
+        down["phase"] = json!("degraded");
+        for (outcome, expected) in [
+            ("blocked", "трафик заблокирован"),
+            ("direct", "выход без VPN разрешён"),
+        ] {
+            down["routes"][0]["tunnel"] =
+                json!({"phase":"reconnecting", "outcome":outcome,"traffic":"secret.example"});
+            harness.reply("poll", json!({"state":down}));
+            let Notice {
+                title,
+                body,
+                problem,
+            } = harness.shell.notice.take().unwrap();
+            assert!(problem);
+            assert!(
+                title.contains(expected) && title.contains("Работа"),
+                "{title}"
+            );
+            assert!(!body.contains("secret"));
+            harness.reply("poll", json!({"state":down}));
+            assert_eq!(harness.shell.notice.take(), None);
+        }
+    }
+
+    #[test]
     fn a_notice_goes_out_when_routing_changes() {
         let harness = Harness::new(state(false, json!([])));
         assert_eq!(
@@ -6321,10 +6517,11 @@ mod tests {
         harness.reply("poll", json!({"state": state(true, json!([]))}));
         assert_eq!(
             harness.shell.notice.take(),
-            Some((
-                "VPN: работает".to_owned(),
-                "Сайты из направлений — по своим VPN, остальной трафик — напрямую".to_owned()
-            ))
+            Some(Notice {
+                title: "VPN подключён".into(),
+                body: "Трафик распределяется по правилам направлений.".into(),
+                problem: false,
+            })
         );
         harness.reply("poll", json!({"state": state(true, json!([]))}));
         assert_eq!(harness.shell.notice.take(), None, "no change, no notice");

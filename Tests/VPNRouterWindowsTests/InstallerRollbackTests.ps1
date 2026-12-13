@@ -65,6 +65,12 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
     $functions = Join-Path $work 'functions.ps1'
     [IO.File]::WriteAllLines($functions, [string[]]$definitions, [Text.Encoding]::UTF8)
     . $functions
+    function Set-NotificationShortcut($Path) {
+        if ([IO.File]::ReadAllText($Path) -ne 'new-Commutator.lnk') { throw 'Wrong notification shortcut.' }
+        $registry.Shortcut = $true
+    }
+    function Register-OverviewProtocol { $registry.Protocol = $true; return $true }
+    function Unregister-OverviewProtocol { $registry.Protocol = $false }
     function Write-Step {}
     function Assert-SameEngineFiles {}
     function Get-LegacyRoutingRollback { [TestLegacyGuard] }
@@ -188,6 +194,9 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
         return
     }
     $success = !$Locked -and !$Fail
+    if ([bool]$registry.Protocol -ne $success -or ($success -and !$registry.Shortcut)) {
+        throw 'Notification activation did not follow the update transaction.'
+    }
     $version = if ($success) { '2.0' } else { '1.0' }
     if ([bool]$failure -eq $success -or ($Locked -and "$failure" -notmatch 'Replace|Move') -or
         $keep -or $scm.Active -eq [bool]$Off -or $scm.Status -ne 'Running' -or

@@ -687,8 +687,8 @@ namespace Commutator
                 case "Pending": return new { phase = "connecting", traffic = "неподтверждённые маршруты заблокированы" };
                 case "Connecting": return new { phase = "connecting", traffic = "применение настроек · путь не подтверждён" };
                 case "Ready": return new { phase = "connected" };
-                case "Blocked": return new { phase = "reconnecting", traffic = "VPN недоступен · трафик заблокирован" };
-                case "DirectFallback": return new { phase = "reconnecting", traffic = "VPN недоступен · разрешён прямой выход" };
+                case "Blocked": return new { phase = "reconnecting", outcome = "blocked", traffic = "VPN недоступен · трафик заблокирован" };
+                case "DirectFallback": return new { phase = "reconnecting", outcome = "direct", traffic = "VPN недоступен · разрешён прямой выход" };
                 case "DnsUnavailable": return new { phase = "error", traffic = "DNS недоступен" };
                 case "Failed": return new { phase = "error", traffic = state.Detail };
                 default: return null;

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 
-use commutator_desktop::{Backend, Link, Reply};
+use commutator_desktop::{Activation, Backend, Link, Reply};
 use serde_json::Value;
 
 pub struct Bridge {
@@ -88,122 +88,103 @@ impl Backend for Bridge {
         }
     }
 
-    fn notify(&self, title: &str, body: &str) {
-        notice::show(title, body);
+    fn notify(&self, banner: commutator_desktop::Notice) -> std::io::Result<()> {
+        // Keep WinRT initialization independent of Slint's COM apartment and event loop.
+        std::thread::Builder::new().spawn(move || {
+            let _ = notice::show(&banner);
+        })?;
+        Ok(())
     }
 }
 
-/// Notices go out as a balloon of the window's own tray icon, which Windows 10 and 11 show as a
-/// notification. Slint draws the icon but has no API for this, so the icon is found by the window
-/// class and id Slint registers it with.
 mod notice {
-    const TRAY_CLASS: &str = "SlintSystemTrayWindow";
-    const TRAY_ID: u32 = 1;
-    const NIM_MODIFY: u32 = 1;
-    const NIF_INFO: u32 = 0x10;
-    const NIIF_INFO: u32 = 1;
+    use commutator_desktop::Notice;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{
+        NotificationSetting, ToastNotification, ToastNotificationManager,
+    };
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    use windows::core::Result;
 
-    #[repr(C)]
-    struct NotifyIconData {
-        size: u32,
-        window: isize,
-        id: u32,
-        flags: u32,
-        callback_message: u32,
-        icon: isize,
-        tip: [u16; 128],
-        state: u32,
-        state_mask: u32,
-        info: [u16; 256],
-        version: u32,
-        info_title: [u16; 64],
-        info_flags: u32,
-        guid: [u32; 4],
-        balloon_icon: isize,
-    }
+    const OVERVIEW: &str = "commutator-overview:open";
 
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn FindWindowExW(
-            parent: isize,
-            after: isize,
-            class: *const u16,
-            title: *const u16,
-        ) -> isize;
-        fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
-    }
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn Shell_NotifyIconW(message: u32, data: *const NotifyIconData) -> i32;
-    }
-
-    /// Cut to the field and always terminated: the shell reads up to the first zero.
-    fn fill<const N: usize>(text: &str) -> [u16; N] {
-        let mut field = [0; N];
-        for (slot, unit) in field.iter_mut().zip(text.encode_utf16().take(N - 1)) {
-            *slot = unit;
+    pub(super) fn xml(banner: &Notice) -> String {
+        fn text(value: &str) -> String {
+            value
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
         }
-        field
-    }
-
-    fn tray_window() -> Option<isize> {
-        let class: Vec<u16> = TRAY_CLASS.encode_utf16().chain([0]).collect();
-        let mut after = 0;
-        loop {
-            // SAFETY: the class name is a terminated UTF-16 string that outlives the call.
-            after = unsafe { FindWindowExW(0, after, class.as_ptr(), std::ptr::null()) };
-            if after == 0 {
-                return None;
-            }
-            let mut process = 0;
-            // SAFETY: `after` is a window handle the system just returned.
-            unsafe { GetWindowThreadProcessId(after, &mut process) };
-            if process == std::process::id() {
-                return Some(after);
-            }
-        }
-    }
-
-    pub fn show(title: &str, body: &str) {
-        let Some(window) = tray_window() else { return };
-        let data = NotifyIconData {
-            size: size_of::<NotifyIconData>() as u32,
-            window,
-            id: TRAY_ID,
-            flags: NIF_INFO,
-            callback_message: 0,
-            icon: 0,
-            tip: [0; 128],
-            state: 0,
-            state_mask: 0,
-            info: fill(body),
-            version: 0,
-            info_title: fill(title),
-            info_flags: NIIF_INFO,
-            guid: [0; 4],
-            balloon_icon: 0,
+        let action = if banner.problem {
+            format!(
+                r#"<actions><action content="Открыть „Обзор“" activationType="protocol" arguments="{OVERVIEW}"/></actions>"#
+            )
+        } else {
+            String::new()
         };
-        // SAFETY: the structure matches NOTIFYICONDATAW and lives for the duration of the call.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        format!(
+            r#"<toast activationType="protocol" launch="{OVERVIEW}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual>{action}</toast>"#,
+            text(&banner.title),
+            text(&banner.body)
+        )
     }
 
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn notice_fields_are_cut_and_terminated() {
-            let title: [u16; 4] = super::fill("Коммутатор");
-            assert_eq!(String::from_utf16(&title[..3]).unwrap(), "Ком");
-            assert_eq!(title[3], 0);
-            // The size Windows expects of NOTIFYICONDATAW on x64.
-            assert_eq!(size_of::<super::NotifyIconData>(), 976);
+    pub(super) fn show(banner: &Notice) -> Result<()> {
+        // SAFETY: this dedicated thread releases every WinRT object before uninitializing.
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
+        let result = post(banner);
+        unsafe { RoUninitialize() };
+        result
+    }
+
+    fn post(banner: &Notice) -> Result<()> {
+        let notifier =
+            ToastNotificationManager::CreateToastNotifierWithId(&"Commutator.Desktop".into())?;
+        if notifier.Setting()? == NotificationSetting::Enabled {
+            let document = XmlDocument::new()?;
+            document.LoadXml(&xml(banner).into())?;
+            notifier.Show(&ToastNotification::CreateToastNotification(&document)?)?;
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{CLIENT_MISSING, Instance, start_client};
+    use commutator_desktop::{Activation, Notice};
+
+    #[test]
+    fn notice_protocol_only_opens_overview_and_escapes_text() {
+        let mut banner = Notice {
+            title: "<&> «тест»".into(),
+            body: "</text>🤝".into(),
+            problem: true,
+        };
+        let xml = super::notice::xml(&banner);
+        assert!(xml.contains("&lt;&amp;&gt;") && xml.contains("&lt;/text&gt;🤝"));
+        assert_eq!(xml.matches("activationType=\"protocol\"").count(), 2);
+        assert_eq!(xml.matches("commutator-overview:open").count(), 2);
+        assert!(xml.contains("Открыть „Обзор“"));
+        banner.problem = false;
+        assert!(!super::notice::xml(&banner).contains("<action"));
+    }
+
+    #[test]
+    fn notice_reuses_the_existing_instance() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let first = Instance::open(&path, Activation::Overview)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.take_signal(), None);
+        assert!(
+            Instance::open(&path, Activation::Overview)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(first.take_signal(), Some(Activation::Overview));
+        assert_eq!(first.take_signal(), None);
+    }
     #[test]
     fn missing_companion_reports_how_to_open_the_installed_app() {
         let missing = std::env::temp_dir().join(format!("Commutator-{}.exe", uuid::Uuid::new_v4()));
@@ -215,13 +196,21 @@ mod tests {
         let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let installed = directory.join("installed").join("CommutatorDesktop.exe");
         let preview = directory.join("preview").join("CommutatorDesktop.exe");
-        let installed_window = Instance::open(&installed).unwrap().unwrap();
-        let preview_window = Instance::open(&preview).unwrap().unwrap();
+        let installed_window = Instance::open(&installed, Activation::Window)
+            .unwrap()
+            .unwrap();
+        let preview_window = Instance::open(&preview, Activation::Window)
+            .unwrap()
+            .unwrap();
 
-        assert!(Instance::open(&installed).unwrap().is_none());
-        assert!(installed_window.take_signal());
-        assert!(!preview_window.take_signal());
-        assert!(!installed_window.take_signal());
+        assert!(
+            Instance::open(&installed, Activation::Window)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(installed_window.take_signal(), Some(Activation::Window));
+        assert_eq!(preview_window.take_signal(), None);
+        assert_eq!(installed_window.take_signal(), None);
     }
 }
 
@@ -235,11 +224,14 @@ unsafe extern "system" {
 }
 
 pub struct Instance {
-    handle: usize,
+    window: Event,
+    overview: Event,
 }
 
+struct Event(usize);
+
 impl Instance {
-    pub fn open(executable: &Path) -> std::io::Result<Option<Self>> {
+    pub fn open(executable: &Path, activation: Activation) -> std::io::Result<Option<Self>> {
         // FNV-1a keeps the canonical path's event name short and stable across Rust versions.
         let hash = executable
             .as_os_str()
@@ -249,32 +241,51 @@ impl Instance {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
             });
         let name = format!("Local\\Commutator.Desktop.Activate.{hash:016x}");
+        // Create the target event before publishing the single-instance marker.
+        let (overview, _) = Event::open(&format!("{name}.Overview"))?;
+        let (window, exists) = Event::open(&name)?;
+        if exists {
+            let event = match activation {
+                Activation::Window => window,
+                Activation::Overview => overview,
+            };
+            if unsafe { SetEvent(event.0) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(None);
+        }
+        // The first window already starts on the overview.
+        Ok(Some(Self { window, overview }))
+    }
+
+    pub fn take_signal(&self) -> Option<Activation> {
+        if self.overview.signalled() {
+            Some(Activation::Overview)
+        } else {
+            self.window.signalled().then_some(Activation::Window)
+        }
+    }
+}
+
+impl Event {
+    fn open(name: &str) -> std::io::Result<(Self, bool)> {
         let wide_name: Vec<_> = name.encode_utf16().chain([0]).collect();
-        // The auto-reset event both identifies the session instance and wakes its window.
         unsafe {
             let handle = CreateEventW(std::ptr::null(), 0, 0, wide_name.as_ptr());
             if handle == 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            let exists = GetLastError() == 183;
-            let event = Self { handle };
-            if exists {
-                if SetEvent(event.handle) == 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                return Ok(None);
-            }
-            Ok(Some(event))
+            Ok((Self(handle), GetLastError() == 183))
         }
     }
 
-    pub fn take_signal(&self) -> bool {
-        unsafe { WaitForSingleObject(self.handle, 0) == 0 }
+    fn signalled(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == 0 }
     }
 }
 
-impl Drop for Instance {
+impl Drop for Event {
     fn drop(&mut self) {
-        unsafe { CloseHandle(self.handle) };
+        unsafe { CloseHandle(self.0) };
     }
 }

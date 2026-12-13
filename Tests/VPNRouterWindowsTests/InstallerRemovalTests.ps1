@@ -69,6 +69,10 @@ function Invoke-TestServiceControl($Action, $Name) {
 }
 
 function Test-Removal($Case) {
+    function Unregister-OverviewProtocol {
+        if ($scm.Registered -or [IO.Directory]::Exists($install)) { throw 'Premature protocol removal.' }
+        $registry.ProtocolRemoved = $true
+    }
     $work = Join-Path $suite $Case
     $maintenance = Join-Path $work 'Maintenance'
     $maintenanceScript = Join-Path $maintenance 'windows-package.ps1'
@@ -193,6 +197,7 @@ function Test-Removal($Case) {
     }
     $fault = ''
     Remove-Package $true
+    if (!$registry.ProtocolRemoved) { throw 'The overview protocol survived uninstall.' }
     if ([IO.File]::Exists($shortcut) -ne $foreignShortcut -or
         ($foreignShortcut -and [IO.File]::ReadAllText($shortcut) -ne 'other.exe')) {
         throw "$Case removed the wrong shortcut."

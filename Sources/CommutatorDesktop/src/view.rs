@@ -326,6 +326,7 @@ pub struct Tunnel {
     pub phase: TunnelPhase,
     /// Windows reports the applied policy separately from the saved switch.
     pub traffic: Option<String>,
+    pub outcome: super::notice::Outcome,
     /// Why it failed, in the service's words.
     pub message: Option<String>,
     /// Unix seconds of the last phase change.
@@ -631,20 +632,6 @@ pub fn summary(phase: Phase, running: bool, rows: &[Row], message: &str) -> Stri
         // Steps of the Windows service with no macOS counterpart: its own words.
         Phase::Stopping | Phase::Cleanup => message.into(),
     }
-}
-
-/// One notice per change of routing, the reason in its body: a notice per tunnel phase used to
-/// post five for a single «Включить». The first state seen is no change, and connecting or
-/// switching off is only on the way to the next one.
-pub fn notification(old: Option<Phase>, new: Phase, summary: &str) -> Option<(String, String)> {
-    let old = old?;
-    if old == new || matches!(new, Phase::Starting | Phase::Stopping) {
-        return None;
-    }
-    Some((
-        format!("VPN: {}", new.title().to_lowercase()),
-        summary.into(),
-    ))
 }
 
 /// An error the user should see. A failed action is theirs to read and close; a lost service
@@ -1264,43 +1251,6 @@ mod tests {
         assert_eq!(bytes(2_000_000), "2 МБ");
         assert_eq!(relative(21 * 3600), "через 21 час");
         assert_eq!(relative(12 * 60), "через 12 минут");
-    }
-
-    #[test]
-    fn a_notice_follows_each_change_of_routing_but_not_its_steps() {
-        assert_eq!(notification(None, Phase::Protected, "Сводка"), None);
-        assert_eq!(
-            notification(Some(Phase::Off), Phase::Starting, "Сводка"),
-            None
-        );
-        assert_eq!(
-            notification(Some(Phase::Protected), Phase::Stopping, "Сводка"),
-            None
-        );
-        assert_eq!(
-            notification(Some(Phase::Protected), Phase::Protected, "Сводка"),
-            None
-        );
-        assert_eq!(
-            notification(Some(Phase::Starting), Phase::Protected, "Сводка").unwrap(),
-            ("VPN: работает".to_owned(), "Сводка".to_owned())
-        );
-        assert_eq!(
-            notification(
-                Some(Phase::Protected),
-                Phase::Degraded,
-                "«Работа»: заблокировано"
-            )
-            .unwrap()
-            .0,
-            "VPN: работает частично"
-        );
-        assert_eq!(
-            notification(Some(Phase::Stopping), Phase::Off, "Трафик идёт без VPN")
-                .unwrap()
-                .0,
-            "VPN: выключен"
-        );
     }
 
     #[test]

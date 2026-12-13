@@ -6,6 +6,7 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
+base64 = "0.23.1"
 # Checks the routes draft with the same code the service applies it with.
 commutator-routing = { path = "../CommutatorRouting", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -15,6 +16,9 @@ slint = { version = "=1.19.1", default-features = false, features = [
     "accessibility", "backend-winit", "compat-1-18", "renderer-software", "std", "system-tray",
     "unstable-winit-030",
 ] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
 
 [dev-dependencies]
 # Tests drive widgets through their accessible labels; never shipped.

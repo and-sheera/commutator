@@ -33,6 +33,7 @@ $profilesDirectory = Join-Path $appDirectory 'Profiles'
 $routingUpdate = Join-Path $profilesDirectory 'routing-update.v1'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Коммутатор.lnk'
 $packageKey = 'HKLM:\SOFTWARE\Commutator'
+$protocolKey = 'HKLM:\SOFTWARE\Classes\commutator-overview'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Commutator_is1'
 $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -65,6 +66,93 @@ elseif (-not $administrator -and -not $VerifyUpdate) { throw 'Нужны пра�
 
 function Write-Step([string]$Message) {
     [Console]::WriteLine($Message)
+}
+
+function Set-NotificationShortcut([string]$Path) {
+    # WScript.Shell cannot set the two AppUserModel properties. A stub CLSID keeps
+    # protocol-only notifications actionable in the notification center without a COM server.
+    if (-not ('CommutatorShortcut' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CommutatorShortcut {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Key { public Guid Format; public uint Id; }
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    struct Variant {
+        [FieldOffset(0)] public ushort Type;
+        [FieldOffset(8)] public IntPtr Value;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        void GetCount(out uint count);
+        void GetAt(uint index, out Key key);
+        void GetValue(ref Key key, out Variant value);
+        void SetValue(ref Key key, ref Variant value);
+        void Commit();
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, PreserveSig = false)]
+    static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr context, uint flags,
+        ref Guid iid, out IPropertyStore store);
+
+    public static void Set(string path) {
+        Guid iid = typeof(IPropertyStore).GUID;
+        IPropertyStore store;
+        SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref iid, out store); // GPS_READWRITE
+        try {
+            var key = new Key { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };
+            var value = new Variant { Type = 31, Value = Marshal.StringToCoTaskMemUni("Commutator.Desktop") };
+            try { store.SetValue(ref key, ref value); }
+            finally { Marshal.FreeCoTaskMem(value.Value); }
+            key.Id = 26;
+            value = new Variant { Type = 72, Value = Marshal.AllocCoTaskMem(16) };
+            try {
+                Marshal.Copy(new Guid("C78A7618-90A6-4DC6-BAC0-50582BDBB57A").ToByteArray(), 0, value.Value, 16);
+                store.SetValue(ref key, ref value);
+            }
+            finally { Marshal.FreeCoTaskMem(value.Value); }
+            store.Commit();
+        }
+        finally { Marshal.ReleaseComObject(store); }
+    }
+}
+'@
+    }
+    [CommutatorShortcut]::Set($Path)
+}
+
+function Test-OverviewProtocol {
+    $command = "$protocolKey\shell\open\command"
+    (Test-Path -LiteralPath $command) -and
+        (Get-Item -LiteralPath $command).GetValue('') -eq ('"{0}" --overview' -f $desktopExe)
+}
+
+function Register-OverviewProtocol {
+    if (Test-Path -LiteralPath $protocolKey) {
+        if (Test-OverviewProtocol) { return $false }
+        throw 'Протокол открытия «Обзора» уже занят другим приложением.'
+    }
+    $null = New-Item -Path $protocolKey
+    try {
+        Set-Item -LiteralPath $protocolKey -Value 'URL:Коммутатор'
+        $null = New-ItemProperty -LiteralPath $protocolKey -Name 'URL Protocol' -Value '' -PropertyType String
+        $command = "$protocolKey\shell\open\command"
+        $null = New-Item -Path $command -Force
+        # Never pass the incoming URI or its arguments to the desktop process.
+        Set-Item -LiteralPath $command -Value ('"{0}" --overview' -f $desktopExe)
+        return $true
+    }
+    catch {
+        Remove-Item -LiteralPath $protocolKey -Recurse
+        throw
+    }
+}
+
+function Unregister-OverviewProtocol {
+    if (Test-OverviewProtocol) { Remove-Item -LiteralPath $protocolKey -Recurse }
 }
 
 function Assert-DesktopClosed {
@@ -238,6 +326,7 @@ function Remove-Package([bool]$PreserveMaintenance = $false) {
         throw 'Остались файлы или служба Коммутатора. Устраните причину ошибки и повторите удаление.'
     }
     if ($PreserveMaintenance) { Write-Step 'Удаляем настройки автозапуска и файлы обслуживания…' }
+    Unregister-OverviewProtocol
     # UAC can run the uninstaller under a different account from the operator.
     $startupCommand = '"{0}"' -f $desktopExe
     foreach ($profile in Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue) {
@@ -408,6 +497,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     $link.WorkingDirectory = $appDirectory
     $link.IconLocation = "$appExe,0"
     $link.Save()
+    Set-NotificationShortcut $newShortcut
     $updates = [ordered]@{
         'commutator_routing.dll' = Join-Path $appDirectory 'commutator_routing.dll'
         'CommutatorDesktop.exe' = $desktopExe
@@ -444,6 +534,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     $keep = Join-Path $Rollback 'KeepRollback'
     $withdrawn = $false
     $candidatePublished = $false
+    $protocolAdded = $false
     $registration = @(
         @{ Key = $packageKey; Name = 'DisplayVersion'; Value = $Version; Previous = $Record.DisplayVersion }
         @{ Key = $packageKey; Name = 'UpdatePublisher'; Value = $Publisher; Previous = $Record.UpdatePublisher }
@@ -496,6 +587,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         Set-PackageFile (Join-Path $PSScriptRoot 'Commutator.exe') $appExe
         $candidatePublished = $true
         Start-InstalledService $handle $resume
+        $protocolAdded = Register-OverviewProtocol
         foreach ($entry in $registration) {
             Set-ItemProperty -LiteralPath $entry.Key -Name $entry.Name -Value $entry.Value
             $published.Add($entry)
@@ -509,6 +601,7 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
                 Stop-InstalledService $handle
                 [IO.File]::Delete($appExe)
             }
+            if ($protocolAdded) { Unregister-OverviewProtocol }
             foreach ($entry in $published) {
                 if ($null -eq $entry.Previous) {
                     Remove-ItemProperty -LiteralPath $entry.Key -Name $entry.Name
@@ -645,6 +738,8 @@ function Install-Package {
             XraySha256 = $dependencies.Xray.Sha256
         }
         $result = & (Join-Path $PSScriptRoot 'setup-windows.ps1') @registration
+        Set-NotificationShortcut $shortcut
+        $null = Register-OverviewProtocol
         if ($result.RestartRequired) { $script:restart = $true }
     }
     catch {

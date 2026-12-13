@@ -923,6 +923,30 @@ namespace Commutator
             running = true;
             wait("203.0.113.3");
             Equal("3", foreignCalls.ToString());
+
+            ChecksDesktopNoticeOutcomes();
+        }
+
+        private static void ChecksDesktopNoticeOutcomes()
+        {
+            var json = new JavaScriptSerializer();
+            var outcomes = new DesktopClient(fields =>
+            {
+                switch (fields[0])
+                {
+                    case "subscription.agent": return new[] { "agent", "" };
+                    case "directions.desktop-status": return new[] { "active", "", "Disconnected", "0",
+                        "work", "same detail", "Blocked", "home", "same detail", "DirectFallback" };
+                    case "directions.get.v2": return new[] { "directions.v2", "",
+                        "work", "Работа", "1", "vpn", "0", "", "home", "Дом", "1", "vpn", "1", "" };
+                    case "profiles.list": return new[] { "profiles" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => null);
+            var snapshot = json.DeserializeObject(outcomes.Reply("{\"op\":\"poll\"}")) as Dictionary<string, object>;
+            var routes = (object[])((Dictionary<string, object>)snapshot["state"])["routes"];
+            Equal("blocked|direct", String.Join("|", routes.Cast<Dictionary<string, object>>()
+                .Select(row => ((Dictionary<string, object>)row["tunnel"])["outcome"])));
         }
 
         private static void AddsCheckedHostsThroughTheDesktopClient()

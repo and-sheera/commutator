@@ -1,4 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 16 16">
-  <rect x="1" y="2" width="14" height="12" rx="3" fill="#1262b5"/>
-  <path d="M5 8h.1 M8 8h.1 M11 8h.1" stroke="#fff" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 16 16">
+  <image xlink:href="AppIcon.png" x="-1.7" y="-1.7" width="17.4" height="17.4"/>
+  <g transform="translate(5.5 5.5) scale(.66)">
+    <circle cx="8" cy="8" r="7.15" fill="#1479da" stroke="white" stroke-width=".7"/>
+    <path d="M4.5 8h.1M8 8h.1M11.4 8h.1" stroke="#fff" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
 </svg>
