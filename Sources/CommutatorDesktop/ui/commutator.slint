@@ -79,11 +79,12 @@ export struct Vpn {
     error: string,
 }
 
+export enum CheckStatus { idle, checking, answered, timeout, invalid }
+
 export struct ConnectionCheck {
-    status: string,
+    status: CheckStatus,
     route-warning: bool,
-    // An answer came; otherwise `answer` says why there is none.
-    ok: bool,
+    // When the address is missing, say why.
     answer: string,
     address: string,
     location: string,
@@ -656,6 +657,7 @@ component LogText inherits ScrollView {
         text: root.text;
         selectable: true;
         default-font-family: root.font;
+        default-color: Ink.title;
         default-font-size: Metrics.secondary-size;
         changed height => { root.to-end(); }
     }
@@ -678,14 +680,15 @@ component CheckResult inherits VerticalLayout {
     in property <ConnectionCheck> result;
     in property <bool> pending;
     out property <length> route-width: route-title.preferred-width;
-    out property <bool> complete: result.ok && result.route != "" && result.address != "";
+    private property <bool> answered: result.status == CheckStatus.answered;
+    out property <bool> complete: answered && result.route != "" && result.address != "";
 
     alignment: start;
     spacing: Metrics.compact-gap;
     HorizontalLayout {
         spacing: Metrics.section-gap;
         Heading { text: root.label; font-size: Metrics.body-size; horizontal-stretch: 1; }
-        if !root.pending && (root.result.ok || root.result.status == "Нет ответа" || root.result.status == "Адрес не получен"): StatusMark { ok: root.result.ok; }
+        if !root.pending && root.result.status != CheckStatus.idle && root.result.status != CheckStatus.checking: StatusMark { ok: root.answered; }
     }
     route-title := Heading {
         height: root.result.route == "" ? 0px : self.preferred-height;
@@ -696,7 +699,7 @@ component CheckResult inherits VerticalLayout {
         if root.result.route-help != "": Tooltip { text: @markdown("\{root.result.route-help}"); }
     }
     CheckField { label: "Запрос"; value: root.request; }
-    if root.pending || !root.result.ok: CheckField { label: "Ответ"; value: root.pending ? "проверка…" : root.result.answer; }
+    if root.pending || !root.answered: CheckField { label: "Ответ"; value: root.pending ? "проверка…" : root.result.answer; }
     if !root.pending && root.result.address != "": CheckField { label: "Видят адрес"; value: root.result.address; }
     if !root.pending && root.result.location != "": CheckField { label: "Откуда"; value: root.result.location; }
     if !root.pending && root.result.provider != "": CheckField { label: "Провайдер"; value: root.result.provider; }
@@ -839,7 +842,7 @@ export component DesktopWindow inherits Window {
     out property <bool> busy: command-busy || exit-pending;
     // Checks and the log change nothing, so each holds up only its own buttons.
     in property <bool> requesting-check;
-    out property <bool> checking: requesting-check || (online && (foreign-check.status == "Проверка…" || domestic-check.status == "Проверка…"));
+    out property <bool> checking: requesting-check || (online && (foreign-check.status == CheckStatus.checking || domestic-check.status == CheckStatus.checking));
     in property <bool> checking-site;
     in property <bool> copying-log;
     in property <bool> log-received;
@@ -909,7 +912,8 @@ export component DesktopWindow inherits Window {
     // The log page: the lines over the log, the shown lines (styled, and plain for the screen
     // reader and tests), how many, and whether text in it is selected.
     in property <string> log-summary;
-    in property <styled-text> log-text;
+    pure callback style-log(string, color) -> styled-text;
+    private property <styled-text> log-text: style-log(log-plain, Ink.error);
     in property <string> log-plain;
     in property <int> log-count;
     in-out property <bool> log-selected;
@@ -981,6 +985,13 @@ export component DesktopWindow inherits Window {
     in-out property <string> replace-id;
     in-out property <string> replace-title;
     in-out property <string> replace-text;
+    private property <bool> can-replace: can-edit && trimmed(replace-text) != "";
+    function submit-replacement() {
+        if root.can-replace {
+            root.sheet-error = "";
+            root.replace-profile(root.replace-id, root.replace-text);
+        }
+    }
     // A file dragged over the window, and why the last dropped one was refused.
     in property <bool> drop-targeted;
     in-out property <string> drop-error;
@@ -2138,7 +2149,7 @@ export component DesktopWindow inherits Window {
                         toggled => { root.set-traffic(self.checked); }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    Button { text: "Очистить всё"; enabled: root.online && root.traffic-count > 0; clicked => { root.clear-traffic(); } }
+                    Button { text: "Очистить всё"; enabled: (!root.on-windows || root.online) && root.traffic-count > 0; clicked => { root.clear-traffic(); } }
                     Button { text: "Как читать"; clicked => { root.sheet = Sheet.traffic; } }
                 }
                 if (!root.show-traffic && root.log-count == 0 && root.log-has-lines)
@@ -2254,7 +2265,7 @@ export component DesktopWindow inherits Window {
                 }
                 // «Сохранить и применить» from the keyboard, as ⌘S in ProfileEditor.
                 if root.sheet == Sheet.replace && (event.modifiers.control || event.modifiers.meta) && (event.text == "s" || event.text == "S") {
-                    if root.can-edit && root.replace-text != "" { root.sheet-error = ""; root.replace-profile(root.replace-id, root.replace-text); }
+                    root.submit-replacement();
                     return accept;
                 }
                 reject
@@ -2364,8 +2375,8 @@ export component DesktopWindow inherits Window {
                             Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = Sheet.closed; } }
                             PrimaryButton {
                                 text: "Сохранить и применить";
-                                enabled: root.can-edit && root.replace-text != "";
-                                clicked => { root.sheet-error = ""; root.replace-profile(root.replace-id, root.replace-text); }
+                                enabled: root.can-replace;
+                                clicked => { root.submit-replacement(); }
                             }
                         }
                     }
@@ -2373,6 +2384,11 @@ export component DesktopWindow inherits Window {
                         private property <string> username;
                         private property <string> password;
                         private property <string> key-password;
+                        private property <{title: string, detail: string}> prompt: !root.login-needs-login
+                            ? { title: "Пароль ключа", detail: "Введите пароль ключа OpenVPN. Его можно изменить на странице «VPN»." }
+                            : root.login-needs-key
+                                ? { title: "Логин, пароль и пароль ключа", detail: "Введите логин и пароль OpenVPN, а также пароль ключа. Их можно изменить на странице «VPN»." }
+                                : { title: "Логин и пароль", detail: "Профиль спрашивает логин и пароль — те же, что в официальном клиенте OpenVPN. Поменять их можно на странице «VPN»." };
                         function submit() {
                             if save-login.enabled {
                                 root.save-credentials(root.login-id, self.username, self.password, self.key-password);
@@ -2381,10 +2397,7 @@ export component DesktopWindow inherits Window {
                         spacing: Metrics.group-gap;
                         ModalContent {
                             limit: root.modal-content-limit;
-                            ModalTitle {
-                                title: !root.login-needs-login ? "Пароль ключа"
-                                    : root.login-needs-key ? "Логин, пароль и пароль ключа" : "Логин и пароль";
-                            }
+                            ModalTitle { title: credentials.prompt.title; }
                             if root.login-needs-login: LineEdit {
                                 text <=> credentials.username;
                                 placeholder-text: root.login-has-username ? "Логин сохранён" : "Логин";
@@ -2408,11 +2421,7 @@ export component DesktopWindow inherits Window {
                                 enabled: root.can-edit;
                                 accepted => { credentials.submit(); }
                             }
-                            Hint {
-                                text: !root.login-needs-login ? "Введите пароль ключа OpenVPN. Его можно изменить на странице «VPN»."
-                                    : root.login-needs-key ? "Введите логин и пароль OpenVPN, а также пароль ключа. Их можно изменить на странице «VPN»."
-                                    : "Профиль спрашивает логин и пароль — те же, что в официальном клиенте OpenVPN. Поменять их можно на странице «VPN».";
-                            }
+                            Hint { text: credentials.prompt.detail; }
                             if root.sheet-error != "": ErrorText { text: root.sheet-error; }
                         }
                         Divider {}

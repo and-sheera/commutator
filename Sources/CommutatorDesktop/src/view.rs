@@ -254,9 +254,10 @@ pub fn log_line_failed(line: &str) -> bool {
 /// The shown lines as the markup StyledText reads: one paragraph a line, so a copied selection
 /// keeps the line breaks, failures in red. Every ASCII punctuation mark is escaped, so a log line
 /// never turns into a list, a link or a tag.
-pub fn log_markup(lines: &[String]) -> String {
-    lines
-        .iter()
+pub fn log_markup(plain: &str, error: slint::Color) -> String {
+    let rgb = error.as_argb_encoded() & 0xffffff;
+    plain
+        .split('\n')
         .map(|line| {
             let mut text = String::with_capacity(line.len() + 8);
             let mut leading = true;
@@ -276,7 +277,7 @@ pub fn log_markup(lines: &[String]) -> String {
                 text.push('\u{a0}');
             }
             if log_line_failed(line) {
-                format!("<font color=\"#ff3b30\">{text}</font>")
+                format!("<font color=\"#{rgb:06x}\">{text}</font>")
             } else {
                 text
             }
@@ -1095,7 +1096,8 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        let markup = log_markup(&lines);
+        let markup = log_markup(&lines.join("\n"), slint::Color::from_rgb_u8(1, 2, 3));
+        assert_eq!(markup.matches("#010203").count(), 2);
         assert!(
             slint::StyledText::from_markdown(&markup).is_ok(),
             "{markup}"

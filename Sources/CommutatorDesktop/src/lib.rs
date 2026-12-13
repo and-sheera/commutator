@@ -490,22 +490,20 @@ impl From<ConnectionCheckData> for ConnectionCheck {
     /// The clients say how a check went in a word; the window words a missing answer as the
     /// SwiftUI window does.
     fn from(check: ConnectionCheckData) -> Self {
-        let ok = check.status == "Проверено";
         let route = view::check_route(&check.route);
-        let answer = match check.status.as_str() {
-            "Проверено" => "",
-            "Проверка…" => "проверка…",
-            "Нет ответа" => "не пришёл за 8 секунд",
-            "Адрес не получен" => "адрес не получен",
-            _ => "ещё не проверялось",
+        let (status, answer) = match check.status.as_str() {
+            "Проверено" => (CheckStatus::Answered, ""),
+            "Проверка…" => (CheckStatus::Checking, "проверка…"),
+            "Нет ответа" => (CheckStatus::Timeout, "не пришёл за 8 секунд"),
+            "Адрес не получен" => (CheckStatus::Invalid, "адрес не получен"),
+            _ => (CheckStatus::Idle, "ещё не проверялось"),
         };
         Self {
-            ok,
+            status,
             route_warning: (route.starts_with("интерфейс ") && route.contains(", по правилам — "))
                 || route.starts_with("через чужой туннель")
                 || route == "через неизвестный интерфейс",
             answer: answer.into(),
-            status: check.status.into(),
             address: check.address.into(),
             location: check.location.into(),
             provider: check.provider.into(),
@@ -665,15 +663,34 @@ const POLL: u64 = 0;
 
 // A stalled initial read must leave the command worker free for «Повторить».
 // Only reads may time out here. Never abandon a change or an open file dialog.
-fn snapshot_reply(backend: Arc<impl Backend>, request: Value, timeout: Duration) -> Reply {
+fn snapshot_reply(
+    backend: Arc<impl Backend>,
+    request: Value,
+    stalled: &mut Option<mpsc::Receiver<Reply>>,
+    timeout: Duration,
+) -> Reply {
+    let expired = || Reply::unavailable("Время ожидания ответа службы истекло.");
+    let start = std::time::Instant::now();
+    // Both clients serialize snapshots. Drain a late result without applying it or
+    // piling up more readers behind a blocked client on each retry.
+    if let Some(previous) = stalled {
+        if matches!(
+            previous.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return expired();
+        }
+        *stalled = None;
+    }
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(backend.request(request));
     });
-    match rx.recv_timeout(timeout) {
+    match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
         Ok(reply) => reply,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            Reply::unavailable("Время ожидания ответа службы истекло.")
+            *stalled = Some(rx);
+            expired()
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             Reply::unavailable("Не удалось получить ответ службы.")
@@ -684,9 +701,15 @@ fn snapshot_reply(backend: Arc<impl Backend>, request: Value, timeout: Duration)
 fn worker(backend: Arc<impl Backend>, replies: Sender<(u64, Reply)>) -> Sender<(u64, Value)> {
     let (tx, rx) = mpsc::channel::<(u64, Value)>();
     std::thread::spawn(move || {
+        let mut stalled = None;
         for (number, request) in rx {
             let reply = if request["op"] == "snapshot" {
-                snapshot_reply(backend.clone(), request, Duration::from_secs(10))
+                snapshot_reply(
+                    backend.clone(),
+                    request,
+                    &mut stalled,
+                    Duration::from_secs(10),
+                )
             } else {
                 backend.request(request)
             };
@@ -962,11 +985,11 @@ fn seen_as(check: &ConnectionCheck, checking: bool) -> SharedString {
     if checking {
         return "…".into();
     }
-    match check.status.as_str() {
-        "Проверено" if !check.location.is_empty() => check.location.clone(),
-        "Проверено" if !check.address.is_empty() => check.address.clone(),
-        "Проверено" => "ответили".into(),
-        "Нет ответа" => "нет ответа".into(),
+    match check.status {
+        CheckStatus::Answered if !check.location.is_empty() => check.location.clone(),
+        CheckStatus::Answered if !check.address.is_empty() => check.address.clone(),
+        CheckStatus::Answered => "ответили".into(),
+        CheckStatus::Timeout => "нет ответа".into(),
         _ => "—".into(),
     }
 }
@@ -997,6 +1020,11 @@ impl Shell {
         });
         window.set_routes(shell.draft.clone().into());
         window.set_on_windows(cfg!(windows));
+        window.set_tray_supported(true);
+        window.on_style_log(|plain, error| {
+            slint::StyledText::from_markdown(&view::log_markup(&plain, error))
+                .unwrap_or_else(|_| slint::StyledText::from_plain_text(&plain))
+        });
         window.on_trimmed(|text| text.trim().into());
         window.on_check_rules(|routes, fallback| rules_error(&routes, &fallback).into());
         shell
@@ -1720,9 +1748,6 @@ impl Shell {
             return;
         }
         let plain = shown.join("\n");
-        let styled = slint::StyledText::from_markdown(&view::log_markup(&shown))
-            .unwrap_or_else(|_| slint::StyledText::from_plain_text(&plain));
-        window.set_log_text(styled);
         window.set_log_plain(plain.into());
         window.set_log_count(shown.len() as i32);
         *self.log_shown.borrow_mut() = Some(shown);
@@ -1962,7 +1987,14 @@ impl Shell {
         );
         let checking = window.get_checking();
         sync!(get_online, set_online, online);
-        if !window.get_checked_at().is_empty() {
+        if !tray.get_checked_before()
+            && (!window.get_checked_at().is_empty()
+                || [window.get_foreign_check(), window.get_domestic_check()]
+                    .iter()
+                    .any(|check| {
+                        !matches!(check.status, CheckStatus::Idle | CheckStatus::Checking)
+                    }))
+        {
             tray.set_checked_before(true);
         }
         sync!(get_checking, set_checking, checking);
@@ -2485,6 +2517,15 @@ struct PendingCommand {
     profile_only: bool,
 }
 
+impl PendingCommand {
+    fn changes_package(&self) -> bool {
+        matches!(
+            self.operation.as_str(),
+            "update_download" | "update_install"
+        )
+    }
+}
+
 /// Commands run one at a time on their own worker. A command sent while another runs waits in
 /// that queue instead of being dropped.
 #[derive(Clone)]
@@ -2594,19 +2635,17 @@ impl Commands {
     ) -> Next {
         let snapshot = reply.state.is_some() && !sent.profile_only;
         // A concurrent poll can still describe the package before the download or installation.
-        if self.in_flight.borrow().iter().any(|command| {
-            matches!(
-                command.operation.as_str(),
-                "update_download" | "update_install"
-            )
-        }) {
+        if self
+            .in_flight
+            .borrow()
+            .iter()
+            .any(PendingCommand::changes_package)
+        {
             if let Some(state) = reply.state.as_mut() {
                 state.update = None;
             }
-        } else if matches!(
-            sent.operation.as_str(),
-            "update_download" | "update_install"
-        ) && reply.update.is_none()
+        } else if sent.changes_package()
+            && reply.update.is_none()
             && reply
                 .state
                 .as_ref()
@@ -3586,22 +3625,39 @@ mod tests {
 
     #[test]
     fn snapshot_timeout_does_not_wait_for_a_stalled_client() {
-        struct Stalled(std::sync::Mutex<mpsc::Receiver<()>>);
+        struct Stalled(Sender<()>, std::sync::Mutex<mpsc::Receiver<()>>);
         impl Backend for Stalled {
             fn request(&self, _: Value) -> Reply {
-                let _ = self.0.lock().unwrap().recv();
+                self.0.send(()).unwrap();
+                if self.1.lock().unwrap().recv().is_ok() {
+                    return Reply::failed("Запоздалый ответ");
+                }
                 Reply::default()
             }
         }
         let (release, stalled) = mpsc::channel();
-        let reply = snapshot_reply(
-            Arc::new(Stalled(std::sync::Mutex::new(stalled))),
-            json!({"op":"snapshot"}),
-            Duration::from_millis(10),
-        );
+        let (tx, started) = mpsc::channel();
+        let client = Arc::new(Stalled(tx, std::sync::Mutex::new(stalled)));
+        let mut pending = None;
+        let mut read = |timeout| {
+            snapshot_reply(
+                client.clone(),
+                json!({"op":"snapshot"}),
+                &mut pending,
+                timeout,
+            )
+        };
+        let reply = read(Duration::from_millis(10));
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(read(Duration::from_millis(10)).unavailable);
+        assert!(started.try_recv().is_err());
+        release.send(()).unwrap();
         drop(release);
         assert!(reply.unavailable);
         assert!(reply.error.unwrap().contains("истекло"));
+        let fresh = read(Duration::from_secs(2));
+        assert!(!fresh.unavailable && fresh.error.is_none());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     #[test]
@@ -3667,6 +3723,25 @@ mod tests {
         assert_eq!(
             field(window, "User-Agent").accessible_enabled(),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn tray_is_local_even_when_the_first_snapshot_fails() {
+        let harness = Harness::new(Value::Null);
+        let window = &harness.window;
+        harness.reply("snapshot", json!({"unavailable":true,"error":"Нет связи."}));
+        window.set_page(3);
+        settle();
+        let label = if cfg!(windows) {
+            "Показывать в области уведомлений"
+        } else {
+            "Показывать в строке меню"
+        };
+        switch(window, label).invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_tray","enabled":false})
         );
     }
 
@@ -5576,6 +5651,22 @@ mod tests {
             ))
         );
         assert_eq!(harness.answer(0), Next::Nothing, "nothing to fix");
+    }
+
+    #[test]
+    fn mac_traffic_can_be_cleared_locally_without_the_service() {
+        let harness = Harness::new(traffic_state(
+            true,
+            true,
+            json!([traffic_entry("1", 1., "Mail", "192.0.2.1", "Работа")]),
+        ));
+        let window = &harness.window;
+        window.set_on_windows(false);
+        window.set_page(4);
+        window.set_show_traffic(true);
+        harness.reply("poll", json!({"unavailable":true}));
+        button(window, "Очистить всё").invoke_accessible_default_action();
+        assert_eq!(harness.next_request(), json!({"op":"clear_traffic"}));
     }
 
     #[test]
@@ -8122,13 +8213,25 @@ mod tests {
     }
 
     #[test]
+    fn tray_check_title_follows_the_first_result_even_without_a_timestamp() {
+        let mut snapshot = state(true, json!([]));
+        snapshot["checks_supported"] = json!(true);
+        snapshot["foreign_check"] = json!({"status":"Проверка…"});
+        let harness = Harness::new(snapshot.clone());
+        assert_eq!(harness.tray.get_check_title(), "Проверить");
+        snapshot["foreign_check"] = json!({"status":"Нет ответа"});
+        harness.reply("poll", json!({"state":snapshot}));
+        assert_eq!(harness.tray.get_check_title(), "Проверить ещё раз");
+    }
+
+    #[test]
     fn connection_checks_read_like_the_mac() {
         let mut snapshot = state(true, json!([route("work", "Работа", true, "")]));
         snapshot["checks_supported"] = json!(true);
         let harness = Harness::new(snapshot.clone());
         let window = &harness.window;
         assert_eq!(window.get_foreign_check().answer, "ещё не проверялось");
-        assert!(!window.get_foreign_check().ok);
+        assert_eq!(window.get_foreign_check().status, CheckStatus::Idle);
         assert!(!exists(window, "Ответ получен", AccessibleRole::Image));
         assert!(!exists(window, "Ответа нет", AccessibleRole::Image));
         assert_eq!(harness.tray.get_check_title(), "Проверить");
@@ -8147,7 +8250,7 @@ mod tests {
         snapshot["domestic_check"] = json!({"status": "Нет ответа"});
         harness.reply("check_connection", json!({ "state": snapshot.clone() }));
         let foreign = window.get_foreign_check();
-        assert!(foreign.ok);
+        assert_eq!(foreign.status, CheckStatus::Answered);
         assert_eq!(foreign.address, "203.0.113.1");
         assert_eq!(foreign.route, "через «Работа»");
         assert!(exists(window, "Ответ получен", AccessibleRole::Image));
@@ -8172,7 +8275,7 @@ mod tests {
             json!("интерфейс «Wi-Fi», по правилам — через «Работа»");
         harness.reply("poll", json!({"state":snapshot}));
         assert!(window.get_foreign_check().route_warning);
-        assert!(window.get_foreign_check().ok);
+        assert_eq!(window.get_foreign_check().status, CheckStatus::Answered);
         assert_eq!(harness.tray.get_check_title(), "Проверить ещё раз");
     }
 
