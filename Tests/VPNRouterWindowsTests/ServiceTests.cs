@@ -3615,13 +3615,18 @@ namespace Commutator
 
         private sealed class TunnelService : WireGuardTunnel.ITunnelService
         {
+            public const uint Stopped = 1, StopPending = 3, Running = 4;
             public string ImagePath { get; set; }
             public uint State { get; set; }
             public bool Deleted;
-            public void RequestStop() { State = 3; }
+            public void RequestStop()
+            {
+                if (State != Running) throw new Exception("Repeated stop while the tunnel was stopping.");
+                State = StopPending;
+            }
             public void Delete()
             {
-                if (State != 1) throw new Exception("Deleted a running tunnel.");
+                if (State != Stopped) throw new Exception("Deleted a running tunnel.");
                 Deleted = true;
             }
             public void Dispose() { }
@@ -3632,6 +3637,12 @@ namespace Commutator
         private static void WaitsForWireGuardAfterSleep(WireGuardWake trial)
         {
             var folder = Path.Combine(Path.GetTempPath(), "commutator-wake-" + Guid.NewGuid().ToString("N"));
+            try { CheckWireGuardWake(folder, trial); }
+            finally { if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+        }
+
+        private static void CheckWireGuardWake(string folder, WireGuardWake trial)
+        {
             const string name = "cmwg-0123456789";
             var path = Path.Combine(folder, name);
             Directory.CreateDirectory(path);
@@ -3639,7 +3650,7 @@ namespace Commutator
             var tunnel = new TunnelService {
                 ImagePath = "\"" + folder + "\\AmneziaWG\\amneziawg.exe\" /tunnelservice \"" +
                     path + "\\" + name + ".conf\"",
-                State = 4
+                State = TunnelService.Running
             };
             var network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
             var wake = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -3666,7 +3677,7 @@ namespace Commutator
                 // The stand woke in STOP_PENDING after 43579 ms, only 3110 ms of them awake.
                 awake = awake == 0 ? 3110 : awake + 1000;
                 if (awake > 26000) throw new Exception("Unbounded wait for tunnel cleanup.");
-                if (awake >= 10000 && trial != WireGuardWake.ServiceTimeout) tunnel.State = 1;
+                if (awake >= 10000 && trial != WireGuardWake.ServiceTimeout) tunnel.State = TunnelService.Stopped;
             });
             var service = new RoutingController(folder, async (updates, stop, status) =>
             {
@@ -3710,7 +3721,7 @@ namespace Commutator
                     throw new Exception("A failed cleanup lost its protection or runtime.");
                 if (trial == WireGuardWake.ForeignService)
                 {
-                    if (tunnel.State != 4 || pending.Task.IsCompleted) throw new Exception("Stopped another service.");
+                    if (tunnel.State != TunnelService.Running || pending.Task.IsCompleted) throw new Exception("Stopped another service.");
                     return;
                 }
                 string message = desktop()[1];
@@ -3718,7 +3729,7 @@ namespace Commutator
                     message.Contains(name) || message.Contains(folder))
                     throw new Exception("Missing or identifying cleanup diagnostic.");
                 retry = true;
-                tunnel.State = 1;
+                tunnel.State = TunnelService.Stopped;
                 service.Dispatch(new[] { "directions.stop" });
                 WaitUntil(() => desktop()[2] == "Off");
                 network.ExpectExit(7);
@@ -3729,7 +3740,6 @@ namespace Commutator
             {
                 wake.TrySetResult(true);
                 service.BeginShutdown().GetAwaiter().GetResult();
-                Directory.Delete(folder, true);
             }
         }
 
