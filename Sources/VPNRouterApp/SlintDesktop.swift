@@ -82,9 +82,12 @@ private final class DesktopBridge {
         case "clear_traffic":
             model.traffic.clear()
             return stateReply()
-        // The shown lines, copied with the summary and the Mac's details as LogView copies them.
+        case "preview_log":
+            return Reply(report: model.diagnosticsReport(request.lines ?? [], summary: request.text))
         case "copy_log":
-            model.copyDiagnostics(request.lines ?? [])
+            let report = request.lines.map { model.diagnosticsReport($0, summary: request.text) } ?? request.text ?? ""
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(report, forType: .string)
             return Reply()
         case "manage":
             switch request.task {
@@ -270,11 +273,28 @@ private final class DesktopBridge {
 
     private func invalid(_ text: String) -> RouterErrorInfo { .init(.invalidConfiguration, text) }
 
-    // Every line kept: the shared window searches and counts them, as LogView does.
+    // TunnelLog writes local wall time. Keep its original lines intact and only convert
+    // each distinct second once while it is in the rolling buffer.
+    private var utcStamps: [String: String] = [:]
+    private func logClock(_ zone: TimeZone) -> DateFormatter {
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = zone
+        clock.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return clock
+    }
+
     private func log() async -> LogData {
         await model.refreshDiagnostics()
         await model.refreshLog()
-        return LogData(summary: model.diagnostics, lines: model.logLines)
+        let local = logClock(.current)
+        let utc = logClock(.gmt)
+        let stamps = Set(model.logLines.map { String($0.prefix(19)) })
+        utcStamps = utcStamps.filter { stamps.contains($0.key) }
+        for stamp in stamps where utcStamps[stamp] == nil {
+            if let date = local.date(from: stamp) { utcStamps[stamp] = utc.string(from: date) }
+        }
+        return LogData(summary: model.diagnostics, system: model.diagnosticsSystem, lines: model.logLines, utc: utcStamps)
     }
 
     private func connection(_ value: String?) throws -> ConnectionSummary {
@@ -609,10 +629,13 @@ private struct TrafficRow: Encodable {
 
 private struct LogData: Encodable {
     var summary: String
+    var system: String
     var lines: [String]
+    var utc: [String: String]
 }
 
 private struct Reply: Encodable {
+    var report: String?
     var release_notes: ReleaseNotes?
     var confirm_update: String?
     var state: Snapshot?

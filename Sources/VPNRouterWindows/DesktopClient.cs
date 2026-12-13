@@ -310,8 +310,11 @@ namespace Commutator
                     if (!String.IsNullOrEmpty(request.text))
                         Clipboard.SetText(request.text);
                     return new ClientReply();
+                case "preview_log":
+                    return new ClientReply { report = LogReport(request.text, request.lines).Replace(Environment.NewLine, "\n") };
                 case "copy_log":
-                    Clipboard.SetText(LogReport(request.text, request.lines));
+                    // Copy a frozen preview verbatim. Direct copies still run the checks once.
+                    Clipboard.SetText(request.lines == null ? request.text : LogReport(request.text, request.lines));
                     return new ClientReply();
                 default:
                     throw new OpenVpnSessionException("Действие недоступно в этой версии Коммутатора.");
@@ -406,11 +409,23 @@ namespace Commutator
             var report = Send("directions.diagnostic-report");
             if (report.Length < 3 || report[0] != "diagnostic-report")
                 throw new InvalidDataException();
+            var interfaces = new Dictionary<string, uint>();
+            var lines = new List<string>();
+            foreach (var line in report.Skip(3))
+            {
+                var fields = line.Split(new[] { ' ' }, 3);
+                uint index;
+                if (fields.Length == 3 && fields[0] == "DirectionInterface" && uint.TryParse(fields[1], out index))
+                    interfaces[fields[2]] = index;
+                else lines.Add(line);
+            }
             return new LogData
             {
+                system = WindowsVersion(),
+                interfaces = interfaces,
                 summary = "Коммутатор " + typeof(DesktopClient).Assembly.GetName().Version.ToString(3) + ", служба " + report[1] +
                     "\n" + report[2],
-                lines = report.Skip(3).ToArray()
+                lines = lines.ToArray()
             };
         }
 
@@ -429,7 +444,7 @@ namespace Commutator
                 kinds.Add(profiles[i + 2] == "2" || VpnProfiles.IsXray(profiles[i]) ? "Xray" :
                     VpnProfiles.IsWireGuard(profiles[i]) ? "AmneziaWG" : "OpenVPN");
             string system = WindowsVersion() + " · VPN: " + (kinds.Count == 0 ? "нет" : String.Join(", ", kinds)) +
-                " · скопировано " + DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
+                " · сформировано " + DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
             var head = (summary ?? "").Split('\n').Concat(new[] { system }).Concat(checks.Skip(1));
             var report = head.Concat(new[] { "" }).Concat(lines ?? new string[0]).ToArray();
             var redacted = (Dictionary<string, object>)RoutingCore.Call("redact_log", new { lines = report });
@@ -687,7 +702,7 @@ namespace Commutator
             switch (state.Health)
             {
                 case "Guarded": return new { phase = "connecting", traffic = "подключение · трафик заблокирован" };
-                case "Pending": return new { phase = "connecting", traffic = "неподтверждённые маршруты заблокированы" };
+                case "Pending": return new { phase = "connecting", pending_routes = true, traffic = "неподтверждённые маршруты заблокированы" };
                 case "Connecting": return new { phase = "connecting", traffic = "применение настроек · путь не подтверждён" };
                 case "Ready":
                     if (state.Detail == RoutingController.NoIPv6GatewayCode)
@@ -1127,6 +1142,8 @@ namespace Commutator
 
         private sealed class LogData
         {
+            public string system { get; set; }
+            public Dictionary<string, uint> interfaces { get; set; }
             public string summary { get; set; }
             public string[] lines { get; set; }
         }
@@ -1142,6 +1159,7 @@ namespace Commutator
             public bool unavailable { get; set; }
             public string error { get; set; }
             public LogData log { get; set; }
+            public string report { get; set; }
             public object site { get; set; }
             public string site_rule_host { get; set; }
             public object site_rule { get; set; }

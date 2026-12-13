@@ -1328,14 +1328,22 @@ namespace Commutator
                 return;
             if (stateEvents.Count == 32)
                 stateEvents.Dequeue();
-            stateEvents.Enqueue(DateTime.UtcNow.ToString("HH:mm:ss' UTC'", CultureInfo.InvariantCulture) + " " + state);
+            stateEvents.Enqueue(DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff' UTC'", CultureInfo.InvariantCulture) + " " + state);
             latestStateEvent = state;
         }
 
         private string[] DiagnosticReport()
         {
-            return new[] { "diagnostic-report", typeof(RoutingController).Assembly.GetName().Version.ToString(3),
-                DiagnosticState() }.Concat(stateEvents).Concat(dnsDiagnostics.Snapshot()).ToArray();
+            var report = new[] { "diagnostic-report", typeof(RoutingController).Assembly.GetName().Version.ToString(3),
+                DiagnosticState() }.Concat(stateEvents).Concat(dnsDiagnostics.Snapshot());
+            var session = phase == Active ? directionUpdates.Session : null;
+            if (session != null && directionUpdates.Applied == directionUpdates.Current)
+            {
+                var indices = session.DiagnosticInterfaces(directionUpdates.Current.Items);
+                report = report.Concat(indices.Select(pair => "DirectionInterface " +
+                    pair.Value.ToString(CultureInfo.InvariantCulture) + " " + pair.Key));
+            }
+            return report.ToArray();
         }
 
         private string[] Profiles()

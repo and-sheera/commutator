@@ -232,20 +232,6 @@ pub fn traffic_rows<'a>(
     rows
 }
 
-/// The lines the log shows: those with the search text in them, case ignored, the last `limit`.
-/// As LogView on the Mac, the search runs over every line kept, not only the shown ones.
-pub fn log_tail(lines: &[String], query: &str, limit: usize) -> Vec<String> {
-    let needle = query.trim().to_lowercase();
-    let found: Vec<&String> = lines
-        .iter()
-        .filter(|line| needle.is_empty() || line.to_lowercase().contains(&needle))
-        .collect();
-    found[found.len().saturating_sub(limit)..]
-        .iter()
-        .map(|line| (*line).clone())
-        .collect()
-}
-
 /// LogText on the Mac paints these lines red.
 pub fn log_line_failed(line: &str) -> bool {
     line.to_lowercase().contains("ошибк") || line.contains("ERROR")
@@ -344,6 +330,7 @@ impl TunnelPhase {
 #[serde(default)]
 pub struct Tunnel {
     pub phase: TunnelPhase,
+    pub pending_routes: bool,
     /// Windows reports the applied policy separately from the saved switch.
     pub traffic: Option<String>,
     pub outcome: super::notice::Outcome,
@@ -1106,10 +1093,13 @@ mod tests {
         assert!(markup.starts_with("\u{a0}\u{a0}1\\. \\*важно\\* \\[ссылка\\]"));
         assert_eq!(markup.split("\n\n").count(), lines.len());
         assert_eq!(
-            log_tail(&lines, " СТРОКА ", 20),
+            crate::log::selection(&lines, &Default::default(), " СТРОКА ", 20).0,
             vec!["обычная строка".to_string()]
         );
-        assert_eq!(log_tail(&lines, "", 2), lines[3..].to_vec());
+        assert_eq!(
+            crate::log::selection(&lines, &Default::default(), "", 2).0,
+            lines[3..].to_vec()
+        );
     }
 
     #[test]

@@ -522,12 +522,19 @@ namespace Commutator
                 string.Join("|", ((System.Collections.ArrayList)log["lines"]).Cast<string>()));
 
             copying = true;
+            var preview = json.Deserialize<Dictionary<string, object>>(client.Reply(json.Serialize(new {
+                op = "preview_log", text = log["summary"], lines = new[] { "[Внимание] Нет пути", "198.51.100.8", "NoResolvers interface=17 code=0" }
+            })));
+            var text = preview["report"] as string;
+            if (text == null || !text.Contains("Проверка DNS: Работа") || text.Contains("198.51.100.8") ||
+                !text.EndsWith("[Внимание] Нет пути\nадрес#1\nNoResolvers interface=17 code=0", StringComparison.Ordinal))
+                throw new Exception("The preview must include checks and redacted lines in their original order.");
             var report = client.LogReport((string)log["summary"], new[] { "NoResolvers interface=17 code=0" })
                 .Split(new[] { Environment.NewLine }, StringSplitOptions.None);
             Equal("6", report.Length.ToString());
             Equal("Маршрутизация: подключена · «Работа» (OpenVPN): подключён", report[1]);
             if (!report[2].StartsWith("Windows ", StringComparison.Ordinal) ||
-                !report[2].Contains(" · VPN: OpenVPN, AmneziaWG, Xray, Xray · скопировано "))
+                !report[2].Contains(" · VPN: OpenVPN, AmneziaWG, Xray, Xray · сформировано "))
                 throw new Exception("The copy names the system and VPN kinds: " + report[2]);
             Equal("Проверка DNS: Работа · VPN подключён · DNS VPN отвечает.", report[3]);
             Equal("", report[4]);
@@ -538,6 +545,19 @@ namespace Commutator
             // Whatever an engine line carries, the copy hides server addresses, keys, mail and certificate
             // fields, and keeps one alias per address so a route and a handshake still tie together.
             string key = Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray());
+            foreach (bool full in new[] { false, true })
+            {
+                string sensitive = "198.51.100.8 PrivateKey = " + key + " emailAddress=admin@acme.example";
+                var lines = new List<string> { "[Внимание] " + sensitive };
+                if (full) lines.AddRange(new[] { "", "Исходные записи", sensitive });
+                var result = json.Deserialize<Dictionary<string, object>>(client.Reply(json.Serialize(new {
+                    op = "preview_log", text = log["summary"], lines = lines
+                })));
+                var body = (string)result["report"];
+                if (!body.Contains("[Внимание]") || body.Contains("198.51.100.8") || body.Contains(key) ||
+                    body.Contains(".example") || body.Contains("Подписка") || body.Contains("Офис"))
+                    throw new Exception("The log preview exposed private data.");
+            }
             var engine = client.LogReport("Маршрутизация: подключена", new[]
             {
                 "handshake with 198.51.100.8:51820 PrivateKey = " + key,
@@ -994,8 +1014,10 @@ namespace Commutator
                 Equal(explicitExit ? "direct" : "", status[4]);
                 Equal("NoIPv6Gateway", status[5]);
                 var client = new DesktopClient(fields => service.Dispatch(fields), uri => null);
-                var reply = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"poll\"}"));
+                var reply = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"poll\",\"view_log\":true}"));
                 var state = (Dictionary<string, object>)reply["state"];
+                var log = (Dictionary<string, object>)reply["log"];
+                if (explicitExit) Equal("7", ((Dictionary<string, object>)log["interfaces"])["direct"].ToString());
                 if (!explicitExit)
                 {
                     Equal("нет шлюза IPv6 в обычной сети", (string)state["fallback_warning"]);

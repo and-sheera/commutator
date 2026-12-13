@@ -563,6 +563,24 @@ namespace Commutator
             }
         }
 
+        // Only the adapter index may leave the session. A shared adapter cannot identify
+        // which direction produced a diagnostic.
+        internal Dictionary<string, uint> DiagnosticInterfaces(IEnumerable<RoutingDirection> directions)
+        {
+            lock (gate)
+            {
+                var result = new Dictionary<string, uint>();
+                foreach (var item in directions.Where(d => d.Enabled))
+                {
+                    DnsUpstream upstream;
+                    if (item.Profile == RoutingDirections.Direct) upstream = direct;
+                    else if (!upstreams.TryGetValue(item.Profile, out upstream)) continue;
+                    if (upstream.Index != 0) result[item.Id] = upstream.Index;
+                }
+                return result;
+            }
+        }
+
         private static string DnsInterfaces(uint traffic, uint expected, int count, uint? socket)
         {
             return string.Format(CultureInfo.InvariantCulture,

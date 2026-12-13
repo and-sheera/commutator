@@ -867,19 +867,26 @@ final class AppModel: ObservableObject {
 
     /// The lines shown, plus what whoever reads them needs and the page does not:
     /// the Mac and which VPN kinds are set up. No names: those can be servers.
-    func copyDiagnostics(_ lines: [String]) {
+    var diagnosticsSystem: String {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         var size = 0
         sysctlbyname("hw.model", nil, &size, nil, 0)
         var hardware = [UInt8](repeating: 0, count: max(size, 1))
         sysctlbyname("hw.model", &hardware, &size, nil, 0)
         let kinds = connections.map { $0.protocolTitle ?? $0.kind.title }
-        let system = "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · \(String(decoding: hardware.prefix { $0 != 0 }, as: UTF8.self)) · "
-            + "VPN: \(kinds.isEmpty ? "нет" : kinds.joined(separator: ", ")) · "
-            + "скопировано \(Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .colon)))"
+        return "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · \(String(decoding: hardware.prefix { $0 != 0 }, as: UTF8.self)) · "
+            + "VPN: \(kinds.isEmpty ? "нет" : kinds.joined(separator: ", "))"
+    }
+
+    func diagnosticsReport(_ lines: [String], summary: String? = nil) -> String {
+        let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .colon))
+        return (summary ?? diagnostics) + "\n" + diagnosticsSystem + " · сформировано " + stamp
+            + "\n\n" + lines.joined(separator: "\n")
+    }
+
+    func copyDiagnostics(_ lines: [String]) {
         NSPasteboard.general.clearContents()
-        let summary = diagnostics + "\n"
-        NSPasteboard.general.setString(summary + system + "\n\n" + lines.joined(separator: "\n"), forType: .string)
+        NSPasteboard.general.setString(diagnosticsReport(lines), forType: .string)
     }
 
     /// Where foreign and Russian sites see you from, by an ordinary request

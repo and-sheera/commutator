@@ -19,6 +19,7 @@ use slint::{
 slint::include_modules!();
 
 mod link;
+mod log;
 #[cfg(target_os = "macos")]
 mod macos;
 mod notice;
@@ -560,6 +561,7 @@ impl SiteRule {
 
 #[derive(Default, Deserialize)]
 pub struct Reply {
+    report: Option<String>,
     state: Option<Snapshot>,
     error: Option<String>,
     log: Option<LogData>,
@@ -584,6 +586,12 @@ pub struct Reply {
 #[derive(Deserialize, Default)]
 struct LogData {
     summary: String,
+    #[serde(default)]
+    system: String,
+    #[serde(default)]
+    interfaces: HashMap<String, u32>,
+    #[serde(default)]
+    utc: HashMap<String, String>,
     #[serde(default)]
     lines: Vec<String>,
 }
@@ -822,6 +830,7 @@ struct Shell {
     vpn_errors: RefCell<HashMap<String, String>>,
     /// Every log line the client sent, and those the page shows and «Скопировать» copies.
     log_lines: RefCell<Vec<String>>,
+    log_status: RefCell<log::Status>,
     log_shown: RefCell<Option<Vec<String>>>,
     /// The connections the client recorded, newest first.
     traffic: RefCell<Vec<view::TrafficEntry>>,
@@ -1013,6 +1022,7 @@ impl Shell {
             clock: Cell::default(),
             vpn_errors: RefCell::default(),
             log_lines: RefCell::default(),
+            log_status: RefCell::default(),
             log_shown: RefCell::default(),
             traffic: RefCell::default(),
             alerting: Cell::default(),
@@ -1739,15 +1749,29 @@ impl Shell {
             .get(window.get_log_size() as usize)
             .copied()
             .unwrap_or(LOG_SIZES[0]);
-        let shown = view::log_tail(
+        let (shown, events) = log::selection(
             &self.log_lines.borrow(),
+            &self.log_status.borrow(),
             window.get_log_query().as_str(),
             limit,
         );
-        if self.log_shown.borrow().as_ref() == Some(&shown) {
+        if self.log_shown.borrow().as_ref() == Some(&shown)
+            && window.get_log_events().iter().eq(events.iter().cloned())
+        {
             return;
         }
         let plain = shown.join("\n");
+        let mut dates = events
+            .iter()
+            .filter_map(|e| e.stamp.split_once(' ').map(|(d, _)| d));
+        let first = dates.next().unwrap_or_default();
+        let last = dates.next_back().unwrap_or(first);
+        window.set_log_date(if first == last {
+            first.into()
+        } else {
+            format!("{first} — {last}").into()
+        });
+        window.set_log_events(model(events));
         window.set_log_plain(plain.into());
         window.set_log_count(shown.len() as i32);
         *self.log_shown.borrow_mut() = Some(shown);
@@ -1785,13 +1809,29 @@ impl Shell {
         window.set_traffic_rows(model(rows));
     }
 
-    /// «Скопировать»: the shown lines with the lines over them; the client adds the system,
-    /// the VPN kinds and its checks.
-    fn copy_log(&self, window: &DesktopWindow) -> Next {
-        let lines = self.log_shown.borrow().clone().unwrap_or_default();
-        Next::Send(
-            json!({"op": "copy_log", "text": window.get_log_summary().as_str(), "lines": lines}),
-        )
+    fn report(&self, window: &DesktopWindow, preview: bool) -> Next {
+        if window.get_sheet() == Sheet::Report {
+            return Next::Send(json!({"op":"copy_log","text":window.get_report_text().as_str()}));
+        }
+        let mut lines = Vec::new();
+        for event in window.get_log_events().iter() {
+            if lines.is_empty() {
+                lines.push("События · UTC".to_owned());
+            }
+            let level = event.level.label();
+            lines.push(
+                format!("{} [{level}] {}", event.stamp, event.title)
+                    .trim_start()
+                    .to_owned(),
+            );
+        }
+        if (preview || window.get_report_full()) && !lines.is_empty() {
+            lines.push(String::new());
+            lines.push("Исходные записи".to_owned());
+            lines.extend(self.log_shown.borrow().iter().flatten().cloned());
+        }
+        let op = if preview { "preview_log" } else { "copy_log" };
+        Next::Send(json!({"op":op, "text":window.get_log_summary().as_str(), "lines":lines}))
     }
 
     /// «Удалить направление…»: confirmed first, as on the Mac.
@@ -2048,6 +2088,13 @@ impl Shell {
         let keep_draft = operation == "save_routes" && self.keep_draft.replace(false);
         let mut component = None;
         if let Some(state) = reply.state {
+            if let Some(log) = &reply.log {
+                let status = log::Status::from_snapshot(&state, log);
+                if *self.log_status.borrow() != status {
+                    status.show(window);
+                    *self.log_status.borrow_mut() = status;
+                }
+            }
             let clock = Clock {
                 now: state.now.unwrap_or_else(unix_now),
                 offset: state.utc_offset,
@@ -2257,7 +2304,6 @@ impl Shell {
         }
         if let Some(log) = reply.log {
             // The Windows client and the shell are separate programs: both versions are named.
-            #[cfg(windows)]
             let summary = match log.summary.split_once('\n') {
                 Some((head, rest)) => format!(
                     "{head}, оболочка Slint {}\n{rest}",
@@ -2269,13 +2315,35 @@ impl Shell {
                     env!("CARGO_PKG_VERSION")
                 ),
             };
-            #[cfg(not(windows))]
-            let summary = log.summary;
+            window.set_log_system(
+                format!(
+                    "{}\n{}",
+                    summary.lines().next().unwrap_or_default(),
+                    log.system
+                )
+                .into(),
+            );
             window.set_log_summary(summary.into());
             window.set_log_received(true);
             window.set_log_has_lines(!log.lines.is_empty());
             *self.log_lines.borrow_mut() = log.lines;
             self.show_log(window);
+        }
+        if let Some(report) = reply.report
+            && operation == "preview_log"
+            && !reply.unavailable
+            && failure.is_none()
+            && window.get_page() == 4
+            && !window.get_show_traffic()
+            && !window.get_modal_open()
+        {
+            let short = report
+                .split_once("\n\nИсходные записи\n")
+                .map_or(report.as_str(), |(text, _)| text);
+            window.set_short_report(short.into());
+            window.set_complete_report(report.into());
+            window.set_log_copied(false);
+            window.set_sheet(Sheet::Report);
         }
         if copied {
             window.set_log_copied(true);
@@ -2503,7 +2571,7 @@ fn lane(operation: &str) -> Option<&'static str> {
         "ping" => Some("pinging"),
         "open_url" => Some("opening"),
         "check_site" => Some("checking-site"),
-        "copy_log" => Some("copying-log"),
+        "copy_log" | "preview_log" => Some("copying-log"),
         "update_check" | "update_download" => Some("checking-update"),
         _ => None,
     }
@@ -2924,9 +2992,9 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
     }
     {
         let (weak, copying, commands) = (window.as_weak(), shell.clone(), tx.clone());
-        window.on_copy_log(move || {
+        window.on_copy_log(move |preview| {
             if let Some(window) = weak.upgrade() {
-                follow(copying.copy_log(&window), &window, &commands);
+                follow(copying.report(&window, preview), &window, &commands);
             }
         });
     }
@@ -5736,6 +5804,177 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_connected_with_ipv6_warning() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        let ready = "Маршрутизация: подключена · «Работа» (OpenVPN): подключён · «Личный» (AmneziaWG): подключён · «Напрямую»: без VPN";
+        with_log(
+            &harness,
+            &[
+                "10:32:22 UTC Маршрутизация: включается".into(),
+                format!("10:32:32 UTC {ready}"),
+                format!("10:32:34 UTC {ready} · нет шлюза IPv6 в обычной сети"),
+                "2026-12-13 10:32:34.611 UTC NoIPv6Gateway interface=9 code=0".into(),
+            ],
+        );
+        assert!(exists(window, "Успех", AccessibleRole::Text));
+        assert_eq!(
+            window
+                .get_log_events()
+                .iter()
+                .filter(|e| e.level == LogLevel::Warning)
+                .count(),
+            1
+        );
+        assert!(!exists(window, "Ошибка", AccessibleRole::Text));
+    }
+
+    #[test]
+    fn log_tab_dns_retries_and_recovery() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        with_log(&harness, &dns_history(true));
+        field(window, "Поиск по журналу").set_accessible_value("1232");
+        settle();
+        let retry = button(window, "Интерфейс 55 · путь к DNS не подтверждён (1232) ×2");
+        retry.invoke_accessible_default_action();
+        settle();
+        let raw = element(window, "Исходные записи", AccessibleRole::Text)
+            .accessible_value()
+            .unwrap();
+        assert!(raw.contains("ResolverRouteSnapshot"));
+        assert!(raw.contains("10:15:05.535") && raw.contains("10:15:07.085"));
+        harness.press_key(Key::Return);
+        assert!(!exists(window, "Исходные записи", AccessibleRole::Text));
+        field(window, "Поиск по журналу").set_accessible_value("");
+        settle();
+        assert!(exists(
+            window,
+            "Интерфейс 55 · путь к DNS восстановлен",
+            AccessibleRole::Button
+        ));
+        assert!(!exists(window, "Ошибка", AccessibleRole::Text));
+    }
+
+    fn dns_history(recovered: bool) -> Vec<String> {
+        let mut lines = vec![
+            "10:14:56 UTC Маршрутизация: включается".to_owned(),
+            "10:15:07 UTC Маршрутизация: работает частично · «Личный» (AmneziaWG): не все маршруты подтверждены".to_owned(),
+        ];
+        if recovered {
+            lines.push("10:15:07 UTC Маршрутизация: подключена".to_owned());
+            lines.push(
+                "10:15:09 UTC Маршрутизация: подключена · нет шлюза IPv6 в обычной сети".to_owned(),
+            );
+        }
+        for (time, stage) in [
+            ("05.535", "RouteNotSelected"),
+            ("05.589", "ResolverRouteNotSelected"),
+            ("07.035", "RouteNotSelected"),
+            ("07.085", "ResolverRouteNotSelected"),
+        ] {
+            lines.push(format!(
+                "2026-12-13 10:15:{time} UTC {stage} interface=55 code=1232 family=IPv4"
+            ));
+        }
+        lines.push(
+            "2026-12-13 10:15:07.560 UTC NoResolvers interface=55 code=0 socketInterface=none"
+                .into(),
+        );
+        if recovered {
+            lines.push("2026-12-13 10:15:09.067 UTC NoIPv6Gateway interface=9 code=0".into());
+        }
+        lines.push("2026-12-13 10:15:05.613 UTC ResolverRouteSnapshot interface=55 requestedPrefix=32 lookupCode=1232 exactRouteCode=0".into());
+        if recovered {
+            lines.push(
+                "2026-12-13 10:15:07.815 UTC ResolverRouteRecovered interface=55 selectedPrefix=32"
+                    .into(),
+            );
+        }
+        lines
+    }
+
+    #[test]
+    fn log_tab_keeps_independent_failures_and_retries_apart() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        let lines = [
+            "2026-12-13 12:00:00.001 UTC ResolverRouteNotSelected interface=55 code=1232 family=IPv4 count=4 last=2026-12-13 12:00:00.009 UTC",
+            "2026-12-13 12:00:00.012 UTC ResolverRouteNotSelected interface=7 code=1232 family=IPv4",
+            "2026-12-13 12:00:00.015 UTC ResolverRouteNotSelected interface=55 code=5 family=IPv4",
+            "2026-12-13 12:00:00.019 UTC ResolverRouteRecovered interface=55 selectedPrefix=32",
+            "2026-12-13 12:00:00.021 UTC ResolverRouteNotSelected interface=55 code=5 family=IPv4",
+            "2026-12-13 12:00:00.023 UTC UnknownStage",
+        ].map(String::from);
+        with_log(&harness, &lines);
+        assert_eq!(window.get_log_events().row_count(), 6);
+        assert!(exists(
+            window,
+            "Интерфейс 55 · путь к DNS не подтверждён (1232) ×4",
+            AccessibleRole::Button
+        ));
+        field(window, "Поиск по журналу").set_accessible_value("восстановлен");
+        settle();
+        assert_eq!(log_shown(window), lines[3]);
+    }
+
+    #[test]
+    fn log_tab_dns_failure_only_marks_the_affected_direction() {
+        let mut snapshot = state(
+            true,
+            json!([
+                {"id":"work","name":"Работа","vpn":"work","enabled":true,"tunnel":{"phase":"connected"}},
+            {"id":"personal","name":"Личный","vpn":"wg","enabled":true,"tunnel":{"phase":"connecting","pending_routes":true,"traffic":"неподтверждённые маршруты заблокированы"}},
+                {"id":"direct","name":"Напрямую","vpn":"direct","enabled":true,"tunnel":{"phase":"connected"}}
+            ]),
+        );
+        snapshot["phase"] = json!("degraded");
+        snapshot["profiles"] = json!([{"id":"work","kind":"openvpn","name":"private.example"},{"id":"wg","kind":"amneziawg"}]);
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        window.set_page(4);
+        harness.reply(
+            "poll",
+            json!({"state":snapshot,"log":{"summary":LOG_SUMMARY,
+            "interfaces":{"work":3,"personal":55,"direct":9},"lines":dns_history(false)}}),
+        );
+        for label in [
+            "Маршрутизация работает частично",
+            "Работа",
+            "Подключён",
+            "Личный",
+            "DNS недоступен",
+            "Напрямую",
+            "Без VPN",
+        ] {
+            assert!(exists(window, label, AccessibleRole::Text), "{label}");
+        }
+        assert!(exists(
+            window,
+            "«Личный» · DNS недоступен",
+            AccessibleRole::Button
+        ));
+        assert!(!exists(window, "private.example", AccessibleRole::Text));
+        assert_eq!(window.get_log_events().row_count(), 3);
+        snapshot["phase"] = json!("protected");
+        snapshot["routes"][1]["tunnel"] = json!({"phase":"connected"});
+        harness.resize(MIN_WINDOW);
+        harness.reply(
+            "poll",
+            json!({"state":snapshot,"log":{"summary":LOG_SUMMARY,
+            "interfaces":{"work":3,"personal":55,"direct":9},"lines":dns_history(true)}}),
+        );
+        assert_eq!(window.get_log_events().row_count(), 5);
+        assert_inside_window(window, button(window, "Подключение началось"));
+        assert_inside_window(window, button(window, "Нет шлюза IPv6 в обычной сети"));
+        harness.reply("poll", json!({"unavailable":true}));
+        assert!(exists(window, "Последние данные", AccessibleRole::Text));
+    }
+
+    #[test]
     fn log_tab_distinguishes_loading_empty_and_filtered_and_copies_summary() {
         let harness = Harness::new(traffic_state(true, true, json!([])));
         let window = &harness.window;
@@ -5823,6 +6062,131 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_layout_and_scroll_in_both_themes() {
+        let name = "Очень длинное название рабочего направления с большим количеством правил";
+        let routes = (1..=24)
+            .map(|i| route(&i.to_string(), &format!("{name} {i}"), true, ""))
+            .collect();
+        let snapshot = state(true, Value::Array(routes));
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        window.set_page(4);
+        for dark in [false, true] {
+            window.global::<Ink>().set_dark(dark);
+            assert_ne!(
+                window.global::<Ink>().get_error(),
+                window.global::<Ink>().get_warning()
+            );
+            for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+                harness.resize(size);
+                let lines: Vec<_> = (1..=40).map(|n| format!("Строка {n}")).collect();
+                harness.reply(
+                    "poll",
+                    json!({"state":snapshot,"log":{"summary":LOG_SUMMARY,"lines":lines}}),
+                );
+                assert_inside_window(window, button(window, "Текст отчёта"));
+                assert_inside_window(window, button(window, "О системе"));
+                let first = element(window, &format!("{name} 1"), AccessibleRole::Text);
+                assert_inside_window(window, first.clone());
+                assert!(first.size().width < size.width / 3.);
+                assert_inside_window(window, button(window, "Строка 40"));
+                let before = button(window, "Строка 40").absolute_position().y;
+                window.set_log_follow(false);
+                settle();
+                harness.scroll_down(button(window, "Строка 40"), -2000.);
+                assert_inside_window(window, button(window, "Строка 21"));
+                assert!(before > button(window, "Строка 21").absolute_position().y);
+                window.set_log_follow(true);
+                settle();
+                assert_inside_window(window, button(window, "Строка 40"));
+                button(window, "О системе").invoke_accessible_default_action();
+                settle();
+                assert_inside_window(window, in_sheet(window, "Закрыть", AccessibleRole::Button));
+                harness.press_key(Key::Escape);
+            }
+        }
+    }
+
+    #[test]
+    fn log_tab_mac_time_and_original_order() {
+        let state = state(true, json!([]));
+        let harness = Harness::new(state.clone());
+        let window = &harness.window;
+        window.set_page(4);
+        let original = "2026-12-13 01:15:07 [mgmt:1] >STATE:1797124507,CONNECTED,SUCCESS";
+        harness.reply(
+            "poll",
+            json!({"state":state,"log":{"summary":"Коммутатор 1, компонент 1","system":"macOS 14",
+            "utc":{"2026-12-13 01:15:07":"2026-12-12 22:15:07"},"lines":[original]}}),
+        );
+        assert!(exists(window, "22:15:07", AccessibleRole::Text));
+        assert!(exists(window, "2026-12-12 · UTC", AccessibleRole::Text));
+        assert!(exists(window, "Успех", AccessibleRole::Text));
+        assert_eq!(log_shown(window), original);
+    }
+
+    #[test]
+    fn log_tab_report_copies_the_preview_with_or_without_a_filter() {
+        for query in ["", "1232"] {
+            let harness = Harness::new(state(true, json!([])));
+            let window = &harness.window;
+            window.set_page(4);
+            let lines = dns_history(true);
+            with_log(&harness, &lines);
+            field(window, "Поиск по журналу").set_accessible_value(query);
+            settle();
+            button(window, "Текст отчёта").invoke_accessible_default_action();
+            let request = harness.next_request();
+            assert_eq!(request["op"], "preview_log");
+            let content = request["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let raw = lines
+                .iter()
+                .filter(|s| s.contains(query))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(content.ends_with(&format!("Исходные записи\n{raw}")));
+            let report = format!(
+                "{}\nWindows 11\nПроверка DNS: Работа\n\n{content}",
+                request["text"].as_str().unwrap()
+            );
+            harness.reply("preview_log", json!({"report":report}));
+            with_log(&harness, &["другая запись".into()]);
+            for full in [false, true] {
+                if full {
+                    in_sheet(window, "Все исходные записи", AccessibleRole::Checkbox)
+                        .invoke_accessible_default_action();
+                    settle();
+                }
+                let preview = in_sheet(window, "Отчёт", AccessibleRole::Text)
+                    .accessible_value()
+                    .unwrap();
+                assert!(preview.contains("[Внимание]") && preview.contains("Проверка DNS: Работа"));
+                assert_eq!(preview.contains("ResolverRouteSnapshot"), full);
+                assert_eq!(preview.contains("шлюза IPv6"), query.is_empty());
+                if full {
+                    assert_eq!(preview, report.as_str());
+                }
+                in_sheet(window, "Скопировать", AccessibleRole::Button)
+                    .invoke_accessible_default_action();
+                assert_eq!(
+                    harness.next_request(),
+                    json!({"op":"copy_log","text":preview.as_str()})
+                );
+                harness.reply("copy_log", json!({}));
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1600));
+                settle();
+            }
+        }
+    }
+
+    #[test]
     fn the_log_copies_the_shown_lines_and_says_so_for_a_moment() {
         let harness = Harness::new(state(false, json!([])));
         let window = &harness.window;
@@ -5843,7 +6207,8 @@ mod tests {
         button(window, "Скопировать").invoke_accessible_default_action();
         assert_eq!(
             harness.next_request(),
-            json!({"op":"copy_log","text":window.get_log_summary().as_str(),"lines":lines})
+            json!({"op":"copy_log","text":window.get_log_summary().as_str(),
+                "lines":["События · UTC","[Событие] первое","[Ошибка] Ошибка: второе","[Событие] третье"]})
         );
         harness.reply("copy_log", json!({}));
         assert!(exists(window, "Скопировано", AccessibleRole::Button));

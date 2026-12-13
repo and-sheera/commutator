@@ -94,11 +94,11 @@ export struct ConnectionCheck {
     duration: string,
 }
 
-global Ink {
+export global Ink {
     out property <[color]> vpn-colors: [#2581dd, #af52de, #009e87, #da4771, #6570cf, #8b9b31];
     out property <color> shadow: #00000028;
     out property <color> scrim: dark ? #070b148c : #16274352;
-    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    in property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     out property <color> canvas: dark ? #181c23 : #f3f6fa;
     out property <color> card: dark ? #232832 : #ffffff;
     out property <color> line: dark ? #383f4a : #dfe4ec;
@@ -141,6 +141,8 @@ global Metrics {
     out property <length> status-size: 16px;
     out property <length> dot-size: 7px;
     out property <length> toolbar-height: 34px;
+    out property <length> event-height: 32px;
+    out property <length> log-row: 26px;
     out property <length> time-column: 70px;
     out property <length> profile-label: 150px;
 }
@@ -638,34 +640,192 @@ component EmptyState inherits VerticalLayout {
 }
 
 // One selectable text lets a selection span multiple lines.
-component LogText inherits ScrollView {
-    in property <styled-text> text;
+export enum LogLevel { info, success, warning, error }
+export struct LogDirection { name:string, vpn:string, detail:string, level:LogLevel }
+export struct LogEvent { time: string, stamp: string, level: LogLevel, title: string, raw: string }
+
+component LogCell inherits Text {
+    font-size: Metrics.secondary-size;
+    vertical-alignment: center;
+    overflow: elide;
+    color: Ink.title;
+    Tooltip { text: @markdown("\{root.text}"); }
+}
+
+component LogTable inherits Rectangle {
+    in property <[LogDirection]> directions;
+    private property <length> column: (self.width - Metrics.section-inset) / 3;
+    height: Metrics.log-row * (1 + min(3, directions.length));
+    VerticalLayout {
+        x: 0px;
+        width: root.width;
+        height: root.height;
+        HorizontalLayout {
+            height: Metrics.log-row;
+            padding-left: Metrics.small-inset;
+            LogCell { width: root.column; text: "Направление"; color: Ink.muted; }
+            LogCell { width: root.column; text: "VPN"; color: Ink.muted; }
+            LogCell { text: "Состояние"; color: Ink.muted; }
+        }
+        ListView {
+            for item in root.directions: Rectangle {
+                height: Metrics.log-row;
+                background: Ink.card;
+                border-width: 1px;
+                border-color: Ink.line;
+                HorizontalLayout {
+                    padding-left: Metrics.small-inset;
+                    LogCell { width: root.column; text: item.name; }
+                    LogCell { width: root.column; text: item.vpn; }
+                    if item.level == LogLevel.success || item.level == LogLevel.error: Text {
+                        text: item.level == LogLevel.error ? "✕" : "✓";
+                        color: item.level == LogLevel.error ? Ink.error : Ink.success;
+                        width: Metrics.status-size;
+                        vertical-alignment: center;
+                    }
+                    LogCell {
+                        horizontal-stretch: 1;
+                        text: item.detail;
+                        color: item.level == LogLevel.error ? Ink.error : item.level == LogLevel.warning ? Ink.warning
+                            : item.level == LogLevel.success ? Ink.success : Ink.muted;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component LogEvents inherits FocusScope {
+    in property <[LogEvent]> events;
     in property <string> plain;
     in property <bool> follow;
     in property <string> font;
-    out property <bool> selected: body.has-selection;
-    accessible-role: AccessibleRole.text;
+    in-out property <bool> selected;
+    callback selection-cleared();
+    pure callback style-log(string, color) -> styled-text;
+    private property <int> active: root.follow ? max(0, root.events.length - 1) : 0;
+    private property <int> opened: -1;
+    accessible-role: text;
     accessible-label: "Журнал";
     accessible-value: root.plain;
-    content-width: root.visible-width;
-    content-height: body.height + 16px;
-    body := StyledText {
-        x: 8px;
-        y: 8px;
-        width: root.visible-width - 16px;
-        height: self.preferred-height;
-        text: root.text;
-        selectable: true;
-        default-font-family: root.font;
-        default-color: Ink.title;
-        default-font-size: Metrics.secondary-size;
-        changed height => { root.to-end(); }
+    function reveal(index: int) {
+        let top = index * Metrics.event-height;
+        let bottom = top + Metrics.event-height;
+        if top + list.content-y < 0px { list.content-y = -top; }
+        else if bottom + list.content-y > list.visible-height {
+            list.content-y = min(0px, list.visible-height - bottom);
+        }
+    }
+    function toggle(index: int) {
+        root.focus();
+        root.active = index;
+        root.opened = root.opened == index ? -1 : index;
+        if root.selected { root.selected = false; root.selection-cleared(); }
+        root.reveal(index);
     }
     function to-end() {
-        if root.follow { root.content-y = min(0px, root.visible-height - root.content-height); }
+        if root.follow && root.opened < 0 {
+            list.content-y = min(0px, list.visible-height - list.content-height);
+            root.active = max(0, root.events.length - 1);
+        }
     }
-    changed follow => { root.to-end(); }
-    changed visible-height => { root.to-end(); }
+    changed follow => {
+        // Detach the initial bottom binding without jumping to the first row.
+        if !root.follow { list.content-y = list.content-y; }
+        else { root.to-end(); }
+    }
+    changed events => {
+        root.opened = -1;
+        root.active = min(root.active, root.events.length - 1);
+        root.to-end();
+    }
+    key-pressed(event) => {
+        if event.text == Key.Return || event.text == " " { root.toggle(root.active); return accept; }
+        if event.text == Key.RightArrow || event.text == Key.LeftArrow {
+            if (event.text == Key.RightArrow) != (root.opened == root.active) { root.toggle(root.active); }
+            return accept;
+        }
+        let step = event.text == Key.UpArrow ? -1 : event.text == Key.DownArrow ? 1 : 0;
+        if step == 0 { return reject; }
+        if root.opened >= 0 { root.toggle(root.opened); }
+        root.active = max(0, min(root.events.length - 1, root.active + step));
+        root.reveal(root.active);
+        accept
+    }
+    list := ScrollView {
+        content-width: self.visible-width;
+        content-height: root.opened < 0 ? root.events.length * Metrics.event-height : rows.preferred-height;
+        content-y: min(0px, self.visible-height - self.content-height);
+        changed visible-height => { root.to-end(); }
+        rows := VerticalLayout {
+            width: list.visible-width;
+            height: list.content-height;
+            alignment: start;
+            for item[index] in root.events: VerticalLayout {
+                row := Rectangle {
+                    height: Metrics.event-height;
+                    private property <color> tone: item.level == LogLevel.error ? Ink.error
+                        : item.level == LogLevel.warning ? Ink.warning : item.level == LogLevel.success ? Ink.success : Ink.accent;
+                    accessible-role: button;
+                    accessible-label: item.title;
+                    accessible-expandable: true;
+                    accessible-expanded: root.opened == index;
+                    accessible-action-default => { root.toggle(index); }
+                    background: root.has-focus && root.active == index ? Ink.selected : hit.has-hover ? Ink.line : Ink.card;
+                    border-color: Ink.line;
+                    border-width: 1px;
+                    if item.level == LogLevel.warning || item.level == LogLevel.error: Rectangle {
+                        x: 0px; width: Metrics.caption-gap; background: row.tone;
+                    }
+                    HorizontalLayout {
+                        padding-left: Metrics.small-inset;
+                        padding-right: Metrics.small-inset;
+                        spacing: Metrics.related-gap;
+                        Hint { text: item.time; width: Metrics.time-column; font-family: root.font; vertical-alignment: center; }
+                        Text {
+                            width: Metrics.status-size; color: row.tone; vertical-alignment: center;
+                            text: item.level == LogLevel.error ? "✕" : item.level == LogLevel.warning ? "⚠" : item.level == LogLevel.success ? "✓" : "ⓘ";
+                        }
+                        Hint {
+                            width: 79px; color: row.tone; vertical-alignment: center;
+                            text: item.level == LogLevel.error ? "Ошибка" : item.level == LogLevel.warning ? "Внимание" : item.level == LogLevel.success ? "Успех" : "Событие";
+                        }
+                        Text {
+                            text: item.title; color: item.level == LogLevel.error ? Ink.error : Ink.title;
+                            font-size: Metrics.secondary-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                        }
+                        Image {
+                            width: Metrics.arrow-size; height: Metrics.arrow-size;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("arrow.svg"); colorize: Ink.muted;
+                            transform-rotation: root.opened == index ? 90deg : 0deg;
+                        }
+                    }
+                    hit := TouchArea { clicked => { root.toggle(index); } }
+                }
+                if root.opened == index: VerticalLayout {
+                    padding: Metrics.small-inset;
+                    spacing: Metrics.related-gap;
+                    Heading { text: item.title; wrap: word-wrap; font-size: Metrics.body-size; }
+                    if item.stamp != "": Hint { text: item.stamp + " UTC"; }
+                    StyledText {
+                        text: root.style-log(item.raw, Ink.error);
+                        accessible-role: text;
+                        accessible-label: "Исходные записи";
+                        accessible-value: item.raw;
+                        selectable: true;
+                        default-font-family: root.font;
+                        default-color: Ink.title;
+                        default-font-size: Metrics.secondary-size;
+                        changed has-selection => {
+                            root.selected = self.has-selection;
+                            if !self.has-selection { root.selection-cleared(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 component ErrorText inherits Text {
@@ -815,7 +975,7 @@ export component Tray inherits SystemTrayIcon {
     }
 }
 
-export enum Sheet { closed, add, login, replace, rules, traffic, about }
+export enum Sheet { closed, add, login, replace, rules, traffic, about, system, report }
 
 export component DesktopWindow inherits Window {
     title: "Коммутатор";
@@ -912,8 +1072,18 @@ export component DesktopWindow inherits Window {
     // The log page: the lines over the log, the shown lines (styled, and plain for the screen
     // reader and tests), how many, and whether text in it is selected.
     in property <string> log-summary;
+    in property <string> log-system;
+    in property <string> log-heading;
+    in property <LogLevel> log-level;
+    in property <[LogDirection]> log-directions;
+    in property <string> log-date;
+    in property <string> short-report;
+    in property <string> complete-report;
+    in-out property <bool> report-full;
+    out property <string> report-text: report-full ? complete-report : short-report;
+    changed report-full => { root.log-copied = false; }
     pure callback style-log(string, color) -> styled-text;
-    private property <styled-text> log-text: style-log(log-plain, Ink.error);
+    in property <[LogEvent]> log-events;
     in property <string> log-plain;
     in property <int> log-count;
     in-out property <bool> log-selected;
@@ -969,7 +1139,7 @@ export component DesktopWindow inherits Window {
     private property <int> explicit-server: root.choice-index(root.server-choices, root.current.vpn);
     in-out property <Sheet> sheet;
     private property <length> modal-content-limit: root.height - 160px;
-    private property <bool> help-open: sheet == Sheet.rules || sheet == Sheet.traffic || sheet == Sheet.about;
+    private property <bool> help-open: sheet == Sheet.rules || sheet == Sheet.traffic || sheet == Sheet.about || sheet == Sheet.system;
     changed sheet => {
         if root.sheet == Sheet.closed { sheet-popup.close(); }
         else if !sheet-popup.is-open { sheet-popup.show(); }
@@ -1037,7 +1207,7 @@ export component DesktopWindow inherits Window {
     callback copy-text(string);
     callback add-traffic-rule(string, string);
     callback log-filter-changed();
-    callback copy-log();
+    callback copy-log(bool);
     callback set-traffic(bool);
     callback check-connection();
     callback check-site(string);
@@ -1231,6 +1401,11 @@ export component DesktopWindow inherits Window {
                 padding-bottom: Metrics.toolbar-inset;
                 spacing: Metrics.control-gap;
                 Heading { text: root.pages[root.page]; font-size: Metrics.page-title-size; horizontal-stretch: 1; min-height: Metrics.toolbar-height; }
+                if root.page == 4 && !root.show-traffic: Button {
+                    text: "Текст отчёта";
+                    enabled: root.online && root.log-received && !root.copying-log;
+                    clicked => { root.copy-log(true); }
+                }
                 if root.page == 3 && root.on-windows: Button {
                     text: "О программе";
                     clicked => { root.sheet = Sheet.about; }
@@ -2067,7 +2242,7 @@ export component DesktopWindow inherits Window {
                 padding-right: root.content-inset;
                 padding-top: Metrics.section-inset;
                 padding-bottom: Metrics.page-inset;
-                spacing: Metrics.section-gap;
+                spacing: root.show-traffic ? Metrics.section-gap : Metrics.related-gap;
                 HorizontalLayout {
                     spacing: Metrics.control-gap;
                     if root.traffic-supported: TabWidget {
@@ -2113,8 +2288,8 @@ export component DesktopWindow inherits Window {
                     Button {
                         text: root.log-copied ? "Скопировано" : "Скопировать";
                         enabled: root.online && !root.copying-log && (root.log-summary != "" || root.log-count > 0);
-                        accessible-description: "Показанные строки журнала вместе со сведениями о компьютере и приложении для разбора. Пароли в журнал не попадают";
-                        clicked => { root.copy-log(); }
+                        accessible-description: root.report-full ? "Скопировать отчёт с исходными записями" : "Скопировать краткий отчёт";
+                        clicked => { root.copy-log(false); }
                     }
                 }
                 // «Скопировано» for a moment, as the Mac button says it.
@@ -2123,22 +2298,34 @@ export component DesktopWindow inherits Window {
                     running: root.log-copied;
                     triggered => { root.log-copied = false; }
                 }
-                if !root.show-traffic: Hint { text: root.log-summary; wrap: word-wrap; }
-                if !root.show-traffic: Divider {}
+                if !root.show-traffic && root.log-received: HorizontalLayout {
+                    spacing: Metrics.related-gap;
+                    Heading {
+                        horizontal-stretch: 1;
+                        font-size: Metrics.body-size;
+                        text: !root.online ? "Последние данные" : root.log-heading;
+                        color: !root.online ? Ink.warning : root.log-level == LogLevel.error ? Ink.error
+                            : root.log-level == LogLevel.success ? Ink.success : Ink.title;
+                    }
+                    Button { text: "О системе"; clicked => { root.sheet = Sheet.system; } }
+                }
+                if !root.show-traffic && root.log-directions.length > 0: LogTable { directions: root.log-directions; }
+                if !root.show-traffic && root.log-count > 0: HorizontalLayout {
+                    Heading { text: "События"; font-size: Metrics.body-size; horizontal-stretch: 1; }
+                    Hint { text: root.log-date == "" ? "UTC" : root.log-date + " · UTC"; }
+                }
                 if !root.show-traffic && root.log-count == 0 && !root.log-has-lines: EmptyState {
                     title: root.loading-log ? "Загрузка журнала…" : root.log-received ? "Записей пока нет" : "Журнал недоступен";
                 }
-                if !root.show-traffic && root.log-count > 0: LogText {
-                    text: root.log-text;
+                if !root.show-traffic && root.log-count > 0: LogEvents {
+                    events: root.log-events;
                     plain: root.log-plain;
                     follow: root.log-follow;
                     font: root.mono-font;
                     vertical-stretch: 1;
-                    changed selected => {
-                        root.log-selected = self.selected;
-                        // Lines that waited under the selection come in once it goes.
-                        if !self.selected { root.log-filter-changed(); }
-                    }
+                    selected <=> root.log-selected;
+                    selection-cleared => { root.log-filter-changed(); }
+                    style-log(text, color) => { root.style-log(text, color) }
                 }
                 if root.show-traffic: HorizontalLayout {
                     spacing: Metrics.control-gap;
@@ -2273,18 +2460,50 @@ export component DesktopWindow inherits Window {
             ModalCard {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                width: min(root.sheet == Sheet.about ? 370px : root.sheet == Sheet.traffic ? 632px
+                width: min(root.sheet == Sheet.report ? 760px : root.sheet == Sheet.about ? 370px : root.sheet == Sheet.traffic ? 632px
                     : root.sheet == Sheet.rules ? 482px : 536px, parent.width - 32px);
                 height: sheet-body.preferred-height;
                 sheet-body := VerticalLayout {
                     padding: Metrics.page-inset;
                     spacing: Metrics.group-gap;
+                    if root.sheet == Sheet.report: VerticalLayout {
+                        spacing: Metrics.group-gap;
+                        HorizontalLayout {
+                            Heading { text: "Текст отчёта"; horizontal-stretch: 1; }
+                            CheckBox { text: "Все исходные записи"; checked <=> root.report-full; }
+                        }
+                        TextEdit {
+                            height: min(390px, root.modal-content-limit);
+                            read-only: true;
+                            text: root.report-text;
+                            font-family: root.mono-font;
+                            font-size: Metrics.secondary-size;
+                            accessible-role: text;
+                            accessible-label: "Отчёт";
+                            accessible-value: root.report-text;
+                        }
+                        HorizontalLayout {
+                            spacing: Metrics.control-gap;
+                            Hint { text: "Поиск и лимит строк меняют состав отчёта."; horizontal-stretch: 1; }
+                            Button { text: "Закрыть"; clicked => { root.sheet = Sheet.closed; } }
+                            Button {
+                                text: root.log-copied ? "Скопировано" : "Скопировать";
+                                enabled: !root.copying-log;
+                                clicked => { root.copy-log(false); }
+                            }
+                        }
+                    }
                     if root.help-open: VerticalLayout {
                         spacing: Metrics.group-gap;
                         ModalContent {
                             limit: root.modal-content-limit;
                             if root.sheet == Sheet.rules: RulesHelp { mono-font: root.mono-font; }
                             if root.sheet == Sheet.traffic: TrafficHelp { services: root.traffic-services; }
+                            if root.sheet == Sheet.system: VerticalLayout {
+                                spacing: Metrics.section-gap;
+                                Heading { text: "О системе"; }
+                                Text { text: root.log-system; color: Ink.title; wrap: word-wrap; }
+                            }
                             if root.sheet == Sheet.about: VerticalLayout {
                                 spacing: Metrics.section-gap;
                                 Image { source: @image-url("../../../Config/AppIcon.png"); height: 78px; }
