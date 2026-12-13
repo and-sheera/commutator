@@ -30,16 +30,46 @@ function Remove-Item($LiteralPath, [switch]$Recurse) {
     $values.Clear()
 }
 
+function Test-ShortcutReplacement([string]$Path) {
+    # A reader opened before the property store would fail earlier with a sharing violation.
+    # Reproduce the HRESULT observed at Commit, then let Windows write the real shortcut.
+    $write = ${function:Write-NotificationShortcutProperties}
+    $failures = [Collections.Queue]::new()
+    function Write-NotificationShortcutProperties($Path) {
+        if ($failures.Count) { [Runtime.InteropServices.Marshal]::ThrowExceptionForHR($failures.Dequeue()) }
+        & $write $Path
+    }
+
+    # An unrelated error must escape immediately. A lasting replacement error must reach rollback.
+    foreach ($code in 0x80004005, 0x80070497) {
+        $failures.Clear()
+        $count = if ($code -eq 0x80070497) { 8 } else { 1 }
+        for ($i = 0; $i -lt $count; $i++) { $failures.Enqueue($code) }
+        try {
+            Set-NotificationShortcut $Path
+            throw 'Unexpected success after shortcut failure.'
+        }
+        catch [Runtime.InteropServices.COMException] {
+            if ($_.Exception.HResult -ne $code) { throw }
+        }
+    }
+
+    $failures.Clear()
+    $failures.Enqueue(0x80070497)
+    Set-NotificationShortcut $Path
+}
+
 $null = [IO.Directory]::CreateDirectory($directory)
 try {
     foreach ($step in 'Install', 'Update') {
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
         $link.TargetPath = $desktopExe
         $link.Save()
-        Set-NotificationShortcut $shortcut
+        if ($step -eq 'Install') { Test-ShortcutReplacement $shortcut }
+        else { Set-NotificationShortcut $shortcut }
         $item = (New-Object -ComObject Shell.Application).NameSpace($directory).ParseName('Commutator.lnk')
         if ($item.ExtendedProperty('System.AppUserModel.ID') -cne 'Commutator.Desktop' -or
-            !$item.ExtendedProperty('System.AppUserModel.ToastActivatorCLSID')) {
+            [guid]$item.ExtendedProperty('System.AppUserModel.ToastActivatorCLSID') -ne [guid]'C78A7618-90A6-4DC6-BAC0-50582BDBB57A') {
             throw "$step failed to set notification identity."
         }
         $created = Register-OverviewProtocol
@@ -54,7 +84,7 @@ try {
     $desktopExe = Join-Path $directory 'CommutatorDesktop.exe'
     Unregister-OverviewProtocol
     if ($values.Count) { throw 'Protocol survived removal.' }
-    'OK: AppUserModelID, activator, overview protocol, update and removal.'
+    'OK: shortcut replacement, AppUserModelID, activator, overview protocol, update and removal.'
 }
 finally {
     [IO.File]::Delete($shortcut)

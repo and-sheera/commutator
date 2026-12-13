@@ -63,6 +63,12 @@ function Assert-Installed([version]$Version) {
         $OperatorSid -notin (Get-LocalGroupMember -Group $group).SID) {
         throw 'Unexpected installation, service, supported operator, shortcut or uninstall registration.'
     }
+    $folder = (New-Object -ComObject Shell.Application).NameSpace((Split-Path -Parent $shortcut))
+    $item = $folder.ParseName((Split-Path -Leaf $shortcut))
+    if ($item.ExtendedProperty('System.AppUserModel.ID') -cne 'Commutator.Desktop' -or
+        [guid]$item.ExtendedProperty('System.AppUserModel.ToastActivatorCLSID') -ne [guid]'C78A7618-90A6-4DC6-BAC0-50582BDBB57A') {
+        throw "Unexpected Start menu notification identity for $Version."
+    }
 }
 
 function Get-Uninstaller($Record) {

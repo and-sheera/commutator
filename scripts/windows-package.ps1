@@ -70,6 +70,21 @@ function Write-Step([string]$Message) {
 }
 
 function Set-NotificationShortcut([string]$Path) {
+    # Commit closes the property store even if Windows cannot replace the file.
+    # Reopen it and write both properties again, with the same backoff as Set-PackageFile.
+    for ($delay = 10; ; $delay *= 2) {
+        try {
+            Write-NotificationShortcutProperties $Path
+            return
+        }
+        catch [Runtime.InteropServices.COMException] {
+            if ($_.Exception.HResult -ne 0x80070497 -or $delay -gt 320) { throw }
+            Start-Sleep -Milliseconds $delay
+        }
+    }
+}
+
+function Write-NotificationShortcutProperties([string]$Path) {
     # WScript.Shell cannot set the two AppUserModel properties. A stub CLSID keeps
     # protocol-only notifications actionable in the notification center without a COM server.
     if (-not ('CommutatorShortcut' -as [type])) {
