@@ -680,11 +680,17 @@ try {
 }
 catch {
     $message = $_.Exception.Message
+    $failureCode = 1
+    if ($Uninstall -and $KeepMaintenance) {
+        $failureCode = Get-RemovalErrorCode $_.Exception
+        if ($failureCode -eq 145 -and $_.Exception.InnerException) {
+            $message = 'Не удалось удалить все файлы Коммутатора. Закройте приложения, которые могут использовать эти файлы, и перезагрузите компьютер.'
+        }
+    }
     if ($restart) { $message += ' Windows требует перезагрузку для завершения изменений драйверов.' }
     if ($Install -or $Quiet) { [Console]::Error.WriteLine($message) }
     else { $null = [Windows.Forms.MessageBox]::Show($message, 'Удаление Коммутатора', 'OK', 'Error') }
-    if ($Uninstall -and $KeepMaintenance) { exit (Get-RemovalErrorCode $_.Exception) }
-    exit 1
+    exit $failureCode
 }
 finally { $mutex.Dispose() }
 if ($Uninstall -and -not $Quiet) {

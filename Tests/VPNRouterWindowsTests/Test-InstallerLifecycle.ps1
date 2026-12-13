@@ -66,7 +66,7 @@ function Assert-Installed([version]$Version) {
 }
 
 function Get-Uninstaller($Record) {
-    $expected = '^"(' + [regex]::Escape($uninstallDirectory) + '\\unins[0-9]{3}\.exe)" /SILENT /NORESTART /CONFIRM=1$'
+    $expected = '^"(' + [regex]::Escape($uninstallDirectory) + '\\unins[0-9]{3}\.exe)"(?: /SILENT /NORESTART /CONFIRM=1)?$'
     if ($Record.UninstallString -notmatch $expected) { throw 'Installed Apps does not point to the native uninstaller.' }
     $Matches[1]
 }
@@ -161,6 +161,10 @@ try {
     Assert-Removed
     if ((Start-Setup $baselinePath $silent) -notin 0, 3010) { throw 'Clean installation failed.' }
     Assert-Installed $signedVersion
+    $originalRecord = Get-ItemProperty -LiteralPath $key
+    $originalExe = Get-Uninstaller $originalRecord
+    $pair = @($originalExe, [IO.Path]::ChangeExtension($originalExe, '.dat'))
+    $originalHashes = (Get-FileHash -LiteralPath $pair).Hash
     $originalGroup = (Get-LocalGroup $group).SID
     $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $app 'Commutator.exe')))
     $serviceCommand = $assembly.GetType('Commutator.RoutingService').GetMethod('SendAsync')
@@ -185,6 +189,10 @@ try {
     }
     if ((Update-FromApplication $updatePath $updateVersion) -notin 0, 3010) { throw 'The verified update failed.' }
     Assert-Installed $updateVersion
+    if ((Get-ItemProperty -LiteralPath $key).UninstallString -cne $originalRecord.UninstallString -or
+        (Compare-Object $originalHashes (Get-FileHash -LiteralPath $pair).Hash)) {
+        throw 'Update changed the original uninstall command, executable or data.'
+    }
     if ((Send @('directions.desktop-status'))[2] -ne 'Connected') { throw 'The update did not restore routing.' }
     $binary = (Get-FileHash -LiteralPath (Join-Path $app 'Commutator.exe')).Hash
     if ((Update-FromApplication $brokenPath $brokenVersion) -ne 3) { throw 'The broken update should fail.' }

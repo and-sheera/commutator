@@ -7,7 +7,6 @@ $installer = Join-Path $root 'Sources\VPNRouterWindowsInstaller\Commutator.iss'
 $caseId = 'CommutatorWizardTest' + [guid]::NewGuid().ToString('N')
 $stage = Join-Path $root "local\windows-parity\installer-25\$caseId"
 $payload = Join-Path $stage 'payload'
-$null = [IO.Directory]::CreateDirectory($payload)
 $package = Join-Path $stage 'Commutator-Setup-x64.exe'
 $resultFile = Join-Path $stage 'result.txt'
 $log = Join-Path $stage 'wizard.log'
@@ -112,6 +111,15 @@ if ($CaptureDirectory) {
     $null = [InstallerTestWindow]::SetProcessDPIAware()
 }
 
+function Wait-RemovalLog([string]$Path) {
+    # Inno's loader can return before the temporary uninstaller finishes its last page.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Select-String -LiteralPath $Path -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)) {
+        if ($timer.Elapsed.TotalSeconds -gt 5) { throw 'The temporary uninstaller did not finish.' }
+        Start-Sleep -Milliseconds 50
+    }
+}
+
 function Wait-Page([string]$Caption) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -164,25 +172,19 @@ function Test-RemovalPage([string]$Source, [int]$Result, [string]$Expected) {
             } else {
                 if (($Result -eq 32 -and $text -notmatch '«Выйти»') -or
                     ($Result -eq 1 -and ($text -notmatch 'Служба не ответила' -or $text -match 'Проверка удаления')) -or
-                    ($Result -eq 145 -and $text -match 'Коммутатор удалён') -or
+                    ($Result -eq 145 -and ($text -notmatch 'дополнительные файлы' -or $text -match 'Коммутатор удалён')) -or
                     ($Source -eq 'Settings' -and [InstallerTestWindow]::RightMargin($window, 'Закрыть') -ne $margin)) { throw $text }
                 [InstallerTestWindow]::Click($window, 'Закрыть')
             }
         }
         if (!$launcher.WaitForExit(5000) -or ($launcher.ExitCode -eq 0) -ne ($Result -in 0,3010) -or
             [IO.File]::ReadAllText($resultFile) -ne 'uninstall') { throw "Unexpected removal result: $Source $Result" }
-    } finally {
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        while ($timer.Elapsed.TotalSeconds -lt 5 -and
-            !(Select-String -LiteralPath $log -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)) {
-            Start-Sleep -Milliseconds 50
-        }
-        if (!(Select-String -LiteralPath $log -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)) {
-            [InstallerTestWindow]::StopFixture($caseId)
-            throw "Removal did not finish: $Source $Result"
-        }
-        $launcher.Dispose()
-    }
+        Wait-RemovalLog $log
+    } catch {
+        [InstallerTestWindow]::StopFixture($caseId)
+        $null = $launcher.WaitForExit(5000)
+        throw
+    } finally { $launcher.Dispose() }
 }
 
 function Test-Finish([int]$Result) {
@@ -207,6 +209,7 @@ function Test-Finish([int]$Result) {
     }
 }
 
+$null = [IO.Directory]::CreateDirectory($payload)
 try {
     Set-Content -LiteralPath (Join-Path $payload 'packet.txt') -Encoding Ascii -Value 'offline-fixture'
     Set-Content -LiteralPath (Join-Path $payload 'windows-package.ps1') -Encoding UTF8 -Value @'
@@ -218,6 +221,7 @@ if ($Uninstall -and $Quiet -and $KeepMaintenance) {
     [IO.File]::AppendAllText($env:COMMUTATOR_WIZARD_TEST_EVIDENCE, 'uninstall')
     Start-Sleep -Milliseconds 700
     if ($env:COMMUTATOR_WIZARD_TEST_RESULT -eq 1) { [Console]::Error.WriteLine('Служба не ответила.') }
+    if ($env:COMMUTATOR_WIZARD_TEST_RESULT -eq 145) { [Console]::Error.WriteLine('В каталоге установки остались дополнительные файлы.') }
     exit ([int]$env:COMMUTATOR_WIZARD_TEST_RESULT)
 }
 if (-not $Install -or -not (Test-Path -LiteralPath $PublisherSource -PathType Leaf) -or
@@ -264,6 +268,10 @@ exit $result
     Test-RemovalPage General 3010 'Нужна перезагрузка'
     Test-Finish 0
     Test-RemovalPage General 0 ''
+    Test-Finish 0
+    $locked = [IO.File]::OpenRead("$stage\Uninstall\WizardLight-430.png")
+    try { Test-RemovalPage Settings 0 'Остались файлы' }
+    finally { $locked.Dispose() }
     foreach ($scenario in @(@(0, 0), @(3010, 3010), @(1, 3), @(2, 3))) {
         $result, $expectedExit = $scenario
         $env:COMMUTATOR_WIZARD_TEST_RESULT = "$result"
@@ -308,12 +316,7 @@ exit $result
                     '/NORESTART', ('/LOG="{0}"' -f $removeLog))
                 try {
                     if (-not $remove.WaitForExit(20000)) { throw 'The uninstaller launcher did not exit.' }
-                    # The loader can return before the temporary uninstaller removes its own files and closes the log.
-                    $deadline = [Diagnostics.Stopwatch]::StartNew()
-                    while ($deadline.Elapsed.TotalSeconds -lt 5 -and
-                        -not (Select-String -LiteralPath $removeLog -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)) {
-                        Start-Sleep -Milliseconds 50
-                    }
+                    Wait-RemovalLog $removeLog
                     if (($remove.ExitCode -eq 0) -ne ($uninstallResult -eq 0) -or !(Test-Path -LiteralPath $resultFile) -or
                         [IO.File]::ReadAllText($resultFile) -ne 'uninstall' -or
                         (Test-Path -LiteralPath $uninstaller) -ne ($uninstallResult -ne 0)) {

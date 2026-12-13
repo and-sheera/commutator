@@ -115,8 +115,7 @@ begin
     RemovalDialog('Коммутатор ещё открыт', 'Удаление не началось.' + Paragraph +
       'В меню значка Коммутатора рядом с часами выберите «Выйти». Повторите удаление через «Параметры» → «Приложения».', '', 'Закрыть')
   else if Code = 145 then
-    RemovalDialog('Остались файлы', 'Не удалось удалить все файлы Коммутатора.' + Paragraph +
-      'Закройте приложения, которые могут использовать эти файлы, и перезагрузите компьютер. ' + RetryHint, '', 'Закрыть')
+    RemovalDialog('Остались файлы', Message + Paragraph + RetryHint, '', 'Закрыть')
   else
     RemovalDialog('Удаление прервано', Message + Paragraph + RetryHint, '', 'Закрыть');
   Abort;
@@ -127,14 +126,18 @@ var
   ExitCode: Integer;
 begin
   if not RemovalInteractive then Exit;
+  // Inno removes its own artwork after the maintenance script has reported success.
+  if FileExists(ExpandConstant('{#RemovalDir}\WizardLight-430.png')) or
+     FileExists(ExpandConstant('{#RemovalDir}\WizardDark-430.png'))
 #ifndef WizardTest
-  if FileExists(MaintenanceScript) or DirExists(ExpandConstant('{commonpf64}\Commutator Maintenance')) then
+     or FileExists(MaintenanceScript) or DirExists(ExpandConstant('{commonpf64}\Commutator Maintenance'))
+#endif
+  then
   begin
     RemovalDialog('Остались файлы', 'Не удалось удалить все файлы мастера.' + Paragraph +
       'Перезагрузите компьютер. Если Коммутатор остался в списке приложений Windows, повторите удаление.', '', 'Закрыть');
     Exit;
   end;
-#endif
   if RestartAfterUninstall then
   begin
     if RemovalDialog('Нужна перезагрузка', 'Чтобы завершить удаление Коммутатора, перезагрузите компьютер.' + Paragraph +
