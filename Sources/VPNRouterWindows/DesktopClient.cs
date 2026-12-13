@@ -689,7 +689,10 @@ namespace Commutator
                 case "Guarded": return new { phase = "connecting", traffic = "подключение · трафик заблокирован" };
                 case "Pending": return new { phase = "connecting", traffic = "неподтверждённые маршруты заблокированы" };
                 case "Connecting": return new { phase = "connecting", traffic = "применение настроек · путь не подтверждён" };
-                case "Ready": return new { phase = "connected" };
+                case "Ready":
+                    if (state.Detail == RoutingController.NoDirectIPv6Gateway)
+                        return new { phase = "connected", traffic = RoutingController.NoDirectIPv6Gateway };
+                    return new { phase = "connected" };
                 case "Blocked": return new { phase = "reconnecting", outcome = "blocked", traffic = "VPN недоступен · трафик заблокирован" };
                 case "DirectFallback": return new { phase = "reconnecting", outcome = "direct", traffic = "VPN недоступен · разрешён прямой выход" };
                 case "DnsUnavailable": return new { phase = "error", outcome = "dns_unavailable", traffic = "DNS недоступен" };

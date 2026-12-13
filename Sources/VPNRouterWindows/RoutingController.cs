@@ -15,6 +15,7 @@ namespace Commutator
         public const string Off = "off", Active = "active", Stopping = "stopping", CleanupRequired = "cleanup";
         private const string OffMessage = "Маршрутизация выключена";
         private const string StoppingMessage = "Выключение маршрутизации…";
+        internal const string NoDirectIPv6Gateway = "нет шлюза IPv6 в обычной сети";
         private static readonly Regex ProfileName = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.ovpn\z",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private readonly object gate = new object();
@@ -1088,6 +1089,12 @@ namespace Commutator
             return new[] { phase, pending ? "Применение настроек…" : message }.Concat(directionStates).ToArray();
         }
 
+        private bool MissingIPv6Gateway()
+        {
+            var session = directionUpdates.Session;
+            return session != null && session.ReportedNoGateway6;
+        }
+
         private string DiagnosticState()
         {
             var health = DesktopHealth();
@@ -1101,7 +1108,12 @@ namespace Commutator
             {
                 var profile = Path.GetFileName(item.Profile);
                 if (profile == RoutingDirections.Direct)
-                    return " · «" + item.Name + "»: без VPN";
+                {
+                    var state = ReportedHealth(item.Id, health);
+                    string detail = state != DirectionHealth.Ready ? " · " + DescribeDirection(state) :
+                        MissingIPv6Gateway() ? " · " + NoDirectIPv6Gateway : "";
+                    return " · «" + item.Name + "»: без VPN" + detail;
+                }
                 string engine = VpnProfiles.IsWireGuard(profile) ? "AmneziaWG" :
                     VpnProfiles.IsXray(profile) || VpnProfiles.IsSubscription(profile) ? "Xray" : "OpenVPN";
                 return " · «" + item.Name + "» (" + engine + "): " +
@@ -1182,7 +1194,10 @@ namespace Commutator
             {
                 string detail;
                 details.TryGetValue(item.Id, out detail);
-                return new[] { item.Id, detail ?? "", ReportedHealth(item.Id, health).ToString() };
+                var state = ReportedHealth(item.Id, health);
+                if (item.Profile == RoutingDirections.Direct && state == DirectionHealth.Ready && MissingIPv6Gateway())
+                    detail = NoDirectIPv6Gateway;
+                return new[] { item.Id, detail ?? "", state.ToString() };
             })).ToArray();
         }
 

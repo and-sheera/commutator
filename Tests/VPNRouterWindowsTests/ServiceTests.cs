@@ -45,6 +45,9 @@ namespace Commutator
             {
                 ExplainsRejectedNetworkRule();
                 ChecksImplicitExitWhileRouteIsPending();
+                ChecksDirectExitWithoutIPv6();
+                ReportsMissingIPv6Gateway();
+                HandlesDnsBurst();
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
                 ReportsACheckedSiteToTheWindow();
@@ -612,6 +615,152 @@ namespace Commutator
                 session.RetryRoutes();
                 Equal("0", session.PendingDirections().Count.ToString());
                 Equal("напрямую", session.DescribeSite(RoutingTrial.Personal, trial.Site.ToString())[0]);
+            }
+        }
+
+        private static void ChecksDirectExitWithoutIPv6()
+        {
+            using (var trial = new RoutingTrial(hasGateway6: false))
+            {
+                var session = trial.Session;
+                var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "");
+                session.Configure(new RoutingDirections(direct.Id, new[] { direct }), new Dictionary<string, DnsUpstream>());
+                var upstream = session.SelectUpstream(RoutingTrial.Direct);
+                var site6 = IPAddress.Parse("2001:db8::7");
+                Action answer = () => session.AcceptAnswers(RoutingTrial.Direct, upstream, upstream.Servers, new[] { site6 });
+                answer();
+                Equal("7", trial.Network.Paths[site6]);
+                Equal("0", session.PendingDirections().Count.ToString());
+                trial.Network.Unreachable = site6;
+                trial.Answer(RoutingTrial.Direct);
+                answer();
+                session.AcceptAnswers(RoutingTrial.Direct, upstream, upstream.Servers, new[] { trial.Site, site6 });
+                for (int i = 0; i < 10; i++) session.RetryRoutes();
+                Equal("0", session.PendingDirections().Count.ToString());
+                Equal("0", trial.Network.Paths[site6]);
+                Equal("7", trial.Network.Paths[trial.Site]);
+                Equal("заблокировано: нет маршрута IPv6 в обычной сети", session.DescribeSite("", site6.ToString())[0]);
+                Equal("1", trial.Diagnostics.Snapshot().Count(line => line.Contains("NoIPv6Gateway interface=7")).ToString());
+                if (trial.Diagnostics.Snapshot().Any(line => line.Contains(" RouteNotSelected ") || line.Contains("AnswerBlocked")))
+                    throw new Exception("Unavailable direct IPv6 should not fill the DNS log.");
+                trial.Advance(70);
+                session.MaintainBindings();
+                Equal("0", session.PendingDirections().Count.ToString());
+                Equal("0", trial.Network.Paths[site6]);
+                trial.Network.Unreachable = null;
+                trial.Network.RedirectedHost = site6;
+                Reject(answer);
+                Equal("1", session.PendingDirections().Count.ToString());
+                Equal("0", trial.Network.Paths[site6]);
+                trial.Network.RedirectedHost = null;
+                session.RetryRoutes();
+                Equal("0", session.PendingDirections().Count.ToString());
+                Equal("7", trial.Network.Paths[site6]);
+            }
+            using (var trial = new RoutingTrial())
+            {
+                trial.Configure(11);
+                var upstream = trial.Session.SelectUpstream(RoutingTrial.Direct);
+                var site6 = IPAddress.Parse("2001:db8::7");
+                trial.Network.Unreachable = site6;
+                Reject(() => trial.Session.AcceptAnswers(RoutingTrial.Direct, upstream, upstream.Servers, new[] { site6 }));
+                Equal("1", trial.Session.PendingDirections().Count.ToString());
+                Equal("0", trial.Network.Paths[site6]);
+            }
+        }
+
+        private static void ReportsMissingIPv6Gateway()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-direct-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var network = new FakeRouting { Physical = 7, Unreachable = IPAddress.Parse("2001:db8::7") };
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                var session = new SplitRoutingSession(folder, new IPv4Route { InterfaceIndex = 7 }, null,
+                    new[] { IPAddress.Parse("192.0.2.53") }, updates.Diagnostics, network);
+                updates.BeginSession(session);
+                try
+                {
+                    updates.Applied = updates.Current;
+                    session.Configure(updates.Applied, new Dictionary<string, DnsUpstream>());
+                    var direct = session.SelectUpstream(RoutingTrial.Direct);
+                    session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { network.Unreachable });
+                    var health = session.PendingDirections().Any() ? DirectionHealth.Pending : DirectionHealth.Ready;
+                    updates.Health = new Dictionary<string, DirectionHealth> { { "direct", health } };
+                    status("Ready", new[] { "direct", "Подключён" });
+                    await Task.Delay(Timeout.Infinite, stop);
+                }
+                finally { updates.EndSession(); }
+            }, bootId: () => "one", networkIdentity: () => "ethernet", setGuard: network.SetGuard);
+            try
+            {
+                service.Dispatch(new[] { "directions.apply.v2", "direct", "direct", "Напрямую", "1", "direct", "1", "" });
+                service.Dispatch(new[] { "directions.start" });
+                WaitUntil(() => service.Dispatch(new[] { "directions.desktop-status" })[2] == "Connected");
+                var report = service.Dispatch(new[] { "directions.diagnostic-report" });
+                if (!report[2].Contains("«Напрямую»: без VPN · нет шлюза IPv6 в обычной сети"))
+                    throw new Exception("Missing direct IPv6 limitation in diagnostics.");
+                var client = new DesktopClient(fields => service.Dispatch(fields), uri => null);
+                var reply = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"poll\"}"));
+                var state = (Dictionary<string, object>)reply["state"];
+                var row = (Dictionary<string, object>)((System.Collections.ArrayList)state["routes"])[0];
+                var tunnel = (Dictionary<string, object>)row["tunnel"];
+                Equal("protected|connected|нет шлюза IPv6 в обычной сети", state["phase"] + "|" + tunnel["phase"] + "|" + tunnel["traffic"]);
+            }
+            finally
+            {
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
+        private static byte[] Resolve(this DnsForwarder forwarder, byte[] query, bool tcp, CancellationToken stop)
+        {
+            return forwarder.ResolveAsync(query, tcp, stop).GetAwaiter().GetResult();
+        }
+
+        private static void HandlesDnsBurst()
+        {
+            int calls = 0;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop) =>
+            {
+                Interlocked.Increment(ref calls);
+                return AnswerA(request, index == 12 ? "203.0.113.42" : "203.0.113.43");
+            }))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                var upstream = session.SelectUpstream(RoutingTrial.Personal);
+                var query = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                for (int i = 0; i < DnsUpstream.ConcurrentQueries; i++) upstream.Requests.Wait();
+                var waiting = session.Forwarder.ResolveAsync(query, false, CancellationToken.None);
+                upstream.Requests.Release();
+                Equal("0", (waiting.GetAwaiter().GetResult()[3] & 15).ToString());
+                Equal("12", trial.Network.Paths[trial.Site]);
+                upstream.Requests.Wait();
+                using (var stop = new CancellationTokenSource())
+                {
+                    var queued = Enumerable.Range(0, DnsUpstream.QueueCapacity)
+                        .Select(i => session.Forwarder.ResolveAsync(query, true, stop.Token)).ToArray();
+                    var excess = session.Forwarder.ResolveAsync(query, false, CancellationToken.None);
+                    if (!excess.IsCompleted) throw new Exception("DNS queue exceeded its bound.");
+                    Equal("2", (excess.Result[3] & 15).ToString());
+                    Equal("0", (session.Forwarder.Resolve(DnsQuestion.AddressQuery(RoutingTrial.Work), false,
+                        CancellationToken.None)[3] & 15).ToString());
+                    stop.Cancel();
+                    try { Task.WhenAll(queued).GetAwaiter().GetResult(); }
+                    catch (OperationCanceledException) { }
+                    if (!queued.All(task => task.IsCanceled)) throw new Exception("DNS waits did not stop.");
+                }
+                Equal("2", (session.Forwarder.Resolve(query, false, CancellationToken.None)[3] & 15).ToString());
+                if (!trial.Diagnostics.Snapshot().Any(line => line.Contains("Busy interface=12") && line.Contains("count=2")))
+                    throw new Exception("DNS saturation was not reported.");
+                waiting = session.Forwarder.ResolveAsync(query, true, CancellationToken.None);
+                trial.Configure(11);
+                upstream.Requests.Release(DnsUpstream.ConcurrentQueries);
+                Equal("2", (waiting.GetAwaiter().GetResult()[3] & 15).ToString());
+                Equal("2", calls.ToString());
+                Equal(DnsUpstream.ConcurrentQueries.ToString(), upstream.Requests.CurrentCount.ToString());
             }
         }
 
@@ -2180,6 +2329,7 @@ namespace Commutator
         private sealed class FakeRouting : IRoutingSystem, IRoutingFilters
         {
             public IPAddress Watched;
+            public IPAddress Unreachable;
             public IPAddress FailNextAdd, FailNextRemoval;
             public IPAddress FailNextPermit;
             public uint AddError = 5;
@@ -2312,6 +2462,7 @@ namespace Commutator
 
             public RouteSelection BestRoute(IPAddress address)
             {
+                if (address.Equals(Unreachable)) return new RouteSelection(1231, 0, -1);
                 if (address.Equals(RedirectedHost))
                     return new RouteSelection(0, 25, 1);
                 var best = Routes.Where(route => new IPPrefix(route.Address, route.Prefix).Contains(address))
@@ -2483,8 +2634,10 @@ namespace Commutator
             private readonly DnsSocketQuery socketQuery;
             public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
 
-            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null)
+            private readonly bool hasGateway6;
+            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null, bool hasGateway6 = true)
             {
+                this.hasGateway6 = hasGateway6;
                 this.decide = decide;
                 this.socketQuery = socketQuery;
                 Network.Watched = Site;
@@ -2497,7 +2650,7 @@ namespace Commutator
                 Network.SetGuard(GuardMode.UntilReboot);
                 var gateway = new IPv4Route { InterfaceIndex = Network.Physical,
                     NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
-                Session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"), new[] { networkDns },
+                Session = new SplitRoutingSession(folder, gateway, hasGateway6 ? IPAddress.Parse("fe80::1") : null, new[] { networkDns },
                     Diagnostics, Network, decide, socketQuery);
                 Session.InstallProtection();
             }
@@ -5243,10 +5396,10 @@ namespace Commutator
             Equal("VPN недоступен, используется прямой выход · DNS обычной сети не ответил на тестовый запрос.", check("soft"));
             Equal("Прямой выход · DNS обычной сети не ответил на тестовый запрос.", check("direct"));
             // A resolver busy with the user's own queries is not reported as down.
-            for (int i = 0; i < 16; i++)
+            for (int i = 0; i < DnsUpstream.ConcurrentQueries; i++)
                 work.Requests.Wait(0);
             try { Equal("VPN подключён · DNS VPN обрабатывает другие запросы. Повторите проверку.", check("work")); }
-            finally { work.Requests.Release(16); }
+            finally { work.Requests.Release(DnsUpstream.ConcurrentQueries); }
             Equal("1", asked.ToString());
             using (var stopped = new CancellationTokenSource())
             {

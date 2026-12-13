@@ -32,7 +32,20 @@ namespace Commutator
     {
         private volatile DnsServer[] servers = Array.Empty<DnsServer>();
         public readonly uint Index;
-        public readonly SemaphoreSlim Requests = new SemaphoreSlim(16);
+        internal const int ConcurrentQueries = 16, QueueCapacity = 32;
+        private const int QueueTimeoutMilliseconds = 250;
+        public readonly SemaphoreSlim Requests = new SemaphoreSlim(ConcurrentQueries, ConcurrentQueries);
+        private readonly SemaphoreSlim waiting = new SemaphoreSlim(QueueCapacity, QueueCapacity);
+
+        // A slow resolver must leave workers and proxy slots for other directions.
+        public async Task<bool> AcquireAsync(CancellationToken stop)
+        {
+            if (Requests.Wait(0)) return true;
+            if (!waiting.Wait(0)) return false;
+            try { return await Requests.WaitAsync(QueueTimeoutMilliseconds, stop).ConfigureAwait(false); }
+            finally { waiting.Release(); }
+        }
+
         public bool Connected;
         public uint NextHop;
         /// The tunnel carries IPv6: only then does its direction's IPv6 go into it rather than being blocked.
@@ -101,15 +114,15 @@ namespace Commutator
             this.querySocket = querySocket;
         }
 
-        internal byte[] Resolve(byte[] query, bool overTcp, CancellationToken stop)
+        internal async Task<byte[]> ResolveAsync(byte[] query, bool overTcp, CancellationToken stop)
         {
             var question = DnsQuestion.Read(query);
             if ((query[2] & 0x80) != 0)
                 throw new InvalidDataException();
             var selection = routing.SelectDns(question.Name);
             var upstream = selection.Upstream;
-            // A resolver that times out must leave capacity for the other directions.
-            if (upstream == null || !upstream.Requests.Wait(0))
+            // Exchange checks the original policy generation again after waiting.
+            if (upstream == null || !await upstream.AcquireAsync(stop).ConfigureAwait(false))
             {
                 diagnostics.Record(upstream == null ? DnsFailure.NoUpstream : DnsFailure.Busy, selection.ExpectedIndex);
                 return question.Failure(query);
@@ -282,7 +295,7 @@ namespace Commutator
                     }
                     active.RemoveAll(task => task.IsCompleted);
                     if (active.Count < ConcurrentRequests)
-                        active.Add(Task.Run(() => ReplyUdp(request)));
+                        active.Add(Task.Run(() => ReplyUdpAsync(request)));
                 }
             }
             catch (ObjectDisposedException) { }
@@ -300,7 +313,7 @@ namespace Commutator
                     var client = await tcp.AcceptTcpClientAsync().ConfigureAwait(false);
                     active.RemoveAll(task => task.IsCompleted);
                     if (active.Count < ConcurrentRequests)
-                        active.Add(Task.Run(() => ReplyTcp(client)));
+                        active.Add(Task.Run(() => ReplyTcpAsync(client)));
                     else
                         client.Close();
                 }
@@ -315,19 +328,20 @@ namespace Commutator
             await Task.WhenAll(active).ConfigureAwait(false);
         }
 
-        private void ReplyUdp(UdpReceiveResult request)
+        private async Task ReplyUdpAsync(UdpReceiveResult request)
         {
             try
             {
-                var answer = forwarder.Resolve(request.Buffer, false, shutdown.Token);
+                var answer = await forwarder.ResolveAsync(request.Buffer, false, shutdown.Token).ConfigureAwait(false);
                 udp.Send(answer, answer.Length, request.RemoteEndPoint);
             }
+            catch (OperationCanceledException) { if (!shutdown.IsCancellationRequested) throw; }
             catch (InvalidDataException) { }
             catch (ObjectDisposedException) { }
             catch (SocketException) { }
         }
 
-        private void ReplyTcp(TcpClient client)
+        private async Task ReplyTcpAsync(TcpClient client)
         {
             using (client)
             using (shutdown.Token.Register(client.Close))
@@ -337,8 +351,9 @@ namespace Commutator
                     client.ReceiveTimeout = TimeoutMilliseconds;
                     client.SendTimeout = TimeoutMilliseconds;
                     using (var stream = client.GetStream())
-                        WriteFrame(stream, forwarder.Resolve(ReadFrame(stream), true, shutdown.Token));
+                        WriteFrame(stream, await forwarder.ResolveAsync(ReadFrame(stream), true, shutdown.Token).ConfigureAwait(false));
                 }
+                catch (OperationCanceledException) { if (!shutdown.IsCancellationRequested) throw; }
                 catch (IOException) { }
                 catch (InvalidDataException) { }
                 catch (ObjectDisposedException) { }

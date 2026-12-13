@@ -47,7 +47,7 @@ namespace Commutator
         // cannot read, and would then fail to start after a rollback.
         private const string RouteFile = "routes.v1", RouteFile6 = "routes6.v1";
         private const string RouteNotSelected = "Windows не выбрала маршрут нужного направления.";
-        private const uint NotFound = 1168, AlreadyExists = 5010;
+        private const uint NotFound = 1168, AlreadyExists = 5010, NetworkUnreachable = 1231;
         private static readonly IPAddress[] HalfNetworks = { IPAddress.Any, IPAddress.Parse("128.0.0.0") };
         private static readonly IPAddress[] HalfNetworks6 = { IPAddress.IPv6Any, IPAddress.Parse("8000::") };
         private readonly object gate = new object();
@@ -77,7 +77,9 @@ namespace Commutator
         private bool policyReady;
         private DateTime nextMaintenance;
         private uint fallbackIndex, fallbackIndex6;
-        private bool policyAttempted, reportedNoGateway6;
+        private bool policyAttempted;
+        private volatile bool reportedNoGateway6;
+        internal bool ReportedNoGateway6 { get { return reportedNoGateway6; } }
         private SplitDnsProxy proxy;
         private readonly DnsDiagnostics diagnostics;
         internal readonly DnsForwarder Forwarder;
@@ -96,6 +98,8 @@ namespace Commutator
         private sealed class AddressPath : IEquatable<AddressPath>
         {
             public static readonly AddressPath Blocked = new AddressPath(0, false, false);
+            // Return AAAA so clients can try IPv4, without granting an IPv6 permit.
+            public static readonly AddressPath NoIPv6 = new AddressPath(0, false, true);
             public readonly uint Index;
             public readonly bool Resolver, Traffic;
 
@@ -334,11 +338,8 @@ namespace Commutator
                 fallbackIndex = PathIndex(policy.DecisionFor(policy.Fallback));
                 fallbackIndex6 = PathIndex(policy.DecisionFor(policy.Fallback, true));
                 // As the Mac warns: the rest goes through a VPN with IPv6, and direct IPv6 has no way out.
-                if (fallbackIndex6 != 0 && fallbackIndex6 != direct.Index && gateway6 == null && !reportedNoGateway6)
-                {
-                    diagnostics.Record(DnsFailure.NoIPv6Gateway, direct.Index);
-                    reportedNoGateway6 = true;
-                }
+                if (fallbackIndex6 != 0 && fallbackIndex6 != direct.Index && gateway6 == null)
+                    ReportNoGateway6();
                 var previousResolvers = resolvers;
                 resolvers = networkDns.ToDictionary(address => address, address => direct);
                 foreach (var direction in settings.Items.Where(item => item.Enabled))
@@ -365,6 +366,13 @@ namespace Commutator
                 UpdateResolvers(newPolicy: true);
                 policyReady = true;
             }
+        }
+
+        private void ReportNoGateway6()
+        {
+            if (reportedNoGateway6) return;
+            diagnostics.Record(DnsFailure.NoIPv6Gateway, direct.Index);
+            reportedNoGateway6 = true;
         }
 
         private void UpdateResolvers(bool newPolicy = false)
@@ -665,6 +673,9 @@ namespace Commutator
                 }
                 if (failed || selected == RoutingDecision.Failed)
                     return reply.Fields("заблокировано: не удалось определить путь");
+                if (ipv6 && index == direct.Index && gateway6 == null && !pendingPaths.Contains(address) &&
+                    binding != null && binding.Path == AddressPath.NoIPv6)
+                    return reply.Fields("заблокировано: нет маршрута IPv6 в обычной сети");
                 if (address != null && (pendingPaths.Contains(address) ||
                     (index != 0 && (binding == null || binding.Path == null) &&
                         StaticPathBlocked(address, ipv6))))
@@ -833,10 +844,10 @@ namespace Commutator
                 return new AddressPath(resolver.Index, true, traffic);
             }
             if (!named) return null;
-            // Only a VPN without IPv6 may return a blocked AAAA record. This
-            // lets the client use the corresponding A record without a timeout.
-            if (index == 0 && match.Decision.Reason != RouteReason.NoIPv6)
-                return AddressPath.Blocked;
+            // A VPN without IPv6 can answer AAAA under a host block. Direct
+            // IPv6 needs a Windows lookup first: local routes may still work.
+            if (index == 0)
+                return match.Decision.Reason == RouteReason.NoIPv6 ? AddressPath.NoIPv6 : AddressPath.Blocked;
             return new AddressPath(index, false, true);
         }
 
@@ -857,7 +868,7 @@ namespace Commutator
                     (reconfigure && wanted != null && !IPPrefix.Host(address).IsIPv6 && !transition.SameGateway(published, wanted.Index)) ||
                     (wanted != null && wanted.Traffic && wanted.Index != 0 &&
                      (withdrawn.Any(prefix => prefix.Contains(address)) ||
-                      !UsesExpectedRoute(address, wanted.Index, DnsFailure.AnswerRouteNotSelected))))
+                      !UsesExpectedRoute(address, wanted.Index, DnsFailure.AnswerRouteNotSelected, system.BestRoute(address)))))
                     changes.Add(address, wanted);
             }
             if (!reconfigure && changes.Count == 0)
@@ -960,8 +971,22 @@ namespace Commutator
                 uint index = next == null
                     ? PathIndex(policy.DecisionFor(policy.ForAddress(address), IPPrefix.Host(address).IsIPv6))
                     : next.Index;
-                if (index == 0 || (!retryRoutes.Any(route => route.IsHost && route.Address.Equals(address)) &&
-                    UsesExpectedRoute(address, index, DnsFailure.RouteNotSelected))) continue;
+                if (index == 0) continue;
+                if (!retryRoutes.Any(route => route.IsHost && route.Address.Equals(address)))
+                {
+                    var selected = system.BestRoute(address);
+                    if (index == direct.Index && gateway6 == null && address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                        selected.Code == NetworkUnreachable && protection.IsCurrentAdapter(index))
+                    {
+                        // WFP already closed the host. Keep it closed without
+                        // retrying a route we cannot install. A new answer or
+                        // network session checks the path again before permitting it.
+                        ReportNoGateway6();
+                        changes[address] = AddressPath.NoIPv6;
+                        continue;
+                    }
+                    if (UsesExpectedRoute(address, index, DnsFailure.RouteNotSelected, selected)) continue;
+                }
                 // A failed site check must not strand the DNS proxy behind the
                 // temporary block when its bound route to the gateway still works.
                 if (next != null && next.Resolver)
@@ -1171,15 +1196,13 @@ namespace Commutator
                     return false;
                 }
             }
-            return route.IsHost
-                ? UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, 2, interfaceBound)
-                : system.RouteExists(route);
+            if (!route.IsHost) return system.RouteExists(route);
+            var selected = interfaceBound ? system.BestRouteOnInterface(route.Address, route.Index) : system.BestRoute(route.Address);
+            return UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, selected, 2);
         }
 
-        private bool UsesExpectedRoute(IPAddress address, uint index, DnsFailure failure, int minimumPrefix = 0,
-            bool interfaceBound = false)
+        private bool UsesExpectedRoute(IPAddress address, uint index, DnsFailure failure, RouteSelection selected, int minimumPrefix = 0)
         {
-            var selected = interfaceBound ? system.BestRouteOnInterface(address, index) : system.BestRoute(address);
             if (selected.UsesAdapter(index, minimumPrefix) && protection.IsCurrentAdapter(index))
                 return true;
             diagnostics.RecordRoute(failure, index, address.AddressFamily == AddressFamily.InterNetworkV6,
