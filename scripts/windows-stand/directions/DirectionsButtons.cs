@@ -109,6 +109,7 @@ internal static class DirectionsButtons
             Probe("initial-personal", "site.commutator.test", "198.51.100.20", "personal");
             Probe("vpn-fallback", "direct.commutator.test", "198.51.100.21", "personal");
             Probe("initial-work", "work.direct.commutator.test", "198.51.100.22", "work");
+            Probe("known-alias", "work.direct.commutator.test", "198.51.100.36", "work");
             Probe("initial-third", "third.commutator.test", "198.51.100.23", "third");
             ProbePinned("pushed-ip", "198.51.100.33", "work");
             Probe("pushed", "server.commutator.test", "198.51.100.33", "work");
@@ -147,8 +148,11 @@ internal static class DirectionsButtons
         await Apply();
         await Task.Run(() =>
         {
-            Probe("conflict-third", "third.commutator.test", "198.51.100.20", "third");
-            Probe("conflict-personal", "site.commutator.test", "198.51.100.20", "third");
+            // Refresh the first claim immediately before the conflicting answer, regardless of UI latency.
+            Probe("shared-first", "site.commutator.test", "198.51.100.20", "personal");
+            ProbeBlockedDns("conflict-third", "third.commutator.test");
+            ProbePinned("conflict-address", "198.51.100.20", "blocked");
+            ProbeBlockedDns("conflict-personal", "site.commutator.test");
         });
         var sharedAge = Stopwatch.StartNew();
         await Task.Run(() => ProbeIPv6("active", false));
@@ -164,7 +168,10 @@ internal static class DirectionsButtons
             ProbePinned("blocked-known", "198.51.100.22", "blocked");
             ProbePinned("blocked-IP-rule", "198.51.100.35", "blocked");
             Probe("during-outage", "third.commutator.test", "198.51.100.23", "third");
-            Probe("outage-alias", "third.commutator.test", "198.51.100.22", "third");
+            // Keep the new live claim separate from the work address used for the fallback test.
+            ProbePinned("expired-alias", "198.51.100.36", "blocked");
+            ProbeBlockedDns("outage-alias", "third.commutator.test");
+            ProbePinned("outage-alias-address", "198.51.100.36", "blocked");
             ProbeIPv6("blocked", false);
         });
         Control<CheckBox>("blockWhenDown").Checked = false;
@@ -182,6 +189,7 @@ internal static class DirectionsButtons
         await Task.Run(() =>
         {
             Probe("reconnected", "work.direct.commutator.test", "198.51.100.22", "work");
+            Probe("restored-alias", "third.commutator.test", "198.51.100.36", "third");
             ProbePinned("restored-IP-rule", "198.51.100.35", "work");
         });
         var remaining = TimeSpan.FromSeconds(75) - sharedAge.Elapsed;

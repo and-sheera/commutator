@@ -4,7 +4,7 @@ $output = Join-Path $root 'Build\Windows\DirectionsButtons.exe'
 $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
 if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'Run this check in Windows PowerShell (powershell.exe).' }
 
-foreach ($file in 'run.ps1', 'guest-setup.ps1', 'capture-check.ps1') {
+foreach ($file in 'run.ps1', 'guest-setup.ps1', 'capture-check.ps1', 'transitions.ps1', 'transitions-guest.ps1') {
     $tokens = $null
     $errorsFound = $null
     $null = [System.Management.Automation.Language.Parser]::ParseFile(
@@ -23,6 +23,8 @@ try {
 } catch {
     if ($_.Exception.Message -notlike 'Unexpected first HTTPS SYN for later on *') { throw }
 }
+
+& (Join-Path $PSScriptRoot 'transition-tests.ps1')
 
 $source = Join-Path $PSScriptRoot 'DirectionsButtons.cs'
 if ([IO.File]::ReadAllText($source) -match '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]') {

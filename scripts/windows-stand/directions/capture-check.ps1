@@ -16,3 +16,39 @@ function Assert-HttpsPaths([string[]]$probes, [hashtable]$captures) {
         }
     }
 }
+
+function Assert-TransitionPaths([string]$runId, [string]$step, [int]$basePort, [string[]]$lines, [hashtable]$captures) {
+    # A complete round on both sides of the transition rules out a silent or stuck probe.
+    if ($lines.Count -lt 6 -or $lines.Count % 2) { throw "Incomplete transition: $step." }
+    $targets = @(
+        @{ Domain = 'work.direct'; Interface = 'work'; Address = '198.51.100.22' },
+        @{ Domain = 'third'; Interface = 'third'; Address = '198.51.100.23' }
+    )
+    foreach ($path in 'outer','personal','work','third') {
+        if (!$captures.ContainsKey($path)) { throw "Missing capture: $path." }
+    }
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $target = $targets[$i % 2]
+        $n = 1 + [math]::Floor($i / 2)
+        $name = "$step-$n-$runId.$($target.Domain).commutator.test"
+        $port = $basePort + 2 + $i
+        $pattern = '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ' + [regex]::Escape("$step $name ") +
+            'dns=(\S+) https=(0|7|28) port=' + $port + '$'
+        if ($lines[$i] -notmatch $pattern) { throw "Invalid probe for $name." }
+        $dns = $Matches[1]
+        $https = $Matches[2] -eq '0'
+        if ($dns -notin 'fail',$target.Address) { throw "Wrong DNS answer for $name." }
+        if (($i -lt 2 -or $i -ge $lines.Count - 2) -and (!$https -or $dns -eq 'fail')) {
+            throw "Missing successful baseline or recovery for $name."
+        }
+        foreach ($path in $captures.Keys) {
+            $query = $captures[$path] -match ("\b" + [regex]::Escape($name) + '\.')
+            $syn = $captures[$path] -match ("\.$port > [^ ]+\.443: Flags \[S\]")
+            if ($path -ne $target.Interface) {
+                if ($query -or $syn) { throw "Unexpected traffic for $name on $path." }
+            } elseif (($dns -ne 'fail' -and !$query) -or ($https -and !$syn)) {
+                throw "Missing traffic for $name on $path."
+            }
+        }
+    }
+}

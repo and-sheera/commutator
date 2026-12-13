@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{10}$')][string]$RunId,
     [ValidateSet('Windows-directions-11')][string]$WindowsGuestFolder = 'Windows-directions-11',
     [switch]$Recover,
+    [switch]$Transitions,
     [string]$StandRoot = (Join-Path $PSScriptRoot '..\..\..\local\windows-stand'),
     [string]$Vmrun = 'C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe'
 )
@@ -28,6 +29,7 @@ $stage = 'C:\Users\stand\Documents'
 $qa = 'C:\Program Files\Commutator\Checks'
 $ps = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 $evidence = Join-Path $base "evidence\$RunId"
+$pending = Join-Path $evidence 'transitions.pending'
 
 function Invoke-Guest([string[]]$operation) {
     & $vmrun @operation
@@ -96,11 +98,19 @@ function Finish-Linux([string]$script, [switch]$AllowMissing) {
     }
 }
 
+$operatorPasswordFile = Join-Path $windowsFolder 'operator-password.txt'
+$operatorSecret = if (Test-Path -LiteralPath $operatorPasswordFile) {
+    (Get-Content -Raw -LiteralPath $operatorPasswordFile).TrimEnd([char]13, [char]10)
+} else { $clientSecret }
+$operator = @('-T','ws','-gu','commutatorqa','-gp',$operatorSecret)
+. (Join-Path $PSScriptRoot 'transitions.ps1')
+
 if ($Recover) {
     if (!(Test-Path -LiteralPath $evidence -PathType Container)) { throw 'No local evidence directory for this run.' }
     $failures = @()
     try {
-        Save-WindowReports
+        if (Test-Path -LiteralPath $pending) { Stop-Transitions }
+        else { Save-WindowReports }
         Copy-ToWindows (Join-Path $PSScriptRoot 'guest-setup.ps1') 'directions-recover.ps1'
         Invoke-WindowsSetup 'Restore' 'directions-recover.ps1'
     } catch { $failures += "Windows recovery failed. $($_.Exception.Message)" }
@@ -116,15 +126,11 @@ if ($Recover) {
 
 $buttonTest = & (Join-Path $PSScriptRoot 'check.ps1')
 & (Join-Path $root 'scripts\test-windows-stand-readiness.ps1') -StandRoot $base -Vmrun $vmrun -WindowsGuestFolder $WindowsGuestFolder -CheckWindow
-$operatorPasswordFile = Join-Path $windowsFolder 'operator-password.txt'
-$operatorSecret = if (Test-Path -LiteralPath $operatorPasswordFile) {
-    (Get-Content -Raw -LiteralPath $operatorPasswordFile).TrimEnd([char]13, [char]10)
-} else { $clientSecret }
-$operator = @('-T','ws','-gu','commutatorqa','-gp',$operatorSecret)
 if (Test-Path -LiteralPath $evidence) { throw 'Use an unused run identifier.' }
 $null = New-Item -ItemType Directory -Path $evidence
 
 Copy-ToWindows $buttonTest 'DirectionsButtons.exe'
+if ($Transitions) { Copy-ToWindows (Join-Path $PSScriptRoot 'transitions-guest.ps1') 'transitions-guest.ps1' }
 Copy-ToWindows (Join-Path $PSScriptRoot 'guest-setup.ps1') 'directions-setup.ps1'
 Copy-ToWindows (Join-Path $base 'fixtures\stand.ovpn') 'directions-fixture.ovpn'
 Copy-ToWindows (Join-Path $root 'Build\Windows\Commutator.exe') 'directions-build.exe'
@@ -137,25 +143,41 @@ try {
     Invoke-WindowsSetup 'Setup'
     $serverRun = $true
     Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'setup', $RunId))
-    Invoke-Guest ($operator + @('runProgramInGuest', $windows, '-noWait', '-interactive', "$qa\DirectionsButtons.exe", $RunId, 'window'))
-    Wait-WindowReport 'PAUSE WORK VPN' 165
-    Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'pause', $RunId))
-    Wait-WindowReport 'RESUME WORK VPN' 130
-    Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'resume', $RunId))
-    Wait-WindowReport 'PASS' 155
-    Invoke-WindowsSetup 'Restart'
-    Invoke-Guest ($operator + @('runProgramInGuest', $windows, '-interactive', "$qa\DirectionsButtons.exe", $RunId, 'restore'))
+    if ($Transitions) {
+        Invoke-Transitions
+    } else {
+        Invoke-Guest ($operator + @('runProgramInGuest', $windows, '-noWait', '-interactive', "$qa\DirectionsButtons.exe", $RunId, 'window'))
+        Wait-WindowReport 'PAUSE WORK VPN' 165
+        Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'pause', $RunId))
+        Wait-WindowReport 'RESUME WORK VPN' 130
+        Invoke-Guest ($server + @('runProgramInGuest', $linux, '/bin/bash', '/root/commutator-directions.sh', 'resume', $RunId))
+        Wait-WindowReport 'PASS' 155
+        Invoke-WindowsSetup 'Restart'
+        Invoke-Guest ($operator + @('runProgramInGuest', $windows, '-interactive', "$qa\DirectionsButtons.exe", $RunId, 'restore'))
+    }
 } finally {
     try {
-        Save-WindowReports
+        if (Test-Path -LiteralPath $pending) { Stop-Transitions }
+        elseif (!$Transitions) { Save-WindowReports }
+        Invoke-WindowsSetup 'Restore'
     } finally {
-        try { Invoke-WindowsSetup 'Restore' }
-        finally {
-            if ($serverRun) {
-                Finish-Linux '/root/commutator-directions.sh'
-            }
+        if ($serverRun) {
+            Finish-Linux '/root/commutator-directions.sh'
         }
     }
+}
+
+$captures = @{}
+foreach ($interface in 'outer','personal','work','third') {
+    $captures[$interface] = Get-Content -Raw -LiteralPath (Join-Path $evidence "$interface.txt")
+}
+if ($Transitions) {
+    foreach ($step in $transitionPorts.Keys) {
+        $lines = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $evidence "transitions-$RunId-probe-$step.txt")
+        Assert-TransitionPaths $RunId $step $transitionPorts[$step] $lines $captures
+    }
+    Write-Output 'OK: service restart, network changes, loss and recovery, restart after explicit stop.'
+    return
 }
 
 foreach ($mode in 'window','restore') {
@@ -166,15 +188,11 @@ foreach ($mode in 'window','restore') {
 }
 
 $expected = @{
-    personal = @("initial-personal-$RunId", "vpn-fallback-$RunId", "retained-personal-$RunId", "conflict-personal-$RunId",
+    personal = @("initial-personal-$RunId", "vpn-fallback-$RunId", "retained-personal-$RunId", "shared-first-$RunId", "conflict-personal-$RunId",
         "expired-shared-$RunId")
-    work = @("initial-work-$RunId", "retained-work-$RunId", "pushed-$RunId", "reconnected-$RunId", "overlapping-suffix-$RunId")
-    outer = @("direct-fallback-$RunId", "initial-third-$RunId", "conflict-third-$RunId",
-        "during-outage-$RunId", "outage-alias-$RunId", "direct-on-outage-$RunId", "before-ipv6-$RunId", "after-ipv6-$RunId")
-}
-$captures = @{}
-foreach ($interface in 'outer','personal','work','third') {
-    $captures[$interface] = Get-Content -Raw -LiteralPath (Join-Path $evidence "$interface.txt")
+    work = @("initial-work-$RunId", "known-alias-$RunId", "retained-work-$RunId", "pushed-$RunId", "reconnected-$RunId", "overlapping-suffix-$RunId")
+    third = @("initial-third-$RunId", "conflict-third-$RunId", "during-outage-$RunId", "outage-alias-$RunId", "restored-alias-$RunId")
+    outer = @("direct-fallback-$RunId", "direct-on-outage-$RunId", "before-ipv6-$RunId", "after-ipv6-$RunId")
 }
 foreach ($interface in $expected.Keys) {
     foreach ($label in $expected[$interface]) {

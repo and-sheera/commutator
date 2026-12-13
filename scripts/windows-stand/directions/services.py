@@ -33,14 +33,16 @@ class DnsHandler(BaseRequestHandler):
         address = None
         if name == b"vpn.commutator.test":
             address = "172.23.88.1"
+        elif name.startswith(b"known-alias-") and name.endswith(b".work.direct.commutator.test"):
+            address = "198.51.100.36"
         elif name == b"work.direct.commutator.test" or name.endswith(b".work.direct.commutator.test"):
             address = "198.51.100.22"
         elif name == b"direct.commutator.test" or name.endswith(b".direct.commutator.test"):
             address = "198.51.100.21"
         elif name.startswith(b"conflict-third-") and name.endswith(b".third.commutator.test"):
             address = "198.51.100.20"
-        elif name.startswith(b"outage-alias-") and name.endswith(b".third.commutator.test"):
-            address = "198.51.100.22"
+        elif name.startswith((b"outage-alias-", b"restored-alias-")) and name.endswith(b".third.commutator.test"):
+            address = "198.51.100.36"
         elif name.endswith(b".server.commutator.test"):
             address = "198.51.100.33"
         elif name == b"third.commutator.test" or name.endswith(b".third.commutator.test"):
@@ -106,7 +108,7 @@ if __name__ == "__main__":
     Thread(target=echo.serve_forever, daemon=True).start()
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain("website.crt", "website.key")
-    sites = [ThreadingHTTPServer(("198.51.100." + str(last), 443), SiteHandler) for last in (20, 21, 22, 23, 25, 33, 34, 35)]
+    sites = [ThreadingHTTPServer(("198.51.100." + str(last), 443), SiteHandler) for last in (20, 21, 22, 23, 25, 33, 34, 35, 36)]
     sites.append(IPv6Site(("2001:db8:88::20", 443), SiteHandler))
     for site in sites:
         site.socket = tls.wrap_socket(site.socket, server_side=True)

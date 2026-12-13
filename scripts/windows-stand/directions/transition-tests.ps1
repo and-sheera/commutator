@@ -1,0 +1,80 @@
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'capture-check.ps1')
+. (Join-Path $PSScriptRoot 'transitions.ps1')
+
+function Assert-Rejected([scriptblock]$test, [string]$reason) {
+    try { & $test }
+    catch {
+        if ($_.Exception.Message -like "$reason*") { return }
+        throw
+    }
+    throw "Accepted an invalid transition: $reason."
+}
+
+$id = '0123456789'
+foreach ($step in $transitionPorts.Keys) {
+    $basePort = $transitionPorts[$step]
+    $captures = @{ outer = ''; personal = ''; work = ''; third = '' }
+    $lines = foreach ($n in 1..3) {
+        foreach ($offset in 0,1) {
+            $domain = @('work.direct','third')[$offset]
+            $path = @('work','third')[$offset]
+            $ip = '198.51.100.' + (22 + $offset)
+            $name = "$step-$n-$id.$domain.commutator.test"
+            $port = $basePort + 2 * $n + $offset
+            $result = 'dns=fail https=28'
+            if ($n -ne 2) {
+                $captures[$path] += "IP client.1234 > server.53: 123 A? $name. (53)`n"
+                $captures[$path] += "IP client.$port > $ip.443: Flags [S], seq 1`n"
+                $result = "dns=$ip https=0"
+            }
+            "2026-12-13 12:00:00.000 $step $name $result port=$port"
+        }
+    }
+    Assert-TransitionPaths $id $step $basePort $lines $captures
+    $captures.outer = "IP client.1234 > server.53: 123 A? $step-2-$id.work.direct.commutator.test. (53)"
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Unexpected traffic'
+    $captures.outer = "IP client.$($basePort + 4) > 198.51.100.22.443: Flags [S], seq 1"
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Unexpected traffic'
+    $captures.outer = ''
+    $captures.personal = $captures.third
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Unexpected traffic'
+    $captures.personal = ''
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines[0..3] $captures } 'Incomplete transition'
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort ($lines -replace 'https=0','https=7') $captures } 'Missing successful'
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort ($lines -replace 'dns=fail','dns=192.0.2.1') $captures } 'Wrong DNS'
+    $captures.work = ''
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Missing traffic'
+}
+
+# Exercise the host ordering without credentials, VMware, or real adapter changes.
+function Invoke-WindowsSetup($mode) { $events.Add($mode) }
+function Invoke-OperatorStep($mode, $step) { $events.Add("$mode-$step") }
+function Wait-Probe($step) { $events.Add("ready-$step") }
+function Wait-Transition($step) {
+    $events.Add("wait-$step")
+    if ($step -eq $fault) { throw "Failed at $step" }
+}
+function Copy-GuestEvidence { }
+function Start-Sleep { }
+$pending = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+$events = [Collections.Generic.List[string]]::new()
+try {
+    $fault = ''
+    Invoke-Transitions
+    if ((Test-Path -LiteralPath $pending) -or ($events -join ' ') -notlike (
+        'PrepareTransitions Configure- Start- wait-initial Probe-svc ready-svc Restart wait-svc Finish-svc ' +
+        'Probe-change ready-change Change wait-change Finish-change Probe-undo ready-undo Undo wait-undo Finish-undo ' +
+        'Probe-loss ready-loss Disconnect wait-offline Reconnect wait-loss Finish-loss *Stop- Restart wait-off')) {
+        throw "Unexpected transition order: $events."
+    }
+    $fault = 'offline'
+    $events.Clear()
+    Assert-Rejected { Invoke-Transitions } 'Failed at offline'
+    if ([IO.File]::ReadAllText($pending) -ne 'loss') { throw 'Lost ownership of the interrupted transition.' }
+    Stop-Transitions
+    if ((Test-Path -LiteralPath $pending) -or ($events -join ' ') -notlike (
+        '*Disconnect wait-offline Reconnect CheckOwner Reconnect Undo Cancel-loss Stop-')) {
+        throw "Incomplete transition recovery: $events."
+    }
+} finally { [IO.File]::Delete($pending) }

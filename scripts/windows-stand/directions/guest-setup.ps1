@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Setup', 'Restart', 'Restore')][string]$Mode = 'Setup',
+    [ValidateSet('Setup', 'Restart', 'Restore', 'PrepareTransitions', 'Change', 'Undo', 'Disconnect', 'Reconnect', 'CheckOwner')][string]$Mode = 'Setup',
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{10}$')][string]$RunId
 )
 
@@ -13,6 +13,55 @@ $backup = Join-Path $catalog "directions.v1.qa-backup-$RunId"
 $legacyBackup = Join-Path $catalog 'directions.v1.qa-backup'
 $marker = Join-Path $catalog 'directions.v1.qa-active'
 $ipv6 = '2001:db8:88::3'
+$alias = '172.23.88.13'
+$added = "$marker-$RunId.address"
+$disabled = "$marker-$RunId.adapter"
+$probe = Join-Path $checks "transitions-$RunId.ps1"
+if ($Mode -notin 'Setup','Restore' -and [IO.File]::ReadAllText($marker) -ne $RunId) {
+    throw 'Another directions run owns the Windows fixtures.'
+}
+function Restore-StandAdapter {
+    if (Test-Path -LiteralPath $disabled) {
+        $id = [guid][IO.File]::ReadAllText($disabled)
+        $adapter = Get-NetAdapter | Where-Object { [guid]$_.InterfaceGuid -eq $id }
+        if (!$adapter) { throw 'Stand adapter not found.' }
+        $adapter | Enable-NetAdapter -Confirm:$false
+        [IO.File]::Delete($disabled)
+    }
+}
+function Remove-StandAddress {
+    if (Test-Path -LiteralPath $added) {
+        $index = [int][IO.File]::ReadAllText($added)
+        Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object IPAddress -eq $alias |
+            Remove-NetIPAddress -Confirm:$false
+        [IO.File]::Delete($added)
+    }
+}
+switch ($Mode) {
+    'CheckOwner' { return }
+    'PrepareTransitions' {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'transitions-guest.ps1') -Destination $probe
+        return
+    }
+    'Change' {
+        $segment = Get-NetIPAddress -IPAddress '172.23.88.3' -AddressFamily IPv4
+        if ($segment.PrefixOrigin -ne 'Manual') { throw 'Expected a static stand address.' }
+        if (Get-NetIPAddress -AddressFamily IPv4 | Where-Object IPAddress -eq $alias) { throw 'Test address in use.' }
+        [IO.File]::WriteAllText($added, [string]$segment.InterfaceIndex)
+        New-NetIPAddress -InterfaceIndex $segment.InterfaceIndex -IPAddress $alias -PrefixLength 24 -PolicyStore ActiveStore | Out-Null
+        return
+    }
+    'Undo' { Remove-StandAddress; return }
+    'Disconnect' {
+        $segment = Get-NetIPAddress -IPAddress '172.23.88.3' -AddressFamily IPv4
+        $adapter = Get-NetAdapter -InterfaceIndex $segment.InterfaceIndex
+        if ($adapter.Status -ne 'Up') { throw 'Expected connected stand adapter.' }
+        [IO.File]::WriteAllText($disabled, [string]$adapter.InterfaceGuid)
+        $adapter | Disable-NetAdapter -Confirm:$false
+        return
+    }
+    'Reconnect' { Restore-StandAdapter; return }
+}
 if ($Mode -eq 'Restart') {
     Restart-Service CommutatorRouting
     return
@@ -23,6 +72,9 @@ if ($Mode -eq 'Restore') {
         return
     }
     if ([IO.File]::ReadAllText($marker) -ne $RunId) { throw 'Another directions run owns the Windows fixtures.' }
+    Restore-StandAdapter
+    Remove-StandAddress
+    [IO.File]::Delete($probe)
     if (!(Test-Path -LiteralPath $backup) -and (Test-Path -LiteralPath $legacyBackup)) {
         Move-Item -LiteralPath $legacyBackup -Destination $backup
     }
