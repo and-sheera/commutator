@@ -394,6 +394,8 @@ struct Snapshot {
     utc_offset: i64,
     routes: Vec<RouteData>,
     fallback: String,
+    /// The implicit direct exit has no row for Windows to put its warning on.
+    fallback_warning: String,
     profiles: Vec<ProfileData>,
     choices: Vec<ProfileData>,
     #[serde(flatten)]
@@ -691,10 +693,15 @@ fn present(state: &Snapshot, clock: Clock) -> (Vec<Route>, String) {
             ..Route::from(data.clone())
         })
         .collect();
-    (
-        routes,
-        view::summary(state.phase, state.running, &rows, &state.message),
-    )
+    let mut summary = view::summary(state.phase, state.running, &rows, &state.message);
+    if !state.fallback_warning.is_empty()
+        && matches!(state.phase, Phase::Protected | Phase::Degraded)
+        && !rows.iter().any(|row| row.enabled && row.fallback)
+    {
+        summary.push_str(" · ");
+        summary.push_str(&state.fallback_warning);
+    }
+    (routes, summary)
 }
 
 fn unix_now() -> i64 {
@@ -3220,6 +3227,22 @@ mod tests {
         harness.reply("set_routing", json!({"state": state(false, json!([]))}));
         assert_eq!(window.get_status(), "Выключен");
         assert!(!window.get_running());
+    }
+
+    #[test]
+    fn implicit_direct_ipv6_warning_follows_the_snapshot() {
+        let routes = json!([route("rest", "Личный", false, "")]);
+        let mut snapshot = state(true, routes);
+        snapshot["fallback"] = json!("rest");
+        snapshot["fallback_warning"] = json!("нет шлюза IPv6 в обычной сети");
+        let harness = Harness::new(snapshot.clone());
+        assert_eq!(
+            harness.window.get_summary(),
+            "Сайты из направлений — по своим VPN, остальной трафик — напрямую · нет шлюза IPv6 в обычной сети"
+        );
+        snapshot["routes"][0]["enabled"] = json!(true);
+        harness.reply("poll", json!({"state": snapshot}));
+        assert!(!harness.window.get_summary().contains("IPv6"));
     }
 
     #[test]

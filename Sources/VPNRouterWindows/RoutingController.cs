@@ -15,7 +15,8 @@ namespace Commutator
         public const string Off = "off", Active = "active", Stopping = "stopping", CleanupRequired = "cleanup";
         private const string OffMessage = "Маршрутизация выключена";
         private const string StoppingMessage = "Выключение маршрутизации…";
-        internal const string NoDirectIPv6Gateway = "нет шлюза IPv6 в обычной сети";
+        internal const string NoIPv6GatewayCode = "NoIPv6Gateway";
+        internal const string NoIPv6GatewayText = "нет шлюза IPv6 в обычной сети";
         private static readonly Regex ProfileName = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.ovpn\z",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private readonly object gate = new object();
@@ -1089,10 +1090,21 @@ namespace Commutator
             return new[] { phase, pending ? "Применение настроек…" : message }.Concat(directionStates).ToArray();
         }
 
-        private bool MissingIPv6Gateway()
+        private HashSet<string> DirectIPv6Warnings(RoutingHealth health)
         {
+            var warnings = new HashSet<string>(StringComparer.Ordinal);
             var session = directionUpdates.Session;
-            return session != null && session.ReportedNoGateway6;
+            if (session == null || !session.ReportedNoGateway6 || health == RoutingHealth.Starting)
+                return warnings;
+            var settings = directionUpdates.Current;
+            var active = settings.Items.Where(item => item.Enabled);
+            foreach (var item in active)
+                if (item.Profile == RoutingDirections.Direct && ReportedHealth(item.Id, health) == DirectionHealth.Ready)
+                    warnings.Add(item.Id);
+            // An empty ID denotes the implicit exit. Never attach its warning to an unrelated VPN.
+            if (warnings.Count == 0 && !active.Any(item => item.Id == settings.Fallback))
+                warnings.Add("");
+            return warnings;
         }
 
         private string DiagnosticState()
@@ -1102,6 +1114,8 @@ namespace Commutator
             if (phase != Active)
                 return routing;
             var settings = directionUpdates.Current;
+            var warnings = DirectIPv6Warnings(health);
+            if (warnings.Contains("")) routing += " · Остальной трафик напрямую · " + NoIPv6GatewayText;
             // As AppModel.diagnostics on the Mac: the direction's name is the user's own, its VPN
             // only by kind, since a profile's name can be a server.
             return routing + String.Concat(settings.Items.Where(item => item.Enabled).Select(item =>
@@ -1111,7 +1125,7 @@ namespace Commutator
                 {
                     var state = ReportedHealth(item.Id, health);
                     string detail = state != DirectionHealth.Ready ? " · " + DescribeDirection(state) :
-                        MissingIPv6Gateway() ? " · " + NoDirectIPv6Gateway : "";
+                        warnings.Contains(item.Id) ? " · " + NoIPv6GatewayText : "";
                     return " · «" + item.Name + "»: без VPN" + detail;
                 }
                 string engine = VpnProfiles.IsWireGuard(profile) ? "AmneziaWG" :
@@ -1186,6 +1200,8 @@ namespace Commutator
             var health = DesktopHealth();
             var header = status.Take(2).Concat(new[] { health.ToString(), subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) });
             if (phase != Active) return header.ToArray();
+            var warnings = DirectIPv6Warnings(health);
+            if (warnings.Contains("")) header = header.Concat(new[] { "", NoIPv6GatewayCode, "" });
             var details = new Dictionary<string, string>(StringComparer.Ordinal);
             if (health != RoutingHealth.Starting)
                 for (int i = 2; i + 1 < status.Length; i += 2)
@@ -1195,8 +1211,7 @@ namespace Commutator
                 string detail;
                 details.TryGetValue(item.Id, out detail);
                 var state = ReportedHealth(item.Id, health);
-                if (item.Profile == RoutingDirections.Direct && state == DirectionHealth.Ready && MissingIPv6Gateway())
-                    detail = NoDirectIPv6Gateway;
+                if (warnings.Contains(item.Id)) detail = NoIPv6GatewayCode;
                 return new[] { item.Id, detail ?? "", state.ToString() };
             })).ToArray();
         }

@@ -9,6 +9,32 @@ using System.Runtime.InteropServices;
 
 namespace Commutator
 {
+    internal struct IPv6Gateway
+    {
+        public readonly IPAddress NextHop;
+        public readonly int? Error;
+        public bool Missing { get { return NextHop == null && !Error.HasValue; } }
+
+        public IPv6Gateway(IPAddress nextHop)
+        {
+            NextHop = nextHop;
+            Error = null;
+        }
+
+        // Only a successful table read can establish that there is no gateway.
+        public static IPv6Gateway Read(Func<IPAddress> lookup)
+        {
+            try { return new IPv6Gateway(lookup()); }
+            catch (Win32Exception error) { return new IPv6Gateway(error.NativeErrorCode); }
+        }
+
+        private IPv6Gateway(int error)
+        {
+            NextHop = null;
+            Error = error;
+        }
+    }
+
     internal static class WindowsIPv4
     {
         private const uint ManagedMetric = 2718, NetManagementProtocol = 3;
@@ -48,17 +74,11 @@ namespace Commutator
             throw new Win32Exception((int)result);
         }
 
-        /// The usual network's IPv6 gateway on this interface, or null when it has none: then the
-        /// service cannot send IPv6 there past a VPN that takes the rest.
-        public static IPAddress Gateway6(uint index)
+        public static IPv6Gateway Gateway6(uint index)
         {
-            try
-            {
-                return ReadRoutes6().Where(row => row.InterfaceIndex == index && row.Destination.Length == 0)
-                    .OrderBy(row => row.Metric).Select(row => Address(row.NextHop))
-                    .FirstOrDefault(gateway => !gateway.Equals(IPAddress.IPv6Any));
-            }
-            catch (Win32Exception) { return null; }
+            return IPv6Gateway.Read(() => ReadRoutes6().Where(row => row.InterfaceIndex == index && row.Destination.Length == 0)
+                .OrderBy(row => row.Metric).Select(row => Address(row.NextHop))
+                .FirstOrDefault(gateway => !gateway.Equals(IPAddress.IPv6Any)));
         }
 
         /// Whether an engine laid its own IPv6 default route on its adapter, past the service's choice.

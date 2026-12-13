@@ -9,7 +9,7 @@ namespace Commutator
     {
         NoUpstream, Busy, NoResolvers, ResolverIo, InvalidReply, Socket, UpstreamChanged,
         AnswerRejected, Windows, AddressConflict, RouteConflict, AddRoute, RouteNotSelected,
-        ResolverRouteNotSelected, AnswerRouteNotSelected, AnswerBlocked, NoIPv6Gateway, ResolverMismatch
+        ResolverRouteNotSelected, AnswerRouteNotSelected, AnswerBlocked, NoIPv6Gateway, ResolverMismatch, IPv6GatewayLookupFailed
     }
 
     internal enum DnsTransport { Udp, Tcp, Tunnel }

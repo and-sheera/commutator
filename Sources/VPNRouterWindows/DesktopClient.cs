@@ -690,8 +690,8 @@ namespace Commutator
                 case "Pending": return new { phase = "connecting", traffic = "неподтверждённые маршруты заблокированы" };
                 case "Connecting": return new { phase = "connecting", traffic = "применение настроек · путь не подтверждён" };
                 case "Ready":
-                    if (state.Detail == RoutingController.NoDirectIPv6Gateway)
-                        return new { phase = "connected", traffic = RoutingController.NoDirectIPv6Gateway };
+                    if (state.Detail == RoutingController.NoIPv6GatewayCode)
+                        return new { phase = "connected", traffic = RoutingController.NoIPv6GatewayText };
                     return new { phase = "connected" };
                 case "Blocked": return new { phase = "reconnecting", outcome = "blocked", traffic = "VPN недоступен · трафик заблокирован" };
                 case "DirectFallback": return new { phase = "reconnecting", outcome = "direct", traffic = "VPN недоступен · разрешён прямой выход" };
@@ -1018,6 +1018,8 @@ namespace Commutator
             var states = new Dictionary<string, DirectionState>(StringComparer.Ordinal);
             for (int i = 4; i < status.Length; i += 3)
                 states.Add(status[i], new DirectionState { Detail = status[i + 1], Health = status[i + 2] });
+            DirectionState fallback;
+            bool missingGateway = states.TryGetValue("", out fallback) && fallback.Detail == RoutingController.NoIPv6GatewayCode;
             var saved = RoutingDirections.Parse(Send("directions.get.v2"), id => id);
             var profiles = Send("profiles.list");
             if (profiles.Length == 0 || profiles[0] != "profiles" || (profiles.Length - 1) % 3 != 0)
@@ -1080,6 +1082,7 @@ namespace Commutator
                 pinging = pings.Running(),
                 ping_batch = pings.Batch(),
                 fallback = saved.Fallback,
+                fallback_warning = missingGateway ? RoutingController.NoIPv6GatewayText : "",
                 profiles = catalog,
                 choices,
                 routes = saved.Items.Select(route =>

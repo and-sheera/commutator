@@ -46,7 +46,10 @@ namespace Commutator
                 ExplainsRejectedNetworkRule();
                 ChecksImplicitExitWhileRouteIsPending();
                 ChecksDirectExitWithoutIPv6();
-                ReportsMissingIPv6Gateway();
+                ChecksFailedGatewayLookup();
+                ChecksUnrelatedExpiry();
+                ReportsMissingIPv6Gateway(true);
+                ReportsMissingIPv6Gateway(false);
                 HandlesDnsBurst();
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
@@ -620,7 +623,7 @@ namespace Commutator
 
         private static void ChecksDirectExitWithoutIPv6()
         {
-            using (var trial = new RoutingTrial(hasGateway6: false))
+            using (var trial = new RoutingTrial(gateway6: IPv6Gateway.Read(() => null)))
             {
                 var session = trial.Session;
                 var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "");
@@ -632,7 +635,10 @@ namespace Commutator
                 Equal("7", trial.Network.Paths[site6]);
                 Equal("0", session.PendingDirections().Count.ToString());
                 trial.Network.Unreachable = site6;
+                answer();
+                Equal("заблокировано: нет маршрута IPv6 в обычной сети", session.DescribeSite(RoutingTrial.Direct, "")[0]);
                 trial.Answer(RoutingTrial.Direct);
+                Equal("напрямую", session.DescribeSite(RoutingTrial.Direct, "")[0]);
                 answer();
                 session.AcceptAnswers(RoutingTrial.Direct, upstream, upstream.Servers, new[] { trial.Site, site6 });
                 for (int i = 0; i < 10; i++) session.RetryRoutes();
@@ -641,7 +647,7 @@ namespace Commutator
                 Equal("7", trial.Network.Paths[trial.Site]);
                 Equal("заблокировано: нет маршрута IPv6 в обычной сети", session.DescribeSite("", site6.ToString())[0]);
                 Equal("1", trial.Diagnostics.Snapshot().Count(line => line.Contains("NoIPv6Gateway interface=7")).ToString());
-                if (trial.Diagnostics.Snapshot().Any(line => line.Contains(" RouteNotSelected ") || line.Contains("AnswerBlocked")))
+                if (trial.Diagnostics.Snapshot().Any(line => line.Contains("RouteNotSelected ") || line.Contains("AnswerBlocked")))
                     throw new Exception("Unavailable direct IPv6 should not fill the DNS log.");
                 trial.Advance(70);
                 session.MaintainBindings();
@@ -669,14 +675,65 @@ namespace Commutator
             }
         }
 
-        private static void ReportsMissingIPv6Gateway()
+        private static void ChecksFailedGatewayLookup()
+        {
+            var failed = IPv6Gateway.Read(() => { throw new System.ComponentModel.Win32Exception(5); });
+            using (var trial = new RoutingTrial(gateway6: failed))
+            {
+                trial.Configure(11, supportsIPv6: false);
+                var session = trial.Session;
+                var direct = session.SelectUpstream(RoutingTrial.Direct);
+                var site = IPAddress.Parse("2001:db8::7");
+                trial.Network.Unreachable = site;
+                Reject(() => session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { site }));
+                Equal("0", trial.Network.Paths[site]);
+                Equal("1", session.PendingDirections().Count.ToString());
+                if (session.ReportedNoGateway6 || !trial.Diagnostics.Snapshot().Any(line =>
+                    line.Contains("IPv6GatewayLookupFailed interface=7 code=5")))
+                    throw new Exception("A failed lookup cannot establish that the gateway is absent.");
+                trial.Network.Unreachable = null;
+                session.RetryRoutes();
+                Equal("7", trial.Network.Paths[site]);
+            }
+        }
+
+        private static void ChecksUnrelatedExpiry()
+        {
+            using (var trial = new RoutingTrial(gateway6: new IPv6Gateway(null)))
+            {
+                var session = trial.Session;
+                var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "");
+                var settings = new RoutingDirections(direct.Id, new[] { direct });
+                session.Configure(settings, new Dictionary<string, DnsUpstream>());
+                var upstream = session.SelectUpstream(RoutingTrial.Direct);
+                var site = IPAddress.Parse("2001:db8::7");
+                trial.Network.Unreachable = site;
+                session.AcceptAnswers(RoutingTrial.Direct, upstream, upstream.Servers, new[] { site });
+                trial.Advance(70);
+                session.MaintainBindings();
+                trial.Network.IPv6Lookups = trial.Network.IPv6Invalidations = 0;
+                for (int i = 0; i < 3; i++)
+                {
+                    trial.Answer(RoutingTrial.Direct);
+                    trial.Advance(70);
+                    session.MaintainBindings();
+                    Equal("0", trial.Network.Paths[site]);
+                }
+                Equal("0|0", trial.Network.IPv6Lookups + "|" + trial.Network.IPv6Invalidations);
+                trial.Network.Unreachable = null;
+                session.AcceptAnswers(RoutingTrial.Direct, upstream, upstream.Servers, new[] { site });
+                Equal("7", trial.Network.Paths[site]);
+            }
+        }
+
+        private static void ReportsMissingIPv6Gateway(bool explicitExit)
         {
             string folder = Path.Combine(Path.GetTempPath(), "commutator-direct-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             var network = new FakeRouting { Physical = 7, Unreachable = IPAddress.Parse("2001:db8::7") };
             var service = new RoutingController(folder, async (updates, stop, status) =>
             {
-                var session = new SplitRoutingSession(folder, new IPv4Route { InterfaceIndex = 7 }, null,
+                var session = new SplitRoutingSession(folder, new IPv4Route { InterfaceIndex = 7 }, new IPv6Gateway(null),
                     new[] { IPAddress.Parse("192.0.2.53") }, updates.Diagnostics, network);
                 updates.BeginSession(session);
                 try
@@ -686,23 +743,33 @@ namespace Commutator
                     var direct = session.SelectUpstream(RoutingTrial.Direct);
                     session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { network.Unreachable });
                     var health = session.PendingDirections().Any() ? DirectionHealth.Pending : DirectionHealth.Ready;
-                    updates.Health = new Dictionary<string, DirectionHealth> { { "direct", health } };
-                    status("Ready", new[] { "direct", "Подключён" });
+                    updates.Health = updates.Applied.Items.Where(item => item.Enabled).ToDictionary(item => item.Id, item => health);
+                    status("Ready", explicitExit ? new[] { "direct", "Подключён" } : Array.Empty<string>());
                     await Task.Delay(Timeout.Infinite, stop);
                 }
                 finally { updates.EndSession(); }
             }, bootId: () => "one", networkIdentity: () => "ethernet", setGuard: network.SetGuard);
             try
             {
-                service.Dispatch(new[] { "directions.apply.v2", "direct", "direct", "Напрямую", "1", "direct", "1", "" });
+                service.Dispatch(new[] { "directions.apply.v2", "direct", "direct", "Напрямую", explicitExit ? "1" : "0", "direct", "1", "" });
                 service.Dispatch(new[] { "directions.start" });
                 WaitUntil(() => service.Dispatch(new[] { "directions.desktop-status" })[2] == "Connected");
                 var report = service.Dispatch(new[] { "directions.diagnostic-report" });
-                if (!report[2].Contains("«Напрямую»: без VPN · нет шлюза IPv6 в обычной сети"))
+                var label = explicitExit ? "«Напрямую»: без VPN" : "Остальной трафик напрямую";
+                if (!report[2].Contains(label + " · нет шлюза IPv6 в обычной сети"))
                     throw new Exception("Missing direct IPv6 limitation in diagnostics.");
+                var status = service.Dispatch(new[] { "directions.desktop-status" });
+                Equal(explicitExit ? "direct" : "", status[4]);
+                Equal("NoIPv6Gateway", status[5]);
                 var client = new DesktopClient(fields => service.Dispatch(fields), uri => null);
                 var reply = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"poll\"}"));
                 var state = (Dictionary<string, object>)reply["state"];
+                if (!explicitExit)
+                {
+                    Equal("нет шлюза IPv6 в обычной сети", (string)state["fallback_warning"]);
+                    return;
+                }
+                Equal("", (string)state["fallback_warning"]);
                 var row = (Dictionary<string, object>)((System.Collections.ArrayList)state["routes"])[0];
                 var tunnel = (Dictionary<string, object>)row["tunnel"];
                 Equal("protected|connected|нет шлюза IPv6 в обычной сети", state["phase"] + "|" + tunnel["phase"] + "|" + tunnel["traffic"]);
@@ -2330,6 +2397,7 @@ namespace Commutator
         {
             public IPAddress Watched;
             public IPAddress Unreachable;
+            public int IPv6Lookups, IPv6Invalidations;
             public IPAddress FailNextAdd, FailNextRemoval;
             public IPAddress FailNextPermit;
             public uint AddError = 5;
@@ -2462,6 +2530,7 @@ namespace Commutator
 
             public RouteSelection BestRoute(IPAddress address)
             {
+                if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) IPv6Lookups++;
                 if (address.Equals(Unreachable)) return new RouteSelection(1231, 0, -1);
                 if (address.Equals(RedirectedHost))
                     return new RouteSelection(0, 25, 1);
@@ -2572,6 +2641,7 @@ namespace Commutator
                 Policy = policy;
                 foreach (var address in invalidate)
                 {
+                    if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) IPv6Invalidations++;
                     resolvers.Remove(address);
                     Paths[address] = new FilterPermission(0);
                 }
@@ -2598,6 +2668,7 @@ namespace Commutator
                 }
                 foreach (var address in destinations.ToArray())
                 {
+                    if (index == 0 && address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) IPv6Invalidations++;
                     if (resolver) resolvers.Add(address);
                     else resolvers.Remove(address);
                     Paths[address] = new FilterPermission(index, allowTraffic);
@@ -2634,10 +2705,10 @@ namespace Commutator
             private readonly DnsSocketQuery socketQuery;
             public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
 
-            private readonly bool hasGateway6;
-            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null, bool hasGateway6 = true)
+            private readonly IPv6Gateway gateway6;
+            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null, IPv6Gateway? gateway6 = null)
             {
-                this.hasGateway6 = hasGateway6;
+                this.gateway6 = gateway6 ?? new IPv6Gateway(IPAddress.Parse("fe80::1"));
                 this.decide = decide;
                 this.socketQuery = socketQuery;
                 Network.Watched = Site;
@@ -2650,7 +2721,7 @@ namespace Commutator
                 Network.SetGuard(GuardMode.UntilReboot);
                 var gateway = new IPv4Route { InterfaceIndex = Network.Physical,
                     NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
-                Session = new SplitRoutingSession(folder, gateway, hasGateway6 ? IPAddress.Parse("fe80::1") : null, new[] { networkDns },
+                Session = new SplitRoutingSession(folder, gateway, gateway6, new[] { networkDns },
                     Diagnostics, Network, decide, socketQuery);
                 Session.InstallProtection();
             }
@@ -3202,7 +3273,7 @@ namespace Commutator
             {
                 var stage = (HandoffStage)Interlocked.Increment(ref starts);
                 var gateway = new IPv4Route { InterfaceIndex = network.Physical, NextHop = 0x0100000A };
-                var session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"),
+                var session = new SplitRoutingSession(folder, gateway, new IPv6Gateway(IPAddress.Parse("fe80::1")),
                     new[] { IPAddress.Parse("192.0.2.53") }, updates.Diagnostics, network);
                 updates.BeginSession(session);
                 try
@@ -4123,7 +4194,7 @@ namespace Commutator
             Directory.CreateDirectory(folder);
             var system = new FakeRouting { Physical = 7 };
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
-            var session = new SplitRoutingSession(folder, gateway, null, new[] { IPAddress.Parse("192.0.2.53") },
+            var session = new SplitRoutingSession(folder, gateway, new IPv6Gateway(null), new[] { IPAddress.Parse("192.0.2.53") },
                 new DnsDiagnostics(), system);
             try
             {
@@ -4171,7 +4242,7 @@ namespace Commutator
             var system = new FakeRouting { Physical = 7 };
             var nextHop = IPAddress.Parse("192.0.2.1");
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(nextHop.GetAddressBytes(), 0) };
-            var session = new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(),
+            var session = new SplitRoutingSession(folder, gateway, new IPv6Gateway(null), Array.Empty<IPAddress>(),
                 new DnsDiagnostics(), system);
             try
             {
@@ -4214,7 +4285,7 @@ namespace Commutator
             string folder = Path.Combine(catalog, "ipv6");
             Directory.CreateDirectory(folder);
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
-            var session = new SplitRoutingSession(folder, gateway, IPAddress.Parse("fe80::1"), Array.Empty<IPAddress>(),
+            var session = new SplitRoutingSession(folder, gateway, new IPv6Gateway(IPAddress.Parse("fe80::1")), Array.Empty<IPAddress>(),
                 new DnsDiagnostics(), system);
             session.InstallProtection();
             // «Работа» has a VPN with IPv6, «Дом» one without, «Офис» one that is down.
@@ -4379,7 +4450,7 @@ namespace Commutator
             var system = new FakeRouting { Physical = 7, RedirectedHost = resolver };
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(resolver.GetAddressBytes(), 0) };
             var diagnostics = new DnsDiagnostics();
-            var session = new SplitRoutingSession(folder, gateway, null, new[] { resolver }, diagnostics, system);
+            var session = new SplitRoutingSession(folder, gateway, new IPv6Gateway(null), new[] { resolver }, diagnostics, system);
             try
             {
                 session.InstallProtection();
@@ -4457,7 +4528,7 @@ namespace Commutator
             var nextHop = IPAddress.Parse("192.0.2.1");
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(nextHop.GetAddressBytes(), 0) };
             var diagnostics = new DnsDiagnostics();
-            var session = new SplitRoutingSession(folder, gateway, null, new[] { resolver }, diagnostics, system);
+            var session = new SplitRoutingSession(folder, gateway, new IPv6Gateway(null), new[] { resolver }, diagnostics, system);
             session.InstallProtection();
             var direct = new RoutingDirection("direct", "Напрямую", true, "direct", "");
             var rest = new RoutingDirection("rest", "Личный", true, "rest.conf", "");
@@ -5351,7 +5422,7 @@ namespace Commutator
             Directory.CreateDirectory(folder);
             var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
             // No network DNS here: the direct way has nobody to ask, so its check says so.
-            var session = new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(), new DnsDiagnostics(), system);
+            var session = new SplitRoutingSession(folder, gateway, new IPv6Gateway(null), Array.Empty<IPAddress>(), new DnsDiagnostics(), system);
             session.InstallProtection();
             try { CheckEachDirection(session); }
             finally { Directory.Delete(folder, true); }
@@ -5486,7 +5557,7 @@ namespace Commutator
                 string folder = Path.Combine(catalog, "server-check");
                 Directory.CreateDirectory(folder);
                 var gateway = new IPv4Route { InterfaceIndex = 7, NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.168.1.1").GetAddressBytes(), 0) };
-                updates.BeginSession(new SplitRoutingSession(folder, gateway, null, Array.Empty<IPAddress>(), new DnsDiagnostics(),
+                updates.BeginSession(new SplitRoutingSession(folder, gateway, new IPv6Gateway(null), Array.Empty<IPAddress>(), new DnsDiagnostics(),
                     new FakeRouting { Physical = 7 }));
                 started.TrySetResult(updates);
                 await Task.Delay(Timeout.Infinite, stop);

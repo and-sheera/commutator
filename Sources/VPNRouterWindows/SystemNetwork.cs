@@ -32,8 +32,10 @@ namespace Commutator
                 var dns = WindowsIPv4.DnsServers(properties).Select(address => address.ToString());
                 // Direct IPv6 leaves through this gateway, so a new one is a new network too.
                 var gateway6 = WindowsIPv4.Gateway6(gateway.InterfaceIndex);
+                // Retry the network snapshot when a failed lookup recovers, even on an IPv4-only network.
+                string path6 = gateway6.Error.HasValue ? "?" : gateway6.Missing ? "-" : gateway6.NextHop.ToString();
                 return string.Join(" ", new[] { gateway.InterfaceIndex.ToString(CultureInfo.InvariantCulture),
-                    gateway.NextHop.ToString(CultureInfo.InvariantCulture), gateway6 == null ? "-" : gateway6.ToString() }
+                    gateway.NextHop.ToString(CultureInfo.InvariantCulture), path6 }
                     .Concat(addresses.OrderBy(item => item, StringComparer.Ordinal))
                     .Concat(dns.OrderBy(item => item, StringComparer.Ordinal)));
             }

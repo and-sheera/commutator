@@ -53,7 +53,8 @@ namespace Commutator
         private readonly object gate = new object();
         private readonly IRoutingSystem system;
         private readonly IPv4Route gateway;
-        private readonly IPAddress gateway4, gateway6;
+        private readonly IPAddress gateway4;
+        private readonly IPv6Gateway gateway6;
         private readonly string catalog, routeFile, routeFile6;
         private readonly WindowsDnsPolicy dnsPolicy;
         private readonly DnsUpstream direct;
@@ -125,7 +126,7 @@ namespace Commutator
         {
         }
 
-        internal SplitRoutingSession(string catalog, IPv4Route gateway, IPAddress gateway6, IPAddress[] networkDns,
+        internal SplitRoutingSession(string catalog, IPv4Route gateway, IPv6Gateway gateway6, IPAddress[] networkDns,
             DnsDiagnostics diagnostics, IRoutingSystem system, Func<string, object, object> policyCall = null,
             DnsSocketQuery socketQuery = null)
         {
@@ -137,6 +138,8 @@ namespace Commutator
             this.gateway = gateway;
             gateway4 = new IPAddress((long)gateway.NextHop);
             this.gateway6 = gateway6;
+            if (gateway6.Error.HasValue)
+                diagnostics.Record(DnsFailure.IPv6GatewayLookupFailed, gateway.InterfaceIndex, gateway6.Error.Value);
             this.networkDns = networkDns;
             routeFile = Path.Combine(catalog, RouteFile);
             routeFile6 = Path.Combine(catalog, RouteFile6);
@@ -338,7 +341,7 @@ namespace Commutator
                 fallbackIndex = PathIndex(policy.DecisionFor(policy.Fallback));
                 fallbackIndex6 = PathIndex(policy.DecisionFor(policy.Fallback, true));
                 // As the Mac warns: the rest goes through a VPN with IPv6, and direct IPv6 has no way out.
-                if (fallbackIndex6 != 0 && fallbackIndex6 != direct.Index && gateway6 == null)
+                if (fallbackIndex6 != 0 && fallbackIndex6 != direct.Index && gateway6.Missing)
                     ReportNoGateway6();
                 var previousResolvers = resolvers;
                 resolvers = networkDns.ToDictionary(address => address, address => direct);
@@ -624,6 +627,8 @@ namespace Commutator
                 {
                     // SERVFAIL leaves the client without the IP. Keep the rejected
                     // address here so a higher network rule still wins over a name.
+                    IPAddress blockedIPv6 = null;
+                    bool usable = false;
                     foreach (var pair in bindings.Where(item => item.Value.Dns.HasLiveName(host)))
                     {
                         var decision = pair.Value.Dns.Resolve(pair.Key, policy).Decision;
@@ -634,7 +639,14 @@ namespace Commutator
                             address = pair.Key;
                             if (decision == RoutingDecision.Conflict) break;
                         }
+                        else if (pair.Value.Path == AddressPath.NoIPv6)
+                            blockedIPv6 = pair.Key;
+                        else if (pair.Value.Path != null && pair.Value.Path.Traffic)
+                            usable = true;
                     }
+                    // A blocked AAAA can accompany a working A. Explain it only
+                    // when there is no usable answer and no more specific denial.
+                    if (address == null && !usable) address = blockedIPv6;
                 }
                 if (address != null) bindings.TryGetValue(address, out binding);
                 bool live = binding != null && binding.Dns.HasLiveName(host);
@@ -673,7 +685,7 @@ namespace Commutator
                 }
                 if (failed || selected == RoutingDecision.Failed)
                     return reply.Fields("заблокировано: не удалось определить путь");
-                if (ipv6 && index == direct.Index && gateway6 == null && !pendingPaths.Contains(address) &&
+                if (ipv6 && index == direct.Index && gateway6.Missing && !pendingPaths.Contains(address) &&
                     binding != null && binding.Path == AddressPath.NoIPv6)
                     return reply.Fields("заблокировано: нет маршрута IPv6 в обычной сети");
                 if (address != null && (pendingPaths.Contains(address) ||
@@ -859,8 +871,7 @@ namespace Commutator
             var transition = reconfigure ? ConfirmedPolicy().DuringChangeFrom(published) : null;
             var withdrawn = reconfigure ? published.Networks.Where(pair => transition.Networks[pair.Key] != pair.Value)
                 .Select(pair => pair.Key).ToArray() : Array.Empty<IPPrefix>();
-            var addresses = reconfigure ? bindings.Keys.AsEnumerable() : affected.Distinct();
-            foreach (var address in addresses)
+            foreach (var address in affected ?? bindings.Keys)
             {
                 var binding = bindings[address];
                 var wanted = HostPath(address, binding);
@@ -926,7 +937,7 @@ namespace Commutator
         private FilterPolicy ConfirmedPolicy()
         {
             var confirmed = networks.ToDictionary(pair => pair.Key, pair =>
-                pair.Key.IsIPv6 && pair.Value == direct.Index && gateway6 == null ? 0u : pair.Value);
+                pair.Key.IsIPv6 && pair.Value == direct.Index && gateway6.NextHop == null ? 0u : pair.Value);
             uint v4 = fallbackIndex, v6 = fallbackIndex6;
             foreach (var route in retryRoutes)
             {
@@ -975,8 +986,7 @@ namespace Commutator
                 if (!retryRoutes.Any(route => route.IsHost && route.Address.Equals(address)))
                 {
                     var selected = system.BestRoute(address);
-                    if (index == direct.Index && gateway6 == null && address.AddressFamily == AddressFamily.InterNetworkV6 &&
-                        selected.Code == NetworkUnreachable && protection.IsCurrentAdapter(index))
+                    if (DirectIPv6Unreachable(address, index, selected))
                     {
                         // WFP already closed the host. Keep it closed without
                         // retrying a route we cannot install. A new answer or
@@ -1088,7 +1098,7 @@ namespace Commutator
                     pendingPaths.Any(address => !bindings[address].Dns.HasLiveNames);
                 if (pendingPaths.Count != 0 || rebuild)
                 {
-                    ApplyPaths(rebuild, pendingPaths);
+                    ApplyPaths(rebuild, rebuild ? null : pendingPaths);
                     UpdateResolvers();
                     return;
                 }
@@ -1112,7 +1122,7 @@ namespace Commutator
                 var open = system.OpenConnections();
                 if (open == null || !protection.AddUdpPeers(open))
                     return;
-                bool changed = false;
+                var expired = new List<IPAddress>();
                 foreach (var pair in bindings.Where(pair => pair.Value.Dns.HasLiveNames))
                 {
                     // Outages retain their protection. A conflict still ages
@@ -1120,12 +1130,12 @@ namespace Commutator
                     if (pair.Value.Path == AddressPath.Blocked &&
                         pair.Value.Dns.Resolve(pair.Key, policy).Decision != RoutingDecision.Conflict)
                         continue;
-                    changed |= pair.Value.Dns.Maintain(now, open.Contains(pair.Key));
+                    if (pair.Value.Dns.Maintain(now, open.Contains(pair.Key))) expired.Add(pair.Key);
                 }
                 // Expiry can uncover a static host route that a learned address previously overrode.
-                if (changed)
+                if (expired.Count != 0)
                 {
-                    ApplyPaths(true);
+                    ApplyPaths(expired.Any(address => networks.ContainsKey(IPPrefix.Host(address))), expired);
                     UpdateResolvers();
                 }
             }
@@ -1149,7 +1159,7 @@ namespace Commutator
             if (index == gateway.InterfaceIndex)
             {
                 if (v6)
-                    nextHop = gateway6;
+                    nextHop = gateway6.NextHop;
                 else
                     nextHop = prefix == 32 && address.Equals(gateway4) ? IPAddress.Any : gateway4;
             }
@@ -1201,10 +1211,19 @@ namespace Commutator
             return UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, selected, 2);
         }
 
+        private bool DirectIPv6Unreachable(IPAddress address, uint index, RouteSelection selected)
+        {
+            return index == direct.Index && gateway6.Missing && address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                selected.Code == NetworkUnreachable && protection.IsCurrentAdapter(index);
+        }
+
         private bool UsesExpectedRoute(IPAddress address, uint index, DnsFailure failure, RouteSelection selected, int minimumPrefix = 0)
         {
             if (selected.UsesAdapter(index, minimumPrefix) && protection.IsCurrentAdapter(index))
                 return true;
+            // Revoke the previous permit first. PublishPaths classifies the final route under the block.
+            if (failure == DnsFailure.AnswerRouteNotSelected && DirectIPv6Unreachable(address, index, selected))
+                return false;
             diagnostics.RecordRoute(failure, index, address.AddressFamily == AddressFamily.InterNetworkV6,
                 minimumPrefix, selected);
             return false;
