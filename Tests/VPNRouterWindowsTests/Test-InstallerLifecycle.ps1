@@ -90,15 +90,18 @@ function Assert-OriginalUninstaller {
     }
 }
 
-function Test-RemovalRetry {
+function Assert-RemovalRejectedWithoutMarker {
     # Hide only the ownership marker so the real uninstaller has to reject removal.
     $packageId = [guid](Get-ItemProperty -LiteralPath $packageKey).PackageId
     $marker = Join-Path $app "package-$packageId"
     $held = Join-Path $app ('held-' + [guid]::NewGuid().ToString('N'))
     [IO.File]::Move($marker, $held)
     try {
-        $exitCode = Start-Setup $originalExe $silent
+        $exitCode = Start-Setup $originalExe ($silent + ('/LOG="{0}"' -f $removalLog))
         if ($exitCode -in 0, 3010) { throw 'Removal reported success without the package marker.' }
+        if (![IO.File]::ReadAllText($removalLog).Contains('Не удалось подтвердить принадлежность папки Коммутатору.')) {
+            throw "Unexpected removal failure without the package marker (exit $exitCode)."
+        }
         Assert-Installed $updateVersion
         Assert-OriginalUninstaller
         if ((Get-ProfileHashes) -ne $catalog -or (Send @('directions.desktop-status'))[2] -ne 'Connected') {
@@ -191,6 +194,7 @@ if ($updateVersion -le $signedVersion -or $brokenVersion -le $updateVersion) { t
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('Commutator-InstallerTest-' + [guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($scratch)
 $download = Join-Path $scratch $packageName
+$removalLog = Join-Path $scratch 'rejected-removal.log'
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010')
 try {
     if ((Start-Setup $brokenPath $silent) -ne 3) { throw 'Expected the broken package to fail during clean installation.' }
@@ -241,7 +245,7 @@ try {
         throw 'The update or rollback did not preserve the executable, routing, profiles or operator group.'
     }
     Assert-OriginalUninstaller
-    Test-RemovalRetry
+    Assert-RemovalRejectedWithoutMarker
     'PASS clean install, failed install rollback, protected update, and failed update rollback.'
 }
 finally {
@@ -253,6 +257,7 @@ finally {
     }
     finally {
         [IO.File]::Delete($download)
+        [IO.File]::Delete($removalLog)
         [IO.Directory]::Delete($scratch)
     }
 }
