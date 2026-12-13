@@ -6083,7 +6083,13 @@ namespace Commutator
             var currentMembers = members;
             using (var stop = new CancellationTokenSource())
             {
-                var server = RoutingPipe.ListenAsync(RoutingPipe.Create(pipeName, denied, members),
+                var pipe = RoutingPipe.Create(pipeName, denied, members);
+                // The service creates its pipe before restoring the network. A polling
+                // client can time out and close it before the first accept.
+                using (var early = new NamedPipeClientStream(".", pipeName, RoutingPipe.ClientRights,
+                    PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None))
+                    early.Connect(1500);
+                var server = RoutingPipe.ListenAsync(pipe,
                     () => Volatile.Read(ref currentMembers), service, stop.Token);
                 try
                 {

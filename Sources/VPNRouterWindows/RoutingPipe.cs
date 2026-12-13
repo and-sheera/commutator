@@ -16,6 +16,7 @@ namespace Commutator
     {
         public const string Name = "Commutator.Windows.Routing.v1";
         private const string AccessDenied = "access.denied";
+        private const int PipeClosing = unchecked((int)0x800700E8); // HRESULT_FROM_WIN32(ERROR_NO_DATA)
         private const int MaxFrame = OpenVpnProfile.MaxBytes + 32768;
         internal const PipeAccessRights ClientRights = PipeAccessRights.Read | PipeAccessRights.WriteData |
             PipeAccessRights.Synchronize;
@@ -47,6 +48,14 @@ namespace Commutator
                 {
                     try { await pipe.WaitForConnectionAsync(stop); }
                     catch (OperationCanceledException) { return; }
+                    catch (IOException error)
+                    {
+                        // A client closed between Create and the first accept. The managed
+                        // stream never connected, so reset the same secured instance natively.
+                        if (error.HResult != PipeClosing || !DisconnectNamedPipe(pipe.SafePipeHandle))
+                            throw;
+                        continue;
+                    }
                     using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
                     {
                         deadline.CancelAfter(3000);
@@ -167,6 +176,9 @@ namespace Commutator
             using (stop.Register(() => CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero)))
                 return await pending;
         }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool DisconnectNamedPipe(SafePipeHandle handle);
 
         [DllImport("kernel32.dll")]
         private static extern bool CancelIoEx(SafePipeHandle handle, IntPtr overlapped);
