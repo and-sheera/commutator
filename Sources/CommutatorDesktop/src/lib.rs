@@ -1254,8 +1254,29 @@ impl Shell {
                 }
             })
             .collect::<Vec<_>>();
-        if !window.get_profiles().iter().eq(vpns.iter().cloned()) {
+        let profiles = window.get_profiles();
+        // A new model destroys the focused editor. Reuse rows only for the same
+        // profile IDs, so a different VPN never inherits a typed password.
+        if profiles.row_count() != vpns.len()
+            || profiles
+                .iter()
+                .zip(&vpns)
+                .any(|(old, new)| old.id != new.id)
+        {
             window.set_profiles(model(vpns));
+        } else {
+            for (index, (old, mut new)) in profiles.iter().zip(vpns).enumerate() {
+                // Slint compares nested models by identity, even for empty lists.
+                if old.remotes.iter().eq(new.remotes.iter()) {
+                    new.remotes = old.remotes.clone();
+                }
+                if old.servers.iter().eq(new.servers.iter()) {
+                    new.servers = old.servers.clone();
+                }
+                if old != new {
+                    profiles.set_row_data(index, new);
+                }
+            }
         }
         window.set_pinging_batch(batch.is_some());
     }
@@ -6726,6 +6747,21 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn ctrl(window: &DesktopWindow, code: KeyCode, key: &str) {
+        let key = editing_shortcut(ModifiersState::CONTROL, code.into(), key).unwrap_or(key);
+        let w = window.window();
+        w.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Control.into(),
+        });
+        w.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        w.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        w.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Control.into(),
+        });
+        settle();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn clipboard_paste_in_rules_and_password() {
         let harness = Harness::new(state(false, json!([route("work", "Работа", true, "")])));
@@ -6736,30 +6772,17 @@ mod tests {
         rules.set_accessible_value("test.example");
         settle();
         rules.mock_single_click(slint::platform::PointerEventButton::Left);
-        let ctrl = |code: KeyCode, key: &str| {
-            let key = editing_shortcut(ModifiersState::CONTROL, code.into(), key).unwrap_or(key);
-            let w = window.window();
-            w.dispatch_event(WindowEvent::KeyPressed {
-                text: Key::Control.into(),
-            });
-            w.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
-            w.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
-            w.dispatch_event(WindowEvent::KeyReleased {
-                text: Key::Control.into(),
-            });
-            settle();
-        };
-        ctrl(KeyCode::KeyA, "a");
-        ctrl(KeyCode::KeyX, "x");
+        ctrl(window, KeyCode::KeyA, "a");
+        ctrl(window, KeyCode::KeyX, "x");
         assert_eq!(harness.draft()[0].rules, "");
-        ctrl(KeyCode::KeyV, "v");
+        ctrl(window, KeyCode::KeyV, "v");
         assert_eq!(harness.draft()[0].rules, "test.example");
-        ctrl(KeyCode::KeyA, "ф");
-        ctrl(KeyCode::KeyX, "ч");
-        ctrl(KeyCode::KeyV, "м");
+        ctrl(window, KeyCode::KeyA, "ф");
+        ctrl(window, KeyCode::KeyX, "ч");
+        ctrl(window, KeyCode::KeyV, "м");
         assert_eq!(harness.draft()[0].rules, "test.example");
-        ctrl(KeyCode::KeyA, "ф");
-        ctrl(KeyCode::KeyC, "с");
+        ctrl(window, KeyCode::KeyA, "ф");
+        ctrl(window, KeyCode::KeyC, "с");
         window.set_login_needs_login(true);
         window.set_login_needs_key(true);
         window.set_sheet(Sheet::Login);
@@ -6767,13 +6790,95 @@ mod tests {
         for label in ["Логин", "Пароль", "Пароль ключа"] {
             in_sheet(window, label, AccessibleRole::TextInput)
                 .mock_single_click(slint::platform::PointerEventButton::Left);
-            ctrl(KeyCode::KeyV, "М");
+            ctrl(window, KeyCode::KeyV, "М");
         }
         in_sheet(window, "Сохранить", AccessibleRole::Button).invoke_accessible_default_action();
         let request = harness.next_request();
         for field in ["username", "password", "key_password"] {
             assert_eq!(request[field], "test.example", "{field}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_key_password_keeps_focus_across_polls() {
+        // The inline editor lives in a repeated profile card, unlike the import sheet.
+        let mut snapshot = json!({"profiles":[{
+            "id":"profile", "name":"Работа", "kind":"openvpn",
+            "remotes":["test.example"], "ping":{"key":"p","host":"test.example"},
+            "needs_login":true, "needs_key_password":true, "has_key_password":true
+        }]});
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        harness.resize(DEFAULT_WINDOW);
+        window.set_page(2);
+        settle();
+        let login = field(window, "Логин");
+        login.set_accessible_value("test.example");
+        login.mock_single_click(slint::platform::PointerEventButton::Left);
+        ctrl(window, KeyCode::KeyA, "a");
+        ctrl(window, KeyCode::KeyC, "c");
+        field(window, "Пароль ключа").mock_single_click(slint::platform::PointerEventButton::Left);
+        ctrl(window, KeyCode::KeyV, "v");
+        let save_key = || button(window, "Сохранить пароль ключа");
+        assert_eq!(save_key().accessible_enabled(), Some(true));
+        harness.reply("poll", json!({"state":snapshot}));
+        assert_eq!(
+            save_key().accessible_enabled(),
+            Some(true),
+            "an unchanged poll cleared the key password"
+        );
+        snapshot["pings"] = json!({"p":42});
+        harness.reply("poll", json!({"state":snapshot}));
+        assert!(exists(window, "42 мс", AccessibleRole::Text));
+        assert_eq!(
+            field(window, "Логин").accessible_value().as_deref(),
+            Some("test.example")
+        );
+        ctrl(window, KeyCode::KeyV, "м");
+        save_key().mock_single_click(slint::platform::PointerEventButton::Left);
+        let saved = harness.next_request();
+        assert_eq!(saved["id"], "profile");
+        assert_eq!(saved["key_password"], "test.exampletest.example");
+        harness.reply("save_credentials", json!({"state":snapshot}));
+        assert_eq!(save_key().accessible_enabled(), Some(false));
+
+        field(window, "Пароль ключа").mock_single_click(slint::platform::PointerEventButton::Left);
+        ctrl(window, KeyCode::KeyV, "м");
+        assert_eq!(save_key().accessible_enabled(), Some(true));
+        snapshot["profiles"][0]["id"] = json!("another");
+        harness.reply("poll", json!({"state":snapshot}));
+        assert_eq!(
+            save_key().accessible_enabled(),
+            Some(false),
+            "a different profile must not inherit the input"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uses_the_menu_space_and_keeps_settings_and_about() {
+        let harness = Harness::new(general_state());
+        let window = &harness.window;
+        harness.resize(MIN_WINDOW);
+        window.set_page(2);
+        settle();
+        let top = || button(window, "Добавить VPN…").absolute_position().y;
+        let windows_top = top();
+        window.set_on_windows(false);
+        settle();
+        assert!(
+            top() > windows_top,
+            "the menu must not reserve a row on Windows"
+        );
+        window.set_on_windows(true);
+        settle();
+        ctrl(window, KeyCode::Comma, ",");
+        assert_eq!(window.get_page(), 3);
+        button(window, "О программе").invoke_accessible_default_action();
+        settle();
+        assert_eq!(window.get_sheet(), Sheet::About);
+        assert_inside_window(window, button(window, "Закрыть"));
     }
 
     #[test]
