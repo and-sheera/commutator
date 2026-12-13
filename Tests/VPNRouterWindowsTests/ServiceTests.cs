@@ -120,6 +120,7 @@ namespace Commutator
                 if (args.Length != 0) return 0;
             }
             RefreshesDesktopOverviewChecks();
+            ChecksDesktopNoticeOutcomes();
             Console.WriteLine("OK: overview checks refresh on request and when routing changes.");
             DescribesSavedVpnsAndTheirActions();
             Console.WriteLine("OK: the VPN page gets servers, login state, subscription and pings, and its actions reach the service.");
@@ -923,8 +924,6 @@ namespace Commutator
             running = true;
             wait("203.0.113.3");
             Equal("3", foreignCalls.ToString());
-
-            ChecksDesktopNoticeOutcomes();
         }
 
         private static void ChecksDesktopNoticeOutcomes()
@@ -936,16 +935,18 @@ namespace Commutator
                 {
                     case "subscription.agent": return new[] { "agent", "" };
                     case "directions.desktop-status": return new[] { "active", "", "Disconnected", "0",
-                        "work", "same detail", "Blocked", "home", "same detail", "DirectFallback" };
+                        "work", "same detail", "Blocked", "home", "same detail", "DirectFallback",
+                        "rest", "same detail", "DnsUnavailable" };
                     case "directions.get.v2": return new[] { "directions.v2", "",
-                        "work", "Работа", "1", "vpn", "0", "", "home", "Дом", "1", "vpn", "1", "" };
+                        "work", "Работа", "1", "vpn", "0", "", "home", "Дом", "1", "vpn", "1", "",
+                        "rest", "Остальное", "1", "direct", "0", "" };
                     case "profiles.list": return new[] { "profiles" };
                     default: throw new Exception("Unexpected command: " + fields[0]);
                 }
             }, uri => null);
             var snapshot = json.DeserializeObject(outcomes.Reply("{\"op\":\"poll\"}")) as Dictionary<string, object>;
             var routes = (object[])((Dictionary<string, object>)snapshot["state"])["routes"];
-            Equal("blocked|direct", String.Join("|", routes.Cast<Dictionary<string, object>>()
+            Equal("blocked|direct|dns_unavailable", String.Join("|", routes.Cast<Dictionary<string, object>>()
                 .Select(row => ((Dictionary<string, object>)row["tunnel"])["outcome"])));
         }
 

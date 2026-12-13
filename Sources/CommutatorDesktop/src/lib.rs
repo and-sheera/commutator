@@ -6351,6 +6351,16 @@ mod tests {
     }
 
     #[test]
+    fn notice_waits_for_the_first_snapshot_even_if_the_service_starts_late() {
+        let harness = Harness::new(Value::Null);
+        harness.reply("poll", json!({"unavailable":true}));
+        assert_eq!(harness.tray.get_state(), TrayState::Error);
+        assert_eq!(harness.shell.notice.take(), None);
+        harness.reply("snapshot", json!({"state":state(true, json!([]))}));
+        assert_eq!(harness.shell.notice.take(), None);
+    }
+
+    #[test]
     fn notice_hidden_tray_failure_and_activation_leave_the_draft_and_vpn_alone() {
         let mut snapshot = state(true, json!([route("work", "Работа", true, "work.example")]));
         snapshot["tray_visible"] = json!(false);
@@ -6389,6 +6399,7 @@ mod tests {
     #[test]
     fn notice_and_tray_icon_describe_mixed_outages_recovery_and_service_loss() {
         let harness = Harness::new(state(true, json!([])));
+        harness.tray.set_macos(false);
         let mut down = state(
             true,
             json!([
@@ -6442,6 +6453,41 @@ mod tests {
     }
 
     #[test]
+    fn notice_and_tray_icon_report_dns_failure_without_claiming_a_vpn_drop() {
+        let harness = Harness::new(state(true, json!([])));
+        harness.tray.set_macos(false);
+        let mut down = state(
+            true,
+            json!([{"id":"rest","name":"Остальное","enabled":true,"vpn":"direct",
+            "tunnel":{"phase":"error","outcome":"dns_unavailable","traffic":"secret"}}]),
+        );
+        down["phase"] = json!("degraded");
+        harness.reply("poll", json!({"state":down}));
+        let notice = harness.shell.notice.take().unwrap();
+        assert_eq!(notice.title, "«Остальное» — DNS недоступен");
+        assert!(!notice.body.contains("VPN"));
+        assert!(harness.tray.get_tip().contains(&notice.title));
+    }
+
+    #[test]
+    fn notice_names_changed_directions_even_if_totals_stay_the_same() {
+        let mut down = state(true, json!([]));
+        down["phase"] = json!("degraded");
+        for id in ["A", "B", "C", "D"] {
+            let mut row = route(id, id, true, "");
+            row["tunnel"] = json!({"phase":"reconnecting", "outcome": if id == "D" {"direct"} else {"blocked"}});
+            down["routes"].as_array_mut().unwrap().push(row);
+        }
+        let harness = Harness::new(down.clone());
+        down["routes"][2]["tunnel"]["outcome"] = json!("direct");
+        down["routes"][3]["tunnel"]["outcome"] = json!("blocked");
+        harness.reply("poll", json!({"state":down}));
+        let body = harness.shell.notice.take().unwrap().body;
+        assert!(body.contains("«C» — выход без VPN разрешён"), "{body}");
+        assert!(body.contains("«D» — трафик заблокирован"), "{body}");
+    }
+
+    #[test]
     fn notice_and_tray_icon_limit_long_names_and_keep_every_outcome() {
         let mut down = state(true, json!([]));
         down["phase"] = json!("degraded");
@@ -6452,6 +6498,7 @@ mod tests {
             down["routes"].as_array_mut().unwrap().push(row);
         }
         let harness = Harness::new(state(true, json!([])));
+        harness.tray.set_macos(false);
         harness.reply("poll", json!({"state":down}));
         let tip = harness.tray.get_tip();
         assert!(tip.encode_utf16().count() <= 127);

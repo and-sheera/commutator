@@ -14,6 +14,7 @@ pub struct Notice {
 pub enum Outcome {
     Blocked,
     Direct,
+    DnsUnavailable,
     #[default]
     #[serde(other)]
     Unknown,
@@ -28,7 +29,9 @@ struct Outage {
 
 impl Outage {
     fn description(&self) -> String {
-        let mut chars = self.name.chars().filter(|c| !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+        let mut chars = self.name.chars().filter(|c| {
+            !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        });
         let mut name: String = chars.by_ref().take(24).collect();
         if chars.next().is_some() {
             name.push('…');
@@ -36,6 +39,7 @@ impl Outage {
         match self.outcome {
             Outcome::Blocked => format!("🔒 «{name}» — трафик заблокирован"),
             Outcome::Direct => format!("⚠ «{name}» — выход без VPN разрешён"),
+            Outcome::DnsUnavailable => format!("«{name}» — DNS недоступен"),
             Outcome::Unknown => format!("«{name}» — путь не подтверждён"),
         }
     }
@@ -72,23 +76,31 @@ impl From<&Snapshot> for Status {
 }
 
 impl Status {
-    fn consequences(&self) -> String {
+    fn details(&self) -> String {
+        self.outages
+            .iter()
+            .map(Outage::description)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn tip(&self) -> String {
         // Leave room for "Коммутатор: Работает частично · " in the 127-unit shell tip.
         if self.outages.len() <= 2 {
-            let lines = self
-                .outages
-                .iter()
-                .map(Outage::description)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let lines = self.details();
             if lines.encode_utf16().count() <= 94 {
                 return lines;
             }
         }
+        self.totals()
+    }
+
+    fn totals(&self) -> String {
         let mut lines = Vec::new();
         for (outcome, label) in [
-            (Outcome::Blocked, "🔒 Трафик заблокирован"),
+            (Outcome::Blocked, "🔒 Заблокировано"),
             (Outcome::Direct, "⚠ Разрешено без VPN"),
+            (Outcome::DnsUnavailable, "DNS недоступен"),
             (Outcome::Unknown, "Путь не подтверждён"),
         ] {
             let count = self.outages.iter().filter(|o| o.outcome == outcome).count();
@@ -99,10 +111,22 @@ impl Status {
         lines.join("\n")
     }
 
-    fn notice(&self, old: &Self) -> Option<Notice> {
-        if self == old {
-            return None;
+    fn combined(&self, old: &Self) -> String {
+        if self.outages.len() <= 3 {
+            return self.details();
         }
+        // Put changed directions first even when their outcomes swap and the counts stay equal.
+        let mut rows: Vec<_> = self.outages.iter().collect();
+        rows.sort_by_key(|row| (old.outages.contains(row), row.outcome != Outcome::Direct));
+        format!(
+            "{}\n{}\nВсего по направлениям — {}",
+            rows[0].description(),
+            rows[1].description(),
+            self.totals().replace('\n', ", ")
+        )
+    }
+
+    fn notice(&self, old: &Self) -> Option<Notice> {
         let (title, body) = match self.phase {
             None => (
                 "Служба недоступна".into(),
@@ -132,9 +156,17 @@ impl Status {
                 ),
                 [one] => (
                     one.description(),
-                    "Проверьте VPN направления на «Обзоре».".into(),
+                    match one.outcome {
+                        Outcome::Blocked => {
+                            "VPN недоступен. Доступ закрыт до восстановления связи."
+                        }
+                        Outcome::Direct => "VPN недоступен. Сайты могут открываться напрямую.",
+                        Outcome::DnsUnavailable => "Не удалось проверить DNS этого направления.",
+                        Outcome::Unknown => "Проверьте состояние направления на «Обзоре».",
+                    }
+                    .into(),
                 ),
-                _ => ("VPN работает частично".into(), self.consequences()),
+                _ => ("VPN работает частично".into(), self.combined(old)),
             },
             Some(Phase::Error) => (
                 "Ошибка VPN".into(),
@@ -162,16 +194,22 @@ impl Shell {
     }
 
     pub(super) fn observe_status(&self, tray: &Tray, status: Status) {
-        tray.set_consequence(status.consequences().into());
+        tray.set_consequence(status.tip().into());
         let mut last = self.last_status.borrow_mut();
-        // A reconnect may pass through Starting before the service confirms recovery.
-        if last.is_some() && matches!(status.phase, Some(Phase::Starting | Phase::Stopping)) {
+        // A failed startup poll is not a routing snapshot.
+        if last.is_none() && status.phase.is_none() {
             return;
         }
-        if let Some(old) = last.as_ref()
-            && let Some(notice) = status.notice(old)
-        {
-            self.notice.replace(Some(notice));
+        if let Some(old) = last.as_ref() {
+            if old == &status {
+                return;
+            }
+            // A reconnect may pass through Starting before the service confirms recovery.
+            let Some(banner) = status.notice(old) else {
+                self.notice.take();
+                return;
+            };
+            self.notice.replace(Some(banner));
         }
         *last = Some(status);
     }

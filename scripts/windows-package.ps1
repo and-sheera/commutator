@@ -124,10 +124,14 @@ public static class CommutatorShortcut {
     [CommutatorShortcut]::Set($Path)
 }
 
+function Get-OverviewCommand {
+    @{ Path = "$protocolKey\shell\open\command"; Value = '"{0}" --overview' -f $desktopExe }
+}
+
 function Test-OverviewProtocol {
-    $command = "$protocolKey\shell\open\command"
-    (Test-Path -LiteralPath $command) -and
-        (Get-Item -LiteralPath $command).GetValue('') -eq ('"{0}" --overview' -f $desktopExe)
+    $command = Get-OverviewCommand
+    (Test-Path -LiteralPath $command.Path) -and
+        (Get-Item -LiteralPath $command.Path).GetValue('') -eq $command.Value
 }
 
 function Register-OverviewProtocol {
@@ -139,10 +143,10 @@ function Register-OverviewProtocol {
     try {
         Set-Item -LiteralPath $protocolKey -Value 'URL:Коммутатор'
         $null = New-ItemProperty -LiteralPath $protocolKey -Name 'URL Protocol' -Value '' -PropertyType String
-        $command = "$protocolKey\shell\open\command"
-        $null = New-Item -Path $command -Force
+        $command = Get-OverviewCommand
+        $null = New-Item -Path $command.Path -Force
         # Never pass the incoming URI or its arguments to the desktop process.
-        Set-Item -LiteralPath $command -Value ('"{0}" --overview' -f $desktopExe)
+        Set-Item -LiteralPath $command.Path -Value $command.Value
         return $true
     }
     catch {
@@ -601,7 +605,6 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
                 Stop-InstalledService $handle
                 [IO.File]::Delete($appExe)
             }
-            if ($protocolAdded) { Unregister-OverviewProtocol }
             foreach ($entry in $published) {
                 if ($null -eq $entry.Previous) {
                     Remove-ItemProperty -LiteralPath $entry.Key -Name $entry.Name
@@ -631,6 +634,8 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
             elseif ($restartOld -and ($handoff -or $handle.Status -ne 'Running')) {
                 throw 'Служба не подтвердила восстановление после остановки.'
             }
+            # A locked protocol key must not interrupt restoration of the previous service.
+            if ($protocolAdded) { Unregister-OverviewProtocol }
             [IO.File]::Delete($keep)
         }
         catch {

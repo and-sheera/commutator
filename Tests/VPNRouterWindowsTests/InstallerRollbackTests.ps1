@@ -23,7 +23,7 @@ function Get-Service($Name) {
 function Get-ItemProperty($LiteralPath) { $registry[$LiteralPath].Clone() }
 function Set-ItemProperty($LiteralPath, $Name, $Value) {
     if ($Value -eq '2.0' -and (!$scm.Active -and !$Off)) { $scm.Premature = $true }
-    if ($Fail -eq 'Registry' -and $LiteralPath -eq 'uninstall') { throw 'Registry access denied.' }
+    if ($Fail -in 'Registry', 'ProtocolCleanup' -and $LiteralPath -eq 'uninstall') { throw 'Registry access denied.' }
     $registry[$LiteralPath][$Name] = $Value
 }
 function Remove-ItemProperty($LiteralPath, $Name) { $registry[$LiteralPath].Remove($Name) }
@@ -70,7 +70,10 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
         $registry.Shortcut = $true
     }
     function Register-OverviewProtocol { $registry.Protocol = $true; return $true }
-    function Unregister-OverviewProtocol { $registry.Protocol = $false }
+    function Unregister-OverviewProtocol {
+        if ($Fail -eq 'ProtocolCleanup') { throw 'Protocol key locked.' }
+        $registry.Protocol = $false
+    }
     function Write-Step {}
     function Assert-SameEngineFiles {}
     function Get-LegacyRoutingRollback { [TestLegacyGuard] }
@@ -171,6 +174,13 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
         throw "Mixed start, premature commit, changed profiles or leftover staging files. $failure"
     }
     $keep = Test-Path (Join-Path $rollback 'KeepRollback')
+    if ($Fail -eq 'ProtocolCleanup') {
+        if (!$failure -or !$keep -or !$scm.Active -or $scm.Status -ne 'Running' -or
+            [IO.File]::ReadAllText($appExe) -ne 'old-Commutator.exe' -or $registry.package.DisplayVersion -ne '1.0') {
+            throw "Protocol cleanup interrupted service recovery. $failure"
+        }
+        return
+    }
     if ($Fail -in 'MissingSetup', 'Handle') {
         if (!$failure -or $scm.Stopped -or $keep) { throw "Unsafe preflight failure for $Fail. $failure" }
         return
@@ -212,6 +222,7 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
 
 try {
     Test-Update -Fail Registry
+    Test-Update -Fail ProtocolCleanup
     Test-Update -Fail MissingSetup
     Test-Update -Fail Handle
     Test-Update -Fail CrashRollback

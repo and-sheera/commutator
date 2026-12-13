@@ -689,7 +689,7 @@ namespace Commutator
                 case "Ready": return new { phase = "connected" };
                 case "Blocked": return new { phase = "reconnecting", outcome = "blocked", traffic = "VPN недоступен · трафик заблокирован" };
                 case "DirectFallback": return new { phase = "reconnecting", outcome = "direct", traffic = "VPN недоступен · разрешён прямой выход" };
-                case "DnsUnavailable": return new { phase = "error", traffic = "DNS недоступен" };
+                case "DnsUnavailable": return new { phase = "error", outcome = "dns_unavailable", traffic = "DNS недоступен" };
                 case "Failed": return new { phase = "error", traffic = state.Detail };
                 default: return null;
             }
