@@ -12,6 +12,33 @@ foreach ($file in 'run.ps1', 'guest-setup.ps1', 'capture-check.ps1', 'transition
     if ($errorsFound.Count) { throw ($errorsFound | Out-String) }
 }
 
+# Run the real -File binding in a copy that cannot reach the lab or its credentials.
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+$runner = Join-Path $fixture 'scripts\windows-stand\directions'
+$linux = Join-Path $fixture 'local\windows-stand\Linux'
+try {
+    $null = New-Item -ItemType Directory -Path $runner, $linux -Force
+    foreach ($file in 'run.ps1','capture-check.ps1') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $runner
+    }
+    [IO.File]::WriteAllText("$linux\Commutator.vmx", 'ethernet0.connectionType = "nat"')
+    $message = & {
+        $ErrorActionPreference = 'Continue'
+        & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy RemoteSigned -File "$runner\run.ps1" -RunId 0123456789 2>&1
+    }
+    if (!$LASTEXITCODE -or "$message" -notlike '*Both guests must have only the private VMware network adapter*') {
+        throw "The default stand path or private network check failed: $message"
+    }
+} finally {
+    [IO.File]::Delete("$linux\Commutator.vmx")
+    [IO.File]::Delete("$runner\run.ps1")
+    [IO.File]::Delete("$runner\capture-check.ps1")
+    foreach ($dir in $runner, $linux, "$fixture\scripts\windows-stand", "$fixture\scripts",
+        "$fixture\local\windows-stand", "$fixture\local", $fixture) {
+        if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir) }
+    }
+}
+
 . (Join-Path $PSScriptRoot 'capture-check.ps1')
 $query = 'IP 172.23.88.3.49184 > 172.23.88.1.53: 25527+ A? gateway.direct.commutator.test. (48)'
 $answer = 'IP 172.23.88.1.53 > 172.23.88.3.49184: 25527* 1/0/0 A 198.51.100.21 (64)'

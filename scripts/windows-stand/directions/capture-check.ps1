@@ -4,29 +4,36 @@ function Assert-CaptureSet([hashtable]$captures) {
     }
 }
 
-function Assert-DnsExchange([hashtable]$captures, [string]$path, [string]$name, [string]$resolver, [string]$address) {
+function Assert-DnsExchange([hashtable]$captures, [string]$path, [string]$name, [string]$resolver, [string]$address,
+    [switch]$AllowLostQueries) {
     Assert-CaptureSet $captures
     $hostPattern = [regex]::Escape($name) + '\. '
     $pattern = '\bIP (\S+) > (\S+): (\d+)\+ A\? ' + $hostPattern
     $queries = [regex]::Matches($captures[$path], $pattern, 'IgnoreCase')
-    if (!$queries.Count) { throw "Missing DNS exchange for $name on $path." }
+    $confirmed = $false
     foreach ($query in $queries) {
         $client = $query.Groups[1].Value
         $server = $query.Groups[2].Value
         $id = $query.Groups[3].Value
         if ($server -ne "$resolver.53") { throw "Unexpected DNS server for $name on $path." }
         # tcpdump omits the question in responses. Each lookup has its own return socket and ID.
-        $reply = [regex]::Escape("IP $server > $($client): $id* 1/0/0 A $address ")
+        $transaction = [regex]::Escape("IP $server > $($client): $id") + '\b'
+        $answer = [regex]::Escape("* 1/0/0 A $address ")
         foreach ($candidate in $captures.Keys) {
             if ($candidate -eq $path) { continue }
-            if ($captures[$candidate] -match ('\? ' + $hostPattern) -or $captures[$candidate] -match $reply) {
+            if ($captures[$candidate] -match ('\? ' + $hostPattern) -or $captures[$candidate] -match $transaction) {
                 throw "Unexpected DNS path for $name on $candidate."
             }
         }
-        if ($captures[$path].Substring($query.Index + $query.Length) -notmatch $reply) {
+        $following = $captures[$path].Substring($query.Index + $query.Length)
+        # During a handoff, a retry can succeed after a lost request. A wrong reply is never a loss.
+        if ($AllowLostQueries -and $following -notmatch $transaction) { continue }
+        if ($following -notmatch ($transaction + $answer) -or $following -match ($transaction + '(?!' + $answer + ')')) {
             throw "Missing DNS exchange for $name on $path (ID $id)."
         }
+        $confirmed = $true
     }
+    if (!$confirmed) { throw "Missing DNS exchange for $name on $path." }
 }
 
 function Assert-InitialDns([string[]]$report) {
@@ -90,7 +97,7 @@ function Assert-TransitionPaths([string]$runId, [string]$step, [int]$basePort, [
             }
         }
         if ($dns -ne 'fail') {
-            Assert-DnsExchange $captures $target.Interface $name $target.Resolver $target.Address
+            Assert-DnsExchange $captures $target.Interface $name $target.Resolver $target.Address -AllowLostQueries
         }
     }
 }

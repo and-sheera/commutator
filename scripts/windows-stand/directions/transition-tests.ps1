@@ -21,16 +21,20 @@ foreach ($failure in 'RouteNotSelected', 'ResolverRouteNotSelected', 'NoUpstream
 foreach ($step in $transitionPorts.Keys) {
     $basePort = $transitionPorts[$step]
     $captures = @{ outer = ''; personal = ''; work = ''; third = '' }
+    $sites = @(
+        @{ Path = 'work'; Domain = 'work.direct'; Address = '198.51.100.22'; Resolver = '10.85.0.1' },
+        @{ Path = 'third'; Domain = 'third'; Address = '198.51.100.23'; Resolver = '10.86.0.1' }
+    )
+    $port = $basePort + 1
     $lines = foreach ($n in 1..3) {
-        foreach ($offset in 0,1) {
-            $domain = @('work.direct','third')[$offset]
-            $path = @('work','third')[$offset]
-            $ip = '198.51.100.' + (22 + $offset)
-            $name = "$step-$n-$id.$domain.commutator.test"
-            $port = $basePort + 2 * $n + $offset
+        foreach ($site in $sites) {
+            $path = $site.Path
+            $ip = $site.Address
+            $name = "$step-$n-$id.$($site.Domain).commutator.test"
+            $port++
             $result = 'dns=fail https=28'
             if ($n -ne 2) {
-                $resolver = @('10.85.0.1','10.86.0.1')[$offset]
+                $resolver = $site.Resolver
                 $captures[$path] += "IP client.$port > $resolver.53: 123+ A? $name. (53)`n"
                 $captures[$path] += "IP $resolver.53 > client.${port}: 123* 1/0/0 A $ip (69)`n"
                 $captures[$path] += "IP client.$port > $ip.443: Flags [S], seq 1`n"
@@ -41,6 +45,13 @@ foreach ($step in $transitionPorts.Keys) {
     }
     Assert-TransitionPaths $id $step $basePort $lines $captures
     $work = $captures.work
+    $retry = "IP client.1234 > 10.85.0.1.53: 122+ A? $step-1-$id.work.direct.commutator.test. (53)`n"
+    $captures.work = $retry + $work
+    Assert-TransitionPaths $id $step $basePort $lines $captures
+    $captures.work = $retry.Replace('10.85.0.1','10.86.0.1') + $work
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Unexpected DNS server'
+    $captures.work = $retry + "IP 10.85.0.1.53 > client.1234: 122* 1/0/0 A 198.51.100.23 (69)`n" + $work
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Missing DNS exchange'
     $captures.work = $work.Replace('1/0/0 A 198.51.100.22', '1/0/0 A 198.51.100.23')
     Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Missing DNS exchange'
     $captures.work = $work
