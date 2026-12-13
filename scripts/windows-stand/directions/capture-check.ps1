@@ -1,3 +1,26 @@
+function Assert-DnsExchange([hashtable]$captures, [string]$path, [string]$name, [string]$resolver, [string]$address) {
+    $hostPattern = [regex]::Escape($name) + '\. '
+    foreach ($candidate in 'outer','personal','work','third') {
+        if (!$captures.ContainsKey($candidate)) { throw "Missing capture: $candidate." }
+        if ($candidate -ne $path -and $captures[$candidate] -match ('\? ' + $hostPattern)) {
+            throw "Unexpected DNS path for $name on $candidate."
+        }
+    }
+    $server = [regex]::Escape($resolver) + '\.53'
+    $query = '\bIP (\S+) > ' + $server + ': (\d+)\+ A\? ' + $hostPattern
+    $reply = $null
+    foreach ($line in ($captures[$path] -split '\r?\n')) {
+        if ($line -match $query) {
+            # tcpdump omits the question in responses. Match the return socket and transaction ID.
+            $reply = '\bIP ' + $server + ' > ' + [regex]::Escape($Matches[1]) + ': ' + $Matches[2] +
+                '\* 1/0/0 A ' + [regex]::Escape($address) + ' '
+        } elseif ($reply -and $line -match $reply) {
+            return
+        }
+    }
+    throw "Missing DNS exchange for $name on $path."
+}
+
 function Assert-InitialDns([string[]]$report) {
     if ($report -notcontains 'health=Connected' -or $report -notcontains 'diagnostic-report') {
         throw 'Missing connected startup report.'

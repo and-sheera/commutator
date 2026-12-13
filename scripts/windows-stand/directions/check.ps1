@@ -13,6 +13,29 @@ foreach ($file in 'run.ps1', 'guest-setup.ps1', 'capture-check.ps1', 'transition
 }
 
 . (Join-Path $PSScriptRoot 'capture-check.ps1')
+$query = 'IP 172.23.88.3.49184 > 172.23.88.1.53: 25527+ A? gateway.direct.commutator.test. (48)'
+$answer = 'IP 172.23.88.1.53 > 172.23.88.3.49184: 25527* 1/0/0 A 198.51.100.21 (64)'
+$captures = @{ outer = "$query`n$answer"; personal = ''; work = ''; third = '' }
+Assert-DnsExchange $captures outer gateway.direct.commutator.test 172.23.88.1 198.51.100.21
+foreach ($invalid in '', $answer.Replace('25527','25528'), $answer.Replace('49184','49185'),
+    $answer.Replace('100.21','100.20'), $answer.Replace('88.1.53','88.2.53')) {
+    $captures.outer = "$query`n$invalid"
+    try {
+        Assert-DnsExchange $captures outer gateway.direct.commutator.test 172.23.88.1 198.51.100.21
+        throw 'Accepted a missing or unrelated DNS reply.'
+    } catch {
+        if ($_.Exception.Message -notlike 'Missing DNS exchange*') { throw }
+    }
+}
+$captures.outer = "$query`n$answer"
+$captures.work = $query
+try {
+    Assert-DnsExchange $captures outer gateway.direct.commutator.test 172.23.88.1 198.51.100.21
+    throw 'Accepted the same DNS query on another interface.'
+} catch {
+    if ($_.Exception.Message -notlike 'Unexpected DNS path*') { throw }
+}
+
 $reports = @('SYN 41001 personal earlier', 'SYN 41002 personal later', 'SYN 41003 blocked outage')
 $first = '2026-12-02 05:45:00.000000 IP 10.84.0.2.41001 > 198.51.100.20.443: Flags [S], seq 1'
 $second = '2026-12-02 05:45:01.000000 IP 10.84.0.2.41002 > 198.51.100.20.443: Flags [S], seq 1'

@@ -228,7 +228,18 @@ internal static class DirectionsButtons
         var reenabled = Pids();
         Log("Re-enabled: " + string.Join(",", reenabled));
 
-        Add("Direct test", null, "");
+        Add("Direct test", null, "direct.commutator.test");
+        await Apply();
+        await WaitForRouting();
+        if (!list.Items[0].ToString().Contains("Остальной трафик"))
+            throw new InvalidOperationException("Expected the personal VPN to carry the remaining traffic.");
+        await Task.Run(() =>
+        {
+            Probe("gateway-direct", "direct.commutator.test", "198.51.100.21", "outer");
+            Probe("gateway-work", "work.direct.commutator.test", "198.51.100.22", "work");
+            Probe("gateway-rest", "site.commutator.test", "198.51.100.20", "personal");
+        });
+        Control<TextBox>("rules").Clear();
         Control<RadioButton>("fallback").PerformClick();
         Control<Button>("up").PerformClick();
         await Apply();

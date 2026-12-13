@@ -99,9 +99,14 @@ if ((Get-ChildItem -LiteralPath $catalog -Filter 'directions.v1.qa-backup*') -or
 foreach ($i in 0..2) {
     if (Test-Path -LiteralPath (Join-Path $catalog "directions-$i.ovpn")) { throw 'Fixture profile names are in use.' }
 }
+$segment = Get-NetIPAddress -IPAddress '172.23.88.3' -AddressFamily IPv4
+$gateway = Get-NetRoute -InterfaceIndex $segment.InterfaceIndex -DestinationPrefix '0.0.0.0/0'
+$dns = Get-DnsClientServerAddress -InterfaceIndex $segment.InterfaceIndex -AddressFamily IPv4
+if (($gateway.NextHop -join ',') -ne '172.23.88.1' -or ($dns.ServerAddresses -join ',') -ne '172.23.88.1') {
+    throw 'Expected 172.23.88.1 as both the gateway and the only IPv4 DNS server on the stand adapter.'
+}
 if (Test-Path -LiteralPath $settings) { Copy-Item -LiteralPath $settings -Destination $backup }
 [IO.File]::WriteAllText($marker, $RunId)
-$segment = Get-NetIPAddress -IPAddress '172.23.88.3' -AddressFamily IPv4
 New-NetIPAddress -InterfaceIndex $segment.InterfaceIndex -IPAddress $ipv6 -PrefixLength 64 | Out-Null
 $tapctl = 'C:\Program Files\OpenVPN\bin\tapctl.exe'
 if (Test-Path -LiteralPath 'C:\Program Files\AmneziaWG\amneziawg.exe') {

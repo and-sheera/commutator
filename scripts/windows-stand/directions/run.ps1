@@ -188,6 +188,10 @@ foreach ($mode in 'window','restore') {
     }
 }
 
+Assert-DnsExchange $captures outer "gateway-direct-$RunId.direct.commutator.test" 172.23.88.1 198.51.100.21
+Assert-DnsExchange $captures work "gateway-work-$RunId.work.direct.commutator.test" 10.85.0.1 198.51.100.22
+Assert-DnsExchange $captures personal "gateway-rest-$RunId.site.commutator.test" 10.84.0.1 198.51.100.20
+
 $expected = @{
     personal = @("initial-personal-$RunId", "vpn-fallback-$RunId", "retained-personal-$RunId", "shared-first-$RunId", "conflict-personal-$RunId",
         "expired-shared-$RunId")
