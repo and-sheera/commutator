@@ -1894,6 +1894,7 @@ impl Shell {
         let online = window.get_online();
         let free = online && !window.get_busy() && !window.get_dirty() && !window.get_modal_open();
         sync!(get_modal_open, set_modal_open, window.get_modal_open());
+        sync!(get_state, set_state, window.get_icon_state());
         sync!(get_status, set_status, window.get_status());
         sync!(get_running, set_running, window.get_running());
         sync!(
@@ -2016,7 +2017,7 @@ impl Shell {
             }
             window.set_traffic_supported(state.traffic_supported);
             window.set_watching_traffic(state.watching_traffic);
-            tray.set_state(match state.phase {
+            window.set_icon_state(match state.phase {
                 Phase::Off => TrayState::Off,
                 Phase::Starting | Phase::Stopping => TrayState::Transition,
                 Phase::Protected => TrayState::Protected,
@@ -2163,7 +2164,7 @@ impl Shell {
             window.set_routing_transition(false);
             window.set_status("Служба недоступна".into());
             tray.set_status(window.get_status());
-            tray.set_state(TrayState::Error);
+            window.set_icon_state(TrayState::Error);
             // Not the user's to close: it says why nothing works, and goes once the service is back.
             window.set_error(reply.error.unwrap_or_default().into());
             window.set_error_dismissable(false);
@@ -2312,10 +2313,18 @@ fn menu_symbol(state: TrayState, foreground: slint::Color) -> slint::Image {
     slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded menu symbol")
 }
 
-// Slint takes one image, and its embedded SVG loader cannot resolve relative file paths.
 fn tray_icon(state: TrayState) -> slint::Image {
+    status_icon(state, "-1.7", "translate(5.5 5.5) scale(.66)")
+}
+
+fn taskbar_icon(state: TrayState) -> slint::Image {
+    status_icon(state, "0.3", "translate(7.5 0) scale(.53)")
+}
+
+// Slint takes one image, and its embedded SVG loader cannot resolve relative file paths.
+fn status_icon(state: TrayState, art_y: &str, transform: &str) -> slint::Image {
     use base64::prelude::*;
-    let template = match state {
+    let mark = match state {
         TrayState::Off => include_str!("../ui/tray-off.svg"),
         TrayState::Transition => include_str!("../ui/tray-transition.svg"),
         TrayState::Protected => include_str!("../ui/tray-on.svg"),
@@ -2323,8 +2332,13 @@ fn tray_icon(state: TrayState) -> slint::Image {
         TrayState::Error => include_str!("../ui/tray-unavailable.svg"),
     };
     let art = BASE64_STANDARD.encode(include_bytes!("../../../Config/AppIcon.png"));
-    let svg = template.replace("AppIcon.png", &format!("data:image/png;base64,{art}"));
-    slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded tray icon")
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 16 16">
+            <image xlink:href="data:image/png;base64,{art}" x="-1.7" y="{art_y}" width="17.4" height="17.4"/>
+            <g transform="{transform}">{mark}</g>
+        </svg>"#
+    );
+    slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded status icon")
 }
 
 /// Connects the tray menu. Its commands go out at once, like the window's.
@@ -2332,6 +2346,7 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
     let weak = window.as_weak();
     tray.on_menu_symbol(menu_symbol);
     tray.on_tray_icon(tray_icon);
+    window.on_taskbar_icon(taskbar_icon);
     tray.set_macos(cfg!(target_os = "macos"));
     tray.on_open_window(move || {
         if let Some(window) = weak.upgrade() {
@@ -5775,6 +5790,7 @@ mod tests {
     #[test]
     fn tray_icon_follows_the_confirmed_phase_even_during_switching() {
         let harness = Harness::new(state(false, json!([])));
+        harness.window.set_on_windows(true);
         let initial = Tray::new().unwrap();
         initial.on_tray_icon(tray_icon);
         assert_eq!(initial.get_state(), TrayState::Transition);
@@ -5800,7 +5816,26 @@ mod tests {
                         .contains(harness.window.get_status().as_str())
                 );
                 let icon = harness.tray.invoke_tray_icon(expected).to_rgba8().unwrap();
-                assert_eq!((icon.width(), icon.height()), (48, 48));
+                let taskbar = harness.window.get_app_icon().to_rgba8().unwrap();
+                let color = match expected {
+                    TrayState::Off => [0x74, 0x80, 0x94],
+                    TrayState::Transition => [0x14, 0x79, 0xda],
+                    TrayState::Protected => [0x09, 0x88, 0x54],
+                    TrayState::Degraded => [0xee, 0xa3, 0x13],
+                    TrayState::Error => [0xd6, 0x39, 0x42],
+                };
+                for (image, top) in [(&taskbar, 0), (&icon, 24)] {
+                    assert_eq!((image.width(), image.height()), (48, 48));
+                    let marked = image
+                        .as_bytes()
+                        .chunks_exact(4)
+                        .enumerate()
+                        .filter(|(i, p)| {
+                            i % 48 >= 24 && (top..top + 24).contains(&(i / 48)) && p[..3] == color
+                        })
+                        .count();
+                    assert!(marked > 100, "{phase}, top={top}, marked={marked}");
+                }
                 assert!(
                     icon.as_bytes()
                         .chunks_exact(4)
@@ -5818,6 +5853,7 @@ mod tests {
         harness.reply("poll", json!({"state": state(true, json!([]))}));
         harness.reply("poll", json!({"unavailable": true}));
         assert_eq!(harness.tray.get_state(), TrayState::Error);
+        assert_eq!(harness.window.get_icon_state(), TrayState::Error);
     }
 
     #[test]
@@ -7598,6 +7634,24 @@ mod tests {
         assert_eq!(draft[0].rules, "edited.example", "the edit stays");
         assert!(!draft[1].enabled, "and the switch is in the draft too");
         assert!(window.get_dirty());
+    }
+
+    #[test]
+    fn overview_shortens_disabled_routes_but_keeps_interface_details() {
+        let mut snapshot = state(false, json!([]));
+        snapshot["checks_supported"] = json!(true);
+        let known = "интерфейс «Беспроводная сеть 2», по правилам — напрямую: VPN выключен";
+        let unknown = "интерфейс не определён, по правилам — напрямую: VPN выключен";
+        snapshot["foreign_check"] = json!({"status":"Проверено", "route":known});
+        snapshot["domestic_check"] = json!({"status":"Проверено", "route":unknown});
+        let harness = Harness::new(snapshot);
+        for (check, detail) in [
+            (harness.window.get_foreign_check(), known),
+            (harness.window.get_domestic_check(), unknown),
+        ] {
+            assert_eq!(check.route, "напрямую");
+            assert_eq!(check.route_help, detail);
+        }
     }
 
     #[test]

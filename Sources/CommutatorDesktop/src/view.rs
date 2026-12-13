@@ -4,8 +4,15 @@
 
 use serde::Deserialize;
 
-/// Only confirmed routes have this suffix. Keep mismatches and unknown interfaces verbatim.
+/// With routing off there is no expected adapter to compare with the observed one.
+/// Keep mismatches and unknown interfaces visible while routing is active.
 pub fn check_route(route: &str) -> &str {
+    if route == "напрямую: VPN выключен"
+        || (route.starts_with("интерфейс ")
+            && route.ends_with(", по правилам — напрямую: VPN выключен"))
+    {
+        return "напрямую";
+    }
     if route.ends_with(')') {
         if route.starts_with("напрямую (") {
             return "напрямую";

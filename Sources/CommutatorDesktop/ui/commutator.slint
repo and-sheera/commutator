@@ -760,7 +760,10 @@ export enum Sheet { closed, add, login, replace, rules, traffic, about }
 
 export component DesktopWindow inherits Window {
     title: "Коммутатор";
-    icon: @image-url("../../../Config/AppIcon.png");
+    in property <TrayState> icon-state: TrayState.transition;
+    pure callback taskbar-icon(TrayState) -> image;
+    out property <image> app-icon: on-windows ? taskbar-icon(icon-state) : @image-url("../../../Config/AppIcon.png");
+    icon: app-icon;
     preferred-width: 1050px;
     preferred-height: 650px;
     min-width: 740px;
