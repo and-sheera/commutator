@@ -23,6 +23,27 @@ namespace Commutator
         private readonly Queue<Entry> failures = new Queue<Entry>();
         private readonly Queue<Entry> resolverRoutes = new Queue<Entry>();
         private Entry latest;
+        // History outlives a settings edit. Once an index has carried more than one
+        // direction in this session, old records can only be labelled by index.
+        private readonly Dictionary<uint, string> owners = new Dictionary<uint, string>();
+
+        public void ObserveInterface(uint index, string id)
+        {
+            lock (failures)
+            {
+                string previous;
+                owners[index] = owners.TryGetValue(index, out previous) && previous != id ? null : id;
+            }
+        }
+
+        public bool Identifies(uint index, string id)
+        {
+            lock (failures)
+            {
+                string owner;
+                return owners.TryGetValue(index, out owner) && owner == id;
+            }
+        }
 
         private sealed class Entry
         {

@@ -353,6 +353,12 @@ namespace Commutator
                 foreach (var old in upstreams.Values)
                     old.Servers = Array.Empty<DnsServer>();
                 upstreams = tunnels.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+                foreach (var direction in settings.Items.Where(item => item.Enabled))
+                {
+                    var adapter = DiagnosticAdapter(direction);
+                    if (adapter != null && adapter.Index != 0)
+                        diagnostics.ObserveInterface(adapter.Index, direction.Id);
+                }
                 connected = new HashSet<string>(upstreams.Where(pair => pair.Value.Connected).Select(pair => pair.Key),
                     upstreams.Comparer);
                 try
@@ -563,21 +569,28 @@ namespace Commutator
             }
         }
 
-        // Only the adapter index may leave the session. A shared adapter cannot identify
-        // which direction produced a diagnostic.
-        internal Dictionary<string, uint> DiagnosticInterfaces(IEnumerable<RoutingDirection> directions)
+        private DnsUpstream DiagnosticAdapter(RoutingDirection item)
+        {
+            DnsUpstream upstream;
+            return item.Profile == RoutingDirections.Direct ? direct :
+                upstreams.TryGetValue(item.Profile, out upstream) ? upstream : null;
+        }
+
+        internal string[] DiagnosticInterfaces(IEnumerable<RoutingDirection> directions)
         {
             lock (gate)
             {
-                var result = new Dictionary<string, uint>();
+                var result = new List<string>();
                 foreach (var item in directions.Where(d => d.Enabled))
                 {
-                    DnsUpstream upstream;
-                    if (item.Profile == RoutingDirections.Direct) upstream = direct;
-                    else if (!upstreams.TryGetValue(item.Profile, out upstream)) continue;
-                    if (upstream.Index != 0) result[item.Id] = upstream.Index;
+                    var upstream = DiagnosticAdapter(item);
+                    if (upstream == null) continue;
+                    if (diagnostics.Identifies(upstream.Index, item.Id))
+                        result.Add("DirectionInterface " + upstream.Index.ToString(CultureInfo.InvariantCulture) + " " + item.Id);
+                    if (policyReady && (upstream == direct || upstream.Connected) && upstream.Servers.Length == 0)
+                        result.Add("DirectionDnsUnavailable " + item.Id);
                 }
-                return result;
+                return result.ToArray();
             }
         }
 

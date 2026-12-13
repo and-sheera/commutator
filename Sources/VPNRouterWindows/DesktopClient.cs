@@ -410,6 +410,7 @@ namespace Commutator
             if (report.Length < 3 || report[0] != "diagnostic-report")
                 throw new InvalidDataException();
             var interfaces = new Dictionary<string, uint>();
+            var unavailable = new List<string>();
             var lines = new List<string>();
             foreach (var line in report.Skip(3))
             {
@@ -417,12 +418,15 @@ namespace Commutator
                 uint index;
                 if (fields.Length == 3 && fields[0] == "DirectionInterface" && uint.TryParse(fields[1], out index))
                     interfaces[fields[2]] = index;
+                else if (line.StartsWith("DirectionDnsUnavailable ", StringComparison.Ordinal))
+                    unavailable.Add(line.Substring("DirectionDnsUnavailable ".Length));
                 else lines.Add(line);
             }
             return new LogData
             {
                 system = WindowsVersion(),
                 interfaces = interfaces,
+                dns_unavailable = unavailable.ToArray(),
                 summary = "Коммутатор " + typeof(DesktopClient).Assembly.GetName().Version.ToString(3) + ", служба " + report[1] +
                     "\n" + report[2],
                 lines = lines.ToArray()
@@ -1144,6 +1148,7 @@ namespace Commutator
         {
             public string system { get; set; }
             public Dictionary<string, uint> interfaces { get; set; }
+            public string[] dns_unavailable { get; set; }
             public string summary { get; set; }
             public string[] lines { get; set; }
         }

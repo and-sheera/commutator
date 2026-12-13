@@ -591,6 +591,8 @@ struct LogData {
     #[serde(default)]
     interfaces: HashMap<String, u32>,
     #[serde(default)]
+    dns_unavailable: HashSet<String>,
+    #[serde(default)]
     utc: HashMap<String, String>,
     #[serde(default)]
     lines: Vec<String>,
@@ -1818,7 +1820,7 @@ impl Shell {
             if lines.is_empty() {
                 lines.push("События · UTC".to_owned());
             }
-            let level = event.level.label();
+            let level = event.label;
             lines.push(
                 format!("{} [{level}] {}", event.stamp, event.title)
                     .trim_start()
@@ -5856,6 +5858,14 @@ mod tests {
             AccessibleRole::Button
         ));
         assert!(!exists(window, "Ошибка", AccessibleRole::Text));
+        field(window, "Поиск по журналу").set_accessible_value("NoResolvers");
+        settle();
+        assert!(exists(
+            window,
+            "Интерфейс 55 · запрос DNS не отправлен",
+            AccessibleRole::Button
+        ));
+        assert!(!exists(window, "Успех", AccessibleRole::Text));
     }
 
     fn dns_history(recovered: bool) -> Vec<String> {
@@ -5927,7 +5937,7 @@ mod tests {
             true,
             json!([
                 {"id":"work","name":"Работа","vpn":"work","enabled":true,"tunnel":{"phase":"connected"}},
-            {"id":"personal","name":"Личный","vpn":"wg","enabled":true,"tunnel":{"phase":"connecting","pending_routes":true,"traffic":"неподтверждённые маршруты заблокированы"}},
+                {"id":"personal","name":"Личный","vpn":"wg","enabled":true,"tunnel":{"phase":"connecting","pending_routes":true,"traffic":"неподтверждённые маршруты заблокированы"}},
                 {"id":"direct","name":"Напрямую","vpn":"direct","enabled":true,"tunnel":{"phase":"connected"}}
             ]),
         );
@@ -5939,7 +5949,7 @@ mod tests {
         harness.reply(
             "poll",
             json!({"state":snapshot,"log":{"summary":LOG_SUMMARY,
-            "interfaces":{"work":3,"personal":55,"direct":9},"lines":dns_history(false)}}),
+            "interfaces":{"work":3,"personal":55,"direct":9},"dns_unavailable":["personal"],"lines":dns_history(false)}}),
         );
         for label in [
             "Маршрутизация работает частично",
@@ -5959,6 +5969,13 @@ mod tests {
         ));
         assert!(!exists(window, "private.example", AccessibleRole::Text));
         assert_eq!(window.get_log_events().row_count(), 3);
+        harness.reply(
+            "poll",
+            json!({"state":snapshot,"log":{"summary":LOG_SUMMARY,
+            "interfaces":{"work":3,"personal":55,"direct":9},"lines":dns_history(false)}}),
+        );
+        assert!(exists(window, "Проверка маршрутов", AccessibleRole::Text));
+        assert!(!exists(window, "DNS недоступен", AccessibleRole::Text));
         snapshot["phase"] = json!("protected");
         snapshot["routes"][1]["tunnel"] = json!({"phase":"connected"});
         harness.resize(MIN_WINDOW);
@@ -6062,6 +6079,126 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_legacy_switch_while_ipv6_warning_remains() {
+        let snapshot = state(
+            true,
+            json!([
+                route("office", "Работа", true, ""),
+                route("home", "Личный", true, "")
+            ]),
+        );
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        window.set_page(4);
+        let warning = " · «Напрямую»: без VPN · нет шлюза IPv6 в обычной сети";
+        let both = "Маршрутизация: подключена · «Работа» (OpenVPN): подключён · «Личный» (AmneziaWG): подключён";
+        let lines = [
+            format!("10:32:34 UTC {both}{warning}"),
+            format!(
+                "11:10:03 UTC Маршрутизация: подключена · «Личный» (AmneziaWG): подключён{warning}"
+            ),
+            format!(
+                "11:15:10 UTC Маршрутизация: работает частично · «Работа» (OpenVPN): подключается · «Личный» (AmneziaWG): подключён{warning}"
+            ),
+            format!("11:15:11 UTC {both}{warning}"),
+        ];
+        harness.reply(
+            "poll",
+            json!({"state":snapshot,"log":{"summary":LOG_SUMMARY,"lines":lines}}),
+        );
+        assert!(exists(
+            window,
+            "Направление «Работа» выключено",
+            AccessibleRole::Button
+        ));
+        assert!(exists(
+            window,
+            "Направление «Работа» включено",
+            AccessibleRole::Button
+        ));
+        assert_eq!(
+            window
+                .get_log_events()
+                .iter()
+                .filter(|e| e.level == LogLevel::Warning)
+                .count(),
+            1
+        );
+        assert!(exists(window, "Успех", AccessibleRole::Text));
+    }
+
+    #[test]
+    fn log_tab_reports_disabling_work_while_personal_is_connected() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        let personal = "Маршрутизация: подключена · «Личный» (OpenVPN): подключён";
+        with_log(
+            &harness,
+            &[
+                format!("2026-12-13 12:00:00.002 UTC {personal} · «Работа» (OpenVPN): подключён"),
+                format!("2026-12-13 12:00:05.001 UTC Направление «Работа» выключено · {personal}"),
+            ],
+        );
+        assert!(exists(
+            window,
+            "Направление «Работа» выключено",
+            AccessibleRole::Button
+        ));
+        field(window, "Поиск по журналу").set_accessible_value("Работа");
+        settle();
+        button(window, "Скопировать").invoke_accessible_default_action();
+        assert!(
+            harness.next_request()["lines"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .ends_with("[Событие] Направление «Работа» выключено")
+        );
+    }
+
+    #[test]
+    fn log_tab_newest_state_survives_older_dns_rows() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        let mut lines = vec!["2026-12-13 12:01:00.001 UTC Маршрутизация: выключена".to_owned()];
+        lines.extend(
+            (0..20)
+                .map(|i| format!("2026-12-13 12:00:{i:02}.000 UTC Socket interface=55 code={i}")),
+        );
+        with_log(&harness, &lines);
+        assert_eq!(log_shown(window).lines().count(), 20);
+        assert!(log_shown(window).starts_with(&lines[0]));
+        assert!(!log_shown(window).contains(&lines[1]));
+    }
+
+    #[test]
+    fn log_tab_returns_from_another_page_and_reveals_the_last_record() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        harness.resize(MIN_WINDOW);
+        window.set_page(4);
+        let lines: Vec<_> = (1..=25).map(|i| format!("Строка {i}")).collect();
+        with_log(&harness, &lines);
+        button(window, "Строка 25").invoke_accessible_default_action();
+        settle();
+        assert_inside_window(
+            window,
+            element(window, "Исходные записи", AccessibleRole::Text),
+        );
+        window.set_log_selected(true);
+        window.invoke_open_page(3);
+        settle();
+        window.invoke_open_page(4);
+        with_log(&harness, &["Свежая запись".into()]);
+        assert_eq!(log_shown(window), "Свежая запись");
+    }
+
+    #[test]
     fn log_tab_layout_and_scroll_in_both_themes() {
         let name = "Очень длинное название рабочего направления с большим количеством правил";
         let routes = (1..=24)
@@ -6123,6 +6260,13 @@ mod tests {
         assert!(exists(window, "2026-12-12 · UTC", AccessibleRole::Text));
         assert!(exists(window, "Успех", AccessibleRole::Text));
         assert_eq!(log_shown(window), original);
+        harness.reply(
+            "poll",
+            json!({"state":state,"log":{"summary":"Коммутатор 1, компонент 1",
+            "utc":{"2026-12-13 01:15:07":"2026-12-12 22:15:07"},
+            "lines":["2026-12-13 01:15:07 [router] Ошибка применения политики: отказ"]}}),
+        );
+        assert!(exists(window, "Ошибка", AccessibleRole::Text));
     }
 
     #[test]

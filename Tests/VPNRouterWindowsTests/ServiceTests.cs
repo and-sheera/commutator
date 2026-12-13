@@ -166,6 +166,8 @@ namespace Commutator
                 RejectsPathsAndUnknownCommands(catalog);
                 Console.WriteLine("OK: service accepts only installed profiles and supported commands.");
                 AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(catalog);
+                LogsDirectionSwitchesWhileAnotherVpnStaysConnected(catalog);
+                Console.WriteLine("OK: the log reports disabling and re-enabling one direction while the other stays connected.");
                 Console.WriteLine("OK: directions keep existing tunnels, share profiles, preserve priority and persist the fallback.");
                 PersistsRoutingRulesAndOutagePolicy(catalog);
                 ChoosesDirectionsByPriority(catalog);
@@ -704,6 +706,7 @@ namespace Commutator
                     trial.Diagnostics.Snapshot().Length != 0)
                     throw new Exception("Premature DNS startup: " + string.Join(" | ", trial.Diagnostics.Snapshot()));
                 Equal("55", personal.Servers.Single().Index.ToString());
+                Equal("DirectionInterface 55 personal", trial.Session.DiagnosticInterfaces(settings.Items).Single());
                 Equal("0", trial.Network.CapturedRouteTables.ToString());
 
                 // A later failure on the same adapter must be visible immediately.
@@ -711,6 +714,14 @@ namespace Commutator
                 trial.Session.Configure(settings, paths);
                 Equal("0", personal.Servers.Length.ToString());
                 Equal("1", trial.Network.CapturedRouteTables.ToString());
+                if (!trial.Session.DiagnosticInterfaces(settings.Items).Contains("DirectionDnsUnavailable personal"))
+                    throw new Exception("The log must report the current resolver state.");
+                var moved = new RoutingDirections("other", new[] {
+                    new RoutingDirection("other", "Другое", true, "personal.conf", "")
+                });
+                trial.Session.Configure(moved, paths);
+                if (trial.Session.DiagnosticInterfaces(moved.Items).Any(s => s.StartsWith("DirectionInterface ")))
+                    throw new Exception("An old event was attributed to another direction.");
             }
         }
 
@@ -4842,6 +4853,48 @@ namespace Commutator
             session.RetryRoutes();
             if (!diagnostics.Snapshot().Any(line => line.EndsWith("ResolverRouteRecovered interface=7 selectedPrefix=32", StringComparison.Ordinal)))
                 throw new Exception("The resolver recovery was not recorded.");
+        }
+
+        private static void LogsDirectionSwitchesWhileAnotherVpnStaysConnected(string catalog)
+        {
+            var service = new RoutingController(catalog, async (updates, stop, report) =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    var current = updates.Current;
+                    updates.Applied = current;
+                    updates.Health = current.Items.Where(item => item.Enabled)
+                        .ToDictionary(item => item.Id, item => DirectionHealth.Ready);
+                    report("Ready", Array.Empty<string>());
+                    await Task.Delay(10, stop);
+                }
+            });
+            var settings = new[] { "directions.apply.v2", "home",
+                "office", "Работа", "1", "work.ovpn", "1", "work.test",
+                "home", "Личный", "1", "personal.ovpn", "1", "" };
+            Func<string[]> log = () => service.Dispatch(new[] { "directions.diagnostic-report" });
+            try
+            {
+                service.Dispatch(settings);
+                service.Dispatch(new[] { "directions.start" });
+                WaitUntil(() => log().Skip(3).Any(line => line.Contains("«Работа» (OpenVPN): подключён")));
+                foreach (var enabled in new[] { false, true })
+                {
+                    var before = log().Length;
+                    settings[4] = enabled ? "1" : "0";
+                    service.Dispatch(settings);
+                    WaitUntil(() => log().Length > before && log()[2].StartsWith("Маршрутизация: подключена"));
+                    string expected = "Направление «Работа» " + (enabled ? "включено" : "выключено");
+                    var change = log().Skip(before).ToArray();
+                    if (change.Count(line => line.Contains(expected)) != 1 || !log()[2].Contains("«Личный» (OpenVPN): подключён"))
+                        throw new Exception("Missing " + expected + ". New records: " + string.Join(" | ", change));
+                }
+            }
+            finally
+            {
+                service.BeginShutdown().GetAwaiter().GetResult();
+                File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
+            }
         }
 
         private static void AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(string catalog)

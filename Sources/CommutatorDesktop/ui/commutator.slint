@@ -94,6 +94,8 @@ export struct ConnectionCheck {
     duration: string,
 }
 
+export enum LogLevel { info, success, warning, error }
+
 export global Ink {
     out property <[color]> vpn-colors: [#2581dd, #af52de, #009e87, #da4771, #6570cf, #8b9b31];
     out property <color> shadow: #00000028;
@@ -110,6 +112,10 @@ export global Ink {
     out property <color> warning: dark ? #ffce55 : #995000;
     out property <color> error: dark ? #ff9797 : #b32730;
     out property <color> rail: dark ? #20252e : #ffffff;
+    public pure function log-color(level: LogLevel) -> color {
+        return level == LogLevel.error ? error : level == LogLevel.warning ? warning
+            : level == LogLevel.success ? success : accent;
+    }
 }
 
 global Metrics {
@@ -142,6 +148,9 @@ global Metrics {
     out property <length> dot-size: 7px;
     out property <length> toolbar-height: 34px;
     out property <length> event-height: 32px;
+    out property <length> level-width: 79px;
+    out property <length> report-width: 760px;
+    out property <length> report-height: 390px;
     out property <length> log-row: 26px;
     out property <length> time-column: 70px;
     out property <length> profile-label: 150px;
@@ -639,10 +648,8 @@ component EmptyState inherits VerticalLayout {
     @children
 }
 
-// One selectable text lets a selection span multiple lines.
-export enum LogLevel { info, success, warning, error }
-export struct LogDirection { name:string, vpn:string, detail:string, level:LogLevel }
-export struct LogEvent { time: string, stamp: string, level: LogLevel, title: string, raw: string }
+export struct LogDirection { name: string, vpn: string, detail: string, level: LogLevel }
+export struct LogEvent { time: string, stamp: string, level: LogLevel, label: string, title: string, raw: string }
 
 component LogCell inherits Text {
     font-size: Metrics.secondary-size;
@@ -679,15 +686,14 @@ component LogTable inherits Rectangle {
                     LogCell { width: root.column; text: item.vpn; }
                     if item.level == LogLevel.success || item.level == LogLevel.error: Text {
                         text: item.level == LogLevel.error ? "✕" : "✓";
-                        color: item.level == LogLevel.error ? Ink.error : Ink.success;
+                        color: Ink.log-color(item.level);
                         width: Metrics.status-size;
                         vertical-alignment: center;
                     }
                     LogCell {
                         horizontal-stretch: 1;
                         text: item.detail;
-                        color: item.level == LogLevel.error ? Ink.error : item.level == LogLevel.warning ? Ink.warning
-                            : item.level == LogLevel.success ? Ink.success : Ink.muted;
+                        color: item.level == LogLevel.info ? Ink.muted : Ink.log-color(item.level);
                     }
                 }
             }
@@ -764,10 +770,10 @@ component LogEvents inherits FocusScope {
             for item[index] in root.events: VerticalLayout {
                 row := Rectangle {
                     height: Metrics.event-height;
-                    private property <color> tone: item.level == LogLevel.error ? Ink.error
-                        : item.level == LogLevel.warning ? Ink.warning : item.level == LogLevel.success ? Ink.success : Ink.accent;
+                    private property <color> tone: Ink.log-color(item.level);
                     accessible-role: button;
                     accessible-label: item.title;
+                    accessible-description: item.label + " · " + item.stamp;
                     accessible-expandable: true;
                     accessible-expanded: root.opened == index;
                     accessible-action-default => { root.toggle(index); }
@@ -787,8 +793,8 @@ component LogEvents inherits FocusScope {
                             text: item.level == LogLevel.error ? "✕" : item.level == LogLevel.warning ? "⚠" : item.level == LogLevel.success ? "✓" : "ⓘ";
                         }
                         Hint {
-                            width: 79px; color: row.tone; vertical-alignment: center;
-                            text: item.level == LogLevel.error ? "Ошибка" : item.level == LogLevel.warning ? "Внимание" : item.level == LogLevel.success ? "Успех" : "Событие";
+                            width: Metrics.level-width; color: row.tone; vertical-alignment: center;
+                            text: item.label;
                         }
                         Text {
                             text: item.title; color: item.level == LogLevel.error ? Ink.error : Ink.title;
@@ -1105,6 +1111,7 @@ export component DesktopWindow inherits Window {
     in-out property <bool> dirty;
     in-out property <int> selected: -1;
     in-out property <int> page;
+    changed page => { if root.page != 4 { root.log-selected = false; } }
     private property <[string]> pages: ["Обзор", "Маршруты", "VPN", "Общие", "Диагностика"];
     // The sidebar's symbols. SF Symbols are not available to Slint, so these line drawings
     // stand in for kommutator.off, arrow.triangle.branch, key, gearshape and stethoscope.
@@ -2460,7 +2467,7 @@ export component DesktopWindow inherits Window {
             ModalCard {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                width: min(root.sheet == Sheet.report ? 760px : root.sheet == Sheet.about ? 370px : root.sheet == Sheet.traffic ? 632px
+                width: min(root.sheet == Sheet.report ? Metrics.report-width : root.sheet == Sheet.about ? 370px : root.sheet == Sheet.traffic ? 632px
                     : root.sheet == Sheet.rules ? 482px : 536px, parent.width - 32px);
                 height: sheet-body.preferred-height;
                 sheet-body := VerticalLayout {
@@ -2473,7 +2480,7 @@ export component DesktopWindow inherits Window {
                             CheckBox { text: "Все исходные записи"; checked <=> root.report-full; }
                         }
                         TextEdit {
-                            height: min(390px, root.modal-content-limit);
+                            height: min(Metrics.report-height, root.modal-content-limit);
                             read-only: true;
                             text: root.report-text;
                             font-family: root.mono-font;

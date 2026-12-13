@@ -11,11 +11,46 @@ pub struct Status {
     heading: &'static str,
     level: LogLevel,
     rows: Vec<LogDirection>,
-    names: HashMap<u32, String>,
+    sources: HashMap<u32, Source>,
     utc: HashMap<String, String>,
 }
 
+#[derive(PartialEq)]
+struct Source {
+    name: String,
+    dns_unavailable: bool,
+}
+
 impl Status {
+    // Older services only recorded the enabled directions in successive summaries.
+    // Infer a switch only for a single, known name between two active states.
+    fn legacy_switch(&self, before: &str, after: &str) -> Option<String> {
+        let active = |s: &str| {
+            s.starts_with("Маршрутизация: подключена")
+                || s.starts_with("Маршрутизация: работает частично")
+        };
+        if !active(before) || !active(after) {
+            return None;
+        }
+        let mut changes = self.rows.iter().filter_map(|row| {
+            let marker = format!(" · «{}»", row.name);
+            let enabled = after.contains(&marker);
+            (before.contains(&marker) != enabled).then(|| {
+                format!(
+                    "Направление «{}» {}",
+                    row.name,
+                    if enabled {
+                        "включено"
+                    } else {
+                        "выключено"
+                    }
+                )
+            })
+        });
+        let first = changes.next()?;
+        changes.next().is_none().then_some(first)
+    }
+
     pub fn from_snapshot(state: &Snapshot, log: &LogData) -> Self {
         use LogLevel::*;
         let (heading, level) = match state.phase {
@@ -27,7 +62,7 @@ impl Status {
             Phase::Error => ("Ошибка маршрутизации", Error),
             Phase::Off => ("Маршрутизация выключена", Info),
         };
-        let mut names = HashMap::new();
+        let mut sources = HashMap::new();
         let mut rows = vec![];
         for route in &state.routes {
             let direct = route.vpn == "direct";
@@ -55,22 +90,27 @@ impl Status {
                 .interfaces
                 .get(&route.id)
                 .filter(|&&i| i != 0 && log.interfaces.values().filter(|&&v| v == i).count() == 1);
+            let dns_unavailable = route.enabled
+                && state.running
+                && route.tunnel.as_ref().is_some_and(|t| {
+                    t.outcome == Outcome::DnsUnavailable
+                        || (t.pending_routes && log.dns_unavailable.contains(&route.id))
+                });
             if let Some(&i) = index {
-                names.insert(i, route.name.clone());
+                sources.insert(
+                    i,
+                    Source {
+                        name: route.name.clone(),
+                        dns_unavailable,
+                    },
+                );
             }
             let (detail, tone) = match &route.tunnel {
                 _ if !route.enabled => ("Выключено", Info),
                 _ if !state.running => ("Неактивно", Info),
-                Some(t) if t.outcome == Outcome::DnsUnavailable => ("DNS недоступен", Error),
+                _ if dns_unavailable => ("DNS недоступен", Error),
                 Some(t) if t.outcome == Outcome::Blocked => ("Трафик заблокирован", Error),
                 Some(t) if t.outcome == Outcome::Direct => ("Напрямую при обрыве", Warning),
-                Some(t)
-                    if t.pending_routes
-                        && state.phase == Phase::Degraded
-                        && index.is_some_and(|&i| unresolved(&log.lines, i)) =>
-                {
-                    ("DNS недоступен", Error)
-                }
                 Some(t) if t.pending_routes => ("Проверка маршрутов", Warning),
                 Some(t) if t.phase == TunnelPhase::Error => ("Ошибка", Error),
                 Some(t) if t.phase != TunnelPhase::Connected => (t.phase.title(), Info),
@@ -89,7 +129,7 @@ impl Status {
             heading,
             level,
             rows,
-            names,
+            sources,
             utc: log.utc.clone(),
         }
     }
@@ -101,20 +141,6 @@ impl Status {
     }
 }
 
-// A route lookup can fail during startup. Only a pending tunnel and an outstanding
-// failed DNS request on its own interface confirm the failure together.
-fn unresolved(lines: &[String], index: u32) -> bool {
-    lines
-        .iter()
-        .map(|line| Entry::parse(0, line))
-        .filter(|e| {
-            matches!(e.stage, "NoResolvers" | "ResolverRouteRecovered")
-                && e.field("interface=").parse() == Ok(index)
-        })
-        .max_by_key(|e| e.stamp)
-        .is_some_and(|e| e.stage == "NoResolvers")
-}
-
 const GATEWAY: &str = "Нет шлюза IPv6 в обычной сети";
 
 struct Entry<'a> {
@@ -122,16 +148,29 @@ struct Entry<'a> {
     stamp: &'a str,
     body: &'a str,
     stage: &'a str,
+    change: Option<String>,
+    new_gateway_warning: bool,
 }
 
 impl<'a> Entry<'a> {
-    fn parse(index: usize, line: &'a str) -> Self {
-        let (stamp, body) = line.split_once(" UTC ").unwrap_or(("", line));
+    fn parse(index: usize, line: &'a str, status: &'a Status) -> Self {
+        let (stamp, body) = line
+            .split_at_checked(19)
+            .and_then(|(date, body)| {
+                status
+                    .utc
+                    .get(date)
+                    .map(|utc| (utc.as_str(), body.trim_start()))
+            })
+            .or_else(|| line.split_once(" UTC "))
+            .unwrap_or(("", line));
         Self {
             index,
             stamp,
             body,
             stage: body.split_whitespace().next().unwrap_or_default(),
+            change: None,
+            new_gateway_warning: false,
         }
     }
 
@@ -179,6 +218,7 @@ impl Group<'_> {
             title: title.into(),
             raw: raw.into(),
             level: self.level,
+            label: self.level.label().into(),
             stamp: self.first.stamp.into(),
         }
     }
@@ -202,30 +242,17 @@ pub fn selection(
     limit: usize,
 ) -> (Vec<String>, Vec<LogEvent>) {
     let needle = query.trim().to_lowercase();
-    let lines = if needle.is_empty() {
+    // macOS already streams its lines in order. With no filter it can skip the
+    // rest of its 10,000-line buffer. Windows has several independent queues.
+    let lines = if needle.is_empty() && !status.utc.is_empty() {
         &lines[lines.len().saturating_sub(limit)..]
     } else {
         lines
     };
-    let names = &status.names;
-    use LogLevel::*;
     let mut entries: Vec<_> = lines
         .iter()
         .enumerate()
-        .map(|(i, line)| {
-            if let Some((date, body)) = line.split_at_checked(19)
-                && let Some(stamp) = status.utc.get(date)
-            {
-                let body = body.trim_start();
-                return Entry {
-                    index: i,
-                    stamp,
-                    body,
-                    stage: body.split_whitespace().next().unwrap_or_default(),
-                };
-            }
-            Entry::parse(i, line)
-        })
+        .map(|(i, line)| Entry::parse(i, line, status))
         .collect();
     // Older Windows state records have only the time. Never invent a date for the report.
     let date = entries
@@ -236,30 +263,88 @@ pub fn selection(
     if entries.iter().all(|e| !e.time().is_empty()) {
         entries.sort_by_key(|e| (if e.date().is_empty() { date } else { e.date() }, e.time()));
     }
+    // Interpret transitions before filtering so a search or a limit cannot
+    // drop the preceding state needed to understand an old service's record.
+    let mut previous = "";
+    let gateway = " · нет шлюза IPv6 в обычной сети";
+    for entry in &mut entries {
+        if entry.stage == "Направление"
+            && let Some((change, _)) = entry.body.split_once(" · Маршрутизация: ")
+        {
+            entry.change = Some(change.to_owned());
+            previous = &entry.body[change.len() + " · ".len()..];
+        } else if entry.stage == "Маршрутизация:" {
+            entry.change = status.legacy_switch(previous, entry.body);
+            entry.new_gateway_warning = entry.body.starts_with("Маршрутизация: подключена")
+                && entry.body.contains(gateway)
+                && !previous.contains(gateway);
+            previous = entry.body;
+        }
+    }
+    let mut keep = vec![needle.is_empty(); lines.len()];
+    if !needle.is_empty() {
+        for group in group_entries(&entries, status) {
+            let matches = (group.title.to_lowercase().contains(&needle)
+                || group.level.label().to_lowercase().contains(&needle)
+                || group.first.stamp.contains(&needle))
+                && !group
+                    .ids
+                    .iter()
+                    .any(|&i| lines[i].to_lowercase().contains(&needle));
+            for id in group.ids {
+                keep[id] = matches || lines[id].to_lowercase().contains(&needle);
+            }
+        }
+    }
+    let mut left = limit;
+    for entry in entries.iter().rev() {
+        let found = &mut keep[entry.index];
+        if *found && left > 0 {
+            left -= 1;
+        } else {
+            *found = false;
+        }
+    }
+    // Remake the timeline from the selected records only. In particular a hidden
+    // recovery must never turn a matching failure into a success.
+    entries.retain(|e| keep[e.index]);
+    let events = group_entries(&entries, status)
+        .into_iter()
+        .filter(|g| !g.ids.is_empty())
+        .map(|mut g| g.render(lines))
+        .collect();
+    let shown = lines
+        .iter()
+        .zip(keep)
+        .filter(|(_, show)| *show)
+        .map(|(line, _)| line.clone())
+        .collect();
+    (shown, events)
+}
+
+fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>> {
+    use LogLevel::*;
     let mut groups: Vec<Group> = vec![];
     let mut retries: HashMap<&str, usize> = HashMap::new();
     let mut skipped: HashMap<&str, usize> = HashMap::new();
-    for e in &entries {
+    for e in entries {
         let interface = e.field("interface=");
         let code = e.field("code=");
         let count = e.field("count=").parse::<u64>().unwrap_or(1);
+        let owner = interface
+            .parse::<u32>()
+            .ok()
+            .and_then(|i| status.sources.get(&i));
         let source = || {
-            interface
-                .parse::<u32>()
-                .ok()
-                .and_then(|i| names.get(&i))
-                .map_or_else(
-                    || format!("Интерфейс {interface}"),
-                    |name| format!("«{name}»"),
-                )
+            owner.map_or_else(
+                || format!("Интерфейс {interface}"),
+                |s| format!("«{}»", s.name),
+            )
         };
         let mut ids = vec![e.index];
         let (level, title) = match e.stage {
-            "NoIPv6Gateway" | "Маршрутизация:"
-                if e.stage == "NoIPv6Gateway"
-                    || e.body.starts_with("Маршрутизация: подключена")
-                        && e.body.contains(" · нет шлюза IPv6 в обычной сети") =>
-            {
+            _ if let Some(change) = &e.change => (Info, change.clone()),
+            _ if e.stage == "NoIPv6Gateway" || e.new_gateway_warning => {
                 if let Some(g) = groups.last_mut()
                     && g.title == GATEWAY
                     && g.first.stage != e.stage
@@ -336,20 +421,25 @@ pub fn selection(
             }
             "NoResolvers" => {
                 let retry = retries.remove(interface);
-                let name = interface.parse::<u32>().ok().and_then(|i| names.get(&i));
-                let failed = name.is_some_and(|name| {
-                    status
-                        .rows
-                        .iter()
-                        .any(|r| r.name == name.as_str() && r.detail == "DNS недоступен")
-                });
+                let name = owner.map(|s| &s.name);
+                let failed = owner.is_some_and(|s| s.dns_unavailable);
                 // Tie the state transition to this path only when the direction and
                 // the second agree. Unrelated partial failures stay visible.
                 if let (Some(name), Some(retry)) = (name, retry)
+                    && status
+                        .rows
+                        .iter()
+                        .filter(|r| r.name == name.as_str())
+                        .count()
+                        == 1
                     && let Some(partial) = groups.iter_mut().rev().find(|g| {
                         g.first.body.starts_with("Маршрутизация: работает частично")
                             && g.first.time().split('.').next() == e.time().split('.').next()
-                            && g.first.body.contains(&format!("«{name}»"))
+                            && (g.first.date().is_empty() || g.first.date() == e.date())
+                            && g.first.body.split(" · ").any(|part| {
+                                part.starts_with(&format!("«{name}»"))
+                                    && part.ends_with("не все маршруты подтверждены")
+                            })
                             && g.first.body.matches("не все маршруты подтверждены").count() == 1
                     })
                 {
@@ -374,22 +464,20 @@ pub fn selection(
                 }
                 (Success, format!("{} · путь к DNS восстановлен", source()))
             }
-            "Busy" | "UpstreamChanged" | "NoUpstream" => {
-                (Warning, format!("Запрос DNS отложен · {}", e.stage))
+            "Busy" => (Warning, "Сервер DNS занят".into()),
+            "UpstreamChanged" => (Warning, "Изменился путь запроса DNS".into()),
+            "NoUpstream" => (Warning, "Нет пути к серверу DNS".into()),
+            stage if let Some(reason) = diagnostic_failure(stage) => {
+                let mut title = if interface.is_empty() || interface == "0" {
+                    reason.to_owned()
+                } else {
+                    format!("{} · {reason}", source())
+                };
+                if !code.is_empty() && code != "0" {
+                    title.push_str(&format!(" ({code})"));
+                }
+                (Error, title)
             }
-            "ResolverIo"
-            | "InvalidReply"
-            | "Socket"
-            | "AnswerRejected"
-            | "Windows"
-            | "AddressConflict"
-            | "RouteConflict"
-            | "AddRoute"
-            | "AnswerRouteNotSelected"
-            | "AnswerBlocked"
-            | "ResolverMismatch"
-            | "IPv6GatewayLookupFailed"
-            | "TunnelAddressUnavailable" => (Error, format!("{} · {} ({code})", source(), e.stage)),
             _ if e.stage.starts_with("[mgmt:")
                 && e.body.contains(">STATE:")
                 && e.body.contains(",CONNECTED,SUCCESS") =>
@@ -397,6 +485,8 @@ pub fn selection(
                 (Success, format!("{} VPN подключён", e.stage))
             }
             _ if e.stage == "ERROR"
+                || e.body.starts_with("[router] Ошибка ")
+                || e.body.starts_with("[router] Ошибка:")
                 || e.stage == "Ошибка:"
                 || e.body.contains(" ERROR:")
                 || e.body.contains(" AUTH_FAILED") =>
@@ -414,37 +504,21 @@ pub fn selection(
             count,
         });
     }
-    // The limit counts original lines even for a search by the human-readable title.
-    let mut keep = vec![false; lines.len()];
-    for group in &groups {
-        let matches = needle.is_empty()
-            || group.title.to_lowercase().contains(&needle)
-            || group.level.label().to_lowercase().contains(&needle)
-            || group.first.stamp.contains(&needle);
-        for &id in &group.ids {
-            keep[id] = matches || lines[id].to_lowercase().contains(&needle);
-        }
-    }
-    let mut left = limit;
-    for found in keep.iter_mut().rev() {
-        if *found && left > 0 {
-            left -= 1;
-        } else {
-            *found = false;
-        }
-    }
-    let events = groups
-        .iter_mut()
-        .filter_map(|g| {
-            g.ids.retain(|&i| keep[i]);
-            (!g.ids.is_empty()).then(|| g.render(lines))
-        })
-        .collect();
-    let shown = lines
-        .iter()
-        .zip(keep)
-        .filter(|(_, show)| *show)
-        .map(|(line, _)| line.clone())
-        .collect();
-    (shown, events)
+    groups
+}
+
+fn diagnostic_failure(stage: &str) -> Option<&'static str> {
+    Some(match stage {
+        "ResolverIo" | "Socket" => "Сбой связи с DNS",
+        "InvalidReply" => "Некорректный ответ DNS",
+        "AnswerRejected" | "AnswerBlocked" => "Ответ DNS заблокирован",
+        "Windows" => "Ошибка Windows",
+        "AddressConflict" | "RouteConflict" => "Конфликт маршрутов",
+        "AddRoute" => "Не удалось добавить маршрут",
+        "AnswerRouteNotSelected" => "Не подтверждён маршрут для ответа DNS",
+        "ResolverMismatch" => "Интерфейс DNS не совпал с ожидаемым",
+        "IPv6GatewayLookupFailed" => "Не удалось проверить шлюз IPv6",
+        "TunnelAddressUnavailable" => "Адрес туннеля недоступен",
+        _ => return None,
+    })
 }

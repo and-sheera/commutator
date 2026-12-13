@@ -178,7 +178,7 @@ namespace Commutator
         {
             if (stateEvents.Count == 32)
                 stateEvents.Dequeue();
-            stateEvents.Enqueue(DateTime.UtcNow.ToString("HH:mm:ss' UTC'", CultureInfo.InvariantCulture) + " " + text);
+            stateEvents.Enqueue(DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff' UTC'", CultureInfo.InvariantCulture) + " " + text);
         }
 
         /// <summary>
@@ -494,9 +494,10 @@ namespace Commutator
                         directionStates = states;
                         directionHealth = updates.Health;
                         directionDegraded = updates.Degraded;
+                        var previous = reportedSettings;
                         reportedSettings = updates.Applied;
                         serverRules = updates.ServerRules;
-                        RecordState();
+                        RecordState(previous);
                     }
                 }));
                 updates.InitialPolicy.TrySetResult(false);
@@ -1321,14 +1322,23 @@ namespace Commutator
             return session == null ? new[] { "маршрутизация сейчас меняется", "" } : session.DescribeSite(host, ip);
         }
 
-        private void RecordState()
+        private void RecordState(RoutingDirections previous = null)
         {
             string state = DiagnosticState();
-            if (state == latestStateEvent)
-                return;
-            if (stateEvents.Count == 32)
-                stateEvents.Dequeue();
-            stateEvents.Enqueue(DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff' UTC'", CultureInfo.InvariantCulture) + " " + state);
+            // The summary omits disabled directions. Name a switch explicitly, but
+            // only after the worker has applied it, never on a draft or startup.
+            bool switched = false;
+            if (previous != null && reportedSettings != null && previous != reportedSettings &&
+                reportedSettings == directionUpdates.Current)
+            {
+                foreach (var item in reportedSettings.Items)
+                {
+                    if (!previous.Items.Any(old => old.Id == item.Id && old.Enabled != item.Enabled)) continue;
+                    RecordEvent("Направление «" + item.Name + (item.Enabled ? "» включено" : "» выключено") + " · " + state);
+                    switched = true;
+                }
+            }
+            if (!switched && state != latestStateEvent) RecordEvent(state);
             latestStateEvent = state;
         }
 
@@ -1339,9 +1349,7 @@ namespace Commutator
             var session = phase == Active ? directionUpdates.Session : null;
             if (session != null && directionUpdates.Applied == directionUpdates.Current)
             {
-                var indices = session.DiagnosticInterfaces(directionUpdates.Current.Items);
-                report = report.Concat(indices.Select(pair => "DirectionInterface " +
-                    pair.Value.ToString(CultureInfo.InvariantCulture) + " " + pair.Key));
+                report = report.Concat(session.DiagnosticInterfaces(directionUpdates.Current.Items));
             }
             return report.ToArray();
         }
