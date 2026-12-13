@@ -4,6 +4,21 @@
 
 use serde::Deserialize;
 
+/// Only confirmed routes have this suffix. Keep mismatches and unknown interfaces verbatim.
+pub fn check_route(route: &str) -> &str {
+    if route.ends_with(')') {
+        if route.starts_with("напрямую (") {
+            return "напрямую";
+        }
+        if route.starts_with("через «")
+            && let Some(end) = route.rfind("» (")
+        {
+            return &route[..end + '»'.len_utf8()];
+        }
+    }
+    route
+}
+
 /// One connection the client saw, as TrafficEntry on the Mac: data only. The words over it,
 /// its tooltips and its colour come from here, copied from the SwiftUI table.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -119,6 +134,14 @@ impl TrafficEntry {
         format!("{}{path}", self.process)
     }
 
+    pub fn via_label(&self) -> &str {
+        if self.via.starts_with("Напрямую (") && self.via.ends_with(')') {
+            "Напрямую"
+        } else {
+            &self.via
+        }
+    }
+
     pub fn via_help(&self) -> &'static str {
         if self.via.starts_with("Чужой") {
             return if cfg!(windows) {
@@ -147,18 +170,6 @@ impl TrafficEntry {
         }
     }
 
-    /// «· до VPN» or «· было открыто» after the route.
-    pub fn tag(&self) -> &'static str {
-        if self.router_dns().is_some() {
-            return "";
-        }
-        match self.early.as_str() {
-            "before_tunnel" => "· до VPN",
-            "before_recording" => "· было открыто",
-            _ => "",
-        }
-    }
-
     pub fn via_kind(&self) -> ViaKind {
         if self.via.starts_with("Чужой") {
             ViaKind::Foreign
@@ -184,7 +195,7 @@ impl TrafficEntry {
 }
 
 /// The rows the table shows: those with the search text in a destination, address, app, process
-/// or route, case ignored, sorted by a column (0 time, 1 app, 2 destination, 3 route) or, with
+/// or route, case ignored, sorted by a column (0 time, 1 app, 2 destination, 3 route, 4 port) or, with
 /// none, in the order they came, newest first.
 pub fn traffic_rows<'a>(
     entries: &'a [TrafficEntry],
@@ -205,6 +216,7 @@ pub fn traffic_rows<'a>(
     match column {
         0 => rows.sort_by(|a, b| a.stamp.total_cmp(&b.stamp)),
         1..=3 => rows.sort_by_key(|entry| key(entry)),
+        4 => rows.sort_by_key(|entry| entry.port.parse::<u16>().ok()),
         _ => return rows,
     }
     if !ascending {
@@ -938,6 +950,22 @@ mod tests {
     }
 
     #[test]
+    fn check_route_preserves_names_and_unconfirmed_paths() {
+        assert_eq!(
+            check_route("через «Работа (офис)» (VPN (2))"),
+            "через «Работа (офис)»"
+        );
+        for route in [
+            "интерфейс «Wi-Fi», по правилам — через «Работа»",
+            "интерфейс не определён, по правилам — напрямую",
+            "через чужой туннель (utun8)",
+            "напрямую: VPN «Работа» недоступен (Wi-Fi)",
+        ] {
+            assert_eq!(check_route(route), route);
+        }
+    }
+
+    #[test]
     fn traffic_rows_say_what_the_mac_table_says() {
         let direct = entry("Напрямую (Ethernet)");
         assert_eq!(direct.via_kind(), ViaKind::Direct);
@@ -965,7 +993,6 @@ mod tests {
             early: "before_tunnel".into(),
             ..direct.clone()
         };
-        assert_eq!(early.tag(), "· до VPN");
         assert_eq!(
             early.via_help(),
             "Открыто до VPN, перейдёт на туннель при переподключении приложения"
@@ -974,10 +1001,7 @@ mod tests {
             early: "before_recording".into(),
             ..direct.clone()
         };
-        assert_eq!(
-            (open.tag(), open.via_help()),
-            ("· было открыто", "Было открыто до начала записи")
-        );
+        assert_eq!(open.via_help(), "Было открыто до начала записи");
 
         let vpn = TrafficEntry {
             name: "apple.com".into(),
@@ -1030,8 +1054,8 @@ mod tests {
             }
         };
         assert_eq!(
-            (network_dns.destination().as_str(), network_dns.tag()),
-            ("DNS текущей сети · 17.253.144.10", "")
+            network_dns.destination(),
+            "DNS текущей сети · 17.253.144.10"
         );
 
         let helper = TrafficEntry {

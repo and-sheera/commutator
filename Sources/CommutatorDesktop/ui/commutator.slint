@@ -87,10 +87,12 @@ export struct ConnectionCheck {
     location: string,
     provider: string,
     route: string,
+    route-help: string,
     duration: string,
 }
 
 global Ink {
+    out property <[color]> vpn-colors: [#2581dd, #af52de, #009e87, #da4771, #6570cf, #8b9b31];
     out property <color> scrim: dark ? #070b148c : #16274352;
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     out property <color> canvas: dark ? #181c23 : #f3f6fa;
@@ -371,9 +373,8 @@ export struct TrafficRow {
     detail: string,
     destination-help: string,
     via: string,
-    // 0 a direction's VPN, 1 direct or a closed interface, 2 another program's tunnel.
-    kind: int,
-    tag: string,
+    // VPN palette index, -1 direct or a closed interface, -2 another program's tunnel.
+    marker: int,
     via-help: string,
     host: string,
 }
@@ -441,11 +442,14 @@ component TrafficCell inherits Rectangle {
     if root.help != "": Tooltip { text: @markdown("\{root.help}"); }
 }
 
-// The connections as TrafficView's Table: four sortable columns, a selection and the menu on a
+// The connections as TrafficView's Table: sortable columns, a selection and the menu on a
 // row. Slint's StandardTableView has text cells only, so the route's colour dot, the slanted
 // PTR name and the tooltips need rows of their own.
 component TrafficTable inherits VerticalLayout {
-    private property <bool> compact: root.width < 680px;
+    in property <bool> compact;
+    private property <length> app-width: root.compact ? 106px : 140px;
+    private property <length> via-width: root.compact ? 120px : 140px;
+    private property <length> port-width: 80px;
     in property <[TrafficRow]> rows;
     in property <[Route]> directions;
     in property <bool> can-add;
@@ -462,15 +466,16 @@ component TrafficTable inherits VerticalLayout {
         spacing: 8px;
         height: 28px;
         SortHeader { text: "Время"; column: 0; width: 70px; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
-        SortHeader { text: "Приложение"; column: 1; min-width: 90px; preferred-width: 106px; horizontal-stretch: 0; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+        SortHeader { text: "Приложение"; column: 1; width: root.app-width; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
         SortHeader { text: "Куда"; column: 2; horizontal-stretch: 1; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
-        SortHeader { text: "Через"; column: 3; min-width: 90px; preferred-width: 170px; horizontal-stretch: 0; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+        if !root.compact: SortHeader { text: "Порт"; column: 4; width: root.port-width; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+        SortHeader { text: "Через"; column: 3; width: root.via-width; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
     }
     Divider {}
     ListView {
         vertical-stretch: 1;
         for row in root.rows: Rectangle {
-            height: root.compact ? 42px : 32px;
+            height: root.compact ? 42px : 28px;
             background: row.id == root.selected ? Palette.selection-background : transparent;
             accessible-role: list-item;
             accessible-label: row.destination;
@@ -499,39 +504,34 @@ component TrafficTable inherits VerticalLayout {
                 }
             }
             HorizontalLayout {
+                height: 100%;
+                width: 100%;
                 padding-left: 8px;
                 padding-right: 8px;
                 spacing: 8px;
                 TrafficCell { width: 70px; text: row.time; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
-                TrafficCell { min-width: 90px; preferred-width: 106px; horizontal-stretch: 0; text: row.app; help: row.app-help; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
+                TrafficCell { width: root.app-width; text: row.app; help: row.app-help; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
                 if root.compact: VerticalLayout {
                     horizontal-stretch: 1;
                     TrafficCell { text: row.destination; help: row.destination-help; italic: row.reverse; text-color: row.id == root.selected ? Palette.selection-foreground : Ink.title; }
                     if row.detail != "": TrafficCell { text: row.detail; help: row.destination-help; text-color: row.id == root.selected ? Palette.selection-foreground : Ink.muted; }
                 }
-                if !root.compact: HorizontalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 6px;
-                    TrafficCell { text: row.destination; help: row.destination-help; italic: row.reverse; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
-                    TrafficCell { horizontal-stretch: 0; text: row.detail; help: row.destination-help; text-color: row.id == root.selected ? Palette.selection-foreground : Ink.muted; }
-                }
+                if !root.compact: TrafficCell { horizontal-stretch: 1; text: row.destination; help: row.destination-help; italic: row.reverse; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
+                if !root.compact: TrafficCell { width: root.port-width; text: row.detail; text-color: row.id == root.selected ? Palette.selection-foreground : Ink.muted; }
                 HorizontalLayout {
-                    min-width: 90px;
-                    preferred-width: 170px;
-                    horizontal-stretch: 0;
+                    width: root.via-width;
                     spacing: 5px;
-                    alignment: start;
                     VerticalLayout {
                         alignment: center;
                         Rectangle {
                             width: 7px;
                             height: 7px;
                             border-radius: 3.5px;
-                            background: row.kind == 2 ? #ff9500 : row.kind == 1 ? #8e8e93 : #af52de;
+                            background: row.marker == -2 ? #ff9500 : row.marker == -1 ? #8e8e93
+                                : Ink.vpn-colors[Math.mod(row.marker, Ink.vpn-colors.length)];
                         }
                     }
-                    TrafficCell { text: row.via; help: row.via-help; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
-                    if row.tag != "": TrafficCell { horizontal-stretch: 0; text: row.tag; help: row.via-help; text-color: row.id == root.selected ? Palette.selection-foreground : Ink.muted; }
+                    TrafficCell { horizontal-stretch: 1; text: row.via; help: row.via-help; text-color: row.id == root.selected ? Palette.selection-foreground : Palette.foreground; }
                 }
             }
         }
@@ -543,8 +543,8 @@ component TrafficHelp inherits VerticalLayout {
     spacing: 10px;
     Heading { text: "Как читать «Трафик»"; }
     for line in [
-        { color: #af52de, text: "Через VPN направления — его название" },
-        { color: #8e8e93, text: "Напрямую — по правилам или потому, что открыто раньше VPN; «Закрытый интерфейс» — прежний туннель" },
+        { color: Ink.vpn-colors[0], text: "Цветные точки помогают различать направления VPN" },
+        { color: #8e8e93, text: "«Напрямую» — без VPN. «Закрытый интерфейс» — прежний туннель." },
         { color: #ff9500, text: "Чужой туннель — его создала другая программа" },
     ]: HorizontalLayout {
         spacing: 10px;
@@ -560,7 +560,7 @@ component TrafficHelp inherits VerticalLayout {
         spacing-horizontal: 12px;
         spacing-vertical: 8px;
         Row { Text { color: Ink.title; text: "Приложение"; font-weight: FontWeight.medium; } Hint { text: "Программа, которой принадлежит соединение. Если его открыл вспомогательный процесс, показана сама программа. " + root.services; } }
-        Row { Text { color: Ink.title; text: "· до VPN"; font-weight: FontWeight.medium; } Hint { text: "Открыто, пока VPN ещё не подключился. Уже открытое соединение остаётся на своём интерфейсе и перейдёт на VPN, когда приложение переподключится."; } }
+        Row { Text { color: Ink.title; text: "Напрямую"; font-weight: FontWeight.medium; } Hint { text: "Соединение, открытое до подключения VPN, остаётся на прежнем интерфейсе до переподключения приложения. Наведите указатель на маршрут, чтобы увидеть подробности."; } }
         Row { Text { color: Ink.title; text: "142.251.1.1"; } Hint { text: "Только адрес: DNS-запрос прошёл мимо Коммутатора — например, до включения VPN или из кэша, — и имя сайта неизвестно."; } }
         Row { Text { color: Ink.title; text: "host.1e100.net"; font-italic: true; } Hint { text: "Обратное имя адреса. Обычный DNS отвечает, какой адрес у сайта, а обратный — как называется сам адрес. Это имя записывает владелец адреса — провайдер или хостинг: оно говорит, чей это сервер, но не какой сайт на нём открыт."; } }
         Row { Text { color: Ink.title; text: "DNS «Работа»"; font-weight: FontWeight.medium; } Hint { text: "Запрос имени от самого Коммутатора. Имя сайта он спрашивает у DNS того направления, которому сайт принадлежит, через его туннель; для направлений без VPN — у DNS вашей сети."; } }
@@ -626,6 +626,7 @@ component CheckResult inherits VerticalLayout {
     out property <length> route-width: route-title.preferred-width;
     out property <bool> complete: result.ok && result.route != "" && result.address != "";
 
+    alignment: start;
     spacing: 4px;
     HorizontalLayout {
         spacing: 10px;
@@ -638,6 +639,7 @@ component CheckResult inherits VerticalLayout {
         color: Ink.accent;
         font-size: 18px;
         wrap: word-wrap;
+        if root.result.route-help != "": Tooltip { text: @markdown("\{root.result.route-help}"); }
     }
     CheckField { label: "Запрос"; value: root.request; }
     if !root.result.ok: CheckField { label: "Ответ"; value: root.result.answer; }
@@ -2084,6 +2086,7 @@ export component DesktopWindow inherits Window {
                     }
                 }
                 if root.show-traffic && root.traffic-count > 0: TrafficTable {
+                    compact: root.width < 930px;
                     vertical-stretch: 1;
                     rows: root.traffic-rows;
                     directions: root.rule-directions;

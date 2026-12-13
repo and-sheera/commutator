@@ -463,6 +463,7 @@ impl From<ConnectionCheckData> for ConnectionCheck {
     /// SwiftUI window does.
     fn from(check: ConnectionCheckData) -> Self {
         let ok = check.status == "Проверено";
+        let route = view::check_route(&check.route);
         let answer = match check.status.as_str() {
             "Проверено" => "",
             "Проверка…" => "проверка…",
@@ -477,7 +478,12 @@ impl From<ConnectionCheckData> for ConnectionCheck {
             address: check.address.into(),
             location: check.location.into(),
             provider: check.provider.into(),
-            route: check.route.into(),
+            route: route.into(),
+            route_help: if route == check.route {
+                "".into()
+            } else {
+                check.route.into()
+            },
             duration: check.duration.into(),
         }
     }
@@ -864,6 +870,38 @@ fn show_site(window: &DesktopWindow, site: &SiteCheck) {
     window.set_site_ok(site.confirmed());
     window.set_site_connected(site.connected);
     window.set_site_note(site.note().into());
+}
+
+fn cell_help(value: &str, explanation: &str) -> SharedString {
+    if explanation.is_empty() {
+        value.into()
+    } else {
+        format!("{value}\n{explanation}").into()
+    }
+}
+
+impl TrafficRow {
+    fn from_entry(entry: &view::TrafficEntry, colors: &HashMap<String, i32>) -> Self {
+        let destination = entry.destination();
+        Self {
+            id: entry.id.as_str().into(),
+            time: entry.time.as_str().into(),
+            app: entry.app.as_str().into(),
+            app_help: entry.owner_help().into(),
+            destination_help: cell_help(&destination, entry.name_help()),
+            destination: destination.into(),
+            reverse: entry.reverse_name(),
+            detail: entry.detail().into(),
+            via: entry.via_label().into(),
+            marker: match entry.via_kind() {
+                view::ViaKind::Vpn => colors[&entry.via],
+                view::ViaKind::Direct => -1,
+                view::ViaKind::Foreign => -2,
+            },
+            via_help: cell_help(&entry.via, entry.via_help()),
+            host: entry.host().into(),
+        }
+    }
 }
 
 fn seen_as(check: &ConnectionCheck, checking: bool) -> SharedString {
@@ -1638,6 +1676,22 @@ impl Shell {
     /// The table «Трафик» with its search and sorting applied, as TrafficView on the Mac.
     fn show_traffic(&self, window: &DesktopWindow) {
         let entries = self.traffic.borrow();
+        // Use the applied order, independent of filtering, arrival order and table sorting.
+        let mut colors = HashMap::new();
+        for route in window
+            .get_live_routes()
+            .iter()
+            .filter(|r| !r.vpn.is_empty())
+        {
+            let next = colors.len() as i32;
+            colors.entry(route.name.to_string()).or_insert(next);
+        }
+        // A recorded connection may outlive its direction.
+        for entry in entries.iter().rev() {
+            if entry.via_kind() == view::ViaKind::Vpn && !colors.contains_key(&entry.via) {
+                colors.insert(entry.via.clone(), colors.len() as i32);
+            }
+        }
         let rows = view::traffic_rows(
             &entries,
             window.get_traffic_query().as_str(),
@@ -1645,25 +1699,7 @@ impl Shell {
             window.get_traffic_sort_ascending(),
         )
         .into_iter()
-        .map(|entry| TrafficRow {
-            id: entry.id.as_str().into(),
-            time: entry.time.as_str().into(),
-            app: entry.app.as_str().into(),
-            app_help: entry.owner_help().into(),
-            destination: entry.destination().into(),
-            reverse: entry.reverse_name(),
-            detail: entry.detail().into(),
-            destination_help: entry.name_help().into(),
-            via: entry.via.as_str().into(),
-            kind: match entry.via_kind() {
-                view::ViaKind::Vpn => 0,
-                view::ViaKind::Direct => 1,
-                view::ViaKind::Foreign => 2,
-            },
-            tag: entry.tag().into(),
-            via_help: entry.via_help().into(),
-            host: entry.host().into(),
-        })
+        .map(|entry| TrafficRow::from_entry(entry, &colors))
         .collect::<Vec<_>>();
         window.set_traffic_count(entries.len() as i32);
         window.set_traffic_rows(model(rows));
@@ -1952,10 +1988,6 @@ impl Shell {
             }
             window.set_traffic_supported(state.traffic_supported);
             window.set_watching_traffic(state.watching_traffic);
-            if *self.traffic.borrow() != state.traffic {
-                *self.traffic.borrow_mut() = state.traffic;
-                self.show_traffic(window);
-            }
             tray.set_state(match state.phase {
                 Phase::Off => TrayState::Off,
                 Phase::Starting | Phase::Stopping => TrayState::Transition,
@@ -1970,8 +2002,22 @@ impl Shell {
                     let _ = if visible { tray.show() } else { tray.hide() };
                 }
             }
+            let colors_changed = !state.traffic.is_empty()
+                && !window
+                    .get_live_routes()
+                    .iter()
+                    .filter(|r| !r.vpn.is_empty())
+                    .map(|r| r.name)
+                    .eq(routes
+                        .iter()
+                        .filter(|r| !r.vpn.is_empty())
+                        .map(|r| r.name.clone()));
             if !window.get_live_routes().iter().eq(routes.iter().cloned()) {
                 window.set_live_routes(model(routes));
+            }
+            if *self.traffic.borrow() != state.traffic || colors_changed {
+                *self.traffic.borrow_mut() = state.traffic;
+                self.show_traffic(window);
             }
             let rule_directions = window
                 .get_live_routes()
@@ -4341,13 +4387,18 @@ mod tests {
             "newest first, as they came"
         );
         let rows: Vec<TrafficRow> = window.get_traffic_rows().iter().collect();
-        assert_eq!((rows[0].kind, rows[1].kind, rows[2].kind), (0, 1, 2));
+        assert_eq!(
+            (rows[0].marker, rows[1].marker, rows[2].marker),
+            (0, -1, -2)
+        );
         assert!(rows[1].reverse && !rows[0].reverse);
-        assert_eq!(rows[1].tag, "· до VPN");
+        assert_eq!(rows[1].via, "Напрямую");
+        assert!(rows[1].via_help.contains("Открыто до VPN"));
+        assert!(!exists(window, "· до VPN", AccessibleRole::Text));
         assert_eq!(rows[1].detail, "TCP 443");
         assert_eq!(
             rows[2].destination_help,
-            "Имя неизвестно: DNS-запрос прошёл мимо Коммутатора"
+            "149.154.167.50\nИмя неизвестно: DNS-запрос прошёл мимо Коммутатора"
         );
         assert_eq!(rows[2].host, "149.154.167.50");
 
@@ -4392,6 +4443,63 @@ mod tests {
                 .unwrap(),
             "Mail"
         );
+    }
+
+    #[test]
+    fn traffic_aligns_ports_and_keeps_direction_colors_when_filtered() {
+        let mut entries = vec![
+            traffic_entry("1", 3., "Mail", "mail.example.org", "Личный"),
+            traffic_entry("2", 2., "Browser", "192.0.2.1", "Работа (офис)"),
+            traffic_entry("3", 1., "Music", "192.0.2.2", "Напрямую (Wi-Fi 2)"),
+        ];
+        entries[0]["port"] = json!("993");
+        entries[2]["port"] = json!("5228");
+        entries[2]["early"] = json!("before_recording");
+        let mut snapshot = traffic_state(true, true, json!(entries));
+        snapshot["routes"] = json!([
+            route("work", "Работа (офис)", true, ""),
+            route("personal", "Личный", true, "")
+        ]);
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        window.set_page(4);
+        window.set_show_traffic(true);
+        let rows: Vec<_> = window.get_traffic_rows().iter().collect();
+        assert_eq!((rows[0].marker, rows[1].marker, rows[2].marker), (1, 0, -1));
+        assert_eq!(rows[1].via, "Работа (офис)");
+        assert_eq!(rows[2].via, "Напрямую");
+        assert!(rows[2].via_help.contains("Wi-Fi 2"));
+        assert!(rows[2].via_help.contains("до начала записи"));
+        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+            harness.resize(size);
+            let text = |s| element(window, s, AccessibleRole::Text);
+            assert!(!exists(window, "· до записи", AccessibleRole::Text));
+            assert!(!exists(window, "· было открыто", AccessibleRole::Text));
+            let port = text("TCP 993").absolute_position();
+            let address = text("mail.example.org").absolute_position();
+            assert_eq!(port.x, text("TCP 443").absolute_position().x);
+            assert_eq!(address.x, button(window, "Куда").absolute_position().x);
+            if size == MIN_WINDOW {
+                assert!(port.y > address.y);
+            } else {
+                assert_eq!(port.y, address.y);
+                assert!(port.x > address.x);
+                assert_eq!(port.x, button(window, "Порт").absolute_position().x);
+                button(window, "Порт").invoke_accessible_default_action();
+                settle();
+                assert_eq!(
+                    traffic_column(window, |r| r.detail.clone()),
+                    ["TCP 443", "TCP 993", "TCP 5228"]
+                );
+            }
+        }
+        button(window, "Через").invoke_accessible_default_action();
+        field(window, "Сайт, адрес или приложение").set_accessible_value("Mail");
+        settle();
+        assert_eq!(window.get_traffic_rows().row_data(0).unwrap().marker, 1);
+        field(window, "Сайт, адрес или приложение").set_accessible_value("Wi-Fi");
+        settle();
+        assert_eq!(traffic_column(window, |r| r.via.clone()), ["Напрямую"]);
     }
 
     #[test]
@@ -7411,16 +7519,19 @@ mod tests {
         );
         snapshot["checks_supported"] = json!(true);
         snapshot["foreign_check"] = json!({
-            "status":"Проверено", "address":"203.0.113.24", "route":"через «Личный»",
+            "status":"Проверено", "address":"203.0.113.24", "route":"через «Личный» (cmwg-test)",
             "location":"Нидерланды, Амстердам", "provider":"Example Hosting", "duration":"48 мс"
         });
         snapshot["domestic_check"] = json!({
-            "status":"Проверено", "address":"198.51.100.17", "route":"напрямую",
-            "location":"Россия, Москва", "provider":"Example Telecom", "duration":"12 мс"
+            "status":"Проверено", "address":"198.51.100.17", "route":"напрямую (Wi-Fi 2)",
+            "duration":"12 мс"
         });
         let harness = Harness::new(snapshot.clone());
         let window = &harness.window;
         let position = |label| element(window, label, AccessibleRole::Text).absolute_position();
+        assert_eq!(window.get_domestic_check().route, "напрямую");
+        assert!(window.get_domestic_check().route_help.contains("Wi-Fi 2"));
+        assert!(window.get_foreign_check().route_help.contains("cmwg-test"));
         for width in [740., 929., 930., 1050.] {
             harness.resize(slint::LogicalSize::new(width, 650.));
             let first = position("Зарубежные сайты");
@@ -7430,6 +7541,8 @@ mod tests {
             } else {
                 assert!(first.x < second.x && first.y == second.y);
                 assert!(position("через «Личный»").y < position("203.0.113.24").y);
+                assert_eq!(position("203.0.113.24").y, position("198.51.100.17").y);
+                assert_eq!(position("Нидерланды, Амстердам").y, position("12 мс").y);
             }
         }
         assert_inside_window(window, field(window, "Сайт или IP"));
