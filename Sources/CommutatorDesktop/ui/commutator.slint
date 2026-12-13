@@ -30,6 +30,7 @@ export struct ServerRules {
 export struct PingView {
     // There is something to ping.
     shown: bool,
+    disabled: bool,
     text: string,
     good: bool,
     checking: bool,
@@ -314,7 +315,7 @@ component PingValue inherits HorizontalLayout {
         horizontal-stretch: 1;
         wrap: word-wrap;
     }
-    Button { text: "Проверить"; accessible-label: "Проверить ping"; enabled: !root.ping.checking; clicked => { root.check(); } }
+    Button { text: "Проверить"; accessible-label: "Проверить ping"; enabled: !root.ping.disabled && !root.ping.checking; clicked => { root.check(); } }
 }
 
 // «Логин» and «Пароль» of an OpenVPN that asks for them, in one grid so «Сохранить» sees both.
@@ -1749,12 +1750,10 @@ export component DesktopWindow inherits Window {
                                 Hint { text: "Ping"; }
                                 PingValue { ping: profile.ping; check => { root.ping-vpn(profile.id); } }
                             }
-                            if profile.kind != "xray" && profile.ping.shown: Row {
+                            if !root.on-windows && profile.kind != "xray" && profile.ping.shown: Row {
                                 Hint {
                                     colspan: 2;
-                                    text: root.on-windows
-                                        ? "При подключённом VPN измеряется задержка до 1.1.1.1 по маршруту через этот туннель. При отключённом VPN проверяется адрес сервера."
-                                        : "ICMP до сервера. Многие серверы и хостинги не отвечают на ping, хотя VPN через них работает: тогда здесь будет «нет ответа». Когда VPN подключён, ping идёт через туннель — это точнее.";
+                                    text: "ICMP до сервера. Многие серверы и хостинги не отвечают на ping, хотя VPN через них работает: тогда здесь будет «нет ответа». Когда VPN подключён, ping идёт через туннель — это точнее.";
                                 }
                             }
                             if profile.needs-login: Row {
