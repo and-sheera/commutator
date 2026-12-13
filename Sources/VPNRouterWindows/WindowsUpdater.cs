@@ -1,7 +1,6 @@
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -13,7 +12,6 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
-using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace Commutator
@@ -163,72 +161,13 @@ namespace Commutator
             return true;
         }
 
-        internal const string Question = "Удалить Коммутатор?";
-        internal const string Consequences = "VPN отключится. Мастер удалит приложение и системную службу.\n\n" +
-            "Вы потеряете профили VPN, сохранённые пароли, настройки и правила маршрутизации на этом компьютере.\n\n" +
-            "Отменить удаление после запуска нельзя.";
-
-        internal static Form Confirmation(string directory)
-        {
-            var dialog = new Form {
-                Text = "Удаление — Коммутатор", FormBorderStyle = FormBorderStyle.FixedDialog,
-                StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false,
-                Font = SystemFonts.MessageBoxFont, AutoScaleMode = AutoScaleMode.Dpi,
-                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
-            };
-            dialog.SuspendLayout();
-            var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, RowCount = 2, Margin = Padding.Empty };
-            var message = new TableLayoutPanel { AutoSize = true, Padding = new Padding(12, 16, 12, 16), ColumnCount = 1 };
-            message.Controls.Add(new Label { AutoSize = true, Text = Question, Margin = new Padding(3, 0, 3, 20),
-                Font = new Font(dialog.Font.FontFamily, dialog.Font.Size * 1.55f, FontStyle.Bold) });
-            message.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size(365, 0), Text = Consequences });
-            layout.Controls.Add(message, 1, 0);
-            // Older uninstallers have no wizard artwork. The warning must still be usable.
-            bool dark = !SystemInformation.HighContrast && Object.Equals(Registry.GetValue(
-                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1), 0);
-            if (dark) { dialog.BackColor = Color.FromArgb(32, 32, 32); dialog.ForeColor = Color.White; }
-            string image = Path.Combine(directory, dark ? "WizardDark-430.png" : "WizardLight-430.png");
-            try
-            {
-                if (File.Exists(image))
-                {
-                    using (var source = Image.FromFile(image))
-                    {
-                        var picture = new Bitmap(source);
-                        dialog.Disposed += delegate { picture.Dispose(); };
-                        layout.Controls.Add(new PictureBox { Image = picture, Size = new Size(202, 387),
-                            SizeMode = PictureBoxSizeMode.StretchImage, Margin = Padding.Empty }, 0, 0);
-                    }
-                }
-            }
-            catch (IOException) { }
-            catch (ArgumentException) { }
-            catch (OutOfMemoryException) { } // GDI+ reports invalid images this way.
-            var actions = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true,
-                Dock = DockStyle.Fill, Padding = new Padding(9) };
-            var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, FlatStyle = FlatStyle.System, AutoSize = true, TabIndex = 0 };
-            var remove = new Button { Text = "Удалить", DialogResult = DialogResult.OK, FlatStyle = FlatStyle.System, AutoSize = true, TabIndex = 1 };
-            actions.Controls.AddRange(new Control[] { cancel, remove });
-            layout.Controls.Add(actions, 0, 1);
-            layout.SetColumnSpan(actions, 2);
-            dialog.Controls.Add(layout);
-            dialog.AcceptButton = dialog.CancelButton = cancel;
-            dialog.ActiveControl = cancel;
-            dialog.AutoScaleDimensions = new SizeF(96, 96);
-            dialog.ResumeLayout(true);
-            return dialog;
-        }
-
         // True once the uninstaller runs: the window quits so its files can go.
-        public static bool Start(IWin32Window owner)
+        public static bool Start()
         {
             string path = Installed();
             if (path == null)
                 throw new OpenVpnSessionException("Удалить из окна можно копию, установленную пакетом. Откройте «Параметры» → «Приложения».");
-            using (var dialog = Confirmation(Path.GetDirectoryName(path)))
-                if (dialog.ShowDialog(owner) != DialogResult.OK)
-                    return false;
-            // The question was asked here: the uninstaller shows only its progress.
+            // Slint already asked. Only the Settings command passes /CONFIRM=1.
             var start = new ProcessStartInfo(path, "/SILENT") { UseShellExecute = true, Verb = "runas" };
             try
             {
@@ -252,6 +191,17 @@ namespace Commutator
         private WindowsRelease release;
         private string downloaded;
 
+        private readonly Func<ProcessStartInfo, Process> startInstaller;
+        private string pendingConfirmation;
+
+        internal WindowsUpdater(WindowsRelease release = null, string downloaded = null,
+            Func<ProcessStartInfo, Process> startInstaller = null)
+        {
+            this.release = release;
+            this.downloaded = downloaded;
+            this.startInstaller = startInstaller ?? Process.Start;
+        }
+
         internal sealed class Status
         {
             public string message { get; set; }
@@ -268,33 +218,16 @@ namespace Commutator
                 can_install = downloaded != null, version = release == null ? "" : DisplayVersion, notes = release != null };
         }
 
-        // «Что нового в версии N», as AppModel.showReleaseNotes words it. Long notes are cut: a
-        // message box does not scroll.
-        public Tuple<string, string> ReleaseNotes()
+        public object ReleaseNotes()
         {
             if (release == null)
                 throw new OpenVpnSessionException("Сначала проверьте наличие обновления.");
-            return Notes(DisplayVersion, release.Notes);
-        }
-
-        internal static Tuple<string, string> Notes(string version, string notes)
-        {
-            string text = String.IsNullOrWhiteSpace(notes) ? "Описания нет." :
-                notes.Length > 3000 ? notes.Substring(0, 3000).TrimEnd() + "…" : notes;
-            return Tuple.Create("Что нового в версии " + version, text);
-        }
-
-        // What installing asks first, as AppModel.installUpdate: only while VPN is on, since the
-        // install turns it off for up to a minute and the service turns it back on afterwards.
-        internal static Tuple<string, string> InstallQuestion(bool routing)
-        {
-            return routing ? Tuple.Create("Выключить VPN и обновить?",
-                "На время обновления трафик пойдёт без туннелей, обычно это до минуты. После перезапуска Коммутатор включит VPN снова.")
-                : null;
+            return new { version = DisplayVersion, text = release.Notes };
         }
 
         public string Check()
         {
+            pendingConfirmation = null;
             release = null;
             downloaded = null;
             using (var record = Registry.LocalMachine.OpenSubKey(PackageKey))
@@ -322,6 +255,7 @@ namespace Commutator
 
         public string Download()
         {
+            pendingConfirmation = null;
             if (release == null)
                 throw new OpenVpnSessionException("Сначала проверьте наличие обновления.");
             downloaded = null;
@@ -332,13 +266,10 @@ namespace Commutator
             try
             {
                 using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
-                using (var sha = SHA256.Create())
                 {
                     Receive(release.Download, file, release.Length, TimeSpan.FromMinutes(10), package: true);
                     file.Position = 0;
-                    string digest = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "");
-                    if (file.Length != release.Length || !String.Equals(digest, release.Sha256, StringComparison.OrdinalIgnoreCase))
-                        throw new OpenVpnSessionException("Загруженный пакет повреждён. Скачайте его заново.");
+                    CheckDigest(file);
                 }
                 // Antivirus scans a new executable longer than a small settings file; the user already waits for the download.
                 AtomicFile.Commit(temporary, final, File.Exists(final), TimeSpan.FromSeconds(10));
@@ -355,16 +286,37 @@ namespace Commutator
             finally { File.Delete(temporary); }
         }
 
-        public bool Install(IWin32Window owner, int parentId, bool routing)
+        private void CheckDigest(Stream file)
         {
+            using (var sha = SHA256.Create())
+            {
+                if (file.Length == release.Length &&
+                    String.Equals(BitConverter.ToString(sha.ComputeHash(file)).Replace("-", ""), release.Sha256, StringComparison.OrdinalIgnoreCase))
+                    return;
+                downloaded = null;
+                throw new OpenVpnSessionException("Загруженный пакет повреждён. Скачайте его заново.");
+            }
+        }
+
+        public bool Install(int parentId, string version, string confirmation, Func<bool> routing, out string question)
+        {
+            question = null;
+            string expected = pendingConfirmation;
+            pendingConfirmation = null;
             if (downloaded == null)
                 throw new OpenVpnSessionException("Сначала скачайте обновление.");
-            var question = InstallQuestion(routing);
-            if (question != null && MessageBox.Show(owner, question.Item1 + "\n\n" + question.Item2, "Коммутатор",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
-                return false;
+            if (version != DisplayVersion || (confirmation != null && confirmation != expected))
+                throw new OpenVpnSessionException("Обновление изменилось. Повторите установку.");
+            // The download directory is user-writable. Recheck the file before asking for elevation.
+            using (var file = File.OpenRead(downloaded))
             using (var current = Process.GetCurrentProcess())
             {
+                CheckDigest(file);
+                if (routing() && confirmation == null)
+                {
+                    question = pendingConfirmation = Guid.NewGuid().ToString("N");
+                    return false;
+                }
                 string arguments = "-ApplyUpdate" + PackageArguments(downloaded) +
                     " -DesktopProcess " + parentId +
                     " -ClientProcess " + current.Id;
@@ -373,7 +325,7 @@ namespace Commutator
                 start.Verb = "runas";
                 try
                 {
-                    using (var installer = Process.Start(start))
+                    using (var installer = startInstaller(start))
                         return installer != null;
                 }
                 catch (Win32Exception error)

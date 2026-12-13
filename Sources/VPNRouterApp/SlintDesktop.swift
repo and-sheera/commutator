@@ -46,6 +46,7 @@ private func desktopRequest(_ source: UnsafePointer<CChar>) -> UnsafeMutablePoin
 @MainActor
 private final class DesktopBridge {
     private let model = AppModel()
+    private var pendingUpdate: (token: String, release: AppRelease)?
 
     init() {
         model.presentUnsafeImport = { [weak model] in
@@ -86,7 +87,11 @@ private final class DesktopBridge {
             model.copyDiagnostics(request.lines ?? [])
             return Reply()
         case "manage":
-            manage(request.task)
+            switch request.task {
+            case "component": model.fixSystemComponent()
+            case "uninstall" where request.confirmed == true: model.uninstallConfirmed()
+            default: throw invalid("Действие недоступно.")
+            }
             return stateReply(error: model.errorMessage)
         // The shell's questions, as AppDelegate and AppModel ask them: quitting, deleting a
         // direction, edits left behind. The answer is the button's place; the last one cancels.
@@ -111,7 +116,6 @@ private final class DesktopBridge {
         case "set_tray":
             UserDefaults.standard.set(request.enabled == true, forKey: "showsMenuBarExtra")
             return stateReply()
-        // The update goes through AppModel, which asks and says what it does as UpdateControl does.
         case "update_check":
             await model.checkForUpdate()
             return stateReply()
@@ -119,11 +123,12 @@ private final class DesktopBridge {
             model.downloadUpdate()
             return stateReply(error: model.errorMessage)
         case "update_install":
-            model.installUpdate()
-            return stateReply(error: model.errorMessage)
+            return installUpdate(request)
         case "release_notes":
-            model.showReleaseNotes()
-            return Reply()
+            guard let release = model.update?.release else {
+                throw invalid("Сначала проверьте наличие обновления.")
+            }
+            return Reply(release_notes: ReleaseNotes(version: release.version, text: release.notes))
         case "poll", "snapshot":
             var reply = stateReply()
             if request.view_log == true, model.desktopServiceReady {
@@ -502,12 +507,29 @@ private final class DesktopBridge {
         return PingTarget(key: endpoint, host: host, port: port, udp: server.protocolName == "hysteria")
     }
 
-    private func manage(_ task: String?) {
-        switch task {
-        case "component": model.fixSystemComponent()
-        case "uninstall": model.uninstall()
-        default: break
+    private func installUpdate(_ request: Request) -> Reply {
+        let pending = pendingUpdate
+        pendingUpdate = nil
+        guard case .ready(let release) = model.update, release.version == request.version else {
+            return stateReply(error: "Обновление изменилось. Повторите установку.")
         }
+        guard model.desktopServiceReady, model.pendingEnabled == nil else {
+            return stateReply(error: "Дождитесь проверки состояния VPN и повторите установку.")
+        }
+        if let token = request.confirmation {
+            guard pending?.token == token, pending?.release == release else {
+                return stateReply(error: "Обновление изменилось. Повторите установку.")
+            }
+        } else if model.status.desiredEnabled {
+            let token = UUID().uuidString
+            pendingUpdate = (token, release)
+            var reply = stateReply()
+            reply.confirm_update = token
+            return reply
+        }
+        model.errorMessage = nil
+        model.installConfirmedUpdate(release)
+        return stateReply(error: model.errorMessage)
     }
 }
 
@@ -521,6 +543,9 @@ private extension JSONEncoder {
 
 private struct Request: Decodable {
     var op: String
+    var version: String?
+    var confirmation: String?
+    var confirmed: Bool?
     var enabled: Bool?
     var fallback: String?
     var routes: [Route]?
@@ -587,6 +612,8 @@ private struct LogData: Encodable {
 }
 
 private struct Reply: Encodable {
+    var release_notes: ReleaseNotes?
+    var confirm_update: String?
     var state: Snapshot?
     var error: String?
     var log: LogData?
@@ -596,6 +623,11 @@ private struct Reply: Encodable {
     var site_rule: SiteRule?
     var unavailable = false
     var choice: Int?
+}
+
+private struct ReleaseNotes: Encodable {
+    var version: String
+    var text: String
 }
 
 private struct Snapshot: Encodable {

@@ -533,6 +533,8 @@ pub struct Reply {
     #[serde(default)]
     replaced: bool,
     update: Option<UpdateStatus>,
+    release_notes: Option<ReleaseNotes>,
+    confirm_update: Option<String>,
     #[serde(default)]
     quit: bool,
     #[serde(default)]
@@ -549,6 +551,12 @@ struct LogData {
 
 /// «Последние N» on the log page, as LogView offers them.
 const LOG_SIZES: [usize; 4] = [20, 50, 100, 200];
+
+#[derive(Deserialize)]
+struct ReleaseNotes {
+    version: String,
+    text: String,
+}
 
 /// An update as UpdateControl knows it. Without a phase the Windows client says only what can be
 /// done next.
@@ -734,6 +742,12 @@ struct Shell {
 /// What to do when the user answers a confirmation.
 #[derive(Clone, Debug, PartialEq)]
 enum Question {
+    ReleaseNotes,
+    Uninstall,
+    Install {
+        version: String,
+        confirmation: String,
+    },
     Quit,
     Delete(String),
     Edits(AfterEdits),
@@ -757,7 +771,7 @@ enum ExitProgress {
 enum AfterEdits {
     Page(i32),
     Exit,
-    Install,
+    Install(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -771,6 +785,7 @@ enum AfterSave {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Dialog {
+    kind: DialogKind,
     title: String,
     text: String,
     buttons: &'static [&'static str],
@@ -779,6 +794,7 @@ struct Dialog {
 
 fn ask(title: &str, text: &str, buttons: &'static [&str], destructive: bool) -> Dialog {
     Dialog {
+        kind: DialogKind::Message,
         title: title.into(),
         text: text.into(),
         buttons,
@@ -819,6 +835,7 @@ fn follow(next: Next, window: &DesktopWindow, commands: &Commands) {
             if !window.window().is_visible() {
                 show_window(window);
             }
+            window.set_dialog_kind(dialog.kind);
             window.set_dialog_title(dialog.title.into());
             window.set_dialog_text(dialog.text.into());
             window.set_dialog_buttons(model(dialog.buttons.iter().map(|&label| label.into())));
@@ -984,11 +1001,13 @@ impl Shell {
                 Next::Nothing
             }
             AfterEdits::Exit => self.continue_exit(window),
-            // The platform confirms the VPN interruption without requesting a normal exit.
-            AfterEdits::Install if window.get_update_phase() == "ready" => {
-                Next::Send(json!({"op":"update_install"}))
+            AfterEdits::Install(version)
+                if window.get_update_phase() == "ready"
+                    && window.get_update_version() == version =>
+            {
+                Next::Send(json!({"op":"update_install","version":version}))
             }
-            AfterEdits::Install => Next::Nothing,
+            AfterEdits::Install(_) => Next::Nothing,
         }
     }
 
@@ -1012,7 +1031,24 @@ impl Shell {
         if window.get_busy() || window.get_modal_open() || window.get_checking_update() {
             return Next::Nothing;
         }
-        self.resolve_edits(window, AfterEdits::Install)
+        self.resolve_edits(
+            window,
+            AfterEdits::Install(window.get_update_version().to_string()),
+        )
+    }
+
+    fn request_uninstall(&self, window: &DesktopWindow) -> Next {
+        if !window.get_uninstall_supported() || window.get_busy() || window.get_modal_open() {
+            return Next::Nothing;
+        }
+        let detail = if window.get_on_windows() {
+            "Мастер удалит приложение и системную службу. Вы потеряете профили VPN, сохранённые пароли, настройки и правила маршрутизации на этом компьютере."
+        } else {
+            "Сеть вернётся в состояние до установки. Удалятся приложение, системный компонент, профили VPN, сохранённые пароли, настройки и правила маршрутизации."
+        };
+        let mut dialog = ask("Удалить Коммутатор?", detail, &["Удалить", "Отмена"], true);
+        dialog.kind = DialogKind::Uninstall;
+        self.put(Question::Uninstall, dialog)
     }
 
     fn finish_exit(&self, window: &DesktopWindow, reply: &Reply) -> Next {
@@ -1663,6 +1699,20 @@ impl Shell {
             return Next::Nothing;
         };
         match (question, choice) {
+            (Question::Uninstall, 0) if window.get_uninstall_supported() => {
+                Next::Send(json!({"op":"manage","task":"uninstall","confirmed":true}))
+            }
+            (
+                Question::Install {
+                    version,
+                    confirmation,
+                },
+                0,
+            ) if window.get_update_phase() == "ready" && window.get_update_version() == version => {
+                Next::Send(
+                    json!({"op":"update_install","version":version,"confirmation":confirmation}),
+                )
+            }
             (Question::Quit, 0) => {
                 self.exit_progress.set(ExitProgress::AwaitingReply);
                 window.set_exit_pending(true);
@@ -2059,6 +2109,45 @@ impl Shell {
             return next;
         }
         let next = match operation {
+            "update_install"
+                if let Some(confirmation) = reply.confirm_update
+                    && failure.is_none()
+                    && !reply.unavailable
+                    && window.get_update_phase() == "ready" =>
+            {
+                let mut dialog = ask(
+                    "Выключить VPN и обновить?",
+                    "После перезапуска Коммутатор снова включит VPN.",
+                    &["Выключить VPN и обновить", "Отмена"],
+                    true,
+                );
+                dialog.kind = DialogKind::Update;
+                self.put(
+                    Question::Install {
+                        version: window.get_update_version().to_string(),
+                        confirmation,
+                    },
+                    dialog,
+                )
+            }
+            "release_notes" if failure.is_none() => {
+                if let Some(notes) = reply.release_notes {
+                    let mut dialog = ask(
+                        &format!("Что нового в версии {}", notes.version),
+                        if notes.text.trim().is_empty() {
+                            "Описания нет."
+                        } else {
+                            &notes.text
+                        },
+                        &["Закрыть"],
+                        false,
+                    );
+                    dialog.kind = DialogKind::Notes;
+                    self.put(Question::ReleaseNotes, dialog)
+                } else {
+                    Next::Nothing
+                }
+            }
             "save_routes" => match self.after_save.take() {
                 Some(AfterSave::Edits(action)) if failure.is_none() && !reply.unavailable => {
                     self.resolve_edits(window, action)
@@ -2533,10 +2622,16 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         on_set_traffic,
         |enabled| json!({"op":"set_traffic","enabled":enabled})
     );
-    action!(
-        on_manage,
-        |task| json!({"op":"manage","task":task.as_str()})
-    );
+    {
+        let (weak, shell, commands) = (window.as_weak(), shell.clone(), tx.clone());
+        window.on_manage(move |task| {
+            if task == "uninstall"
+                && let Some(window) = weak.upgrade()
+            {
+                follow(shell.request_uninstall(&window), &window, &commands);
+            }
+        });
+    }
     action!(on_update_check, || json!({"op":"update_check"}));
     action!(on_update_download, || json!({"op":"update_download"}));
     {
@@ -4408,9 +4503,12 @@ mod tests {
         );
 
         button(window, "Удалить Коммутатор…").invoke_accessible_default_action();
+        settle();
+        assert!(harness.sent.try_recv().is_err());
+        in_sheet(window, "Удалить", AccessibleRole::Button).invoke_accessible_default_action();
         assert_eq!(
             harness.next_request(),
-            json!({"op":"manage","task":"uninstall"})
+            json!({"op":"manage","task":"uninstall","confirmed":true})
         );
         assert!(exists(
             window,
@@ -4427,6 +4525,157 @@ mod tests {
             "Показывать в области уведомлений",
             AccessibleRole::Switch
         ));
+    }
+
+    #[test]
+    fn release_notes_scroll_in_the_small_window_with_close_always_visible() {
+        let harness = Harness::new(state(false, json!([])));
+        let window = &harness.window;
+        harness.resize(MIN_WINDOW);
+        window.invoke_release_notes();
+        assert_eq!(harness.next_request(), json!({"op":"release_notes"}));
+        let text = "Исправлен импорт.\n".repeat(300) + "Конец";
+        harness.reply(
+            "release_notes",
+            json!({"release_notes":{"version":"2.1.0","text":text}}),
+        );
+        assert!(window.get_dialog_open());
+        assert_eq!(window.get_dialog_title(), "Что нового в версии 2.1.0");
+        let body = in_sheet(window, &text, AccessibleRole::Text);
+        let top = body.absolute_position().y;
+        let close = in_sheet(window, "Закрыть", AccessibleRole::Button);
+        let footer = close.absolute_position();
+        assert_inside_window(window, close);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(370., 260.),
+                delta_x: 0.,
+                delta_y: -300.,
+            });
+        settle();
+        assert!(
+            body.absolute_position().y < top,
+            "body {:?} {:?} top {top} footer {footer:?}",
+            body.absolute_position(),
+            body.size()
+        );
+        let close = in_sheet(window, "Закрыть", AccessibleRole::Button);
+        assert_eq!(close.absolute_position(), footer);
+        close.invoke_accessible_default_action();
+        assert!(!window.get_dialog_open());
+        window.invoke_release_notes();
+        harness.reply(
+            "release_notes",
+            json!({"release_notes":{"version":"2.1.1","text":""}}),
+        );
+        assert!(exists(window, "Описания нет.", AccessibleRole::Text));
+    }
+
+    #[test]
+    fn uninstall_and_update_install_cancel_by_default_and_return_focus() {
+        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+            for uninstall in [true, false] {
+                for key in [Key::Return, Key::Escape] {
+                    let mut settings = general_state();
+                    settings["update"] = json!({"can_install":true,"version":"2.0"});
+                    let harness = Harness::new(settings);
+                    let window = &harness.window;
+                    harness.resize(size);
+                    element(window, "Общие", AccessibleRole::ListItem)
+                        .mock_single_click(slint::platform::PointerEventButton::Left);
+                    settle();
+                    let (title, action) = if uninstall {
+                        window.invoke_manage("uninstall".into());
+                        ("Удалить Коммутатор?", "Удалить")
+                    } else {
+                        window.invoke_update_install();
+                        assert_eq!(harness.next_request()["op"], "update_install");
+                        harness.reply(
+                            "update_install",
+                            json!({
+                                "update":{"can_install":true,"version":"2.0"},
+                                "confirm_update":"token"
+                            }),
+                        );
+                        ("Выключить VPN и обновить?", "Выключить VPN и обновить")
+                    };
+                    settle();
+                    assert!(window.get_dialog_open(), "{title}");
+                    assert_eq!(window.get_dialog_title(), title);
+                    let card = element(window, title, AccessibleRole::Groupbox);
+                    let center = card.absolute_position().y + card.size().height / 2.;
+                    assert!(
+                        (center - size.height / 2.).abs() <= 1.,
+                        "center {center} at {size:?}"
+                    );
+                    let warning = if uninstall {
+                        for item in [
+                            "профили VPN",
+                            "сохранённые пароли",
+                            "настройки",
+                            "правила маршрутизации",
+                        ] {
+                            assert!(window.get_dialog_text().contains(item));
+                        }
+                        "VPN отключится. Отменить удаление после запуска нельзя."
+                    } else {
+                        "Пока идёт обновление, трафик пойдёт без VPN. Обычно это занимает до минуты."
+                    };
+                    assert_inside_window(window, in_sheet(window, warning, AccessibleRole::Text));
+                    for label in [action, "Отмена"] {
+                        assert_inside_window(
+                            window,
+                            in_sheet(window, label, AccessibleRole::Button),
+                        );
+                    }
+                    harness.press_key(key);
+                    assert!(!window.get_dialog_open());
+                    assert!(harness.sent.try_recv().is_err());
+                    harness.press_key(Key::DownArrow);
+                    assert_eq!(window.get_page(), 4, "focus returns to navigation");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_install_uses_the_clients_confirmation_once_for_the_same_package() {
+        let mut settings = general_state();
+        settings["update"] = json!({"can_install":true,"version":"2.0"});
+        let harness = Harness::new(settings.clone());
+        let window = &harness.window;
+        for changed in [false, true] {
+            window.invoke_update_install();
+            assert_eq!(
+                harness.next_request(),
+                json!({"op":"update_install","version":"2.0"})
+            );
+            harness.reply(
+                "update_install",
+                json!({"update":settings["update"],"confirm_update":"token"}),
+            );
+            if changed {
+                settings["update"]["version"] = json!("2.1");
+                harness.reply("poll", json!({"state":settings}));
+            }
+            in_sheet(window, "Выключить VPN и обновить", AccessibleRole::Button)
+                .invoke_accessible_default_action();
+            if !changed {
+                assert_eq!(
+                    harness.next_request(),
+                    json!({"op":"update_install","version":"2.0","confirmation":"token"})
+                );
+                assert_eq!(
+                    harness.reply(
+                        "update_install",
+                        json!({"quit":false,"update":settings["update"]})
+                    ),
+                    Next::Nothing
+                );
+            }
+            assert!(harness.sent.try_recv().is_err());
+        }
     }
 
     fn update_with_edits() -> Harness {
@@ -4474,9 +4723,15 @@ mod tests {
         );
         let next = harness.reply_to(number, json!({"state":saved}));
         assert!(!window.get_dirty());
-        assert_eq!(next, Next::Send(json!({"op":"update_install"})));
+        assert_eq!(
+            next,
+            Next::Send(json!({"op":"update_install","version":"2.0"}))
+        );
         follow(next, window, &harness.commands);
-        assert_eq!(harness.next_request(), json!({"op":"update_install"}));
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"update_install","version":"2.0"})
+        );
         assert_eq!(window.get_update_phase(), "installing");
         window.invoke_update_install();
         assert!(harness.sent.try_recv().is_err());
@@ -4519,7 +4774,10 @@ mod tests {
         let window = &harness.window;
         window.invoke_update_install();
         window.invoke_dialog_chosen(1);
-        assert_eq!(harness.next_request(), json!({"op":"update_install"}));
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"update_install","version":"2.0"})
+        );
         assert!(!window.get_dirty());
         assert_eq!(harness.draft()[0].rules, "work.example");
         assert_eq!(
@@ -4536,7 +4794,10 @@ mod tests {
         assert_eq!(window.get_update_phase(), "ready");
         assert!(harness.sent.try_recv().is_err());
         window.invoke_update_install();
-        assert_eq!(harness.next_request(), json!({"op":"update_install"}));
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"update_install","version":"2.0"})
+        );
         assert!(harness.sent.try_recv().is_err());
     }
 
@@ -4578,7 +4839,10 @@ mod tests {
         assert_eq!(harness.next_request(), json!({"op":"release_notes"}));
         harness.reply("release_notes", json!({}));
         window.invoke_update_install();
-        assert_eq!(harness.next_request(), json!({"op":"update_install"}));
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"update_install","version":"2.0"})
+        );
         assert!(exists(
             window,
             "Устанавливается 2.0…",

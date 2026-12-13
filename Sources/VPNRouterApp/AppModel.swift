@@ -958,6 +958,11 @@ final class AppModel: ObservableObject {
         alert.addButton(withTitle: "Удалить").hasDestructiveAction = true
         alert.addButton(withTitle: "Отмена")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        uninstallConfirmed()
+    }
+
+    func uninstallConfirmed() {
+        guard !XPCClient.isDemo else { return }
         Task {
             // Off through the daemon first, as for an update: its teardown on
             // SIGTERM has twenty seconds before launchd kills it, and anything
@@ -1091,8 +1096,7 @@ final class AppModel: ObservableObject {
     /// The daemon installs without a password, see `RouterDaemon.installUpdate`.
     func installUpdate() {
         guard case .ready(let release) = update, canInstallUpdate else { return }
-        let wasOn = status.desiredEnabled
-        if wasOn {
+        if status.desiredEnabled {
             // From the menu bar panel the alert would open behind other windows.
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
@@ -1102,6 +1106,12 @@ final class AppModel: ObservableObject {
             alert.addButton(withTitle: "Отмена")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
+        installConfirmedUpdate(release)
+    }
+
+    func installConfirmedUpdate(_ release: AppRelease) {
+        guard update == .ready(release), canInstallUpdate, !XPCClient.isDemo else { return }
+        let wasOn = status.desiredEnabled
         update = .installing(release)
         Task {
             if wasOn {

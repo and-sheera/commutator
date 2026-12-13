@@ -379,17 +379,71 @@ namespace Commutator
                 "\"size\":123,\"digest\":\"" + digest + "\",\"browser_download_url\":" +
                 "\"https://github.com/and-sheera/commutator/releases/download/v2.1.0/Commutator-Setup-x64.exe\"}]}]";
             Equal("Исправлен импорт.", WindowsRelease.Find(json, new Version(2, 0)).Notes);
-            var notes = WindowsUpdater.Notes("2.1.0", "Исправлен импорт.");
-            Equal("Что нового в версии 2.1.0|Исправлен импорт.", notes.Item1 + "|" + notes.Item2);
-            Equal("Описания нет.", WindowsUpdater.Notes("2.1.0", " ").Item2);
-            var cut = WindowsUpdater.Notes("2.1.0", new string('а', 5000)).Item2;
-            if (cut.Length != 3001 || !cut.EndsWith("…", StringComparison.Ordinal))
-                throw new Exception("Long release notes are cut for the message box.");
+            string full = new string('а', 5000);
+            var release = WindowsRelease.Find(json.Replace("Исправлен импорт.", full), new Version(2, 0));
+            var client = new DesktopClient(fields =>
+            {
+                switch (fields[0])
+                {
+                    case "subscription.agent": return new[] { "agent", "" };
+                    case "directions.desktop-status": return new[] { "off", "", "Offline", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => null, updater: new WindowsUpdater(release));
+            string poll = client.Reply("{\"op\":\"poll\"}");
+            if (poll.Contains(full) || new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(poll)["state"] == null)
+                throw new Exception("Polling should return the state without the release body.");
+            var reply = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"release_notes\"}"));
+            var notes = (Dictionary<string, object>)reply["release_notes"];
+            Equal("2.1.0", (string)notes["version"]);
+            if ((string)notes["text"] != full)
+                throw new Exception("The window needs the complete release notes.");
 
-            // Installing asks only while VPN is on, as AppModel.installUpdate.
-            Equal("Выключить VPN и обновить?", WindowsUpdater.InstallQuestion(true).Item1);
-            if (WindowsUpdater.InstallQuestion(false) != null)
-                throw new Exception("With VPN off the update installs without a question.");
+            string package = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(package, "abc");
+                var ready = WindowsRelease.Find(json.Replace("\"size\":123", "\"size\":3").Replace(digest,
+                    "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), new Version(2, 0));
+                int launches = 0, checks = 0;
+                bool running = true;
+                var updater = new WindowsUpdater(ready, package, start =>
+                {
+                    launches++;
+                    if (launches == 1) throw new System.ComponentModel.Win32Exception(1223);
+                    return System.Diagnostics.Process.GetCurrentProcess();
+                });
+                var desktop = new DesktopClient(fields =>
+                {
+                    Equal("directions.desktop-status", fields[0]);
+                    checks++;
+                    return new[] { running ? "active" : "off", "", "", "0" };
+                }, null, updater: updater, parentId: 123);
+                var serializer = new JavaScriptSerializer();
+                Func<string, Dictionary<string, object>> install = token => serializer.Deserialize<Dictionary<string, object>>(
+                    desktop.Reply(serializer.Serialize(new { op = "update_install", version = "2.1.0", confirmation = token })));
+                var question = install(null);
+                string confirmation = (string)question["confirm_update"];
+                if (String.IsNullOrEmpty(confirmation) || (bool)question["quit"] || launches != 0 || checks != 1)
+                    throw new Exception("With VPN on Slint must confirm before elevation.");
+                var denied = install(confirmation);
+                if ((bool)denied["quit"] || launches != 1 || checks != 2 ||
+                    !(bool)((Dictionary<string, object>)denied["update"])["can_install"])
+                    throw new Exception("Cancelled elevation must leave the package ready.");
+                running = false;
+                if ((bool)install(confirmation)["quit"] || launches != 1)
+                    throw new Exception("A stale answer cannot launch the installer even with VPN off.");
+                if (!(bool)install(null)["quit"] || launches != 2)
+                    throw new Exception("With VPN off retry launches without a question.");
+                running = true;
+                confirmation = (string)install(null)["confirm_update"];
+                File.WriteAllText(package, "xyz");
+                if ((bool)install(confirmation)["quit"] || launches != 2)
+                    throw new Exception("A changed package must not launch after confirmation.");
+            }
+            finally { File.Delete(package); }
 
             // Only the uninstaller the package recorded for this very copy.
             const string programFiles = @"C:\Program Files";
@@ -406,23 +460,6 @@ namespace Commutator
                 WindowsUninstaller.Find(@"C:\Users\Public\unins000.exe", @"C:\Program Files\Commutator", app, programFiles) != null ||
                 WindowsUninstaller.Find("", @"C:\Program Files\Commutator", app, programFiles) != null)
                 throw new Exception("Another copy's or another path's uninstaller must not run elevated.");
-            Equal("Удалить Коммутатор?", WindowsUninstaller.Question);
-            foreach (string warning in new[] { "VPN отключится", "профили VPN", "сохранённые пароли", "настройки", "правила маршрутизации" })
-                if (!WindowsUninstaller.Consequences.Contains(warning))
-                    throw new Exception("Missing uninstall warning: " + warning);
-            // A WinForms context on the test runner would strand later async continuations without a message loop.
-            var context = SynchronizationContext.Current;
-            try
-            {
-                using (var dialog = WindowsUninstaller.Confirmation(AppDomain.CurrentDomain.BaseDirectory))
-                {
-                    if (dialog.AcceptButton != dialog.CancelButton || dialog.CancelButton.DialogResult != System.Windows.Forms.DialogResult.Cancel)
-                        throw new Exception("Enter and Escape must cancel removal by default.");
-                    Equal("Отмена", ((System.Windows.Forms.Button)dialog.CancelButton).Text);
-                }
-            }
-            finally { SynchronizationContext.SetSynchronizationContext(context); }
-
             // A folder an operator can change would let UAC run their file.
             if (!WindowsUninstaller.AdministratorsOnly(Environment.SystemDirectory))
                 throw new Exception("System32 is changed only by administrators.");

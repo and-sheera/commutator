@@ -675,6 +675,7 @@ component ModalContent inherits ScrollView {
 }
 
 export enum TrayState { off, transition, protected, degraded, error }
+export enum DialogKind { message, notes, update, uninstall }
 
 // The menu bar menu of the SwiftUI app, in a native menu: state and the main switch, what needs
 // the user's attention, the directions, how sites see you, then the window and quitting.
@@ -776,6 +777,7 @@ export component DesktopWindow inherits Window {
     in property <string> error;
     // A failed action the user may close; a lost service is not theirs to close.
     in property <bool> error-dismissable;
+    in property <DialogKind> dialog-kind;
     in property <string> dialog-title;
     in property <string> dialog-text;
     in property <[string]> dialog-buttons;
@@ -1038,7 +1040,7 @@ export component DesktopWindow inherits Window {
         }
     }
 
-    HorizontalLayout {
+    page-body := HorizontalLayout {
         x: 0px;
         Rectangle {
             width: root.width < 900px ? 166px : 202px;
@@ -2079,7 +2081,8 @@ export component DesktopWindow inherits Window {
         x: 0;
         y: 0;
         width: root.width;
-        height: root.height;
+        // Slint excludes the in-window menu bar from root.height, but popups start above it.
+        height: root.height + page-body.absolute-position.y;
 
         dialog-keys := FocusScope {
             forward-focus: cancel;
@@ -2092,17 +2095,34 @@ export component DesktopWindow inherits Window {
             }
             Rectangle { background: Ink.scrim; }
             ModalCard {
-                width: min(500px, parent.width - 32px);
+                width: min(root.dialog-kind == DialogKind.notes ? 580px : 500px, parent.width - 32px);
                 height: dialog-body.preferred-height;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 accessible-label: root.dialog-title;
                 dialog-body := VerticalLayout {
                     padding: 24px;
-                    spacing: 12px;
-                    ModalContent {
+                    spacing: root.dialog-kind == DialogKind.message ? 12px : 16px;
+                    if root.dialog-kind != DialogKind.message: ModalTitle { title: root.dialog-title; }
+                    if root.dialog-kind == DialogKind.message: ModalContent {
                         limit: root.modal-content-limit;
                         ModalTitle { title: root.dialog-title; }
+                        Hint { text: root.dialog-text; }
+                    }
+                    if root.dialog-kind == DialogKind.notes: ModalContent {
+                        limit: root.height - 230px;
+                        Text { text: root.dialog-text; color: Ink.title; wrap: word-wrap; }
+                    }
+                    if root.dialog-kind == DialogKind.update || root.dialog-kind == DialogKind.uninstall: ModalContent {
+                        limit: root.height - 230px;
+                        Text {
+                            text: root.dialog-kind == DialogKind.update
+                                ? "Пока идёт обновление, трафик пойдёт без VPN. Обычно это занимает до минуты."
+                                : "VPN отключится. Отменить удаление после запуска нельзя.";
+                            color: root.dialog-kind == DialogKind.update ? Ink.warning : Ink.error;
+                            font-weight: FontWeight.semi-bold;
+                            wrap: word-wrap;
+                        }
                         Hint { text: root.dialog-text; }
                     }
                     Divider {}

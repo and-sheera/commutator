@@ -31,7 +31,7 @@ namespace Commutator
         // What the page shows of a saved VPN, read once until a profile changes.
         private readonly Dictionary<string, Choice> profileDetails = new Dictionary<string, Choice>(StringComparer.Ordinal);
         private readonly DesktopPings pings;
-        private readonly WindowsUpdater updater = new WindowsUpdater();
+        private readonly WindowsUpdater updater;
         private readonly int parentId;
         private readonly Func<string[], string[]> pipe;
         private readonly OverviewChecks overview;
@@ -52,13 +52,11 @@ namespace Commutator
         private static readonly string LoginCommand = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CommutatorDesktop.exe") + "\"";
         private string catalogVersion;
 
-        internal DesktopClient(Func<string[], string[]> pipe, Func<Uri, OverviewChecks.Response> fetch,
-            Func<DesktopPings.Target, long?> probe = null)
-            : this(0, pipe, fetch, probe) { }
-
-        private DesktopClient(int parentId = 0, Func<string[], string[]> pipe = null,
-            Func<Uri, OverviewChecks.Response> fetch = null, Func<DesktopPings.Target, long?> probe = null)
+        internal DesktopClient(Func<string[], string[]> pipe = null,
+            Func<Uri, OverviewChecks.Response> fetch = null, Func<DesktopPings.Target, long?> probe = null,
+            WindowsUpdater updater = null, int parentId = 0)
         {
+            this.updater = updater ?? new WindowsUpdater();
             this.parentId = parentId;
             this.pipe = pipe ?? (fields => RoutingService.SendAsync(fields).GetAwaiter().GetResult());
             overview = new OverviewChecks(fetch, DescribeSiteRoute);
@@ -94,7 +92,7 @@ namespace Commutator
             using (var context = new ApplicationContext())
             using (var ui = new Control())
             {
-                var client = new DesktopClient(parentId);
+                var client = new DesktopClient(parentId: parentId);
                 System.Threading.Tasks.Task.Run(() => client.SyncLogin());
                 var handle = ui.Handle;
                 Action<string> write = message =>
@@ -192,7 +190,9 @@ namespace Commutator
                 case "update_check":
                 case "update_download":
                 case "update_install":
-                    return Update(request.op, owner);
+                    // Replies run on separate workers. A check or download invalidates pending consent.
+                    lock (updater)
+                        return Update(request);
                 case "poll":
                 case "snapshot":
                     // «Трафик» is asked of the service only while it is shown: up to a thousand rows.
@@ -225,13 +225,12 @@ namespace Commutator
                     Send("subscription.set-agent", request.text ?? "");
                     break;
                 case "release_notes":
-                    var notes = updater.ReleaseNotes();
-                    MessageBox.Show(owner, notes.Item2, notes.Item1, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return new ClientReply();
+                    lock (updater)
+                        return new ClientReply { release_notes = updater.ReleaseNotes() };
                 case "manage":
-                    if (request.task != "uninstall")
+                    if (request.task != "uninstall" || !request.confirmed || parentId == 0)
                         throw new OpenVpnSessionException("Действие недоступно в Windows.");
-                    if (WindowsUninstaller.Start(owner))
+                    if (WindowsUninstaller.Start())
                         return new ClientReply { quit = true };
                     break;
                 case "set_traffic":
@@ -359,8 +358,9 @@ namespace Commutator
             return new { networks, domains, dns = new string[0] };
         }
 
-        private ClientReply Update(string operation, IWin32Window owner)
+        private ClientReply Update(Request request)
         {
+            string operation = request.op;
             try
             {
                 switch (operation)
@@ -372,8 +372,11 @@ namespace Commutator
                     default:
                         if (parentId == 0)
                             throw new OpenVpnSessionException("Откройте окно Коммутатора для установки обновления.");
-                        bool started = updater.Install(owner, parentId,
-                            Send("directions.desktop-status")[0] != RoutingController.Off);
+                        string confirmation;
+                        bool started = updater.Install(parentId, request.version, request.confirmation,
+                            () => Send("directions.desktop-status")[0] != RoutingController.Off, out confirmation);
+                        if (confirmation != null)
+                            return new ClientReply { confirm_update = confirmation, update = updater.Current("") };
                         return new ClientReply { quit = started, update = updater.Current(started
                             ? "Запускается установка обновления…" : "Установка отменена. Пакет готов к повторной попытке.") };
                 }
@@ -1137,6 +1140,8 @@ namespace Commutator
             public string site_rule_host { get; set; }
             public object site_rule { get; set; }
             public WindowsUpdater.Status update { get; set; }
+            public object release_notes { get; set; }
+            public string confirm_update { get; set; }
             public bool quit { get; set; }
             public int? choice { get; set; }
         }
@@ -1145,6 +1150,9 @@ namespace Commutator
         {
             public long seq { get; set; }
             public string op { get; set; }
+            public string version { get; set; }
+            public string confirmation { get; set; }
+            public bool confirmed { get; set; }
             public long owner { get; set; }
             public bool enabled { get; set; }
             public bool subscription { get; set; }
