@@ -61,12 +61,17 @@ function Test-ShortcutReplacement([string]$Path) {
 
 $null = [IO.Directory]::CreateDirectory($directory)
 try {
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    $link.TargetPath = $desktopExe
+    $link.Save()
+    $original = [IO.File]::ReadAllBytes($shortcut)
     foreach ($step in 'Install', 'Update') {
-        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
-        $link.TargetPath = $desktopExe
-        $link.Save()
         if ($step -eq 'Install') { Test-ShortcutReplacement $shortcut }
-        else { Set-NotificationShortcut $shortcut }
+        else {
+            # Saving an existing link with WScript preserves its identity and would mask a skipped update.
+            [IO.File]::WriteAllBytes($shortcut, $original)
+            Set-NotificationShortcut $shortcut
+        }
         $item = (New-Object -ComObject Shell.Application).NameSpace($directory).ParseName('Commutator.lnk')
         if ($item.ExtendedProperty('System.AppUserModel.ID') -cne 'Commutator.Desktop' -or
             [guid]$item.ExtendedProperty('System.AppUserModel.ToastActivatorCLSID') -ne [guid]'C78A7618-90A6-4DC6-BAC0-50582BDBB57A') {
