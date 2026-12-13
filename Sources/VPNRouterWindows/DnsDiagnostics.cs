@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Net.NetworkInformation;
 
 namespace Commutator
 {
@@ -9,7 +10,8 @@ namespace Commutator
     {
         NoUpstream, Busy, NoResolvers, ResolverIo, InvalidReply, Socket, UpstreamChanged,
         AnswerRejected, Windows, AddressConflict, RouteConflict, AddRoute, RouteNotSelected,
-        ResolverRouteNotSelected, AnswerRouteNotSelected, AnswerBlocked, NoIPv6Gateway, ResolverMismatch, IPv6GatewayLookupFailed
+        ResolverRouteNotSelected, AnswerRouteNotSelected, AnswerBlocked, NoIPv6Gateway, ResolverMismatch, IPv6GatewayLookupFailed,
+        TunnelAddressUnavailable
     }
 
     internal enum DnsTransport { Udp, Tcp, Tunnel }
@@ -62,6 +64,11 @@ namespace Commutator
         {
             Record(DnsFailure.ResolverMismatch, expected, 0, string.Format(CultureInfo.InvariantCulture,
                 " candidateInterface={0} socketInterface=none", candidate));
+        }
+
+        public void RecordTunnelAddress(uint index, DuplicateAddressDetectionState state)
+        {
+            Record(DnsFailure.TunnelAddressUnavailable, index, 0, " addressState=" + state);
         }
 
         public void RecordRoute(DnsFailure stage, uint index, bool ipv6, int minimumPrefix, RouteSelection selected)

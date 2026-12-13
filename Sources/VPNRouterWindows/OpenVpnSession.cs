@@ -261,17 +261,27 @@ namespace Commutator
                                 routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key) && !changedProfiles.Contains(pair.Key)));
                             bool complete = await pool.ApplyAsync(desired, startTunnel, stopTunnel, changedProfiles,
                                 configured ? null : beforeDnsRetry);
-                            if (!configured && !await PrepareTunnelsAsync(pool.Items.Values, reserve,
-                                () => settings == updates.Current, stop))
-                            {
-                                await stopOrphans();
-                                continue;
-                            }
-                            routing.Configure(settings, paths());
                             if (!configured)
+                            {
+                                Func<bool> current = () => settings == updates.Current && !updates.Stopping;
+                                Action refresh = () =>
+                                {
+                                    foreach (var tunnel in pool.Items.Values)
+                                        tunnel.Refresh(address => reserve(tunnel, address));
+                                };
+                                if (!await PrepareTunnelsAsync(pool.Items.Values, reserve, current, stop) ||
+                                    !await routing.ConfigureInitialAsync(settings, paths(), current, stop, refresh))
+                                {
+                                    await stopOrphans();
+                                    continue;
+                                }
                                 await routing.StartDnsAsync();
+                            }
                             else
+                            {
+                                routing.Configure(settings, paths());
                                 await SplitRoutingSession.FlushDnsAsync();
+                            }
                             configured = true;
                             applicationError = complete ? null : "Не удалось разрешить имя одного из серверов VPN.";
                         }
@@ -302,6 +312,8 @@ namespace Commutator
                             continue;
                         var tunnel = pair.Value;
                         changed |= tunnel.Refresh(address => reserve(tunnel, address));
+                        var wireGuard = tunnel as WireGuardTunnel;
+                        if (wireGuard != null) wireGuard.ReportAddressFailure(updates.Diagnostics);
                         states[pair.Key] = tunnel.Upstream.Connected ? "Подключён" : tunnel.HasExited
                             ? await tunnel.ExitMessageAsync() : tunnel.DisconnectedMessage;
                     }

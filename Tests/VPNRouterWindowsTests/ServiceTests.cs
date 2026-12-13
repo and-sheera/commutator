@@ -53,8 +53,12 @@ namespace Commutator
                 HandlesDnsBurst();
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
+                ChecksWireGuardAddresses();
                 WaitsForInitialTunnels(true);
                 WaitsForInitialTunnels(false);
+                WaitsForInitialResolverRoute();
+                EndsInitialResolverWait();
+                RejectsWrongInitialResolverRoute();
                 EndsInitialWaitOnFailureOrCancellation();
                 ReportsACheckedSiteToTheWindow();
                 AddsCheckedHostsThroughTheDesktopClient();
@@ -581,12 +585,36 @@ namespace Commutator
             public override void Dispose() { }
         }
 
+        private static void ChecksWireGuardAddresses()
+        {
+            var v4 = IPAddress.Parse("192.0.2.7");
+            var v6 = IPAddress.Parse("2001:db8::7");
+            var addresses = new[] { v4, v6 };
+            foreach (var address in addresses)
+                foreach (DuplicateAddressDetectionState state in Enum.GetValues(typeof(DuplicateAddressDetectionState)))
+                {
+                    var actual = WireGuardTunnel.AddressState(addresses, candidate =>
+                        candidate.Equals(address) ? state : DuplicateAddressDetectionState.Preferred);
+                    Equal(state.ToString(), actual.ToString());
+                }
+            var conflict = WireGuardTunnel.AddressState(addresses, address => address.Equals(v4) ?
+                DuplicateAddressDetectionState.Tentative : DuplicateAddressDetectionState.Duplicate);
+            Equal("Duplicate", conflict.ToString());
+            var diagnostics = new DnsDiagnostics();
+            diagnostics.RecordTunnelAddress(55, conflict);
+            if (!diagnostics.Snapshot().Single().EndsWith("TunnelAddressUnavailable interface=55 code=0 addressState=Duplicate",
+                StringComparison.Ordinal))
+                throw new Exception("Missing address conflict in diagnostics.");
+        }
+
         private static void WaitsForInitialTunnels(bool workFirst)
         {
             using (var trial = new RoutingTrial())
             {
                 var work = new StartingTunnel(11, workFirst ? 1 : 3, "198.51.100.53");
                 var personal = new StartingTunnel(12, workFirst ? 3 : 1, "198.51.100.54");
+                trial.Network.StartingResolver = personal.Upstream.AdapterDns.Single();
+                trial.Network.HostUnreachableLookups = 1;
                 var tunnels = new[] { work, personal };
                 string firstDns = "";
                 var service = new RoutingController(trial.folder, async (updates, stop, status) =>
@@ -598,7 +626,9 @@ namespace Commutator
                     var paths = new Dictionary<string, DnsUpstream> {
                         { settings.Items[0].Profile, work.Upstream }, { settings.Items[1].Profile, personal.Upstream }
                     };
-                    trial.Session.Configure(settings, paths);
+                    if (!await trial.Session.ConfigureInitialAsync(settings, paths, () => settings == updates.Current, stop,
+                        () => { foreach (var tunnel in tunnels) tunnel.Refresh(null); }))
+                        return;
                     firstDns = string.Join("|", new[] { RoutingTrial.Work, RoutingTrial.Personal, RoutingTrial.Direct }
                         .Select(name => trial.Session.SelectDns(name).Servers.Single().Index));
                     updates.Applied = settings;
@@ -622,12 +652,107 @@ namespace Commutator
                     var first = service.Dispatch(new[] { "directions.desktop-status" });
                     Equal("Connected|Ready|Ready|Ready", first[2] + "|" + first[6] + "|" + first[9] + "|" + first[12]);
                     Equal("11|12|7", firstDns);
+                    Equal("0", trial.Diagnostics.Snapshot().Length.ToString());
                     var report = service.Dispatch(new[] { "directions.diagnostic-report" });
                     if (report.Any(line => line.Contains("работает частично")) ||
                         !report[2].Contains("«Личный» (AmneziaWG): подключён"))
                         throw new Exception("Unexpected initial VPN status: " + report[2]);
                 }
                 finally { service.BeginShutdown().GetAwaiter().GetResult(); }
+            }
+        }
+
+        private static void WaitsForInitialResolverRoute()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var resolver = IPAddress.Parse("198.51.100.54");
+                var personal = new DnsUpstream(55) { Connected = true, AdapterDns = new[] { resolver } };
+                var settings = new RoutingDirections("personal", new[] {
+                    new RoutingDirection("personal", "Личный", true, "personal.conf", "")
+                });
+                trial.Network.StartingResolver = resolver;
+                trial.Network.HostUnreachableLookups = 4;
+                var paths = new Dictionary<string, DnsUpstream> { { "personal.conf", personal } };
+                bool refreshed = false;
+                var startup = trial.Session.ConfigureInitialAsync(settings, paths, () => true, CancellationToken.None,
+                    () => refreshed = true);
+                if (trial.Session.SelectUpstream(RoutingTrial.Personal) != null || trial.Network.Policy.Fallback != 0)
+                    throw new Exception("Traffic or DNS was published before Windows selected the resolver route.");
+                if (!startup.GetAwaiter().GetResult() || !refreshed) throw new Exception("Tunnel readiness was not rechecked.");
+                if (personal.Servers.Length == 0 || trial.Session.PendingDirections().Any() ||
+                    trial.Diagnostics.Snapshot().Length != 0)
+                    throw new Exception("Premature DNS startup: " + string.Join(" | ", trial.Diagnostics.Snapshot()));
+                Equal("55", personal.Servers.Single().Index.ToString());
+                Equal("0", trial.Network.CapturedRouteTables.ToString());
+
+                // A later failure on the same adapter must be visible immediately.
+                trial.Network.HostUnreachableLookups = 20;
+                trial.Session.Configure(settings, paths);
+                Equal("0", personal.Servers.Length.ToString());
+                Equal("1", trial.Network.CapturedRouteTables.ToString());
+            }
+        }
+
+        private static void EndsInitialResolverWait()
+        {
+            using (var trial = new RoutingTrial())
+            using (var stop = new CancellationTokenSource())
+            {
+                var resolver = IPAddress.Parse("198.51.100.54");
+                var personal = new DnsUpstream(55) { Connected = true, AdapterDns = new[] { resolver } };
+                var settings = new RoutingDirections("personal", new[] {
+                    new RoutingDirection("personal", "Личный", true, "personal.conf", "")
+                });
+                var paths = new Dictionary<string, DnsUpstream> { { "personal.conf", personal } };
+                trial.Network.StartingResolver = resolver;
+                trial.Network.HostUnreachableLookups = 100;
+                Action unexpected = () => { throw new Exception("Refreshed a cancelled session."); };
+                var pending = trial.Session.ConfigureInitialAsync(settings, paths, () => true, stop.Token, unexpected);
+                stop.Cancel();
+                try { pending.GetAwaiter().GetResult(); throw new Exception("Ignored cancellation during DNS startup."); }
+                catch (OperationCanceledException) { }
+
+                bool current = true;
+                pending = trial.Session.ConfigureInitialAsync(settings, paths, () => current, CancellationToken.None, unexpected);
+                current = false;
+                if (pending.GetAwaiter().GetResult() || trial.Network.Policy.Fallback != 0 ||
+                    trial.Session.SelectUpstream(RoutingTrial.Personal) != null || trial.Diagnostics.Snapshot().Any())
+                    throw new Exception("A superseded configuration published routes or DNS.");
+
+                if (!trial.Session.ConfigureInitialAsync(settings, paths, () => true, CancellationToken.None, () => { }, timeoutMs: 0)
+                    .GetAwaiter().GetResult() || trial.Session.SelectUpstream(RoutingTrial.Personal).Servers.Any() ||
+                    !trial.Session.PendingDirections().Contains(settings.Items[0]))
+                    throw new Exception("A persistent DNS failure must leave the direction pending without a resolver.");
+                var report = trial.Diagnostics.Snapshot();
+                if (!report.Any(line => line.Contains("RouteNotSelected interface=55 code=1232")) ||
+                    !report.Any(line => line.Contains("ResolverRouteSnapshot interface=55") && line.Contains("exactRouteCode=0")))
+                    throw new Exception("A persistent route failure lost its diagnostics.");
+                trial.Network.HostUnreachableLookups = 0;
+                trial.Session.RetryRoutes();
+                Equal("55", personal.Servers.Single().Index.ToString());
+                if (!trial.Diagnostics.Snapshot().Any(line => line.Contains("ResolverRouteRecovered interface=55")))
+                    throw new Exception("Missing resolver recovery after timeout.");
+            }
+        }
+
+        private static void RejectsWrongInitialResolverRoute()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var resolver = IPAddress.Parse("198.51.100.54");
+                var personal = new DnsUpstream(55) { Connected = true, AdapterDns = new[] { resolver } };
+                var settings = new RoutingDirections("personal", new[] {
+                    new RoutingDirection("personal", "Личный", true, "personal.conf", "")
+                });
+                trial.Network.RedirectedHost = resolver;
+                var paths = new Dictionary<string, DnsUpstream> { { "personal.conf", personal } };
+                var startup = trial.Session.ConfigureInitialAsync(settings, paths, () => true, CancellationToken.None,
+                    () => { throw new Exception("A different interface must not trigger the startup wait."); });
+                if (!startup.GetAwaiter().GetResult() || personal.Servers.Any() ||
+                    !trial.Diagnostics.Snapshot().Any(line => line.Contains("ResolverRouteNotSelected interface=55") &&
+                        line.Contains("selectedInterface=25")))
+                    throw new Exception("A resolver on the wrong interface was accepted or not reported.");
             }
         }
 
@@ -2504,6 +2629,8 @@ namespace Commutator
         {
             public IPAddress Watched;
             public IPAddress Unreachable;
+            public IPAddress StartingResolver;
+            public int HostUnreachableLookups;
             public int IPv6Lookups, IPv6Invalidations;
             public IPAddress FailNextAdd, FailNextRemoval;
             public IPAddress FailNextPermit;
@@ -2639,6 +2766,12 @@ namespace Commutator
             {
                 if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) IPv6Lookups++;
                 if (address.Equals(Unreachable)) return new RouteSelection(1231, 0, -1);
+                if (address.Equals(StartingResolver) && HostUnreachableLookups > 0 &&
+                    Routes.Any(route => route.IsHost && route.Address.Equals(address)))
+                {
+                    HostUnreachableLookups--;
+                    return new RouteSelection(1232, 0, -1);
+                }
                 if (address.Equals(RedirectedHost))
                     return new RouteSelection(0, 25, 1);
                 var best = Routes.Where(route => new IPPrefix(route.Address, route.Prefix).Contains(address))

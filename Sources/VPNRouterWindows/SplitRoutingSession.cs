@@ -47,7 +47,7 @@ namespace Commutator
         // cannot read, and would then fail to start after a rollback.
         private const string RouteFile = "routes.v1", RouteFile6 = "routes6.v1";
         private const string RouteNotSelected = "Windows не выбрала маршрут нужного направления.";
-        private const uint NotFound = 1168, AlreadyExists = 5010, NetworkUnreachable = 1231;
+        private const uint NotFound = 1168, AlreadyExists = 5010, NetworkUnreachable = 1231, HostUnreachable = 1232;
         private static readonly IPAddress[] HalfNetworks = { IPAddress.Any, IPAddress.Parse("128.0.0.0") };
         private static readonly IPAddress[] HalfNetworks6 = { IPAddress.IPv6Any, IPAddress.Parse("8000::") };
         private readonly object gate = new object();
@@ -63,6 +63,8 @@ namespace Commutator
         private readonly HashSet<IPAddress> pendingPaths = new HashSet<IPAddress>();
         private readonly HashSet<ManagedRoute> routes = new HashSet<ManagedRoute>();
         private readonly HashSet<ManagedRoute> retryRoutes = new HashSet<ManagedRoute>();
+        private List<IPAddress> startingResolvers;
+        private bool WaitingForResolvers { get { return startingResolvers != null && startingResolvers.Count != 0; } }
         private Dictionary<string, DnsUpstream> upstreams = new Dictionary<string, DnsUpstream>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<IPAddress, int> endpoints = new Dictionary<IPAddress, int>();
         private RoutingPolicy policy;
@@ -303,6 +305,42 @@ namespace Commutator
                 rules.Networks6);
         }
 
+        internal async Task<bool> ConfigureInitialAsync(RoutingDirections settings,
+            IEnumerable<KeyValuePair<string, DnsUpstream>> tunnels, Func<bool> isCurrent, CancellationToken stop,
+            Action refreshTunnels, int timeoutMs = 3000)
+        {
+            // A handshake can precede Windows selecting the tunnel's newly installed DNS /32.
+            // Keep the transition filters closed and wait outside the lock so shutdown can revoke them.
+            var waiting = new List<IPAddress>();
+            lock (gate)
+            {
+                stop.ThrowIfCancellationRequested();
+                if (!isCurrent()) return false;
+                startingResolvers = waiting;
+                try { Configure(settings, tunnels); }
+                finally { startingResolvers = null; }
+            }
+            if (waiting.Count == 0) return true;
+
+            var elapsed = Stopwatch.StartNew();
+            while (elapsed.ElapsedMilliseconds < timeoutMs)
+            {
+                await Task.Delay(250, stop);
+                if (!isCurrent()) return false;
+                if (!waiting.Any(address => system.BestRoute(address).Code == HostUnreachable))
+                    break;
+            }
+            // Revalidate the whole policy, including adapter identity. Persistent failures
+            // now follow the usual diagnostic and retry path.
+            stop.ThrowIfCancellationRequested();
+            if (!isCurrent()) return false;
+            refreshTunnels();
+            stop.ThrowIfCancellationRequested();
+            if (!isCurrent()) return false;
+            Configure(settings, tunnels);
+            return true;
+        }
+
         public void Configure(RoutingDirections settings, IEnumerable<KeyValuePair<string, DnsUpstream>> tunnels)
         {
             lock (gate)
@@ -366,6 +404,7 @@ namespace Commutator
                     GetBinding(address);
 
                 ApplyPaths(true);
+                if (WaitingForResolvers) return;
                 UpdateResolvers(newPolicy: true);
                 policyReady = true;
             }
@@ -964,6 +1003,7 @@ namespace Commutator
                     throw;
                 }
                 ReplaceRoutes(changes);
+                if (WaitingForResolvers) return;
                 InstallPolicy(ConfirmedPolicy(), Array.Empty<IPAddress>());
             }
             else
@@ -1208,6 +1248,13 @@ namespace Commutator
             }
             if (!route.IsHost) return system.RouteExists(route);
             var selected = interfaceBound ? system.BestRouteOnInterface(route.Address, route.Index) : system.BestRoute(route.Address);
+            DnsUpstream resolver;
+            if (startingResolvers != null && selected.Code == HostUnreachable && route.Index != direct.Index &&
+                resolvers.TryGetValue(route.Address, out resolver) && resolver.Index == route.Index && system.RouteExists(route))
+            {
+                startingResolvers.Add(route.Address);
+                return false;
+            }
             return UsesExpectedRoute(route.Address, route.Index, DnsFailure.RouteNotSelected, selected, 2);
         }
 

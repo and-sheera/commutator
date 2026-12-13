@@ -23,6 +23,9 @@ namespace Commutator
         private readonly string directory;
         private readonly Stopwatch pollInterval = new Stopwatch();
         private string adapterId, cli;
+        private IPAddress[] addresses;
+        private DuplicateAddressDetectionState addressState;
+        private DuplicateAddressDetectionState? reportedAddressState;
         private Task<long> handshake;
         private long lastHandshake;
         private bool exited;
@@ -95,6 +98,7 @@ namespace Commutator
                             if (ipv4 != null && config.Addresses.All(address => properties.UnicastAddresses.Any(entry => entry.Address.Equals(address))))
                             {
                                 adapterId = adapter.Id;
+                                addresses = config.Addresses;
                                 Upstream = new DnsUpstream((uint)ipv4.Index) { AdapterDns = config.Dns, SupportsIPv6 = config.SupportsIPv6 };
                                 if (WindowsIPv4.ReadRoutes().Any(route => route.InterfaceIndex == Index && route.Mask == 0))
                                     throw new OpenVpnSessionException("Движок AmneziaWG установил собственный шлюз IPv4.");
@@ -111,6 +115,44 @@ namespace Commutator
         }
 
         public override bool HasExited { get { return exited; } }
+        public override bool StartupFailed { get { return exited || addressState == DuplicateAddressDetectionState.Duplicate; } }
+
+        public override string DisconnectedMessage
+        {
+            get
+            {
+                if (addressState == DuplicateAddressDetectionState.Duplicate)
+                    return "Windows обнаружила конфликт адресов VPN";
+                return addressState == DuplicateAddressDetectionState.Preferred ? base.DisconnectedMessage :
+                    "Windows не подтвердила адрес VPN";
+            }
+        }
+
+        // The engine can exchange handshakes through the physical adapter while Windows
+        // is still checking the source addresses inside the tunnel.
+        internal static DuplicateAddressDetectionState AddressState(IPAddress[] expected,
+            Func<IPAddress, DuplicateAddressDetectionState> lookup)
+        {
+            var result = DuplicateAddressDetectionState.Preferred;
+            foreach (var address in expected)
+            {
+                var state = lookup(address);
+                if (state == DuplicateAddressDetectionState.Duplicate) return state;
+                if (state != DuplicateAddressDetectionState.Preferred) result = state;
+            }
+            return result;
+        }
+
+        internal void ReportAddressFailure(DnsDiagnostics diagnostics)
+        {
+            if (exited || addressState == DuplicateAddressDetectionState.Preferred)
+                reportedAddressState = null;
+            else if (reportedAddressState != addressState)
+            {
+                diagnostics.RecordTunnelAddress(Index, addressState);
+                reportedAddressState = addressState;
+            }
+        }
 
         public override Task<string> ExitMessageAsync()
         {
@@ -132,9 +174,20 @@ namespace Commutator
                 pollInterval.Restart();
             }
             var adapter = FindAdapter(name);
+            addressState = DuplicateAddressDetectionState.Invalid;
+            if (!exited && adapter != null && adapter.Id == adapterId && adapter.OperationalStatus == OperationalStatus.Up)
+            {
+                var properties = adapter.GetIPProperties();
+                var ipv4 = properties.GetIPv4Properties();
+                if (ipv4 != null && ipv4.Index == Index)
+                    addressState = AddressState(addresses, address =>
+                    {
+                        var entry = properties.UnicastAddresses.FirstOrDefault(item => item.Address.Equals(address));
+                        return entry == null ? DuplicateAddressDetectionState.Invalid : entry.DuplicateAddressDetectionState;
+                    });
+            }
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            bool connected = !exited && adapter != null && adapter.Id == adapterId &&
-                adapter.OperationalStatus == OperationalStatus.Up && lastHandshake > 0 &&
+            bool connected = addressState == DuplicateAddressDetectionState.Preferred && lastHandshake > 0 &&
                 now - lastHandshake >= -5 && now - lastHandshake < 180;
             bool changed = connected != Upstream.Connected;
             Upstream.Connected = connected;
