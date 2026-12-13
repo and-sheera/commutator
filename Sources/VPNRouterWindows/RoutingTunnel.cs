@@ -14,6 +14,7 @@ namespace Commutator
         public bool WasRequested { get; protected set; }
         public virtual string DisconnectedMessage { get { return "Нет подключения"; } }
         public abstract bool HasExited { get; }
+        public virtual bool StartupFailed { get { return HasExited; } }
         public abstract Task<string> ExitMessageAsync();
         public abstract bool Refresh(Action<IPAddress> reserve);
         public abstract bool IsRestored();

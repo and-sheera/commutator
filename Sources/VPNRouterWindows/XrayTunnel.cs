@@ -104,6 +104,7 @@ namespace Commutator
         }
 
         public override bool HasExited { get { return process != null && process.WaitForExit(0); } }
+        public override bool StartupFailed { get { return HasExited || misses >= 2; } }
         public override string DisconnectedMessage
         {
             get { return misses >= 2 ? "Сервер Xray не отвечает" : "Подключение к Xray…"; }

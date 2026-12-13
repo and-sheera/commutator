@@ -35,6 +35,41 @@ namespace Commutator
         private const uint EntireIPv4 = 0;
         private static readonly uint HalfMask = BitConverter.ToUInt32(new byte[] { 128, 0, 0, 0 }, 0);
 
+        internal static async Task<bool> PrepareTunnelsAsync(IEnumerable<RoutingTunnel> tunnels,
+            Action<RoutingTunnel, IPAddress> reserve, Func<bool> isCurrent, CancellationToken stop, int timeoutMs = 30000)
+        {
+            // The first refresh only starts the handshake query or Xray probe. Keep the
+            // bootstrap guard until we can select the initial routes and DNS together.
+            var elapsed = Stopwatch.StartNew();
+            while (isCurrent())
+            {
+                stop.ThrowIfCancellationRequested();
+                bool waiting = false;
+                foreach (var tunnel in tunnels)
+                {
+                    tunnel.Refresh(address => reserve(tunnel, address));
+                    // A nested administrator config must still select its endpoint before NRPT.
+                    if (tunnel.Endpoints.Count == 0)
+                    {
+                        if (tunnel.HasExited)
+                            throw new OpenVpnSessionException(await tunnel.ExitMessageAsync());
+                        if (elapsed.Elapsed >= TimeSpan.FromSeconds(45))
+                            throw new OpenVpnSessionException("OpenVPN не выбрал доступный адрес сервера IPv4.");
+                        waiting = true;
+                    }
+                    else if (!tunnel.Upstream.Connected && !tunnel.StartupFailed && elapsed.ElapsedMilliseconds < timeoutMs)
+                        waiting = true;
+                }
+                if (!waiting)
+                {
+                    stop.ThrowIfCancellationRequested();
+                    return isCurrent();
+                }
+                await Task.Delay(250, stop);
+            }
+            return false;
+        }
+
         public static async Task RunDirectionsAsync(string catalog, VpnProfiles profiles, RoutingUpdates updates, CancellationToken stop,
             Action<string, string[]> showStatus)
         {
@@ -226,23 +261,11 @@ namespace Commutator
                                 routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key) && !changedProfiles.Contains(pair.Key)));
                             bool complete = await pool.ApplyAsync(desired, startTunnel, stopTunnel, changedProfiles,
                                 configured ? null : beforeDnsRetry);
-                            if (!configured)
+                            if (!configured && !await PrepareTunnelsAsync(pool.Items.Values, reserve,
+                                () => settings == updates.Current, stop))
                             {
-                                // An administrator profile can delegate server selection to a nested config.
-                                // Let those names resolve before NRPT sends queries to the routing policy.
-                                var transportWait = Stopwatch.StartNew();
-                                while (pool.Items.Values.Any(tunnel => tunnel.Endpoints.Count == 0))
-                                {
-                                    foreach (var tunnel in pool.Items.Values.OfType<Tunnel>().Where(item => item.Endpoints.Count == 0))
-                                    {
-                                        tunnel.ReserveObservedEndpoint(address => reserve(tunnel, address));
-                                        if (tunnel.Endpoints.Count == 0 && tunnel.HasExited)
-                                            throw new OpenVpnSessionException(await tunnel.ExitMessageAsync());
-                                    }
-                                    if (transportWait.Elapsed >= TimeSpan.FromSeconds(45))
-                                        throw new OpenVpnSessionException("OpenVPN не выбрал доступный адрес сервера IPv4.");
-                                    await Task.Delay(250, stop);
-                                }
+                                await stopOrphans();
+                                continue;
                             }
                             routing.Configure(settings, paths());
                             if (!configured)
@@ -427,6 +450,7 @@ namespace Commutator
             public string AdapterName { get { return adapterName; } }
             private Task<string> Finished { get; set; }
             public override bool HasExited { get { return Finished != null && Finished.IsCompleted; } }
+            public override bool StartupFailed { get { return HasExited || ruleReader.FailureMessage != null; } }
 
             public Tunnel(string adapterName, bool useTap)
             {
@@ -499,7 +523,7 @@ namespace Commutator
                 return ruleReader.FailureMessage ?? exitMessage ?? "OpenVPN завершил подключение.";
             }
 
-            public bool ReserveObservedEndpoint(Action<IPAddress> reserve)
+            private bool ReserveObservedEndpoint(Action<IPAddress> reserve)
             {
                 ruleReader.Read();
                 var remote = ruleReader.RemoteAddress;

@@ -53,6 +53,9 @@ namespace Commutator
                 HandlesDnsBurst();
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
+                WaitsForInitialTunnels(true);
+                WaitsForInitialTunnels(false);
+                EndsInitialWaitOnFailureOrCancellation();
                 ReportsACheckedSiteToTheWindow();
                 AddsCheckedHostsThroughTheDesktopClient();
                 Console.WriteLine("OK: site diagnostics separate policy, DNS and TCP.");
@@ -551,6 +554,110 @@ namespace Commutator
             Equal("0", DesktopClient.Answer(System.Windows.Forms.DialogResult.Yes, 3).ToString());
             Equal("1", DesktopClient.Answer(System.Windows.Forms.DialogResult.No, 3).ToString());
             Equal("2", DesktopClient.Answer(System.Windows.Forms.DialogResult.Cancel, 3).ToString());
+        }
+
+        private sealed class StartingTunnel : RoutingTunnel
+        {
+            private int remaining;
+            public StartingTunnel(uint index, int polls, string dns)
+            {
+                remaining = polls;
+                Upstream = new DnsUpstream(index) { AdapterDns = new[] { IPAddress.Parse(dns) } };
+                Endpoints.Add(IPAddress.Parse("192.0.2.1"), () => { });
+            }
+
+            public override bool Refresh(Action<IPAddress> reserve)
+            {
+                bool previous = Upstream.Connected;
+                Upstream.Connected = --remaining <= 0;
+                return previous != Upstream.Connected;
+            }
+
+            public bool Exited;
+            public override bool HasExited { get { return Exited; } }
+            public override Task<string> ExitMessageAsync() { throw new NotSupportedException(); }
+            public override bool IsRestored() { return true; }
+            public override Task WaitForExitAsync() { return Task.CompletedTask; }
+            public override void Dispose() { }
+        }
+
+        private static void WaitsForInitialTunnels(bool workFirst)
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var work = new StartingTunnel(11, workFirst ? 1 : 3, "198.51.100.53");
+                var personal = new StartingTunnel(12, workFirst ? 3 : 1, "198.51.100.54");
+                var tunnels = new[] { work, personal };
+                string firstDns = "";
+                var service = new RoutingController(trial.folder, async (updates, stop, status) =>
+                {
+                    var settings = updates.Current;
+                    if (!await OpenVpnSession.PrepareTunnelsAsync(tunnels, (tunnel, address) => { },
+                        () => settings == updates.Current, stop))
+                        return;
+                    var paths = new Dictionary<string, DnsUpstream> {
+                        { settings.Items[0].Profile, work.Upstream }, { settings.Items[1].Profile, personal.Upstream }
+                    };
+                    trial.Session.Configure(settings, paths);
+                    firstDns = string.Join("|", new[] { RoutingTrial.Work, RoutingTrial.Personal, RoutingTrial.Direct }
+                        .Select(name => trial.Session.SelectDns(name).Servers.Single().Index));
+                    updates.Applied = settings;
+                    updates.Health = settings.Items.ToDictionary(item => item.Id, item =>
+                        trial.Session.DecisionFor(item).Health(item.Profile == RoutingDirections.Direct ||
+                            paths[item.Profile].Servers.Length != 0));
+                    status("State", Array.Empty<string>());
+                    updates.InitialPolicy.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, stop);
+                }, bootId: () => "one", networkIdentity: () => "ethernet", setGuard: trial.Network.SetGuard);
+                try
+                {
+                    File.WriteAllText(Path.Combine(trial.folder, "work.ovpn"), "");
+                    string personalId = "managed-" + Guid.NewGuid().ToString("N");
+                    File.WriteAllText(Path.Combine(trial.folder, personalId + ".wgprofile"), "");
+                    service.Dispatch(new[] { "directions.apply.v2", "personal",
+                        "work", "Работа", "1", "work.ovpn", "0", "work.test",
+                        "personal", "Личный", "1", personalId + ".conf", "1", "",
+                        "direct", "Напрямую", "1", "direct", "1", RoutingTrial.Direct });
+                    service.StartSavedDirections(Alice).GetAwaiter().GetResult();
+                    var first = service.Dispatch(new[] { "directions.desktop-status" });
+                    Equal("Connected|Ready|Ready|Ready", first[2] + "|" + first[6] + "|" + first[9] + "|" + first[12]);
+                    Equal("11|12|7", firstDns);
+                    var report = service.Dispatch(new[] { "directions.diagnostic-report" });
+                    if (report.Any(line => line.Contains("работает частично")) ||
+                        !report[2].Contains("«Личный» (AmneziaWG): подключён"))
+                        throw new Exception("Unexpected initial VPN status: " + report[2]);
+                }
+                finally { service.BeginShutdown().GetAwaiter().GetResult(); }
+            }
+        }
+
+        private static void EndsInitialWaitOnFailureOrCancellation()
+        {
+            var ready = new StartingTunnel(11, 1, "198.51.100.53");
+            var delayed = new StartingTunnel(12, 2, "198.51.100.54");
+            var tunnels = new[] { ready, delayed };
+            Action<RoutingTunnel, IPAddress> reserve = (tunnel, address) => { };
+            if (!OpenVpnSession.PrepareTunnelsAsync(tunnels, reserve, () => true, CancellationToken.None, timeoutMs: 0)
+                .GetAwaiter().GetResult() || !ready.Upstream.Connected || delayed.Upstream.Connected)
+                throw new Exception("The deadline must preserve the working tunnel and report the outage.");
+            delayed.Refresh(null);
+            if (!delayed.Upstream.Connected) throw new Exception("A late handshake could not recover.");
+
+            var failed = new StartingTunnel(12, 2, "198.51.100.54") { Exited = true };
+            if (!OpenVpnSession.PrepareTunnelsAsync(new[] { failed }, reserve, () => true, CancellationToken.None)
+                .GetAwaiter().GetResult() || failed.Upstream.Connected)
+                throw new Exception("An exited engine should not delay startup.");
+            var waiting = new StartingTunnel(12, 3, "198.51.100.54");
+            using (var stop = new CancellationTokenSource())
+            {
+                var pending = OpenVpnSession.PrepareTunnelsAsync(new[] { waiting }, reserve, () => true, stop.Token);
+                stop.Cancel();
+                try { pending.GetAwaiter().GetResult(); throw new Exception("Ignored stop during startup."); }
+                catch (OperationCanceledException) { }
+            }
+            if (OpenVpnSession.PrepareTunnelsAsync(new[] { waiting }, reserve, () => false, CancellationToken.None)
+                .GetAwaiter().GetResult())
+                throw new Exception("Superseded settings reached initial routing.");
         }
 
         private static void RequiresConfirmedDirections()
