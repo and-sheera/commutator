@@ -62,8 +62,8 @@ function Assert-TransitionPaths([string]$runId, [string]$step, [int]$basePort, [
     # A complete round on both sides of the transition rules out a silent or stuck probe.
     if ($lines.Count -lt 6 -or $lines.Count % 2) { throw "Incomplete transition: $step." }
     $targets = @(
-        @{ Domain = 'work.direct'; Interface = 'work'; Address = '198.51.100.22' },
-        @{ Domain = 'third'; Interface = 'third'; Address = '198.51.100.23' }
+        @{ Domain = 'work.direct'; Interface = 'work'; Resolver = '10.85.0.1'; Address = '198.51.100.22' },
+        @{ Domain = 'third'; Interface = 'third'; Resolver = '10.86.0.1'; Address = '198.51.100.23' }
     )
     Assert-CaptureSet $captures
     for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -88,6 +88,9 @@ function Assert-TransitionPaths([string]$runId, [string]$step, [int]$basePort, [
             } elseif (($dns -ne 'fail' -and !$query) -or ($https -and !$syn)) {
                 throw "Missing traffic for $name on $path."
             }
+        }
+        if ($dns -ne 'fail') {
+            Assert-DnsExchange $captures $target.Interface $name $target.Resolver $target.Address
         }
     }
 }

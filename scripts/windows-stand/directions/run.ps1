@@ -3,13 +3,15 @@ param(
     [ValidateSet('Windows-directions-11')][string]$WindowsGuestFolder = 'Windows-directions-11',
     [switch]$Recover,
     [switch]$Transitions,
-    [string]$StandRoot = (Join-Path $PSScriptRoot '..\..\..\local\windows-stand'),
+    [string]$StandRoot,
     [string]$Vmrun = 'C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe'
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'capture-check.ps1')
 $root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
+# Windows PowerShell -File can bind mandatory parameters before PSScriptRoot is set.
+if (!$PSBoundParameters.ContainsKey('StandRoot')) { $StandRoot = Join-Path $root 'local\windows-stand' }
 $base = (Resolve-Path -LiteralPath $StandRoot).Path
 $linux = Join-Path $base 'Linux\Commutator.vmx'
 $windowsFolder = Join-Path $base $WindowsGuestFolder

@@ -30,7 +30,9 @@ foreach ($step in $transitionPorts.Keys) {
             $port = $basePort + 2 * $n + $offset
             $result = 'dns=fail https=28'
             if ($n -ne 2) {
-                $captures[$path] += "IP client.1234 > server.53: 123 A? $name. (53)`n"
+                $resolver = @('10.85.0.1','10.86.0.1')[$offset]
+                $captures[$path] += "IP client.$port > $resolver.53: 123+ A? $name. (53)`n"
+                $captures[$path] += "IP $resolver.53 > client.${port}: 123* 1/0/0 A $ip (69)`n"
                 $captures[$path] += "IP client.$port > $ip.443: Flags [S], seq 1`n"
                 $result = "dns=$ip https=0"
             }
@@ -38,6 +40,10 @@ foreach ($step in $transitionPorts.Keys) {
         }
     }
     Assert-TransitionPaths $id $step $basePort $lines $captures
+    $work = $captures.work
+    $captures.work = $work.Replace('1/0/0 A 198.51.100.22', '1/0/0 A 198.51.100.23')
+    Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Missing DNS exchange'
+    $captures.work = $work
     $captures.outer = "IP client.1234 > server.53: 123 A? $step-2-$id.work.direct.commutator.test. (53)"
     Assert-Rejected { Assert-TransitionPaths $id $step $basePort $lines $captures } 'Unexpected traffic'
     $captures.outer = "IP client.$($basePort + 4) > 198.51.100.22.443: Flags [S], seq 1"
