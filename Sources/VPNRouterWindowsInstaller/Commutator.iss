@@ -223,7 +223,13 @@ begin
   if CurPageID = wpWelcome then
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall)
   else if CurPageID = wpFinished then
+  begin
     WizardForm.NextButton.Left := WizardForm.CancelButton.Left + WizardForm.CancelButton.Width - WizardForm.NextButton.Width;
+#ifdef WizardTest
+    // Inno exposes the Finish caption before this callback positions the button.
+    SaveStringToFile('{#WizardTestDirectory}\finish.ready', '1', False);
+#endif
+  end;
 end;
 
 procedure FailInstallation(const Message: String);

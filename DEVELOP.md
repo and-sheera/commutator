@@ -40,6 +40,8 @@ pwsh -NoProfile -File .\scripts\test-desktop-windows-startup.ps1 -Executable .\B
 
 Проверки мастера с подставной установкой и проверки издателя можно запустить без регистрации системной службы. Для снимков добавьте к первой команде `-CaptureDirectory local\windows-parity\installer-25\light`. Чтобы проверить тёмную тему, повторите с `-Dark` и другим каталогом.
 
+Inno меняет подпись кнопки на «Завершить» до вызова `CurPageChanged(wpFinished)`. В сборке `WizardTest` обработчик создаёт `finish.ready` после перемещения кнопки. Перед каждым запуском `Test-Finish` удаляет прежнюю отметку. Тест ждёт появления подписи и новой отметки, затем сверяет правый отступ с отступом «Отмены» на первом экране до пикселя. В поставляемом пакете отметка не создаётся.
+
 ```powershell
 .\Tests\VPNRouterWindowsTests\Test-InstallerWizard.ps1 -InnoCompiler 'C:\Program Files\Inno Setup 7\ISCC.exe'
 .\Tests\VPNRouterWindowsTests\InstallerRollbackTests.ps1

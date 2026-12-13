@@ -120,14 +120,14 @@ function Wait-RemovalLog([string]$Path) {
     }
 }
 
-function Wait-Page([string]$Caption) {
+function Wait-Page([string]$Caption, [string]$ReadyFile) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 50
         $window = [InstallerTestWindow]::Find([IntPtr]::Zero, $caseId)
         if ($window -ne [IntPtr]::Zero) {
             $text = [InstallerTestWindow]::VisibleText($window)
-            if ($text.Contains($Caption)) {
+            if ($text.Contains($Caption) -and (!$ReadyFile -or [IO.File]::Exists($ReadyFile))) {
                 if ($CaptureDirectory) { [InstallerTestWindow]::Capture($window, (Join-Path $CaptureDirectory (($Caption -replace '\?', '') + '.png'))) }
                 return $window
             }
@@ -135,6 +135,7 @@ function Wait-Page([string]$Caption) {
     } while ($timer.Elapsed.TotalSeconds -lt 12 -and
         (!$launcher.HasExited -or !(Select-String -LiteralPath $log -SimpleMatch 'Log closed.' -Quiet -ErrorAction SilentlyContinue)))
     if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 18 | Out-Host }
+    if ($ReadyFile -and ![IO.File]::Exists($ReadyFile)) { throw "Layout did not complete for '$Caption'." }
     throw "Expected '$Caption'. Last page: $text"
 }
 
@@ -188,6 +189,8 @@ function Test-RemovalPage([string]$Source, [int]$Result, [string]$Expected) {
 }
 
 function Test-Finish([int]$Result) {
+    $ready = Join-Path $stage 'finish.ready'
+    [IO.File]::Delete($ready)
     $env:COMMUTATOR_WIZARD_TEST_RESULT = "$Result"
     $arguments = @('/NORESTART', ('/LOG="{0}"' -f $log))
     if ($Result -eq 3010) { $arguments += '/UPDATEVERSION=1.2.3.4' }
@@ -196,9 +199,10 @@ function Test-Finish([int]$Result) {
         $window = Wait-Page 'Установить'
         $margin = [InstallerTestWindow]::RightMargin($window, 'Отмена')
         [InstallerTestWindow]::Click($window, 'Установить')
-        $window = Wait-Page 'Завершить'
-        if ([InstallerTestWindow]::RightMargin($window, 'Завершить') -ne $margin) {
-            throw 'Finish must align with the welcome page Cancel button.'
+        $window = Wait-Page 'Завершить' -ReadyFile $ready
+        $finishMargin = [InstallerTestWindow]::RightMargin($window, 'Завершить')
+        if ($finishMargin -ne $margin) {
+            throw "Finish must align with the welcome page Cancel button. Result $Result, expected $margin px, got $finishMargin px."
         }
         [InstallerTestWindow]::Click($window, 'Завершить')
         if (!$launcher.WaitForExit(5000) -or $launcher.ExitCode -ne 0) { throw 'Finish failed.' }
