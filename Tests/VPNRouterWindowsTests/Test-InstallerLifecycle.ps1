@@ -83,6 +83,32 @@ function Start-Setup([string]$Path, [string[]]$Arguments) {
     finally { $process.Dispose() }
 }
 
+function Assert-OriginalUninstaller {
+    if ((Get-ItemProperty -LiteralPath $key).UninstallString -cne $originalRecord.UninstallString -or
+        (Compare-Object $originalHashes (Get-FileHash -LiteralPath $pair).Hash)) {
+        throw 'The original uninstall command, executable or data changed.'
+    }
+}
+
+function Test-RemovalRetry {
+    # Hide only the ownership marker so the real uninstaller has to reject removal.
+    $packageId = [guid](Get-ItemProperty -LiteralPath $packageKey).PackageId
+    $marker = Join-Path $app "package-$packageId"
+    $held = Join-Path $app ('held-' + [guid]::NewGuid().ToString('N'))
+    [IO.File]::Move($marker, $held)
+    try {
+        $exitCode = Start-Setup $originalExe $silent
+        if ($exitCode -in 0, 3010) { throw 'Removal reported success without the package marker.' }
+        Assert-Installed $updateVersion
+        Assert-OriginalUninstaller
+        if ((Get-ProfileHashes) -ne $catalog -or (Send @('directions.desktop-status'))[2] -ne 'Connected') {
+            throw 'Rejected removal did not preserve the profiles and routing.'
+        }
+    }
+    finally { [IO.File]::Move($held, $marker) }
+    'PASS missing marker blocks removal and preserves routing and the original uninstaller.'
+}
+
 function Stop-Tree([int]$Id) {
     foreach ($child in Get-CimInstance Win32_Process -Filter "ParentProcessId = $Id") { Stop-Tree $child.ProcessId }
     Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
@@ -171,6 +197,9 @@ try {
     Assert-Removed
     if ((Start-Setup $baselinePath $silent) -notin 0, 3010) { throw 'Clean installation failed.' }
     Assert-Installed $signedVersion
+    foreach ($component in 'Commutator.exe', 'commutator_routing.dll', 'CommutatorDesktop.exe') {
+        "Installed $component SHA-256 $((Get-FileHash -LiteralPath (Join-Path $app $component)).Hash)"
+    }
     $originalRecord = Get-ItemProperty -LiteralPath $key
     $originalExe = Get-Uninstaller $originalRecord
     $pair = @($originalExe, [IO.Path]::ChangeExtension($originalExe, '.dat'))
@@ -199,10 +228,7 @@ try {
     }
     if ((Update-FromApplication $updatePath $updateVersion) -notin 0, 3010) { throw 'The verified update failed.' }
     Assert-Installed $updateVersion
-    if ((Get-ItemProperty -LiteralPath $key).UninstallString -cne $originalRecord.UninstallString -or
-        (Compare-Object $originalHashes (Get-FileHash -LiteralPath $pair).Hash)) {
-        throw 'Update changed the original uninstall command, executable or data.'
-    }
+    Assert-OriginalUninstaller
     if ((Send @('directions.desktop-status'))[2] -ne 'Connected') { throw 'The update did not restore routing.' }
     $binary = (Get-FileHash -LiteralPath (Join-Path $app 'Commutator.exe')).Hash
     if ((Update-FromApplication $brokenPath $brokenVersion) -ne 3) { throw 'The broken update should fail.' }
@@ -214,6 +240,8 @@ try {
         'QA subscription' -notin (Send @('subscription.details', $subscription))) {
         throw 'The update or rollback did not preserve the executable, routing, profiles or operator group.'
     }
+    Assert-OriginalUninstaller
+    Test-RemovalRetry
     'PASS clean install, failed install rollback, protected update, and failed update rollback.'
 }
 finally {
