@@ -93,7 +93,7 @@ namespace Commutator
             var baseline = WindowsIPv4.ReadRoutes();
             var gateways = CheckBaseline(baseline);
             var routing = new SplitRoutingSession(catalog, gateways, updates.Diagnostics);
-            var pool = new TunnelPool<RoutingTunnel>();
+            var pool = new TunnelPool<RoutingTunnel>(updates.EndpointRetries);
             var pendingCleanup = new List<RoutingTunnel>();
             var cleanedAdapters = new Dictionary<uint, RoutingTunnel>();
             var wintunNames = Enumerable.Range(1, RoutingDirections.MaxDirections).Select(number => number == 1 ? PersonalAdapter :
@@ -156,17 +156,12 @@ namespace Commutator
                 var tunnel = new Tunnel(adapter, useTap);
                 pendingCleanup.Add(tunnel);
                 cleanedAdapters[tunnel.Index] = tunnel;
-                Func<string, IPAddress[]> resolve = host =>
-                {
-                    var endpoints = routing.ResolveEndpoints(host, stop);
-                    foreach (var endpoint in endpoints)
-                        reserve(tunnel, endpoint);
-                    return endpoints;
-                };
+                Func<string, IPAddress[]> resolve = host => routing.ResolveEndpoints(host, stop);
+                Action<IPAddress> reserveEndpoint = endpoint => reserve(tunnel, endpoint);
                 bool trusted = Path.IsPathRooted(profile);
                 IPv4Network[] networks;
-                string path = trusted ? profiles.PrepareTrusted(profile, tunnel.RuntimeDirectories, resolve, out networks)
-                    : profiles.Prepare(profile, tunnel.RuntimeDirectories, resolve, out networks);
+                string path = trusted ? profiles.PrepareTrusted(profile, tunnel.RuntimeDirectories, resolve, out networks, reserveEndpoint)
+                    : profiles.Prepare(profile, tunnel.RuntimeDirectories, resolve, out networks, reserveEndpoint);
                 string workingDirectory = trusted ? Path.GetDirectoryName(profile) : Path.GetDirectoryName(path);
                 string log = profiles.CreateRuntimeLog(tunnel.RuntimeDirectories);
                 await tunnel.StartAsync(path, workingDirectory, log, networks, servicePid, openVpn, stop);

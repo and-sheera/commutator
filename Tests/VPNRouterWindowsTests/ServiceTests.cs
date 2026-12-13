@@ -91,6 +91,7 @@ namespace Commutator
                 }
                 KeepsWorkingTunnelAcrossOutages();
                 KeepsStartedTunnelsDuringDnsRetry();
+                SharesEndpointRetriesWithRunningTunnel();
                 Console.WriteLine("OK: protected paths survive network changes and wake.");
                 if (args.Length != 0) return 0;
             }
@@ -653,32 +654,45 @@ namespace Commutator
                 try
                 {
                     int lookups = 0;
+                    var reserved = new List<IPAddress>();
                     string runtime = profiles.PrepareTrusted(original, files, host =>
                     {
                         Equal("vpn.example", host);
                         lookups++;
                         return new[] { server };
-                    }, out networks);
+                    }, out networks, reserved.Add);
                     Equal("1", lookups.ToString());
+                    Equal("192.0.2.10", reserved.Single().ToString());
                     Equal(source, File.ReadAllText(original));
                     Equal(source.Replace("vpn.example", server.ToString()), File.ReadAllText(runtime));
 
                     // A connection accepts only one remote. Keep OpenVPN's own address
                     // selection when the answer or the administrator's layout is ambiguous.
                     Equal(original, profiles.PrepareTrusted(original, files,
-                        host => new[] { server, IPAddress.Parse("192.0.2.11") }, out networks));
+                        host => new[] { server, IPAddress.Parse("192.0.2.11") }, out networks, reserved.Add));
+                    var attempted = new List<IPAddress>();
+                    Equal(original, profiles.PrepareTrusted(original, files,
+                        host => new[] { server, IPAddress.Parse("192.0.2.11") }, out networks, address =>
+                        {
+                            attempted.Add(address);
+                            if (!address.Equals(server)) throw new VpnEndpointRoutePendingException();
+                        }));
+                    Equal("192.0.2.10,192.0.2.11", string.Join(",", attempted));
                     File.WriteAllText(original, source.Replace("vpn.example", server.ToString()));
                     Equal(original, profiles.PrepareTrusted(original, files,
-                        host => SplitDnsProxy.ResolveEndpoints(host, 7, Array.Empty<IPAddress>(), CancellationToken.None), out networks));
+                        host => SplitDnsProxy.ResolveEndpoints(host, 7, Array.Empty<IPAddress>(), CancellationToken.None),
+                        out networks, reserved.Add));
+                    Equal(original, profiles.PrepareTrusted(original, files, host => new[] { server }, out networks,
+                        address => { throw new VpnEndpointRoutePendingException(); }));
                     foreach (string advanced in new[] { source + block, source + "config other.ovpn\n",
                         source + "socks-proxy proxy.example 1080\n", source + "remote-random-hostname\n",
                         source + "<connection>\nremote \"other.example\" 443\n</connection>\n",
                         source.Replace("  remote", "  http-proxy proxy.example 8080\r\n  remote") })
                     {
                         File.WriteAllText(original, advanced);
-                        Equal(original, profiles.PrepareTrusted(original, files, host => new[] { server }, out networks));
+                        Equal(original, profiles.PrepareTrusted(original, files, host => new[] { server }, out networks, reserved.Add));
                         Equal(original, profiles.PrepareTrusted(original, files,
-                            host => { throw new VpnEndpointDnsException(); }, out networks));
+                            host => { throw new VpnEndpointDnsException(); }, out networks, reserved.Add));
                     }
                 }
                 finally { VpnProfiles.ClearRuntimeDirectories(files); }
@@ -3790,10 +3804,12 @@ namespace Commutator
                                     network.Record("late DNS");
                                     throw new VpnEndpointDnsException();
                                 }
-                                var release = session.ReserveTransport(new TransportPermission("openvpn.exe", endpoint, false));
-                                release();
                                 return new[] { endpoint };
-                            }, out networks);
+                            }, out networks, address =>
+                            {
+                                var release = session.ReserveTransport(new TransportPermission("openvpn.exe", address, false));
+                                release();
+                            });
                             if (stage != HandoffStage.Awakened)
                                 throw new Exception("OpenVPN started before DNS and the endpoint route were ready.");
                         }
@@ -3982,7 +3998,8 @@ namespace Commutator
                 var original = Path.Combine(trial.folder, "personal.ovpn");
                 File.WriteAllText(original, source);
                 var files = new List<string>();
-                var pool = new TunnelPool<string>();
+                var pool = new TunnelPool<string>(new EndpointRetries());
+                var reserved = new List<IPAddress>();
                 int healthy = 0, delayed = 0;
                 Func<string, Task<string>> start = profile =>
                 {
@@ -3997,7 +4014,7 @@ namespace Commutator
                         Equal("vpn.example", host);
                         if (++delayed <= failures) throw new VpnEndpointDnsException();
                         return new[] { IPAddress.Parse("192.0.2.10") };
-                    }, out networks);
+                    }, out networks, reserved.Add);
                     if (path == original) throw new Exception("OpenVPN started without a pinned endpoint after a DNS failure.");
                     return Task.FromResult(path);
                 };
@@ -4009,7 +4026,43 @@ namespace Commutator
                     pool.Items["work"] != "running" || pool.Items.ContainsKey(original) != recovers || files.Count != (recovers ? 1 : 0))
                     throw new Exception("Only the profile waiting for DNS should be retried.");
                 Equal(source, File.ReadAllText(original));
+                Equal(recovers ? "192.0.2.10" : "", string.Join(",", reserved));
                 if (recovers) Equal(source.Replace("vpn.example", "192.0.2.10"), File.ReadAllText(pool.Items[original]));
+            }
+        }
+
+        private static void SharesEndpointRetriesWithRunningTunnel()
+        {
+            foreach (bool first in new[] { false, true })
+            using (var trial = new RoutingTrial())
+            {
+                var profiles = new VpnProfiles(trial.folder);
+                var original = Path.Combine(trial.folder, "personal.ovpn");
+                File.WriteAllText(original, "<connection>\nremote vpn.example\n</connection>\n");
+                int lookups = 0;
+                var service = new RoutingController(trial.folder, async (updates, stop, status) =>
+                {
+                    var pool = new TunnelPool<string>(updates.EndpointRetries);
+                    var desired = first ? new[] { original, "work" } : new[] { "work", original };
+                    await pool.ApplyAsync(desired, profile =>
+                    {
+                        if (profile == "work") return Task.FromResult(profile);
+                        IPv4Network[] networks;
+                        return Task.FromResult(profiles.PrepareTrusted(profile, new List<string>(), host =>
+                        {
+                            if (++lookups <= 2) throw new VpnEndpointDnsException();
+                            return new[] { IPAddress.Parse("192.0.2.10") };
+                        }, out networks, address => { throw new VpnEndpointRoutePendingException(); }));
+                    }, item => Task.FromResult(0), beforeDnsRetry: () => Task.FromResult(0));
+                    updates.InitialPolicy.TrySetResult(true);
+                }, bootId: () => "one", networkIdentity: () => "ethernet", setGuard: trial.Network.SetGuard);
+                try
+                {
+                    if (service.StartSavedDirections(Alice).GetAwaiter().GetResult() || lookups != 3)
+                        throw new Exception("DNS and route 1232 must share two retries even with a running VPN. Lookups: " + lookups);
+                    trial.Network.ExpectExit(0);
+                }
+                finally { service.BeginShutdown().GetAwaiter().GetResult(); }
             }
         }
 
@@ -5284,7 +5337,7 @@ namespace Commutator
 
         private static void AppliesDirectionsWithoutRestartingSharedOrUnchangedTunnels(string catalog)
         {
-            var pool = new TunnelPool<object>();
+            var pool = new TunnelPool<object>(new EndpointRetries());
             int started = 0, stopped = 0, applied = 0;
             RoutingDirections observed = null;
             RunDirections run = async (updates, stop, report) =>
@@ -5371,13 +5424,16 @@ namespace Commutator
             RunDirections run = (updates, stop, status) =>
             {
                 var files = new List<string>();
+                var reserved = new List<IPAddress>();
+                IPv4Network[] networks;
                 string personal = new VpnProfiles(catalog).Prepare(updates.Current.TunnelProfiles.Single(), files, host =>
                 {
                     Equal("second.example", host);
                     return new[] { IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.2") };
-                });
+                }, out networks, reserved.Add);
                 try
                 {
+                    Equal("192.0.2.1,192.0.2.2", string.Join(",", reserved));
                     string runtime = File.ReadAllText(personal);
                     if (!runtime.Contains("remote 192.0.2.1 443 tcp4-client\nremote 192.0.2.2 443 tcp4-client\n") ||
                         runtime.Contains("remote first.example"))
@@ -5444,7 +5500,9 @@ namespace Commutator
                 var files = new List<string>();
                 try
                 {
-                    new VpnProfiles(catalog).Prepare(id, files, host => new[] { IPAddress.Parse("192.0.2.1") });
+                    IPv4Network[] networks;
+                    new VpnProfiles(catalog).Prepare(id, files, host => new[] { IPAddress.Parse("192.0.2.1") },
+                        out networks, address => { throw new Exception("Reserved transport before checking the login."); });
                     throw new InvalidOperationException("A profile without its login must not start.");
                 }
                 catch (OpenVpnSessionException refused)
@@ -5467,7 +5525,7 @@ namespace Commutator
         {
             const string config = "client\ndev tun\nremote first.example 1194\nremote second.example 443 tcp\nauth-user-pass\n";
             var profiles = new VpnProfiles(catalog);
-            var pool = new TunnelPool<object>();
+            var pool = new TunnelPool<object>(new EndpointRetries());
             var fingerprints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             int started = 0, stopped = 0, applied = 0;
             // The session's own rule: a tunnel restarts when its saved profile no longer matches.

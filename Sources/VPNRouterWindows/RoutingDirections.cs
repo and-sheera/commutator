@@ -220,8 +220,23 @@ namespace Commutator
         }
     }
 
+    // A partial start retries missing tunnels in place. A pending endpoint route
+    // restarts the session, but both paths spend the same startup budget.
+    internal sealed class EndpointRetries
+    {
+        private int remaining = VpnEndpointPendingException.Retries;
+
+        public bool TryTake()
+        {
+            if (remaining == 0) return false;
+            remaining--;
+            return true;
+        }
+    }
+
     internal sealed class RoutingUpdates
     {
+        public readonly EndpointRetries EndpointRetries = new EndpointRetries();
         public volatile RoutingDirections Current;
         public volatile RoutingDirections Applied;
         public readonly TaskCompletionSource<bool> InitialPolicy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -275,8 +290,14 @@ namespace Commutator
 
     internal sealed class TunnelPool<T>
     {
+        private readonly EndpointRetries retries;
         private readonly Dictionary<string, T> items = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
         public IReadOnlyDictionary<string, T> Items { get { return items; } }
+
+        public TunnelPool(EndpointRetries retries)
+        {
+            this.retries = retries;
+        }
 
         public async Task<bool> ApplyAsync(IEnumerable<string> profiles, Func<string, Task<T>> start, Func<T, Task> stop,
             ISet<string> changedProfiles = null, Func<Task> beforeDnsRetry = null)
@@ -288,7 +309,7 @@ namespace Commutator
                 await stop(items[profile]);
                 items.Remove(profile);
             }
-            for (int attempt = 0; ; attempt++)
+            while (true)
             {
                 VpnEndpointDnsException failed = null;
                 foreach (string profile in desired)
@@ -301,7 +322,7 @@ namespace Commutator
                 // With no running tunnel the controller can still refresh the
                 // entire network snapshot. Otherwise retry only missing profiles.
                 if (items.Count == 0) throw failed;
-                if (beforeDnsRetry == null || attempt == VpnEndpointDnsException.Retries) return false;
+                if (beforeDnsRetry == null || !retries.TryTake()) return false;
                 await beforeDnsRetry();
             }
         }

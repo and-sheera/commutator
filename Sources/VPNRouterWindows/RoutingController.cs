@@ -524,7 +524,7 @@ namespace Commutator
         {
             try
             {
-                for (int attempt = 0; ; attempt++)
+                while (true)
                 {
                     token.ThrowIfCancellationRequested();
                     try
@@ -535,7 +535,7 @@ namespace Commutator
                     catch (VpnEndpointPendingException)
                     {
                         token.ThrowIfCancellationRequested();
-                        if (attempt == VpnEndpointPendingException.Retries || updates.InitialPolicy.Task.IsCompleted)
+                        if (updates.InitialPolicy.Task.IsCompleted || !updates.EndpointRetries.TryTake())
                             throw;
                     }
                     // The gateway can return before DNS or the endpoint route is usable.

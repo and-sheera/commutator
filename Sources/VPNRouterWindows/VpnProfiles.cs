@@ -302,14 +302,8 @@ namespace Commutator
                 throw new OpenVpnSessionException("Можно сохранить до 128 профилей VPN.");
         }
 
-        public string Prepare(string id, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve)
-        {
-            IPv4Network[] unused;
-            return Prepare(id, runtimeDirectories, resolve, out unused);
-        }
-
         public string Prepare(string id, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve,
-            out IPv4Network[] networks)
+            out IPv4Network[] networks, Action<IPAddress> reserve)
         {
             var saved = Read(id);
             var profile = OpenVpnProfile.Parse(saved.Source);
@@ -319,7 +313,7 @@ namespace Commutator
                 throw new OpenVpnSessionException("Укажите логин и пароль OpenVPN «" + saved.Name + "» на странице «VPN».");
             if (profile.NeedsKeyPassword && saved.KeyPassword.Length == 0)
                 throw new OpenVpnSessionException("Укажите пароль ключа OpenVPN «" + saved.Name + "» на странице «VPN».");
-            var endpoints = resolve(profile.Servers[saved.Server].Split(' ')[0]);
+            var endpoints = ReserveEndpoints(resolve(profile.Servers[saved.Server].Split(' ')[0]), reserve);
             string directory = CreateRuntimeDirectory(runtimeDirectories);
             string path = Path.Combine(directory, RuntimeConfigFile);
             File.WriteAllText(path, profile.RuntimeConfig(saved.Server, endpoints), OpenVpnProfile.Utf8);
@@ -330,8 +324,14 @@ namespace Commutator
             return path;
         }
 
-        public string PrepareTrusted(string path, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> resolve,
-            out IPv4Network[] networks)
+        private static IPAddress[] ReserveEndpoints(IPAddress[] endpoints, Action<IPAddress> reserve)
+        {
+            foreach (var endpoint in endpoints) reserve(endpoint);
+            return endpoints;
+        }
+
+        public string PrepareTrusted(string path, ICollection<string> runtimeDirectories, Func<string, IPAddress[]> lookup,
+            out IPv4Network[] networks, Action<IPAddress> reserve)
         {
             networks = Array.Empty<IPv4Network>();
             // Keep advanced administrator configurations intact. For ordinary remote lines, use the same
@@ -355,15 +355,26 @@ namespace Commutator
             {
                 var host = remotes[0].Groups["host"];
                 IPAddress[] addresses;
-                try { addresses = resolve(host.Value); }
-                // With no alternative remote, let the startup retry handle late DNS or a pending /32.
-                catch (VpnEndpointPendingException) { throw; }
-                catch (OpenVpnSessionException) { return path; }
-                if (addresses.Length != 1 || addresses[0].ToString() == host.Value)
+                bool pin = false;
+                try
+                {
+                    addresses = lookup(host.Value);
+                    pin = addresses.Length == 1 && addresses[0].ToString() != host.Value;
+                    ReserveEndpoints(addresses, reserve);
+                }
+                catch (VpnEndpointDnsException) { throw; }
+                catch (VpnEndpointRoutePendingException)
+                {
+                    // Retry only when the runtime copy needs this exact route.
+                    if (pin) throw;
                     return path;
+                }
+                catch (OpenVpnSessionException) { return path; }
+                if (!pin) return path;
                 return WriteRuntimeConfig(runtimeDirectories,
                     source.Remove(host.Index, host.Length).Insert(host.Index, addresses[0].ToString()));
             }
+            Func<string, IPAddress[]> resolve = name => ReserveEndpoints(lookup(name), reserve);
             if (remoteCount == 0 || remotes.Count != remoteCount || connection >= 0 || includes)
             {
                 // Preserve advanced configurations while recognizing their DNS names through NRPT.
