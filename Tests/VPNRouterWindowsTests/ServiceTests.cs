@@ -3625,15 +3625,27 @@ namespace Commutator
                 string id = Guid.NewGuid().ToString("B");
                 const string name = "Commutator TAP 2";
                 var dns = new[] { IPAddress.Parse("10.85.0.1") };
-                OpenVpnTapDns.Save(folder, id, name, dns);
+                var edited = new[] { IPAddress.Parse("10.85.0.9") };
+                var empty = new OpenVpnTapDns(folder, id, name);
+                empty.RecordFirst(Array.Empty<IPAddress>());
+                empty.RecordFirst(edited);
+                if (File.Exists(Path.Combine(folder, OpenVpnTapDns.FileName)))
+                    throw new Exception("DNS added after connecting without DNS belongs to the administrator.");
+
+                var tap = new OpenVpnTapDns(folder, id, name);
+                tap.RecordFirst(dns);
+                tap.RecordFirst(edited);
                 var saved = File.ReadAllLines(Path.Combine(folder, OpenVpnTapDns.FileName));
-                if (!OpenVpnTapDns.Owns(saved, id, name, OperationalStatus.Down, dns) ||
-                    OpenVpnTapDns.Owns(saved, id, name, OperationalStatus.Up, dns) ||
-                    OpenVpnTapDns.Owns(saved, Guid.NewGuid().ToString("B"), name, OperationalStatus.Down, dns) ||
-                    OpenVpnTapDns.Owns(saved, id, "Other VPN", OperationalStatus.Down, dns) ||
-                    OpenVpnTapDns.Owns(saved, id, name, OperationalStatus.Down, new[] { IPAddress.Parse("10.85.0.9") }) ||
-                    OpenVpnTapDns.Owns(saved, id, name, OperationalStatus.Down, new[] { dns[0], IPAddress.Loopback }))
-                    throw new Exception("Reset only unchanged IPv4 DNS on the disconnected TAP used by the private engine.");
+                int resets = 0;
+                Action reset = () => resets++;
+                if (!OpenVpnTapDns.TryRestore(saved, Guid.NewGuid().ToString("B"), name, OperationalStatus.Down, dns, reset) ||
+                    !OpenVpnTapDns.TryRestore(saved, id, "Other VPN", OperationalStatus.Down, dns, reset) ||
+                    !OpenVpnTapDns.TryRestore(saved, id, name, OperationalStatus.Down, edited, reset) ||
+                    !OpenVpnTapDns.TryRestore(saved, id, name, OperationalStatus.Down, new[] { dns[0], IPAddress.Loopback }, reset) ||
+                    OpenVpnTapDns.TryRestore(saved, id, name, OperationalStatus.Up, dns, reset) || resets != 0)
+                    throw new Exception("Leave changes intact and wait for the original TAP to disconnect.");
+                if (!OpenVpnTapDns.TryRestore(saved, id, name.ToUpperInvariant(), OperationalStatus.Down, dns, reset) || resets != 1)
+                    throw new Exception("Reset the original TAP only after it disconnects.");
                 VpnProfiles.ClearRuntimeDirectories(new[] { folder });
                 if (Directory.Exists(folder)) throw new Exception("Stale TAP DNS record after a normal stop.");
             }

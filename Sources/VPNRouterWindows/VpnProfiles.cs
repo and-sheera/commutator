@@ -451,19 +451,18 @@ namespace Commutator
             string[] directories = Directory.GetDirectories(catalog, "run-*").Where(directory =>
                 RuntimeName.IsMatch(Path.GetFileName(directory))).ToArray();
             // Interactive Service can keep all tunnels alive. Signal them together under one deadline.
+            bool privateEngines = File.Exists(Path.Combine(catalog, "private-engines"));
             var pending = directories.ToList();
             var elapsed = Stopwatch.StartNew();
             while (pending.Count != 0)
             {
-                pending.RemoveAll(TryStopPreviousTunnel);
+                pending.RemoveAll(directory => TryStopPreviousTunnel(directory) &&
+                    (!privateEngines || OpenVpnTapDns.TryRestore(directory)));
                 if (pending.Count == 0) break;
                 if (elapsed.ElapsedMilliseconds >= 10000)
                     throw new OpenVpnSessionException("Не удалось дождаться остановки предыдущего подключения OpenVPN.");
                 Thread.Sleep(50);
             }
-            if (File.Exists(Path.Combine(catalog, "private-engines")))
-                foreach (string directory in directories)
-                    OpenVpnTapDns.Restore(directory);
             ClearRuntimeDirectories(directories);
             // Interrupted atomic saves leave only a DPAPI-protected temporary file.
             foreach (string path in Directory.EnumerateFiles(catalog, "managed-*.tmp"))

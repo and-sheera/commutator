@@ -34,46 +34,67 @@ namespace Commutator
         protected VpnEndpointPendingException(string message) : base(message) { }
     }
 
-    internal static class OpenVpnTapDns
+    internal sealed class OpenVpnTapDns
     {
         internal const string FileName = "tap-dns";
+        private readonly string path, id, name;
+        private bool recorded;
 
-        // The private engine dies with its job, before it can undo its IPv4 DNS changes.
-        // Record the first connected state only: later edits may belong to the administrator.
-        internal static void Save(string directory, string id, string name, IPAddress[] dns)
+        internal OpenVpnTapDns(string directory, string id, string name)
         {
-            string path = Path.Combine(directory, FileName);
-            File.WriteAllLines(path + ".tmp", new[] { id, name }.Concat(dns.Select(ip => ip.ToString())));
-            AtomicFile.Commit(path + ".tmp", path, false);
+            path = Path.Combine(directory, FileName);
+            this.id = id;
+            this.name = name;
         }
 
-        internal static bool Owns(string[] saved, string id, string name, OperationalStatus status, IPAddress[] dns)
+        // Even an empty first result is final: later DNS changes may belong to the administrator.
+        internal void RecordFirst(IPAddress[] dns)
         {
-            return status == OperationalStatus.Down && dns.Length != 0 &&
-                saved.SequenceEqual(new[] { id, name }.Concat(dns.Select(ip => ip.ToString())));
+            if (recorded) return;
+            if (dns.Length != 0)
+            {
+                File.WriteAllLines(path + ".tmp", new[] { id, name }.Concat(dns.Select(ip => ip.ToString())));
+                AtomicFile.Commit(path + ".tmp", path, false);
+            }
+            recorded = true;
         }
 
-        internal static void Restore(string directory)
+        internal static bool TryRestore(string[] saved, string id, string name, OperationalStatus status,
+            IPAddress[] dns, Action reset)
+        {
+            if (saved.Length < 3 || saved[0] != id || !string.Equals(saved[1], name, StringComparison.OrdinalIgnoreCase) ||
+                !saved.Skip(2).SequenceEqual(dns.Select(ip => ip.ToString()))) return true;
+            // The private engine dies with its job, but TAP can report the disconnect later.
+            if (status != OperationalStatus.Down) return false;
+            reset();
+            return true;
+        }
+
+        internal static bool TryRestore(string directory)
         {
             string path = Path.Combine(directory, FileName);
-            if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return;
+            if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return true;
             string[] saved = File.ReadAllLines(path);
             foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (adapter.Id != saved.FirstOrDefault() || !adapter.Supports(NetworkInterfaceComponent.IPv4)) continue;
                 var properties = adapter.GetIPProperties();
-                if (!Owns(saved, adapter.Id, adapter.Name, adapter.OperationalStatus,
-                    WindowsIPv4.DnsServers(properties).Distinct().ToArray())) return;
+                return TryRestore(saved, adapter.Id, adapter.Name, adapter.OperationalStatus,
+                    WindowsIPv4.DnsServers(properties).Distinct().ToArray(),
+                    () => Reset(properties.GetIPv4Properties().Index));
+            }
+            return true;
+        }
 
-                // Only an adapter without IPv4 DNS is accepted when the tunnel is created.
-                string index = properties.GetIPv4Properties().Index.ToString(CultureInfo.InvariantCulture);
-                using (var reset = VpnProcess.Start(Path.Combine(Environment.SystemDirectory, "netsh.exe"),
-                    "interface ipv4 set dnsservers name=" + index + " source=dhcp", Environment.SystemDirectory))
-                {
-                    if (!reset.WaitForExit(5000) || reset.ExitCode != 0)
-                        throw new OpenVpnSessionException("Не удалось восстановить DNS адаптера OpenVPN.");
-                }
-                return;
+        private static void Reset(int index)
+        {
+            // Only an adapter without IPv4 DNS is accepted when the tunnel is created.
+            using (var reset = VpnProcess.Start(Path.Combine(Environment.SystemDirectory, "netsh.exe"),
+                "interface ipv4 set dnsservers name=" + index.ToString(CultureInfo.InvariantCulture) + " source=dhcp",
+                Environment.SystemDirectory))
+            {
+                if (!reset.WaitForExit(5000) || reset.ExitCode != 0)
+                    throw new OpenVpnSessionException("Не удалось восстановить DNS адаптера OpenVPN.");
             }
         }
     }
@@ -502,7 +523,7 @@ namespace Commutator
             private EventWaitHandle exit;
             private NamedPipeClientStream pipe;
             private VpnProcess process;
-            private string privateLogDirectory;
+            private OpenVpnTapDns privateTapDns;
             private CancellationTokenRegistration stopRegistration;
             private OpenVpnRuleReader ruleReader;
             public string AdapterName { get { return adapterName; } }
@@ -540,7 +561,7 @@ namespace Commutator
                 string options = Options(profile, log, servicePid == 0, eventName);
                 if (servicePid == 0)
                 {
-                    privateLogDirectory = Path.GetDirectoryName(log);
+                    privateTapDns = new OpenVpnTapDns(Path.GetDirectoryName(log), adapterId, adapterName);
                     process = VpnProcess.Start(executable, options, workingDirectory);
                     started.TrySetResult(0);
                     WasRequested = true;
@@ -603,13 +624,11 @@ namespace Commutator
                     Upstream.NextHop != nextHop || (dns != null && !Upstream.AdapterDns.SequenceEqual(dns));
                 Upstream.Connected = dns != null;
                 Upstream.NextHop = nextHop;
-                if (dns != null && dns.Length != 0 && privateLogDirectory != null)
-                {
-                    OpenVpnTapDns.Save(privateLogDirectory, adapterId, adapterName, dns);
-                    privateLogDirectory = null;
-                }
                 if (dns != null)
+                {
+                    if (privateTapDns != null) privateTapDns.RecordFirst(dns);
                     Upstream.AdapterDns = dns;
+                }
                 Upstream.ServerRules = ruleReader.Rules;
                 return changed;
             }
