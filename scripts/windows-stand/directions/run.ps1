@@ -172,6 +172,7 @@ foreach ($interface in 'outer','personal','work','third') {
     $captures[$interface] = Get-Content -Raw -LiteralPath (Join-Path $evidence "$interface.txt")
 }
 if ($Transitions) {
+    Assert-InitialDns (Get-Content -Encoding UTF8 -LiteralPath (Join-Path $evidence "transitions-$RunId-status-initial.txt"))
     foreach ($step in $transitionPorts.Keys) {
         $lines = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $evidence "transitions-$RunId-probe-$step.txt")
         Assert-TransitionPaths $RunId $step $transitionPorts[$step] $lines $captures

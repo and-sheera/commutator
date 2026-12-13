@@ -1,3 +1,13 @@
+function Assert-InitialDns([string[]]$report) {
+    if ($report -notcontains 'health=Connected' -or $report -notcontains 'diagnostic-report') {
+        throw 'Missing connected startup report.'
+    }
+    # A successful query after recovery must not hide an invalid initial policy.
+    if ($report -match '\b(NoUpstream|NoResolvers|RouteNotSelected|ResolverRouteNotSelected|AddRoute|RouteConflict) interface=') {
+        throw 'Unexpected route or DNS failure during startup.'
+    }
+}
+
 function Assert-HttpsPaths([string[]]$probes, [hashtable]$captures) {
     $ports = @{}
     foreach ($probe in $probes) {

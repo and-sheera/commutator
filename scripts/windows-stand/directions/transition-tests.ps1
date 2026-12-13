@@ -12,6 +12,12 @@ function Assert-Rejected([scriptblock]$test, [string]$reason) {
 }
 
 $id = '0123456789'
+$startup = @('health=Connected', 'diagnostic-report', 'DirectionInterface 7 rest')
+Assert-InitialDns $startup
+Assert-Rejected { Assert-InitialDns @('health=Connected') } 'Missing connected'
+foreach ($failure in 'RouteNotSelected', 'ResolverRouteNotSelected', 'NoUpstream', 'NoResolvers') {
+    Assert-Rejected { Assert-InitialDns ($startup + "UTC $failure interface=7 code=1232") } 'Unexpected route'
+}
 foreach ($step in $transitionPorts.Keys) {
     $basePort = $transitionPorts[$step]
     $captures = @{ outer = ''; personal = ''; work = ''; third = '' }

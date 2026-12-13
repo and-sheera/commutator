@@ -23,6 +23,9 @@ namespace Commutator
             RegexOptions.Multiline | RegexOptions.CultureInvariant);
         private static readonly Regex TrustedRemoteDirective = new Regex(@"^[ \t]*(?:--)?remote[ \t]+",
             RegexOptions.Multiline | RegexOptions.CultureInvariant);
+        private static readonly Regex SingleConnection = new Regex(
+            @"^[ \t]*<connection>[ \t]*\r?\n[ \t]*(?:--)?remote[ \t]+[^\r\n]+\r?\n[ \t]*</connection>[ \t]*\r?$",
+            RegexOptions.Multiline | RegexOptions.CultureInvariant);
         private const string RuntimeConfigFile = "client.ovpn";
         private const string RuntimeLogFile = "openvpn.log";
         private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile, XrayTunnel.RuntimeConfigFile };
@@ -341,11 +344,27 @@ namespace Commutator
             networks = OpenVpnRuleReader.ProfileNetworks(source);
             var remotes = TrustedRemote.Matches(source);
             int remoteCount = TrustedRemoteDirective.Matches(source).Count;
-            if (remoteCount == 0 || remotes.Count != remoteCount ||
-                source.IndexOf("<connection>", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                Regex.IsMatch(source, @"(?m)^[ \t]*(?:--)?config[ \t]+", RegexOptions.CultureInvariant))
+            int connection = source.IndexOf("<connection>", StringComparison.OrdinalIgnoreCase);
+            bool includes = Regex.IsMatch(source, @"(?m)^[ \t]*(?:--)?config[ \t]+", RegexOptions.CultureInvariant);
+            // OpenVPN cannot resolve the name itself until NRPT starts, but NRPT waits
+            // for this tunnel. A connection block cannot contain a list of remote lines.
+            if (connection >= 0 && !includes && remoteCount == 1 && remotes.Count == 1 &&
+                source.LastIndexOf("<connection>", StringComparison.OrdinalIgnoreCase) == connection &&
+                SingleConnection.IsMatch(source) && !Regex.IsMatch(source,
+                    @"(?m)^[ \t]*(?:--)?(?:http-proxy|socks-proxy|remote-random-hostname)\b", RegexOptions.CultureInvariant))
             {
-                // Preserve connection blocks while recognizing their DNS names through NRPT.
+                var host = remotes[0].Groups["host"];
+                IPAddress[] addresses;
+                try { addresses = resolve(host.Value); }
+                catch (OpenVpnSessionException) { return path; }
+                if (addresses.Length != 1 || addresses[0].ToString() == host.Value)
+                    return path;
+                return WriteRuntimeConfig(runtimeDirectories,
+                    source.Remove(host.Index, host.Length).Insert(host.Index, addresses[0].ToString()));
+            }
+            if (remoteCount == 0 || remotes.Count != remoteCount || connection >= 0 || includes)
+            {
+                // Preserve advanced configurations while recognizing their DNS names through NRPT.
                 foreach (string host in remotes.Cast<Match>().Select(match => match.Groups["host"].Value)
                     .Distinct(StringComparer.OrdinalIgnoreCase))
                 {
@@ -358,6 +377,11 @@ namespace Commutator
             string prepared = TrustedRemote.Replace(source, match =>
                 string.Join("\n", resolve(match.Groups["host"].Value).Select(endpoint =>
                     match.Groups["prefix"].Value + endpoint + match.Groups["suffix"].Value)));
+            return WriteRuntimeConfig(runtimeDirectories, prepared);
+        }
+
+        private string WriteRuntimeConfig(ICollection<string> runtimeDirectories, string prepared)
+        {
             string runtime = Path.Combine(CreateRuntimeDirectory(runtimeDirectories), RuntimeConfigFile);
             File.WriteAllText(runtime, prepared, OpenVpnProfile.Utf8);
             return runtime;

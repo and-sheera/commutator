@@ -54,6 +54,7 @@ namespace Commutator
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
                 ChecksWireGuardAddresses();
+                PreparesTrustedConnectionBeforeDns();
                 WaitsForInitialTunnels(true);
                 WaitsForInitialTunnels(false);
                 WaitsForInitialResolverRoute();
@@ -631,6 +632,50 @@ namespace Commutator
                 throw new Exception("Missing address conflict in diagnostics.");
         }
 
+        private static void PreparesTrustedConnectionBeforeDns()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                var profiles = new VpnProfiles(trial.folder);
+                var original = Path.Combine(trial.folder, "nested.ovpn");
+                var files = new List<string>();
+                const string block = "<connection>\r\n  remote vpn.example 1194 udp\r\n</connection>\r\n";
+                const string source = "client\r\n" + block + "ca relative.crt\r\n";
+                var server = IPAddress.Parse("192.0.2.10");
+                IPv4Network[] networks;
+                File.WriteAllText(original, source);
+                try
+                {
+                    int lookups = 0;
+                    string runtime = profiles.PrepareTrusted(original, files, host =>
+                    {
+                        Equal("vpn.example", host);
+                        lookups++;
+                        return new[] { server };
+                    }, out networks);
+                    Equal("1", lookups.ToString());
+                    Equal(source, File.ReadAllText(original));
+                    Equal(source.Replace("vpn.example", server.ToString()), File.ReadAllText(runtime));
+
+                    // A connection accepts only one remote. Keep OpenVPN's own address
+                    // selection when the answer or the administrator's layout is ambiguous.
+                    Equal(original, profiles.PrepareTrusted(original, files,
+                        host => new[] { server, IPAddress.Parse("192.0.2.11") }, out networks));
+                    Equal(original, profiles.PrepareTrusted(original, files,
+                        host => { throw new VpnEndpointDnsException(); }, out networks));
+                    foreach (string advanced in new[] { source + block, source + "config other.ovpn\n",
+                        source + "socks-proxy proxy.example 1080\n", source + "remote-random-hostname\n",
+                        source + "<connection>\nremote \"other.example\" 443\n</connection>\n",
+                        source.Replace("  remote", "  http-proxy proxy.example 8080\r\n  remote") })
+                    {
+                        File.WriteAllText(original, advanced);
+                        Equal(original, profiles.PrepareTrusted(original, files, host => new[] { server }, out networks));
+                    }
+                }
+                finally { VpnProfiles.ClearRuntimeDirectories(files); }
+            }
+        }
+
         private static void WaitsForInitialTunnels(bool workFirst)
         {
             using (var trial = new RoutingTrial())
@@ -786,6 +831,14 @@ namespace Commutator
                     !trial.Diagnostics.Snapshot().Any(line => line.Contains("ResolverRouteNotSelected interface=55") &&
                         line.Contains("selectedInterface=25")))
                     throw new Exception("A resolver on the wrong interface was accepted or not reported.");
+                trial.Session.RetryRoutes();
+                if (personal.Servers.Any() || !trial.Session.PendingDirections().Contains(settings.Items[0]))
+                    throw new Exception("A persistent resolver mismatch opened the tunnel.");
+                trial.Network.RedirectedHost = null;
+                trial.Session.RetryRoutes();
+                Equal("55", personal.Servers.Single().Index.ToString());
+                if (trial.Session.PendingDirections().Any())
+                    throw new Exception("DNS was not restored after Windows selected the tunnel.");
             }
         }
 

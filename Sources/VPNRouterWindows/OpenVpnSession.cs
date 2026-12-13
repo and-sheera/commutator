@@ -577,8 +577,11 @@ namespace Commutator
                 if (adapter == null || adapter.Id != adapterId || adapter.OperationalStatus != OperationalStatus.Up)
                     return null;
                 var properties = adapter.GetIPProperties();
+                // OpenVPN reports completion while Windows can still reject the
+                // tunnel's source address during duplicate address detection.
                 var addresses = properties.UnicastAddresses.Where(entry =>
-                    entry.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).ToArray();
+                    entry.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                    entry.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred).ToArray();
                 if (AdapterIndex(adapter) != Index || addresses.Length == 0)
                     return null;
 
