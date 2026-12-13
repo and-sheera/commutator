@@ -1372,6 +1372,16 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     #expect(AppRelease.parse(Data("{}".utf8), installed: "1.0.6") == nil)
 }
 
+@Test func confirmedUpdateRequiresTheSamePackageAfterCopying() throws {
+    let bytes = Data("abc".utf8)
+    let original = ConfirmedUpdate(path: "/tmp/Commutator.pkg", contents: bytes)
+    let encoded = try IPCCodec.encoder.encode(original)
+    let received = try IPCCodec.decoder.decode(ConfirmedUpdate.self, from: encoded)
+    #expect(received.path == original.path)
+    #expect(received.matches(bytes))
+    #expect(!received.matches(Data("xyz".utf8)))
+}
+
 @Test func aFreshInstallHasWorkPersonalAndDirectAndNothingBlocksTurningOn() {
     let fresh = RouterSettings()
     #expect(fresh.directions.map(\.id) == [LegacyIDs.work, LegacyIDs.personal, LegacyIDs.direct])

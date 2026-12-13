@@ -46,7 +46,7 @@ private func desktopRequest(_ source: UnsafePointer<CChar>) -> UnsafeMutablePoin
 @MainActor
 private final class DesktopBridge {
     private let model = AppModel()
-    private var pendingUpdate: (token: String, release: AppRelease)?
+    private var pendingUpdate: (token: String, release: AppRelease, package: ConfirmedUpdate)?
 
     init() {
         model.presentUnsafeImport = { [weak model] in
@@ -123,7 +123,7 @@ private final class DesktopBridge {
             model.downloadUpdate()
             return stateReply(error: model.errorMessage)
         case "update_install":
-            return installUpdate(request)
+            return await installUpdate(request)
         case "release_notes":
             guard let release = model.update?.release else {
                 throw invalid("Сначала проверьте наличие обновления.")
@@ -507,28 +507,29 @@ private final class DesktopBridge {
         return PingTarget(key: endpoint, host: host, port: port, udp: server.protocolName == "hysteria")
     }
 
-    private func installUpdate(_ request: Request) -> Reply {
+    private func installUpdate(_ request: Request) async -> Reply {
         let pending = pendingUpdate
         pendingUpdate = nil
-        guard case .ready(let release) = model.update, release.version == request.version else {
+        guard case .ready(let release) = model.update, release.version == request.version,
+              let package = try? await model.downloadedUpdate(), model.update == .ready(release) else {
             return stateReply(error: "Обновление изменилось. Повторите установку.")
         }
         guard model.desktopServiceReady, model.pendingEnabled == nil else {
             return stateReply(error: "Дождитесь проверки состояния VPN и повторите установку.")
         }
         if let token = request.confirmation {
-            guard pending?.token == token, pending?.release == release else {
+            guard pending?.token == token, pending?.release == release, pending?.package == package else {
                 return stateReply(error: "Обновление изменилось. Повторите установку.")
             }
         } else if model.status.desiredEnabled {
             let token = UUID().uuidString
-            pendingUpdate = (token, release)
+            pendingUpdate = (token, release, package)
             var reply = stateReply()
             reply.confirm_update = token
             return reply
         }
         model.errorMessage = nil
-        model.installConfirmedUpdate(release)
+        model.installConfirmedUpdate(release, package: package)
         return stateReply(error: model.errorMessage)
     }
 }

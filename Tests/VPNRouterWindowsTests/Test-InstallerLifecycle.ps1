@@ -93,6 +93,10 @@ function Update-FromApplication([string]$Path, [version]$Version) {
     Copy-Item -LiteralPath $Path -Destination $download -Force
     $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -ApplyUpdate -UpdatePath "{1}" -UpdateVersion {2} -DesktopProcess {3} -ClientProcess {3}' -f
         $maintenance, $download, $Version, $PID
+    # An older baseline still invokes the maintenance script without a digest.
+    if ((Get-Command -Name $maintenance).Parameters.ContainsKey('UpdateSha256')) {
+        $args += ' -UpdateSha256 ' + (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    }
     $process = Start-Process -FilePath $powershell -ArgumentList $args -PassThru -WindowStyle Hidden
     try {
         $deadline = [Diagnostics.Stopwatch]::StartNew()

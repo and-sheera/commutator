@@ -1001,14 +1001,24 @@ impl Shell {
                 Next::Nothing
             }
             AfterEdits::Exit => self.continue_exit(window),
-            AfterEdits::Install(version)
-                if window.get_update_phase() == "ready"
-                    && window.get_update_version() == version =>
-            {
-                Next::Send(json!({"op":"update_install","version":version}))
-            }
-            AfterEdits::Install(_) => Next::Nothing,
+            AfterEdits::Install(version) => Self::install_update(window, version, None),
         }
+    }
+
+    // Both saving routes and waiting for consent can outlive the selected release.
+    fn install_update(
+        window: &DesktopWindow,
+        version: String,
+        confirmation: Option<String>,
+    ) -> Next {
+        if window.get_update_phase() != "ready" || window.get_update_version() != version {
+            return Next::Nothing;
+        }
+        let mut request = json!({"op":"update_install","version":version});
+        if let Some(token) = confirmation {
+            request["confirmation"] = token.into();
+        }
+        Next::Send(request)
     }
 
     fn continue_exit(&self, window: &DesktopWindow) -> Next {
@@ -1708,11 +1718,7 @@ impl Shell {
                     confirmation,
                 },
                 0,
-            ) if window.get_update_phase() == "ready" && window.get_update_version() == version => {
-                Next::Send(
-                    json!({"op":"update_install","version":version,"confirmation":confirmation}),
-                )
-            }
+            ) => Self::install_update(window, version, Some(confirmation)),
             (Question::Quit, 0) => {
                 self.exit_progress.set(ExitProgress::AwaitingReply);
                 window.set_exit_pending(true);

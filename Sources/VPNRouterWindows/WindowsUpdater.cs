@@ -298,9 +298,9 @@ namespace Commutator
             }
         }
 
-        public bool Install(int parentId, string version, string confirmation, Func<bool> routing, out string question)
+        public bool Install(int parentId, string version, string confirmation, Func<bool> routing, out string confirmationToken)
         {
-            question = null;
+            confirmationToken = null;
             string expected = pendingConfirmation;
             pendingConfirmation = null;
             if (downloaded == null)
@@ -314,10 +314,11 @@ namespace Commutator
                 CheckDigest(file);
                 if (routing() && confirmation == null)
                 {
-                    question = pendingConfirmation = Guid.NewGuid().ToString("N");
+                    confirmationToken = pendingConfirmation = Guid.NewGuid().ToString("N");
                     return false;
                 }
                 string arguments = "-ApplyUpdate" + PackageArguments(downloaded) +
+                    " -UpdateSha256 " + release.Sha256 +
                     " -DesktopProcess " + parentId +
                     " -ClientProcess " + current.Id;
                 var start = Maintenance(arguments);

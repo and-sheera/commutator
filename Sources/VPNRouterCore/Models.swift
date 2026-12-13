@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The two kinds a profile file or pasted text can be; Xray arrives as links
@@ -467,6 +468,21 @@ public enum VPNRouterVersion {
     public static func isNewer(_ candidate: String, than installed: String) -> Bool {
         struct Versions: Encodable { let candidate: String, installed: String }
         return (try? CoreCall.run("version_newer", Versions(candidate: candidate, installed: installed), as: Bool.self)) ?? false
+    }
+}
+
+/// The release metadata alone cannot identify the bytes in the user's writable cache.
+public struct ConfirmedUpdate: Codable, Sendable, Equatable {
+    public let path: String
+    private let sha256: Data
+
+    public init(path: String, contents: Data) {
+        self.path = path
+        sha256 = Data(SHA256.hash(data: contents))
+    }
+
+    public func matches(_ contents: Data) -> Bool {
+        sha256 == Data(SHA256.hash(data: contents))
     }
 }
 

@@ -411,6 +411,8 @@ namespace Commutator
                 bool running = true;
                 var updater = new WindowsUpdater(ready, package, start =>
                 {
+                    if (!start.Arguments.Contains(" -UpdateSha256 " + ready.Sha256 + " "))
+                        throw new Exception("The protected installer copy needs the confirmed digest.");
                     launches++;
                     if (launches == 1) throw new System.ComponentModel.Win32Exception(1223);
                     return System.Diagnostics.Process.GetCurrentProcess();

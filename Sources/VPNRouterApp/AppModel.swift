@@ -1109,7 +1109,14 @@ final class AppModel: ObservableObject {
         installConfirmedUpdate(release)
     }
 
-    func installConfirmedUpdate(_ release: AppRelease) {
+    func downloadedUpdate() async throws -> ConfirmedUpdate {
+        let package = updatePackage
+        return try await Task.detached {
+            try ConfirmedUpdate(path: package.path, contents: Data(contentsOf: package))
+        }.value
+    }
+
+    func installConfirmedUpdate(_ release: AppRelease, package: ConfirmedUpdate? = nil) {
         guard update == .ready(release), canInstallUpdate, !XPCClient.isDemo else { return }
         let wasOn = status.desiredEnabled
         update = .installing(release)
@@ -1121,7 +1128,11 @@ final class AppModel: ObservableObject {
             // The old copy must not sync its settings into the new daemon.
             pollTask?.cancel()
             do {
-                _ = try await client.request(.installUpdate, payload: updatePackage.path, as: RouterStatus.self)
+                if let package {
+                    _ = try await client.request(.installUpdate, payload: package, as: RouterStatus.self)
+                } else {
+                    _ = try await client.request(.installUpdate, payload: updatePackage.path, as: RouterStatus.self)
+                }
                 // The daemon only starts the install; it is done once the new
                 // daemon answers. Three minutes is far past a slow disk.
                 for _ in 0..<90 {

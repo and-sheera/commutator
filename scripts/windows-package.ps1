@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][switch]$ApplyUpdate,
     [Parameter(Mandatory, ParameterSetName = 'VerifyUpdate')]
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][string]$UpdatePath,
+    [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$UpdateSha256,
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][int]$DesktopProcess,
     [Parameter(Mandatory, ParameterSetName = 'ApplyUpdate')][int]$ClientProcess,
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall,
@@ -244,6 +245,10 @@ function Invoke-VerifiedUpdate {
             finally { $destination.Dispose() }
         }
         finally { $source.Dispose() }
+        # A different build can have the same publisher and version as the confirmed download.
+        if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $UpdateSha256) {
+            throw 'Пакет обновления изменился. Скачайте его заново.'
+        }
         Assert-UpdatePackage $package
 
         # Wait only for this window and its client. Setup also checks other sessions under the package mutex.

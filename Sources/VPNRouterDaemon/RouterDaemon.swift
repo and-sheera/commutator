@@ -197,8 +197,13 @@ actor RouterCoordinator {
                 try await updateXray(update)
                 return try response(reported())
             case .installUpdate:
-                let package: String = try decodePayload(request)
-                try installUpdate(package)
+                if let package: ConfirmedUpdate = try? decodePayload(request) {
+                    try installUpdate(package.path, confirmed: package)
+                } else {
+                    // SwiftUI and older signed clients send just the path.
+                    let path: String = try decodePayload(request)
+                    try installUpdate(path)
+                }
                 return try response(reported())
             case .uninstall:
                 let app: String = try decodePayload(request)
@@ -1296,7 +1301,7 @@ actor RouterCoordinator {
     /// never run, every root step comes from the verified bundle. They run as a
     /// launchd job of their own: installing boots this daemon out, and a child
     /// of it would go down with it.
-    private func installUpdate(_ package: String) throws {
+    private func installUpdate(_ package: String, confirmed: ConfirmedUpdate? = nil) throws {
         guard ProcessInfo.processInfo.environment["VPNROUTER_ALLOW_UNSIGNED"] != "1",
               let requirement = ListenerDelegate.clientRequirement()
         else { throw RouterErrorInfo(.permissionDenied, "Эту сборку Коммутатора можно обновить только вручную, из pkg") }
@@ -1316,6 +1321,12 @@ actor RouterCoordinator {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let copy = work.appendingPathComponent("Commutator.pkg").path
         try FileManager.default.copyItem(atPath: package, toPath: copy)
+        if let confirmed {
+            guard (try FileManager.default.attributesOfItem(atPath: copy)[.type] as? FileAttributeType) == .typeRegular,
+                  confirmed.matches(try Data(contentsOf: URL(fileURLWithPath: copy))) else {
+                throw RouterErrorInfo(.invalidConfiguration, "Пакет обновления изменился. Скачайте его заново.")
+            }
+        }
         let expanded = work.appendingPathComponent("expanded").path
         try runner.checked("/usr/sbin/pkgutil", ["--expand-full", copy, expanded])
         // Our bundle has no links. One in the payload could point the check at

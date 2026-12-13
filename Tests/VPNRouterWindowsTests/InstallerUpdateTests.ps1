@@ -55,7 +55,7 @@ $publisher = [byte[]]@(4, 5, 6)
 Assert-Verification $version $false
 'OK: update verifier accepts the matching Inno package and rejects the wrong publisher, signature or version.'
 
-function Test-ProtectedCopy([string]$UpdatePath, [string]$Status) {
+function Test-ProtectedCopy([string]$UpdatePath, [string]$Status, [switch]$Changed) {
     # Exercise the elevated path without elevation, process control or launching the package.
     $scriptFile = $maintenance
     $maintenance = Join-Path $root ('local\windows-routing-review\stage-' + [guid]::NewGuid().ToString('N'))
@@ -71,6 +71,7 @@ function Test-ProtectedCopy([string]$UpdatePath, [string]$Status) {
     $packageKey = 'HKLM:\SOFTWARE\Commutator'
     $appDirectory = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Commutator'
     $UpdateVersion = $version
+    $UpdateSha256 = if ($Changed) { '0' * 64 } else { (Get-FileHash -LiteralPath $UpdatePath).Hash }
     $publisher = [byte[]]@(1, 2, 3)
     $protected = Join-Path $maintenance 'protected'
     $packagePath = Join-Path $protected 'Commutator-Setup-x64.exe'
@@ -94,7 +95,7 @@ function Test-ProtectedCopy([string]$UpdatePath, [string]$Status) {
         $failure = $null
         try { $result = Invoke-VerifiedUpdate }
         catch { $failure = $_ }
-        $valid = $Status -eq 'Valid'
+        $valid = $Status -eq 'Valid' -and !$Changed
         if ($run.Launched -ne $valid -or [bool]$failure -eq $valid -or ($valid -and $result -ne 0) -or
             (Test-Path -LiteralPath $protected)) {
             throw "Unexpected protected copy handling for $Status. $failure"
@@ -104,5 +105,6 @@ function Test-ProtectedCopy([string]$UpdatePath, [string]$Status) {
 }
 
 Test-ProtectedCopy $packagePath 'Valid'
+Test-ProtectedCopy $packagePath 'Valid' -Changed
 Test-ProtectedCopy $packagePath 'HashMismatch'
 'OK: only the verified staged copy can reach the installer launch.'
