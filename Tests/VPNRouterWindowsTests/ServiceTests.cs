@@ -81,6 +81,8 @@ namespace Commutator
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-handoff" }))
             {
                 RejectsUnconfirmedEndpointRoutes();
+                foreach (WireGuardWake trial in Enum.GetValues(typeof(WireGuardWake)))
+                    WaitsForWireGuardAfterSleep(trial);
                 foreach (string address in new[] { "203.0.113.42", "2001:db8::42" })
                 {
                     ProtectsNetworkHandoff(IPAddress.Parse(address));
@@ -3608,6 +3610,126 @@ namespace Commutator
                 }
                 catch (VpnEndpointPendingException) { throw new Exception("Unexpected endpoint retry: " + fault); }
                 catch (OpenVpnSessionException) { }
+            }
+        }
+
+        private sealed class TunnelService : WireGuardTunnel.ITunnelService
+        {
+            public string ImagePath { get; set; }
+            public uint State { get; set; }
+            public bool Deleted;
+            public void RequestStop() { State = 3; }
+            public void Delete()
+            {
+                if (State != 1) throw new Exception("Deleted a running tunnel.");
+                Deleted = true;
+            }
+            public void Dispose() { }
+        }
+
+        private enum WireGuardWake { Resume, Cancel, ServiceTimeout, AdapterTimeout, ForeignService }
+
+        private static void WaitsForWireGuardAfterSleep(WireGuardWake trial)
+        {
+            var folder = Path.Combine(Path.GetTempPath(), "commutator-wake-" + Guid.NewGuid().ToString("N"));
+            const string name = "cmwg-0123456789";
+            var path = Path.Combine(folder, name);
+            Directory.CreateDirectory(path);
+            File.WriteAllText(Path.Combine(folder, "private-engines"), "");
+            var tunnel = new TunnelService {
+                ImagePath = "\"" + folder + "\\AmneziaWG\\amneziawg.exe\" /tunnelservice \"" +
+                    path + "\\" + name + ".conf\"",
+                State = 4
+            };
+            var network = new FakeRouting { Physical = 7, Watched = IPAddress.Parse("203.0.113.42") };
+            var wake = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pending = new TaskCompletionSource<bool>();
+            int starts = 0;
+            long awake = 0;
+            bool retry = false;
+            if (trial == WireGuardWake.ForeignService)
+                tunnel.ImagePath = tunnel.ImagePath.Replace("amneziawg.exe", "other.exe");
+            Func<Task> cleanup = () => WireGuardTunnel.RemoveRuntimeAsync(path, serviceName =>
+            {
+                Equal("AmneziaWGTunnel$" + name, serviceName);
+                return tunnel.Deleted ? null : tunnel;
+            }, adapter =>
+            {
+                Equal(name, adapter);
+                if (!tunnel.Deleted) throw new Exception("Checked the adapter before removing the service.");
+                return !retry && (awake < 20000 || trial == WireGuardWake.AdapterTimeout);
+            }, () => awake, async () =>
+            {
+                pending.TrySetResult(true);
+                await wake.Task;
+                network.ExpectExit(0);
+                // The stand woke in STOP_PENDING after 43579 ms, only 3110 ms of them awake.
+                awake = awake == 0 ? 3110 : awake + 1000;
+                if (awake > 26000) throw new Exception("Unbounded wait for tunnel cleanup.");
+                if (awake >= 10000 && trial != WireGuardWake.ServiceTimeout) tunnel.State = 1;
+            });
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                int attempt = Interlocked.Increment(ref starts);
+                network.ExpectExit(0);
+                if (attempt > 1 && Directory.Exists(path)) throw new Exception("Restart before cleanup.");
+                updates.Applied = updates.Current;
+                updates.Health = updates.Current.Items.Where(item => item.Enabled).ToDictionary(item => item.Id, item => DirectionHealth.Ready);
+                status("Ready", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+                if (attempt != 1) return;
+                try { await cleanup(); }
+                catch (OpenVpnSessionException error) { throw new OpenVpnSessionException(error.Message, cleanup); }
+            }, bootId: () => "boot", networkIdentity: () => "wifi", setGuard: network.SetGuard);
+            Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
+            try
+            {
+                service.StartSavedDirections(Alice).GetAwaiter().GetResult();
+                Equal("Connected", desktop()[2]);
+                service.SetSuspended(true);
+                if (trial != WireGuardWake.ForeignService) WaitUntil(() => pending.Task.IsCompleted);
+                service.SetSuspended(false);
+                service.NetworkChanged();
+                network.ExpectExit(0);
+                if (trial == WireGuardWake.Cancel) service.Dispatch(new[] { "directions.stop" });
+                wake.SetResult(true);
+                if (trial == WireGuardWake.Resume || trial == WireGuardWake.Cancel)
+                {
+                    WaitUntil(() => desktop()[2] == (trial == WireGuardWake.Resume ? "Connected" : "Off"));
+                    service.NetworkChanged();
+                    if (starts != (trial == WireGuardWake.Resume ? 2 : 1) || !tunnel.Deleted || awake < 20000 || Directory.Exists(path))
+                        throw new Exception("Unexpected restart or incomplete WireGuard cleanup.");
+                    return;
+                }
+                WaitUntil(() => desktop()[2] == "Cleanup");
+                service.NetworkChanged();
+                network.ExpectExit(0);
+                if (starts != 1 || !Directory.Exists(path) || tunnel.Deleted != (trial == WireGuardWake.AdapterTimeout))
+                    throw new Exception("A failed cleanup lost its protection or runtime.");
+                if (trial == WireGuardWake.ForeignService)
+                {
+                    if (tunnel.State != 4 || pending.Task.IsCompleted) throw new Exception("Stopped another service.");
+                    return;
+                }
+                string message = desktop()[1];
+                if (!message.Contains(trial == WireGuardWake.ServiceTimeout ? "Служба туннеля" : "адаптер") ||
+                    message.Contains(name) || message.Contains(folder))
+                    throw new Exception("Missing or identifying cleanup diagnostic.");
+                retry = true;
+                tunnel.State = 1;
+                service.Dispatch(new[] { "directions.stop" });
+                WaitUntil(() => desktop()[2] == "Off");
+                network.ExpectExit(7);
+                if (!tunnel.Deleted || Directory.Exists(path) || starts != 1)
+                    throw new Exception("Explicit cleanup did not finish safely.");
+            }
+            finally
+            {
+                wake.TrySetResult(true);
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
             }
         }
 

@@ -273,60 +273,80 @@ namespace Commutator
                     await RemoveRuntimeAsync(path);
         }
 
-        private static async Task RemoveRuntimeAsync(string path)
+        internal interface ITunnelService : IDisposable
         {
-            if (!Directory.Exists(path))
-                return;
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                throw new OpenVpnSessionException(StopError);
-            string name = Path.GetFileName(path), serviceName = ServicePrefix + name;
+            string ImagePath { get; }
+            uint State { get; }
+            void RequestStop();
+            void Delete();
+        }
+
+        private static ITunnelService OpenTunnelService(string serviceName)
+        {
             using (var manager = OpenSCManager(null, null, ConnectManager))
             {
                 if (manager.IsInvalid)
                     throw new Win32Exception();
-                using (var service = OpenService(manager, serviceName, QueryStatus | Stop | Delete))
+                var service = OpenService(manager, serviceName, QueryStatus | Stop | Delete);
+                int error = Marshal.GetLastWin32Error();
+                if (service.IsInvalid)
                 {
-                    int error = Marshal.GetLastWin32Error();
-                    if (service.IsInvalid)
+                    service.Dispose();
+                    if (error == MissingService) return null;
+                    throw new Win32Exception(error);
+                }
+                service.Name = serviceName;
+                return service;
+            }
+        }
+
+        // Stopwatch includes sleep, when neither SCM nor the adapter can make progress.
+        private static long AwakeMilliseconds()
+        {
+            long ticks;
+            if (!QueryUnbiasedInterruptTime(out ticks)) throw new Win32Exception();
+            return ticks / TimeSpan.TicksPerMillisecond;
+        }
+
+        private static Task RemoveRuntimeAsync(string path)
+        {
+            return RemoveRuntimeAsync(path, OpenTunnelService, name => FindAdapter(name) != null,
+                AwakeMilliseconds, () => Task.Delay(200));
+        }
+
+        internal static async Task RemoveRuntimeAsync(string path, Func<string, ITunnelService> open,
+            Func<string, bool> adapterPresent, Func<long> awakeMilliseconds, Func<Task> poll)
+        {
+            if (!Directory.Exists(path))
+                return;
+            string name = Path.GetFileName(path);
+            if (!RuntimeName.IsMatch(name) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new OpenVpnSessionException(StopError);
+            using (var service = open(ServicePrefix + name))
+            {
+                if (service != null)
+                {
+                    if (!string.Equals(service.ImagePath, CommandLine(EnginePath(Path.GetDirectoryName(path)), path),
+                        StringComparison.OrdinalIgnoreCase))
+                        throw new OpenVpnSessionException(StopError);
+                    long start = awakeMilliseconds();
+                    uint state;
+                    while ((state = service.State) != Stopped)
                     {
-                        if (error != MissingService)
-                            throw new Win32Exception(error);
+                        if (awakeMilliseconds() - start >= StopTimeout)
+                            throw new OpenVpnSessionException("Служба туннеля AmneziaWG не остановилась вовремя. Повторите выключение.");
+                        if (state != StopPending) service.RequestStop();
+                        await poll();
                     }
-                    else
-                    {
-                        using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + serviceName))
-                            if (key == null || !string.Equals(key.GetValue("ImagePath") as string,
-                                CommandLine(EnginePath(Path.GetDirectoryName(path)), path), StringComparison.OrdinalIgnoreCase))
-                                throw new OpenVpnSessionException(StopError);
-                        var timer = Stopwatch.StartNew();
-                        uint state;
-                        while ((state = State(service)) != Stopped && timer.ElapsedMilliseconds < StopTimeout)
-                        {
-                            if (state != StopPending)
-                            {
-                                ServiceStatus status;
-                                if (!ControlService(service, 1, out status))
-                                {
-                                    error = Marshal.GetLastWin32Error();
-                                    if (error != CannotAcceptControl && error != NotActive)
-                                        throw new Win32Exception(error);
-                                }
-                            }
-                            await Task.Delay(200);
-                        }
-                        if (state != Stopped)
-                            throw new OpenVpnSessionException(StopError);
-                        if (!DeleteService(service) && Marshal.GetLastWin32Error() != MarkedForDeletion)
-                            throw new Win32Exception();
-                    }
+                    service.Delete();
                 }
             }
-            var adapterWait = Stopwatch.StartNew();
-            while (FindAdapter(name) != null)
+            long adapterStart = awakeMilliseconds();
+            while (adapterPresent(name))
             {
-                if (adapterWait.ElapsedMilliseconds >= StopTimeout)
-                    throw new OpenVpnSessionException(StopError);
-                await Task.Delay(200);
+                if (awakeMilliseconds() - adapterStart >= StopTimeout)
+                    throw new OpenVpnSessionException("Windows не удалила адаптер AmneziaWG вовремя. Повторите выключение.");
+                await poll();
             }
             File.Delete(ConfigPath(path));
             Directory.Delete(path);
@@ -362,11 +382,38 @@ namespace Commutator
             public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint;
         }
 
-        private sealed class ServiceHandle : SafeHandleZeroOrMinusOneIsInvalid
+        private sealed class ServiceHandle : SafeHandleZeroOrMinusOneIsInvalid, ITunnelService
         {
             private ServiceHandle() : base(true) { }
             protected override bool ReleaseHandle() { return CloseServiceHandle(handle); }
+
+            public string Name { get; set; }
+            public string ImagePath
+            {
+                get
+                {
+                    using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + Name))
+                        return key == null ? null : key.GetValue("ImagePath") as string;
+                }
+            }
+            public uint State { get { return WireGuardTunnel.State(this); } }
+            public void RequestStop()
+            {
+                ServiceStatus status;
+                if (ControlService(this, 1, out status)) return;
+                int error = Marshal.GetLastWin32Error();
+                if (error != CannotAcceptControl && error != NotActive)
+                    throw new Win32Exception(error);
+            }
+            public void Delete()
+            {
+                if (!DeleteService(this) && Marshal.GetLastWin32Error() != MarkedForDeletion)
+                    throw new Win32Exception();
+            }
         }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryUnbiasedInterruptTime(out long ticks);
 
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern ServiceHandle OpenSCManager(string computer, string database, uint access);
