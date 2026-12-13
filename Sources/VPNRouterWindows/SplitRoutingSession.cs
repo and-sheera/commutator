@@ -12,6 +12,11 @@ using System.Threading.Tasks;
 
 namespace Commutator
 {
+    internal sealed class VpnEndpointRoutePendingException : VpnEndpointPendingException
+    {
+        public VpnEndpointRoutePendingException() : base("Не удалось закрепить сервер VPN за обычной сетью.") { }
+    }
+
     // The first three fields are also understood by older desktop clients.
     internal sealed class SiteRoute
     {
@@ -197,7 +202,8 @@ namespace Commutator
                         RemoveRoutes(route => route.Address.Equals(endpoint) && route.IsHost && route.Index != direct.Index);
                     }
                     ManagedRoute pinned;
-                    if (!TryRoute(endpoint, direct.Index, IPPrefix.HostPrefix(endpoint), out pinned) || !EnsureRoute(pinned))
+                    if (!TryRoute(endpoint, direct.Index, IPPrefix.HostPrefix(endpoint), out pinned) ||
+                        !EnsureRoute(pinned, startingEndpoint: !policyReady))
                         throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
                     if (protection != null)
                         protection.AllowDestinations(direct.Index, new[] { endpoint }, allowTraffic: false);
@@ -1243,7 +1249,7 @@ namespace Commutator
             return nextHop != null;
         }
 
-        private bool EnsureRoute(ManagedRoute route, bool interfaceBound = false)
+        private bool EnsureRoute(ManagedRoute route, bool interfaceBound = false, bool startingEndpoint = false)
         {
             if (route.IsHost && !endpoints.ContainsKey(route.Address) && system.BestRoute(route.Address).UsesAdapter(route.Index, 2))
                 return true;
@@ -1279,6 +1285,12 @@ namespace Commutator
             }
             if (!route.IsHost) return system.RouteExists(route);
             var selected = interfaceBound ? system.BestRouteOnInterface(route.Address, route.Index) : system.BestRoute(route.Address);
+            // After link-up Windows can list the server /32 before it can select it.
+            // Never grant transport on that evidence alone, even for the gateway itself.
+            if (startingEndpoint && selected.Code == HostUnreachable && route.Index == direct.Index &&
+                route.Address.AddressFamily == AddressFamily.InterNetwork && system.RouteExists(route) &&
+                protection != null && protection.IsCurrentAdapter(route.Index))
+                throw new VpnEndpointRoutePendingException();
             DnsUpstream resolver;
             if (startingResolvers != null && selected.Code == HostUnreachable && route.Index != direct.Index &&
                 resolvers.TryGetValue(route.Address, out resolver) && resolver.Index == route.Index && system.RouteExists(route))

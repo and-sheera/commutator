@@ -79,6 +79,7 @@ namespace Commutator
             }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-handoff" }))
             {
+                RejectsUnconfirmedEndpointRoutes();
                 foreach (string address in new[] { "203.0.113.42", "2001:db8::42" })
                     ProtectsNetworkHandoff(IPAddress.Parse(address));
                 KeepsWorkingTunnelAcrossOutages();
@@ -3530,7 +3531,30 @@ namespace Commutator
             finally { Directory.Delete(folder, true); }
         }
 
-        private enum HandoffStage { Initial = 1, Replacement, FailedStart, Reconnected, LateDns, Awakened }
+        private static void RejectsUnconfirmedEndpointRoutes()
+        {
+            var endpoint = IPAddress.Parse("192.0.2.1");
+            foreach (string fault in new[] { "wrong interface", "reused adapter", "add failed", "running" })
+            using (var trial = new RoutingTrial())
+            {
+                var network = trial.Network;
+                if (fault == "running") trial.Configure(11);
+                if (fault == "wrong interface") network.RedirectedHost = endpoint;
+                if (fault == "reused adapter") network.ReusedIndex = network.Physical;
+                if (fault == "add failed") { network.FailNextAdd = endpoint; network.AddError = 1232; }
+                network.StartingResolver = endpoint;
+                network.HostUnreachableLookups = fault == "wrong interface" ? 0 : 1;
+                try
+                {
+                    trial.Session.ReserveTransport(new TransportPermission("openvpn.exe", endpoint, false));
+                    throw new Exception("Unexpected transport permit: " + fault);
+                }
+                catch (VpnEndpointPendingException) { throw new Exception("Unexpected endpoint retry: " + fault); }
+                catch (OpenVpnSessionException) { }
+            }
+        }
+
+        private enum HandoffStage { Initial = 1, Replacement, FailedStart, Reconnected, LateDns, LateEndpoint, Awakened }
 
         private static void ProtectsNetworkHandoff(IPAddress site)
         {
@@ -3557,6 +3581,18 @@ namespace Commutator
                     {
                         network.Record("late DNS");
                         throw new VpnEndpointDnsException();
+                    }
+                    if (stage == HandoffStage.LateEndpoint || stage == HandoffStage.Awakened)
+                    {
+                        // On the stand the VPN server is also the gateway. Windows lists the
+                        // on-link /32 before it can select it after the adapter comes back.
+                        var endpoint = IPAddress.Parse("10.0.0.1");
+                        network.StartingResolver = endpoint;
+                        if (stage == HandoffStage.LateEndpoint) network.HostUnreachableLookups = 1;
+                        var release = session.ReserveTransport(new TransportPermission("openvpn.exe", endpoint, false));
+                        if (stage == HandoffStage.LateEndpoint)
+                            throw new Exception("Transport was allowed before Windows selected the endpoint route.");
+                        release();
                     }
                     var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "");
                     var tunnel = new DnsUpstream(10 + (uint)stage) { SupportsIPv6 = true,
@@ -3654,11 +3690,11 @@ namespace Commutator
                 service.SetSuspended(false);
                 service.NetworkChanged();
                 if (!SpinWait.SpinUntil(() => starts == (int)HandoffStage.Awakened &&
-                    service.Dispatch(new[] { "directions.status" })[1] == "Ready", 7000))
-                    throw new TimeoutException("Routing did not recover when the gateway came back before its DNS.");
+                    service.Dispatch(new[] { "directions.status" })[1] == "Ready", 9000))
+                    throw new TimeoutException("Routing did not recover after late DNS and endpoint route 1232.");
                 if (network.History.Single(step => step.Operation == "late DNS").Exit != 0)
                     throw new Exception("Traffic escaped while DNS was unavailable.");
-                network.ExpectExit(16);
+                network.ExpectExit(17);
                 identity = "third wifi";
                 service.NetworkChanged();
                 service.Dispatch(new[] { "directions.stop" });

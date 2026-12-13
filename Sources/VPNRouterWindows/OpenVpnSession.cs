@@ -27,6 +27,13 @@ namespace Commutator
         }
     }
 
+    internal abstract class VpnEndpointPendingException : OpenVpnSessionException
+    {
+        public const int Retries = 2;
+        public static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(2);
+        protected VpnEndpointPendingException(string message) : base(message) { }
+    }
+
     internal static class OpenVpnSession
     {
         private const string PersonalAdapter = "Commutator";

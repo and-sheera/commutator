@@ -485,7 +485,7 @@ namespace Commutator
             var token = stop.Token;
             operation = Task.Run(async () =>
             {
-                await CompleteAsync(() => RunWithEndpointDnsRetry(updates, token, (text, states) =>
+                await CompleteAsync(() => RunWithEndpointRetry(updates, token, (text, states) =>
                 {
                     lock (gate)
                     {
@@ -506,7 +506,7 @@ namespace Commutator
             return updates.InitialPolicy.Task;
         }
 
-        private async Task RunWithEndpointDnsRetry(RoutingUpdates updates, CancellationToken token, Action<string, string[]> status)
+        private async Task RunWithEndpointRetry(RoutingUpdates updates, CancellationToken token, Action<string, string[]> status)
         {
             try
             {
@@ -518,15 +518,15 @@ namespace Commutator
                         await runDirections(updates, token, status);
                         return;
                     }
-                    catch (VpnEndpointDnsException)
+                    catch (VpnEndpointPendingException)
                     {
                         token.ThrowIfCancellationRequested();
-                        if (attempt == VpnEndpointDnsException.Retries || updates.InitialPolicy.Task.IsCompleted)
+                        if (attempt == VpnEndpointPendingException.Retries || updates.InitialPolicy.Task.IsCompleted)
                             throw;
                     }
-                    // After wake, the gateway can reappear before its DNS responds. The session has
-                    // finished cleanup, so the next attempt can take a fresh network snapshot.
-                    await Task.Delay(VpnEndpointDnsException.RetryDelay, token);
+                    // The gateway can return before DNS or the endpoint route is usable.
+                    // Cleanup has finished. Retry under the base guard with a fresh snapshot.
+                    await Task.Delay(VpnEndpointPendingException.RetryDelay, token);
                 }
             }
             catch (OperationCanceledException) { if (!token.IsCancellationRequested) throw; }
