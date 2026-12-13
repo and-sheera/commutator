@@ -501,6 +501,9 @@ impl From<ConnectionCheckData> for ConnectionCheck {
         };
         Self {
             ok,
+            route_warning: (route.starts_with("интерфейс ") && route.contains(", по правилам — "))
+                || route.starts_with("через чужой туннель")
+                || route == "через неизвестный интерфейс",
             answer: answer.into(),
             status: check.status.into(),
             address: check.address.into(),
@@ -660,11 +663,34 @@ pub trait Backend: Send + Sync + 'static {
 // The poll lane has at most one outstanding request. Commands use the epoch at dispatch.
 const POLL: u64 = 0;
 
-fn worker(backend: Arc<impl Backend>, replies: Sender<(u64, Reply)>) -> Sender<(u64, Value)> {
+// A stalled initial read must leave the command worker free for «Повторить».
+// Only reads may time out here. Never abandon a change or an open file dialog.
+fn snapshot_reply(backend: Arc<impl Backend>, request: Value, timeout: Duration) -> Reply {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let _ = tx.send(backend.request(request));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(reply) => reply,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Reply::unavailable("Время ожидания ответа службы истекло.")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Reply::unavailable("Не удалось получить ответ службы.")
+        }
+    }
+}
+
+fn worker(backend: Arc<impl Backend>, replies: Sender<(u64, Reply)>) -> Sender<(u64, Value)> {
+    let (tx, rx) = mpsc::channel::<(u64, Value)>();
+    std::thread::spawn(move || {
         for (number, request) in rx {
-            if replies.send((number, backend.request(request))).is_err() {
+            let reply = if request["op"] == "snapshot" {
+                snapshot_reply(backend.clone(), request, Duration::from_secs(10))
+            } else {
+                backend.request(request)
+            };
+            if replies.send((number, reply)).is_err() {
                 break;
             }
         }
@@ -1107,7 +1133,7 @@ impl Shell {
                 "Выйти из Коммутатора?",
                 "VPN тоже выключится: весь трафик пойдёт напрямую, без туннелей.",
                 &["Выключить VPN и выйти", "Отмена"],
-                false,
+                true,
             ),
         )
     }
@@ -1504,6 +1530,7 @@ impl Shell {
         if let Some(vpn) = login {
             window.set_login_id(vpn.id.clone().into());
             window.set_login_needs_login(vpn.needs_login && !vpn.has_password);
+            window.set_login_has_username(vpn.has_username || !vpn.username.is_empty());
             window.set_login_needs_key(vpn.needs_key_password && !vpn.has_key_password);
             window.set_sheet_error("".into());
             window.set_sheet(Sheet::Login);
@@ -1896,7 +1923,12 @@ impl Shell {
         sync!(get_modal_open, set_modal_open, window.get_modal_open());
         sync!(get_state, set_state, window.get_icon_state());
         sync!(get_status, set_status, window.get_status());
-        sync!(get_running, set_running, window.get_running());
+        sync!(get_running, set_running, online && window.get_running());
+        // The tray preference belongs to the desktop user, even without a service snapshot.
+        let visible = window.get_tray_visible();
+        if window.get_tray_supported() && self.tray_shown.replace(visible) != visible {
+            let _ = if visible { tray.show() } else { tray.hide() };
+        }
         sync!(
             get_can_toggle,
             set_can_toggle,
@@ -1929,6 +1961,10 @@ impl Shell {
             window.get_checks_supported()
         );
         let checking = window.get_checking();
+        sync!(get_online, set_online, online);
+        if !window.get_checked_at().is_empty() {
+            tray.set_checked_before(true);
+        }
         sync!(get_checking, set_checking, checking);
         sync!(get_checked_at, set_checked_at, window.get_checked_at());
         sync!(
@@ -1955,6 +1991,9 @@ impl Shell {
         mut reply: Reply,
     ) -> Next {
         let operation = sent.operation.as_str();
+        if operation == "snapshot" && reply.state.is_none() && reply.error.is_some() {
+            reply.unavailable = true;
+        }
         let acted_on = sent.vpn;
         if sent.profile_only
             && let Some(state) = reply.state.take()
@@ -1988,6 +2027,9 @@ impl Shell {
                     .then(|| state.message.clone()),
             );
             window.set_online(true);
+            if !reply.unavailable {
+                window.set_has_snapshot(true);
+            }
             window.set_status(state.phase.title().into());
             window.set_summary(summary.into());
             window.set_running(state.running);
@@ -2027,9 +2069,6 @@ impl Shell {
             tray.set_status(window.get_status());
             if let Some(visible) = state.tray_visible {
                 window.set_tray_visible(visible);
-                if self.tray_shown.replace(visible) != visible {
-                    let _ = if visible { tray.show() } else { tray.hide() };
-                }
             }
             let colors_changed = !state.traffic.is_empty()
                 && !window
@@ -2166,9 +2205,15 @@ impl Shell {
             tray.set_status(window.get_status());
             window.set_icon_state(TrayState::Error);
             // Not the user's to close: it says why nothing works, and goes once the service is back.
-            window.set_error(reply.error.unwrap_or_default().into());
+            window.set_error(
+                reply
+                    .error
+                    .filter(|error| !error.is_empty())
+                    .unwrap_or_else(|| "Нет связи со службой Коммутатора.".into())
+                    .into(),
+            );
             window.set_error_dismissable(false);
-        } else {
+        } else if window.get_online() {
             // Polls run unasked, so they never clear an error the user has yet to read.
             if operation != "poll" {
                 match reply_error {
@@ -2195,6 +2240,8 @@ impl Shell {
             #[cfg(not(windows))]
             let summary = log.summary;
             window.set_log_summary(summary.into());
+            window.set_log_received(true);
+            window.set_log_has_lines(!log.lines.is_empty());
             *self.log_lines.borrow_mut() = log.lines;
             self.show_log(window);
         }
@@ -2424,7 +2471,7 @@ fn lane(operation: &str) -> Option<&'static str> {
         "ping" => Some("pinging"),
         "open_url" => Some("opening"),
         "check_site" => Some("checking-site"),
-        "copy_log" => Some("loading-log"),
+        "copy_log" => Some("copying-log"),
         "update_check" | "update_download" => Some("checking-update"),
         _ => None,
     }
@@ -2463,6 +2510,12 @@ impl Commands {
 
     fn send(&self, window: &DesktopWindow, mut request: Value) {
         let operation = request["op"].as_str().unwrap_or("").to_owned();
+        if operation == "update_check" && !window.get_can_check_update() {
+            return;
+        }
+        if operation == "check_connection" && (!window.get_online() || window.get_checking()) {
+            return;
+        }
         if operation == "refresh_subscription"
             && (!window.get_online()
                 || !window.get_profiles().iter().any(|profile| {
@@ -2537,9 +2590,32 @@ impl Commands {
         window: &DesktopWindow,
         tray: &Tray,
         sent: PendingCommand,
-        reply: Reply,
+        mut reply: Reply,
     ) -> Next {
         let snapshot = reply.state.is_some() && !sent.profile_only;
+        // A concurrent poll can still describe the package before the download or installation.
+        if self.in_flight.borrow().iter().any(|command| {
+            matches!(
+                command.operation.as_str(),
+                "update_download" | "update_install"
+            )
+        }) {
+            if let Some(state) = reply.state.as_mut() {
+                state.update = None;
+            }
+        } else if matches!(
+            sent.operation.as_str(),
+            "update_download" | "update_install"
+        ) && reply.update.is_none()
+            && reply
+                .state
+                .as_ref()
+                .is_none_or(|state| state.update.is_none())
+            && !reply.quit
+        {
+            // Without a confirmed package state, offer a fresh check.
+            window.set_update_phase("".into());
+        }
         if reply.unavailable {
             self.in_flight
                 .borrow_mut()
@@ -2558,11 +2634,12 @@ impl Commands {
         let in_flight = self.in_flight.borrow();
         let running = |name| in_flight.iter().any(|sent| lane(&sent.operation) == name);
         window.set_command_busy(running(None));
-        window.set_checking(running(Some("checking")));
+        window.set_requesting_check(running(Some("checking")));
         window.set_checking_site(running(Some("checking-site")));
-        window.set_loading_log(running(Some("loading-log")));
+        window.set_copying_log(running(Some("copying-log")));
         window.set_checking_update(running(Some("checking-update")));
         window.set_switching(in_flight.iter().any(|sent| sent.operation == "set_routing"));
+        window.set_saving_routes(in_flight.iter().any(|sent| sent.operation == "save_routes"));
     }
 
     fn poll_sent(&self) {
@@ -3508,6 +3585,92 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_timeout_does_not_wait_for_a_stalled_client() {
+        struct Stalled(std::sync::Mutex<mpsc::Receiver<()>>);
+        impl Backend for Stalled {
+            fn request(&self, _: Value) -> Reply {
+                let _ = self.0.lock().unwrap().recv();
+                Reply::default()
+            }
+        }
+        let (release, stalled) = mpsc::channel();
+        let reply = snapshot_reply(
+            Arc::new(Stalled(std::sync::Mutex::new(stalled))),
+            json!({"op":"snapshot"}),
+            Duration::from_millis(10),
+        );
+        drop(release);
+        assert!(reply.unavailable);
+        assert!(reply.error.unwrap().contains("истекло"));
+    }
+
+    #[test]
+    fn first_snapshot_waits_then_offers_retry_and_labels_stale_data() {
+        let harness = Harness::new(Value::Null);
+        let window = &harness.window;
+        harness.resize(MIN_WINDOW);
+        assert!(exists(
+            window,
+            "Подключение",
+            AccessibleRole::ProgressIndicator
+        ));
+        assert!(!exists(window, "Повторить", AccessibleRole::Button));
+        window.invoke_refresh();
+        assert_eq!(harness.next_request()["op"], "snapshot");
+        harness.reply("snapshot", json!({"error":"Время ожидания истекло."}));
+        assert!(exists(
+            window,
+            "Время ожидания истекло.",
+            AccessibleRole::Text
+        ));
+        button(window, "Повторить").invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["op"], "snapshot");
+        harness.reply("snapshot", json!({"state":general_state()}));
+        window.set_page(3);
+        settle();
+        field(window, "User-Agent").set_accessible_value("Example/1");
+        harness.reply("poll", json!({"unavailable":true,"error":"Нет связи."}));
+        assert!(exists(
+            window,
+            "Нет связи. Показаны последние данные. Защита не подтверждена.",
+            AccessibleRole::Text
+        ));
+        assert_eq!(
+            field(window, "User-Agent").accessible_enabled(),
+            Some(false)
+        );
+        assert_eq!(
+            button(window, "Применить").accessible_enabled(),
+            Some(false)
+        );
+        assert_eq!(
+            switch(window, "Показывать в области уведомлений").accessible_enabled(),
+            Some(true)
+        );
+        switch(window, "Показывать в области уведомлений").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"set_tray","enabled":false})
+        );
+        harness.reply("set_tray", json!({"unavailable":true,"error":"Нет связи."}));
+        assert!(!window.get_tray_visible());
+        button(window, "Повторить").invoke_accessible_default_action();
+        harness.next_request();
+        harness.reply("snapshot", json!({"state":general_state()}));
+        assert_eq!(
+            field(window, "User-Agent").accessible_value().as_deref(),
+            Some("Example/1")
+        );
+        assert_eq!(button(window, "Применить").accessible_enabled(), Some(true));
+        button(window, "Применить").invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["op"], "set_subscription_agent");
+        assert_eq!(
+            field(window, "User-Agent").accessible_enabled(),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn an_unavailable_service_shows_why_and_recovers() {
         let harness = Harness::new(state(true, json!([route("work", "Работа", true, "")])));
         let window = &harness.window;
@@ -3900,6 +4063,73 @@ mod tests {
     }
 
     #[test]
+    fn openvpn_login_enter_requires_every_requested_field_and_a_connection() {
+        for (login, key, title) in [
+            (false, true, "Пароль ключа"),
+            (true, false, "Логин и пароль"),
+            (true, true, "Логин, пароль и пароль ключа"),
+        ] {
+            let snapshot = state(false, json!([]));
+            let harness = Harness::new(snapshot.clone());
+            let window = &harness.window;
+            harness.resize(MIN_WINDOW);
+            window.set_login_id("profile".into());
+            window.set_login_needs_login(login);
+            window.set_login_needs_key(key);
+            window.set_sheet(Sheet::Login);
+            settle();
+            in_sheet(window, title, AccessibleRole::Text);
+            let input = |label| in_sheet(window, label, AccessibleRole::TextInput);
+            let save = || in_sheet(window, "Сохранить", AccessibleRole::Button);
+            for (name, needed) in [("Логин", login), ("Пароль", login), ("Пароль ключа", key)]
+            {
+                assert_eq!(exists(window, name, AccessibleRole::TextInput), needed);
+            }
+            if login {
+                input("Пароль").set_accessible_value("pass");
+                input("Пароль").mock_single_click(slint::platform::PointerEventButton::Left);
+                harness.press_key(Key::Return);
+                assert!(harness.sent.try_recv().is_err());
+                input("Логин").set_accessible_value("operator");
+                if key {
+                    harness.press_key(Key::Return);
+                    assert_eq!(save().accessible_enabled(), Some(false));
+                    assert!(harness.sent.try_recv().is_err());
+                }
+            }
+            if key {
+                input("Пароль ключа").set_accessible_value("key");
+            }
+            settle();
+            assert_eq!(save().accessible_enabled(), Some(true));
+            harness.reply("poll", json!({"unavailable":true,"error":"Нет связи"}));
+            assert_eq!(save().accessible_enabled(), Some(false));
+            harness.press_key(Key::Return);
+            assert!(harness.sent.try_recv().is_err());
+            harness.reply("poll", json!({"state":snapshot}));
+            input(if key {
+                "Пароль ключа"
+            } else {
+                "Пароль"
+            })
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+            harness.press_key(Key::Return);
+            assert_eq!(
+                harness.next_request(),
+                json!({
+                    "op":"save_credentials","id":"profile",
+                    "username":if login {"operator"} else {""},
+                    "password":if login {"pass"} else {""},
+                    "key_password":if key {"key"} else {""}
+                })
+            );
+            assert_eq!(save().accessible_enabled(), Some(false));
+            harness.press_key(Key::Return);
+            assert!(harness.sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn an_openvpn_that_asks_for_a_login_asks_for_it_next_and_gets_a_direction_of_its_own() {
         let routes = json!([route("home", "Личный", true, "")]);
         let harness = Harness::new(state(false, routes.clone()));
@@ -4127,6 +4357,10 @@ mod tests {
             let a = harness.refresh_subscription("a");
             let b = harness.refresh_subscription("b");
             assert!(harness.profile("a").busy && harness.profile("b").busy);
+            assert_eq!(
+                button(&harness.window, "Подписка").accessible_enabled(),
+                Some(true)
+            );
             let success = || harness.reply_to(b, json!({"state":subscriptions()}));
             if success_first {
                 success();
@@ -4291,7 +4525,7 @@ mod tests {
         snapshot["profiles"] = json!([
             {"id":"office","name":"Офис","detail":"OpenVPN","kind":"openvpn","editable":true,
              "remotes":["a.example:1194 · UDP","b.example:443 · TCP"],"remote":1,"needs_login":true,
-             "has_username":true,"ping":{"key":"b.example","host":"b.example"}},
+             "has_username":true,"needs_key_password":true,"ping":{"key":"b.example","host":"b.example"}},
             {"id":"sub","name":"Провайдер","detail":"Xray","kind":"xray","subscription":true,"editable":true,
              "announce":"Подписка: active\nНовости","expires_at": now + 2 * 86_400,
              "used": 1_070_000_000_u64, "total": 10_740_000_000_u64, "support_url":"https://support.example",
@@ -4329,6 +4563,17 @@ mod tests {
             "Сначала подключаться к",
             AccessibleRole::Combobox
         ));
+        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+            harness.resize(size);
+            let left = element(window, "Сначала подключаться к", AccessibleRole::Combobox)
+                .absolute_position()
+                .x;
+            for name in ["Логин", "Пароль", "Пароль ключа"] {
+                assert_eq!(field(window, name).absolute_position().x, left);
+            }
+            assert_inside_window(window, button(window, "Сохранить пароль ключа"));
+        }
+        harness.resize(slint::LogicalSize::new(1050., 2000.));
 
         button(window, "Проверить ping серверов «Провайдер»").invoke_accessible_default_action();
         let request = harness.next_request();
@@ -4449,6 +4694,19 @@ mod tests {
         );
         assert_eq!(rows[2].host, "149.154.167.50");
 
+        field(window, "Сайт, адрес или приложение").set_accessible_value("missing");
+        settle();
+        assert!(exists(window, "Совпадений нет", AccessibleRole::Text));
+        assert!(
+            button(window, "Очистить всё").absolute_position().y
+                < element(window, "Совпадений нет", AccessibleRole::Text)
+                    .absolute_position()
+                    .y
+        );
+        assert_eq!(
+            button(window, "Очистить всё").accessible_enabled(),
+            Some(true)
+        );
         field(window, "Сайт, адрес или приложение").set_accessible_value("CHROME");
         settle();
         assert_eq!(traffic_column(window, |row| row.app.clone()), ["Chrome"]);
@@ -4517,7 +4775,12 @@ mod tests {
         assert_eq!(rows[2].via, "Напрямую");
         assert!(rows[2].via_help.contains("Wi-Fi 2"));
         assert!(rows[2].via_help.contains("до начала записи"));
-        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+        for size in [
+            MIN_WINDOW,
+            slint::LogicalSize::new(929., 650.),
+            slint::LogicalSize::new(930., 650.),
+            DEFAULT_WINDOW,
+        ] {
             harness.resize(size);
             let text = |s| element(window, s, AccessibleRole::Text);
             assert!(!exists(window, "· до записи", AccessibleRole::Text));
@@ -4526,12 +4789,15 @@ mod tests {
             let address = text("mail.example.org").absolute_position();
             assert_eq!(port.x, text("TCP 443").absolute_position().x);
             assert_eq!(address.x, button(window, "Куда").absolute_position().x);
-            if size == MIN_WINDOW {
+            if size.width < 930. {
                 assert!(port.y > address.y);
             } else {
                 assert_eq!(port.y, address.y);
                 assert!(port.x > address.x);
                 assert_eq!(port.x, button(window, "Порт").absolute_position().x);
+                if size != DEFAULT_WINDOW {
+                    continue;
+                }
                 button(window, "Порт").invoke_accessible_default_action();
                 settle();
                 assert_eq!(
@@ -4578,7 +4844,7 @@ mod tests {
                 json!({"op":"copy_text","text":address})
             );
         }
-        button(window, "Очистить").invoke_accessible_default_action();
+        button(window, "Очистить всё").invoke_accessible_default_action();
         assert_eq!(harness.next_request(), json!({"op":"clear_traffic"}));
         harness.reply(
             "clear_traffic",
@@ -4632,7 +4898,7 @@ mod tests {
             harness.next_request(),
             json!({"op":"copy_text","text":"17.253.144.10"})
         );
-        button(window, "Очистить").invoke_accessible_default_action();
+        button(window, "Очистить всё").invoke_accessible_default_action();
         assert_eq!(harness.next_request(), json!({"op":"clear_traffic"}));
     }
 
@@ -4733,6 +4999,11 @@ mod tests {
         assert!(!exists(window, "DNS направления", AccessibleRole::Text));
         button(window, "Как направления узнают адреса и сети").invoke_accessible_default_action();
         settle();
+        assert!(exists(
+            window,
+            "Для подключённого VPN используется его DNS или настроенный резервный DNS через тот же туннель. Если путь не подтверждён, запрос завершится ошибкой.",
+            AccessibleRole::Text
+        ));
         assert!(exists(window, "DNS направления", AccessibleRole::Text));
         assert!(exists(
             window,
@@ -5078,6 +5349,11 @@ mod tests {
 
         window.invoke_update_download();
         assert_eq!(harness.next_request(), json!({"op":"update_download"}));
+        assert!(exists(window, "Скачивается 2.0…", AccessibleRole::Text));
+        assert_eq!(
+            button(window, "Проверить сейчас").accessible_enabled(),
+            Some(false)
+        );
         assert!(exists(
             window,
             "Скачивается 2.0…",
@@ -5087,6 +5363,11 @@ mod tests {
         settings["update"] = json!({"phase": "ready", "version": "2.0", "notes": true});
         harness.reply("update_download", json!({ "state": settings }));
         let ready = button(window, "Обновление 2.0 скачано");
+        assert!(exists(
+            window,
+            "Обновление 2.0 скачано",
+            AccessibleRole::Text
+        ));
         assert_eq!(
             ready.accessible_description().as_deref(),
             Some("VPN выключится на время обновления, Коммутатор перезапустится")
@@ -5104,6 +5385,14 @@ mod tests {
             "Устанавливается 2.0…",
             AccessibleRole::ProgressIndicator
         ));
+        harness.reply("poll", json!({"state":settings}));
+        assert_eq!(window.get_update_title(), "Устанавливается 2.0…");
+        assert_eq!(
+            button(window, "Проверить сейчас").accessible_enabled(),
+            Some(false)
+        );
+        window.invoke_update_check();
+        assert!(harness.sent.try_recv().is_err());
 
         // The Windows client says what can be done next instead of a phase.
         harness.reply(
@@ -5163,6 +5452,7 @@ mod tests {
         let mut starting = state(true, json!([]));
         starting["phase"] = json!("starting");
         let harness = Harness::new(starting);
+        harness.resize(MIN_WINDOW);
         let window = &harness.window;
         let spinner = element(
             window,
@@ -5170,6 +5460,13 @@ mod tests {
             AccessibleRole::ProgressIndicator,
         );
         let vpn = switch(window, "Маршрутизация VPN");
+        assert!(vpn.absolute_position().x + vpn.size().width <= 166.);
+        assert!(
+            element(window, "Подключается", AccessibleRole::Text)
+                .absolute_position()
+                .y
+                >= vpn.absolute_position().y + vpn.size().height - 1.
+        );
         let center = |item: &ElementHandle| item.absolute_position().y + item.size().height / 2.0;
         assert_eq!(spinner.size(), slint::LogicalSize::new(16., 16.));
         assert!(
@@ -5286,9 +5583,8 @@ mod tests {
         let harness = Harness::new(traffic_state(false, false, json!([])));
         let window = &harness.window;
         window.set_page(4);
-        window.set_show_traffic(true);
         settle();
-        window.invoke_load_log();
+        element(window, "Трафик", AccessibleRole::Tab).invoke_accessible_default_action();
         assert_eq!(
             harness.next_request(),
             json!({"op":"snapshot","view_log":false,"view_traffic":true}),
@@ -5303,7 +5599,9 @@ mod tests {
             "Запись соединений выключена",
             AccessibleRole::Text
         ));
-        button(window, "Включить").invoke_accessible_default_action();
+        assert!(!exists(window, "Включить", AccessibleRole::Button));
+        element(window, "Записывать соединения", AccessibleRole::Checkbox)
+            .invoke_accessible_default_action();
         assert_eq!(
             harness.next_request(),
             json!({"op":"set_traffic","enabled":true})
@@ -5323,7 +5621,7 @@ mod tests {
         );
         assert!(exists(window, "Соединений пока нет", AccessibleRole::Text));
         assert!(
-            !button(window, "Очистить")
+            !button(window, "Очистить всё")
                 .accessible_enabled()
                 .unwrap_or(true)
         );
@@ -5344,6 +5642,40 @@ mod tests {
             "poll",
             json!({"log": {"summary": LOG_SUMMARY, "lines": lines}}),
         );
+    }
+
+    #[test]
+    fn log_tab_distinguishes_loading_empty_and_filtered_and_copies_summary() {
+        let harness = Harness::new(traffic_state(true, true, json!([])));
+        let window = &harness.window;
+        window.set_show_traffic(true);
+        window.set_page(4);
+        settle();
+        element(window, "Журнал", AccessibleRole::Tab).invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["view_log"], true);
+        assert!(exists(window, "Загрузка журнала…", AccessibleRole::Text));
+        harness.reply(
+            "snapshot",
+            json!({"log":{"summary":LOG_SUMMARY,"lines":[]}}),
+        );
+        assert!(exists(window, "Записей пока нет", AccessibleRole::Text));
+        field(window, "Поиск по журналу").set_accessible_value("нет");
+        settle();
+        assert!(exists(window, "Записей пока нет", AccessibleRole::Text));
+        with_log(&harness, &["Событие".to_owned()]);
+        assert!(exists(window, "Совпадений нет", AccessibleRole::Text));
+        button(window, "Скопировать").invoke_accessible_default_action();
+        assert_eq!(
+            harness.next_request(),
+            json!({"op":"copy_log","lines":[],"text":window.get_log_summary().as_str()})
+        );
+        assert!(!exists(window, "Загрузка журнала…", AccessibleRole::Text));
+        harness.reply("copy_log", json!({}));
+        element(window, "Трафик", AccessibleRole::Tab).invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["view_traffic"], true);
+        element(window, "Журнал", AccessibleRole::Tab).invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["view_log"], true);
+        assert_eq!(window.get_log_query(), "нет");
     }
 
     #[test]
@@ -6030,12 +6362,20 @@ mod tests {
     fn quitting_with_vpn_on_asks_and_turns_it_off_first() {
         let harness = Harness::new(state(true, json!([])));
 
+        for key in [Key::Return, Key::Escape] {
+            harness.tray.invoke_exit_app();
+            settle();
+            harness.press_key(key);
+            assert!(!harness.window.get_dialog_open());
+            assert!(harness.sent.try_recv().is_err());
+        }
+
         harness.tray.invoke_exit_app();
         harness.assert_dialog(ask(
             "Выйти из Коммутатора?",
             "VPN тоже выключится: весь трафик пойдёт напрямую, без туннелей.",
             &["Выключить VPN и выйти", "Отмена"],
-            false,
+            true,
         ));
         let window = &harness.window;
         button(window, "Отмена").invoke_accessible_default_action();
@@ -6490,8 +6830,8 @@ mod tests {
             assert_inside_window(window, button(window, "Применить"));
             window.set_show_traffic(false);
             page(4);
-            assert_inside_window(window, button(window, "Журнал"));
-            assert_inside_window(window, button(window, "Трафик"));
+            assert_inside_window(window, element(window, "Журнал", AccessibleRole::Tab));
+            assert_inside_window(window, element(window, "Трафик", AccessibleRole::Tab));
             assert_inside_window(window, button(window, "Скопировать"));
             assert_inside_window(
                 window,
@@ -6503,7 +6843,7 @@ mod tests {
                 window,
                 element(window, "Записывать соединения", AccessibleRole::Checkbox),
             );
-            assert_inside_window(window, button(window, "Очистить"));
+            assert_inside_window(window, button(window, "Очистить всё"));
         }
     }
 
@@ -6533,6 +6873,12 @@ mod tests {
         harness.open_routes(0);
         assert_route_actions_inside_window(window);
         let update = button(window, "Обновление 1.2.3 скачано");
+        let right = |item: ElementHandle| item.absolute_position().x + item.size().width;
+        assert!(
+            (right(button(window, "Применить")) - right(switch(window, "Направление включено")))
+                .abs()
+                <= 1.
+        );
         let list = element(window, "Направления", AccessibleRole::List);
         assert!(update.absolute_position().y + update.size().height <= list.absolute_position().y);
         assert_inside_window(window, update);
@@ -7502,6 +7848,65 @@ mod tests {
     }
 
     #[test]
+    fn empty_pages_keep_the_header_and_a_single_first_import() {
+        let mut snapshot = state(false, json!([]));
+        snapshot["profiles"] = json!([]);
+        let harness = Harness::new(snapshot);
+        let window = &harness.window;
+        for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+            harness.resize(size);
+            for (page, heading) in [(0, "Обзор"), (2, "VPN")] {
+                window.set_page(page);
+                settle();
+                let buttons = ElementQuery::from_root(window)
+                    .match_descendants()
+                    .match_accessible_role(AccessibleRole::Button)
+                    .match_accessible_label("Добавить VPN…")
+                    .find_all();
+                // A standard button exposes the same label on multiple nested elements.
+                assert!(
+                    buttons
+                        .iter()
+                        .all(|other| other.absolute_position() == buttons[0].absolute_position())
+                );
+                assert!(buttons[0].absolute_position().y > size.height / 2.);
+                assert!(
+                    ElementQuery::from_root(window)
+                        .match_descendants()
+                        .match_accessible_role(AccessibleRole::Text)
+                        .match_accessible_label(heading)
+                        .find_all()
+                        .iter()
+                        .any(|label| {
+                            let pos = label.absolute_position();
+                            pos.x > 166. && pos.y < 54.
+                        })
+                );
+            }
+        }
+        harness.open_routes(-1);
+        assert!(exists(window, "Направлений пока нет", AccessibleRole::Text));
+        button(window, "Добавить направление").invoke_accessible_default_action();
+        harness.open_routes(-1);
+        assert!(exists(window, "Выберите направление", AccessibleRole::Text));
+        window.invoke_copy_routes();
+        harness.next_request();
+        assert!(exists(
+            window,
+            "Есть неприменённые изменения",
+            AccessibleRole::Text
+        ));
+        harness.reply("copy_routes", json!({}));
+        button(window, "Применить").invoke_accessible_default_action();
+        assert_eq!(harness.next_request()["op"], "save_routes");
+        assert!(exists(
+            window,
+            "Сохранение маршрутов…",
+            AccessibleRole::Text
+        ));
+    }
+
+    #[test]
     fn without_a_vpn_the_overview_offers_to_add_one() {
         let mut snapshot = state(false, json!([route("work", "Работа", false, "")]));
         snapshot["profiles"] = json!([]);
@@ -7521,6 +7926,13 @@ mod tests {
             Sheet::Add,
             "the page opens with the sheet to add one"
         );
+        let formats = in_sheet(window, "Что подходит", AccessibleRole::Button);
+        formats.invoke_accessible_default_action();
+        settle();
+        assert_eq!(formats.accessible_expanded(), Some(true));
+        formats.invoke_accessible_default_action();
+        settle();
+        assert_eq!(formats.accessible_expanded(), Some(false));
     }
 
     #[test]
@@ -7718,6 +8130,14 @@ mod tests {
         assert_eq!(window.get_foreign_check().answer, "ещё не проверялось");
         assert!(!window.get_foreign_check().ok);
         assert!(!exists(window, "Ответ получен", AccessibleRole::Image));
+        assert!(!exists(window, "Ответа нет", AccessibleRole::Image));
+        assert_eq!(harness.tray.get_check_title(), "Проверить");
+        harness.tray.invoke_check();
+        assert_eq!(harness.next_request()["op"], "check_connection");
+        harness.tray.invoke_check();
+        assert!(harness.sent.try_recv().is_err());
+        assert!(exists(window, "проверка…", AccessibleRole::Text));
+        assert!(!exists(window, "Ответа нет", AccessibleRole::Image));
 
         snapshot["checked_at"] = json!("14:05");
         snapshot["foreign_check"] = json!({
@@ -7725,7 +8145,7 @@ mod tests {
             "route": "через «Работа»", "duration": "120 мс"
         });
         snapshot["domestic_check"] = json!({"status": "Нет ответа"});
-        harness.reply("poll", json!({ "state": snapshot.clone() }));
+        harness.reply("check_connection", json!({ "state": snapshot.clone() }));
         let foreign = window.get_foreign_check();
         assert!(foreign.ok);
         assert_eq!(foreign.address, "203.0.113.1");
@@ -7744,6 +8164,16 @@ mod tests {
             "a new answer replaces the old one"
         );
         assert_eq!(window.get_domestic_check().answer, "проверка…");
+        assert!(!exists(window, "Ответа нет", AccessibleRole::Image));
+        assert!(harness.tray.get_checking());
+        assert_eq!(harness.tray.get_check_title(), "Проверить ещё раз");
+        snapshot["checked_at"] = json!("");
+        snapshot["foreign_check"]["route"] =
+            json!("интерфейс «Wi-Fi», по правилам — через «Работа»");
+        harness.reply("poll", json!({"state":snapshot}));
+        assert!(window.get_foreign_check().route_warning);
+        assert!(window.get_foreign_check().ok);
+        assert_eq!(harness.tray.get_check_title(), "Проверить ещё раз");
     }
 
     #[test]
@@ -7845,13 +8275,16 @@ mod tests {
             .set_size(slint::LogicalSize::new(1100.0, 1400.0));
         field(window, "Сайт или IP").set_accessible_value("https://site.org/page");
         settle();
-        button(window, "Проверить сайт").invoke_accessible_default_action();
+        field(window, "Сайт или IP").mock_single_click(slint::platform::PointerEventButton::Left);
+        harness.press_key(Key::Return);
         assert_eq!(
             harness.next_request(),
             json!({"op":"check_site","text":"https://site.org/page"})
         );
         settle();
         assert!(window.get_checking_site());
+        harness.press_key(Key::Return);
+        assert!(harness.sent.try_recv().is_err());
         assert!(exists(
             window,
             "Проверка сайта",

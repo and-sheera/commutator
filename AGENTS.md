@@ -36,6 +36,8 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 В Windows проверяйте вставку в правила, логин и пароли на обеих раскладках тестами Slint `clipboard_`. На странице «VPN» сохраняйте фокус и ввод при опросе службы и обновлении ping. Не переносите пароль в карточку другого профиля. В Windows строка меню скрыта, «О программе» открывается из «Общих». На Mac сохраняйте системное меню. Для уведомлений отличайте отсутствие записи настроек отправителя до первого баннера от явного запрета Windows. Проверка — `notice_missing_sender_settings`.
 
+В Slint используйте общие цвета `Ink`, размеры `Metrics`, `PrimaryButton` для первого шага и доступной отправки формы, `MenuButton` для раскрытия меню. Проверки оставляйте нейтральными. При выходе с отключением VPN, обновлении и удалении выделяйте «Отмена». Проверяйте Enter и Escape, состав полей OpenVPN, недоступность повторной проверки до результата, потерю связи, сохранность ввода User-Agent и переключение вкладок диагностики. Проверки оболочки включают `openvpn_login_enter`, `connection_checks`, `first_snapshot`, `empty_pages`, `log_tab` и `quitting_with_vpn_on`.
+
 # Commands
 Для отдельной приёмки macOS на Mac выполните `zsh scripts/build-routing-core-macos.sh swift build` и `make test`. Приложение собирает `make app`, пакет — `make installer`.
 Общее ядро маршрутизации — Rust 1.95+. Запустите `cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore`.
