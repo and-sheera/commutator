@@ -80,6 +80,8 @@ namespace Commutator
             }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-handoff" }))
             {
+                RestartsAfterInteractiveOpenVpnOutlivesService();
+                RestoresOnlyOwnedTapDns();
                 RejectsUnconfirmedEndpointRoutes();
                 foreach (WireGuardWake trial in Enum.GetValues(typeof(WireGuardWake)))
                     WaitsForWireGuardAfterSleep(trial);
@@ -3601,8 +3603,87 @@ namespace Commutator
                 network.ExpectExit(0);
                 Reject(() => controller.RestoreNetwork(user => user == Alice, () => { throw new OpenVpnSessionException("Сбой очистки."); }));
                 network.ExpectExit(0);
+                var files = new List<string>();
+                string directory = new VpnProfiles(folder).CreateRuntimeDirectory(files);
+                string unknown = Path.Combine(directory, "unrelated");
+                File.WriteAllText(unknown, "");
+                Reject(() => controller.RestoreNetwork(user => user == Alice, () => network.ExpectExit(0)));
+                network.ExpectExit(0);
+                File.Delete(unknown);
                 controller.RestoreNetwork(user => user == Alice, () => network.ExpectExit(0));
                 network.ExpectExit(7);
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void RestoresOnlyOwnedTapDns()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-tap-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string id = Guid.NewGuid().ToString("B");
+                const string name = "Commutator TAP 2";
+                var dns = new[] { IPAddress.Parse("10.85.0.1") };
+                OpenVpnTapDns.Save(folder, id, name, dns);
+                var saved = File.ReadAllLines(Path.Combine(folder, OpenVpnTapDns.FileName));
+                if (!OpenVpnTapDns.Owns(saved, id, name, OperationalStatus.Down, dns) ||
+                    OpenVpnTapDns.Owns(saved, id, name, OperationalStatus.Up, dns) ||
+                    OpenVpnTapDns.Owns(saved, Guid.NewGuid().ToString("B"), name, OperationalStatus.Down, dns) ||
+                    OpenVpnTapDns.Owns(saved, id, "Other VPN", OperationalStatus.Down, dns) ||
+                    OpenVpnTapDns.Owns(saved, id, name, OperationalStatus.Down, new[] { IPAddress.Parse("10.85.0.9") }) ||
+                    OpenVpnTapDns.Owns(saved, id, name, OperationalStatus.Down, new[] { dns[0], IPAddress.Loopback }))
+                    throw new Exception("Reset only unchanged IPv4 DNS on the disconnected TAP used by the private engine.");
+                VpnProfiles.ClearRuntimeDirectories(new[] { folder });
+                if (Directory.Exists(folder)) throw new Exception("Stale TAP DNS record after a normal stop.");
+            }
+            finally { if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+        }
+
+        private static void RestartsAfterInteractiveOpenVpnOutlivesService()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-crash-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                var files = new List<string>();
+                string log = new VpnProfiles(folder).CreateRuntimeLog(files);
+                string name = VpnProfiles.OpenVpnStopEvent(log);
+                // Model the handles retained by the external engine, not by the crashed controller.
+                using (var foreign = new EventWaitHandle(false, EventResetMode.ManualReset, "Commutator-run-" + Guid.NewGuid().ToString("N")))
+                using (var ready = new ManualResetEventSlim())
+                {
+                    var engine = Task.Run(() =>
+                    {
+                        using (File.Open(log, FileMode.Create, FileAccess.Write, FileShare.Read))
+                        {
+                            using (var stop = new EventWaitHandle(false, EventResetMode.ManualReset, name))
+                            {
+                                ready.Set();
+                                if (!stop.WaitOne(5000)) throw new Exception("Missing OpenVPN stop signal.");
+                            }
+                            // The event can disappear before Windows releases the log.
+                            Thread.Sleep(200);
+                        }
+                    });
+                    try
+                    {
+                        if (!ready.Wait(5000)) throw new Exception("OpenVPN fixture timed out.");
+                        var replacement = new RoutingController(folder, (updates, token, report) => Task.FromResult(0),
+                            setGuard: mode =>
+                            {
+                                if (mode == GuardMode.Off && Directory.Exists(files.Single()))
+                                    throw new Exception("Guard removed before the previous OpenVPN released its log.");
+                            });
+                        replacement.RestoreNetwork(user => true, () => { });
+                        if (Directory.Exists(files.Single()) || foreign.WaitOne(0))
+                            throw new Exception("Startup must clean up only the interrupted session.");
+                    }
+                    finally
+                    {
+                        engine.GetAwaiter().GetResult();
+                    }
+                }
             }
             finally { Directory.Delete(folder, true); }
         }

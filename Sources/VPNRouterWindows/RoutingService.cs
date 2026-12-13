@@ -133,7 +133,6 @@ namespace Commutator
             try
             {
                 controller.RestoreNetwork(LocalOperators.IsMember, () => ClearNetwork(catalog, WaitForPendingOperation));
-                controller.ClearStaleProfileFiles();
                 // A failed native load must surface before Setup considers the service started.
                 using (RoutingCore.Create(0, -1)) { }
                 if (args.Length == 1 && args[0] == "resume-directions")

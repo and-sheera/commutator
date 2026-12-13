@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -7,6 +8,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace Commutator
 {
@@ -28,7 +30,8 @@ namespace Commutator
             RegexOptions.Multiline | RegexOptions.CultureInvariant);
         private const string RuntimeConfigFile = "client.ovpn";
         private const string RuntimeLogFile = "openvpn.log";
-        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile, XrayTunnel.RuntimeConfigFile };
+        private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile,
+            OpenVpnTapDns.FileName, OpenVpnTapDns.FileName + ".tmp", XrayTunnel.RuntimeConfigFile };
         private readonly string catalog;
 
         public VpnProfiles(string catalog)
@@ -413,10 +416,55 @@ namespace Commutator
             return directory;
         }
 
+        public static string OpenVpnStopEvent(string log)
+        {
+            // The protected log directory survives a service crash and is unique to this tunnel.
+            return "Commutator-" + Path.GetFileName(Path.GetDirectoryName(log));
+        }
+
+        private static bool TryStopPreviousTunnel(string directory)
+        {
+            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                throw new OpenVpnSessionException("Недопустимый временный каталог профиля VPN.");
+
+            string log = Path.Combine(directory, RuntimeLogFile);
+            EventWaitHandle exit;
+            if (EventWaitHandle.TryOpenExisting(OpenVpnStopEvent(log), out exit))
+            {
+                using (exit) exit.Set();
+                return false;
+            }
+
+            // OpenVPN can close the stop event before releasing its log.
+            try { File.Delete(log); }
+            catch (IOException error)
+            {
+                const int SharingViolation = unchecked((int)0x80070020);
+                if (error.HResult != SharingViolation) throw;
+                return false;
+            }
+            return true;
+        }
+
         public void ClearStaleRuntimeFiles()
         {
-            ClearRuntimeDirectories(Directory.GetDirectories(catalog, "run-*").Where(directory =>
-                RuntimeName.IsMatch(Path.GetFileName(directory))));
+            string[] directories = Directory.GetDirectories(catalog, "run-*").Where(directory =>
+                RuntimeName.IsMatch(Path.GetFileName(directory))).ToArray();
+            // Interactive Service can keep all tunnels alive. Signal them together under one deadline.
+            var pending = directories.ToList();
+            var elapsed = Stopwatch.StartNew();
+            while (pending.Count != 0)
+            {
+                pending.RemoveAll(TryStopPreviousTunnel);
+                if (pending.Count == 0) break;
+                if (elapsed.ElapsedMilliseconds >= 10000)
+                    throw new OpenVpnSessionException("Не удалось дождаться остановки предыдущего подключения OpenVPN.");
+                Thread.Sleep(50);
+            }
+            if (File.Exists(Path.Combine(catalog, "private-engines")))
+                foreach (string directory in directories)
+                    OpenVpnTapDns.Restore(directory);
+            ClearRuntimeDirectories(directories);
             // Interrupted atomic saves leave only a DPAPI-protected temporary file.
             foreach (string path in Directory.EnumerateFiles(catalog, "managed-*.tmp"))
             {

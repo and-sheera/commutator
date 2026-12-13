@@ -96,6 +96,7 @@ namespace Commutator
             guarded = setGuard != null && File.Exists(EnabledPath);
             if (guarded) setGuard(WantedGuard(owner));
             cleanup();
+            savedProfiles.ClearStaleRuntimeFiles();
             if (!guarded && checkpoint != null) checkpoint.Clear();
             if (!guarded && setGuard != null) setGuard(GuardMode.Off);
         }
@@ -945,11 +946,6 @@ namespace Commutator
         {
             if (shuttingDown || suspended || phase != Off)
                 throw new OpenVpnSessionException("Дождитесь выключения текущей маршрутизации.");
-        }
-
-        public void ClearStaleProfileFiles()
-        {
-            savedProfiles.ClearStaleRuntimeFiles();
         }
 
         private void Disable()

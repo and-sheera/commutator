@@ -34,6 +34,50 @@ namespace Commutator
         protected VpnEndpointPendingException(string message) : base(message) { }
     }
 
+    internal static class OpenVpnTapDns
+    {
+        internal const string FileName = "tap-dns";
+
+        // The private engine dies with its job, before it can undo its IPv4 DNS changes.
+        // Record the first connected state only: later edits may belong to the administrator.
+        internal static void Save(string directory, string id, string name, IPAddress[] dns)
+        {
+            string path = Path.Combine(directory, FileName);
+            File.WriteAllLines(path + ".tmp", new[] { id, name }.Concat(dns.Select(ip => ip.ToString())));
+            AtomicFile.Commit(path + ".tmp", path, false);
+        }
+
+        internal static bool Owns(string[] saved, string id, string name, OperationalStatus status, IPAddress[] dns)
+        {
+            return status == OperationalStatus.Down && dns.Length != 0 &&
+                saved.SequenceEqual(new[] { id, name }.Concat(dns.Select(ip => ip.ToString())));
+        }
+
+        internal static void Restore(string directory)
+        {
+            string path = Path.Combine(directory, FileName);
+            if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return;
+            string[] saved = File.ReadAllLines(path);
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.Id != saved.FirstOrDefault() || !adapter.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                var properties = adapter.GetIPProperties();
+                if (!Owns(saved, adapter.Id, adapter.Name, adapter.OperationalStatus,
+                    WindowsIPv4.DnsServers(properties).Distinct().ToArray())) return;
+
+                // Only an adapter without IPv4 DNS is accepted when the tunnel is created.
+                string index = properties.GetIPv4Properties().Index.ToString(CultureInfo.InvariantCulture);
+                using (var reset = VpnProcess.Start(Path.Combine(Environment.SystemDirectory, "netsh.exe"),
+                    "interface ipv4 set dnsservers name=" + index + " source=dhcp", Environment.SystemDirectory))
+                {
+                    if (!reset.WaitForExit(5000) || reset.ExitCode != 0)
+                        throw new OpenVpnSessionException("Не удалось восстановить DNS адаптера OpenVPN.");
+                }
+                return;
+            }
+        }
+    }
+
     internal static class OpenVpnSession
     {
         private const string PersonalAdapter = "Commutator";
@@ -454,11 +498,11 @@ namespace Commutator
         {
             private readonly string adapterName, adapterId;
             private readonly bool useTap;
-            private readonly string eventName = "Commutator-" + Guid.NewGuid().ToString("N");
             private readonly TaskCompletionSource<int> started = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
             private EventWaitHandle exit;
             private NamedPipeClientStream pipe;
             private VpnProcess process;
+            private string privateLogDirectory;
             private CancellationTokenRegistration stopRegistration;
             private OpenVpnRuleReader ruleReader;
             public string AdapterName { get { return adapterName; } }
@@ -484,6 +528,7 @@ namespace Commutator
             {
                 ruleReader = new OpenVpnRuleReader(log, networks);
                 Upstream.ServerRules = ruleReader.Rules;
+                string eventName = VpnProfiles.OpenVpnStopEvent(log);
                 exit = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
                 stopRegistration = stop.Register(() => exit.Set());
                 if (stop.IsCancellationRequested)
@@ -492,9 +537,10 @@ namespace Commutator
                     return;
                 }
 
-                string options = Options(profile, log, servicePid == 0);
+                string options = Options(profile, log, servicePid == 0, eventName);
                 if (servicePid == 0)
                 {
+                    privateLogDirectory = Path.GetDirectoryName(log);
                     process = VpnProcess.Start(executable, options, workingDirectory);
                     started.TrySetResult(0);
                     WasRequested = true;
@@ -557,6 +603,11 @@ namespace Commutator
                     Upstream.NextHop != nextHop || (dns != null && !Upstream.AdapterDns.SequenceEqual(dns));
                 Upstream.Connected = dns != null;
                 Upstream.NextHop = nextHop;
+                if (dns != null && dns.Length != 0 && privateLogDirectory != null)
+                {
+                    OpenVpnTapDns.Save(privateLogDirectory, adapterId, adapterName, dns);
+                    privateLogDirectory = null;
+                }
                 if (dns != null)
                     Upstream.AdapterDns = dns;
                 Upstream.ServerRules = ruleReader.Rules;
@@ -620,7 +671,7 @@ namespace Commutator
                 return (uint)adapter.GetIPProperties().GetIPv4Properties().Index;
             }
 
-            private string Options(string profile, string log, bool direct)
+            private string Options(string profile, string log, bool direct, string eventName)
             {
                 // OpenVPN parses the profile immediately, so logging must already be configured.
                 return "--log \"" + log + "\" --suppress-timestamps --config \"" + profile + "\"" +
