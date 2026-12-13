@@ -30,7 +30,8 @@ namespace Commutator
         private readonly SemaphoreSlim subscriptionDownloads = new SemaphoreSlim(2);
         private int subscriptionCatalogVersion;
         private RoutingUpdates directionUpdates;
-        private RoutingMemory memory = new RoutingMemory();
+        private readonly RoutingCheckpoint checkpoint;
+        private RoutingMemory memory;
         private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
         private readonly Queue<string> stateEvents = new Queue<string>();
         private string latestStateEvent;
@@ -69,7 +70,8 @@ namespace Commutator
         public RoutingController(string catalog, RunDirections run,
             Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null,
             TrafficMonitor traffic = null, Func<IEnumerable<TrafficConnection>> trafficSample = null,
-            Func<string> bootId = null, Func<string> networkIdentity = null, Action<GuardMode> setGuard = null)
+            Func<string> bootId = null, Func<string> networkIdentity = null, Action<GuardMode> setGuard = null,
+            RoutingCheckpoint checkpoint = null)
         {
             this.catalog = catalog;
             savedProfiles = new VpnProfiles(catalog);
@@ -82,6 +84,7 @@ namespace Commutator
             this.bootId = bootId ?? SystemNetwork.SafeBootId;
             this.networkIdentity = networkIdentity ?? SystemNetwork.Identity;
             this.setGuard = setGuard;
+            this.checkpoint = checkpoint;
         }
 
         internal void RestoreNetwork(Func<SecurityIdentifier, bool?> checkOperator, Action cleanup)
@@ -93,6 +96,7 @@ namespace Commutator
             guarded = setGuard != null && File.Exists(EnabledPath);
             if (guarded) setGuard(WantedGuard(owner));
             cleanup();
+            if (!guarded && checkpoint != null) checkpoint.Clear();
             if (!guarded && setGuard != null) setGuard(GuardMode.Off);
         }
 
@@ -462,10 +466,20 @@ namespace Commutator
                 setGuard(WantedGuard(user));
                 guarded = true;
             }
-            try { SaveRoutingIntent(user); }
+            try
+            {
+                if (memory == null)
+                    memory = checkpoint == null ? new RoutingMemory() :
+                        checkpoint.Open(bootId(), user == null ? "" : user.Value, File.Exists(EnabledPath));
+                SaveRoutingIntent(user);
+            }
             catch
             {
-                if (guarded && !File.Exists(EnabledPath)) ReleaseGuard();
+                if (guarded && !File.Exists(EnabledPath))
+                {
+                    memory = null;
+                    ReleaseGuard();
+                }
                 throw;
             }
             phase = Active;
@@ -943,7 +957,7 @@ namespace Commutator
             if (shuttingDown) return;
             resumeAfterStop = false;
             ClearRoutingIntent();
-            memory = new RoutingMemory();
+            memory = null;
             disabling = guarded;
             if (phase == Off && disabling)
                 ReleaseGuard();
@@ -954,7 +968,12 @@ namespace Commutator
         // The last step of a deliberate stop, never part of shutting down a tunnel or service.
         private void ReleaseGuard()
         {
-            try { setGuard(GuardMode.Off); }
+            try
+            {
+                // EndSession has drained DNS writers by the time the guard can go.
+                if (checkpoint != null) checkpoint.Clear();
+                setGuard(GuardMode.Off);
+            }
             catch (OpenVpnSessionException error)
             {
                 phase = CleanupRequired;

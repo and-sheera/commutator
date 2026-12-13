@@ -72,7 +72,8 @@ namespace Commutator
             updateState = Path.Combine(catalog, "routing-update.v1");
             var profiles = new VpnProfiles(catalog);
             controller = new RoutingController(catalog, (updates, stop, status) =>
-                OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status), setGuard: LeakProtection.SetGuard);
+                OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status), setGuard: LeakProtection.SetGuard,
+                checkpoint: SystemNetwork.Checkpoint());
             ServiceName = NameInScm;
             CanShutdown = true;
             CanHandlePowerEvent = true;
@@ -93,7 +94,11 @@ namespace Commutator
             if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Недопустимый каталог Коммутатора.");
             string profiles = Path.Combine(directory, "Profiles");
-            RecoverNetwork(profiles, () => ClearNetwork(profiles, task => task.GetAwaiter().GetResult()), LeakProtection.SetGuard);
+            RecoverNetwork(profiles, () =>
+            {
+                ClearNetwork(profiles, task => task.GetAwaiter().GetResult());
+                SystemNetwork.Checkpoint().Clear();
+            }, LeakProtection.SetGuard);
         }
 
         private static void ClearNetwork(string profiles, Action<Task> wait)

@@ -374,6 +374,7 @@ namespace Commutator
                     configured = settings;
                     rejectedAdapters = RejectedAdapters();
                     policy = new RoutingPolicy(settings, ServerRules, upstreams, policyCall, rejectedAdapters);
+                    SaveBindings();
                     var exceptions = new[] { new IPPrefix(IPAddress.Parse("127.0.0.0"), 8) }
                         .Concat(endpoints.Keys.Concat(networkDns).Select(IPPrefix.Host));
                     networks = policy.Networks(exceptions).ToDictionary(pair => pair.Key,
@@ -854,6 +855,18 @@ namespace Commutator
             return binding;
         }
 
+        private void SaveBindings()
+        {
+            // Commit before publishing a path or returning a DNS answer. SCM
+            // may restart the process without ever calling OnStop.
+            try { memory.Save(); }
+            catch
+            {
+                RemoveProtection();
+                throw;
+            }
+        }
+
         internal void AcceptAnswers(string name, DnsUpstream upstream, DnsServer[] servers, IPAddress[] answers,
             DnsServer? answeredBy = null)
         {
@@ -885,6 +898,7 @@ namespace Commutator
                 {
                     var binding = GetBinding(address);
                     binding.Dns.Observe(name, now);
+                    memory.Sites[address] = binding.Dns;
                     // This evidence belongs to a validated reply, not to the
                     // selected resolver or a socket that failed to bind.
                     if (answeredBy.HasValue)
@@ -895,8 +909,11 @@ namespace Commutator
                             ? "интерфейс " + answeredBy.Value.Index : "через VPN без отдельного сокета DNS";
                     }
                 }
-                if (distinct.Length != 0 && ApplyPaths(false, distinct))
-                    UpdateResolvers();
+                if (distinct.Length != 0)
+                {
+                    SaveBindings();
+                    if (ApplyPaths(false, distinct)) UpdateResolvers();
+                }
                 foreach (var address in distinct)
                 {
                     var path = bindings[address].Path;
@@ -1200,6 +1217,7 @@ namespace Commutator
                 if (open == null || !protection.AddUdpPeers(open))
                     return;
                 var expired = new List<IPAddress>();
+                bool extended = false;
                 foreach (var pair in bindings.Where(pair => pair.Value.Dns.HasLiveNames))
                 {
                     // Outages retain their protection. A conflict still ages
@@ -1207,8 +1225,11 @@ namespace Commutator
                     if (pair.Value.Path == AddressPath.Blocked &&
                         pair.Value.Dns.Resolve(pair.Key, policy).Decision != RoutingDecision.Conflict)
                         continue;
-                    if (pair.Value.Dns.Maintain(now, open.Contains(pair.Key))) expired.Add(pair.Key);
+                    bool inUse = open.Contains(pair.Key);
+                    if (pair.Value.Dns.Maintain(now, inUse)) expired.Add(pair.Key);
+                    extended |= inUse;
                 }
+                if (extended || expired.Count != 0) SaveBindings();
                 // Expiry can uncover a static host route that a learned address previously overrode.
                 if (expired.Count != 0)
                 {
@@ -1420,7 +1441,7 @@ namespace Commutator
             RemoveRoutes(route => true);
         }
 
-        public void RemoveProtection(Dictionary<IPAddress, DnsAddressBinding> knownSites = null)
+        public void RemoveProtection()
         {
             lock (gate)
             {
@@ -1441,13 +1462,7 @@ namespace Commutator
                     }
                 }
                 protection = null;
-                if (knownSites != null)
-                {
-                    knownSites.Clear();
-                    foreach (var pair in bindings.Where(pair => !pair.Value.Dns.IsEmpty))
-                        knownSites.Add(pair.Key, pair.Value.Dns);
-                    bindings.Clear();
-                }
+                bindings.Clear();
             }
         }
 

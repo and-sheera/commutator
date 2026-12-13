@@ -94,6 +94,7 @@ $arguments = @(
     (Join-Path $sources 'SystemNetwork.cs')
     (Join-Path $sources 'WindowsIPv4.cs')
     (Join-Path $sources 'RoutingController.cs')
+    (Join-Path $sources 'RoutingCheckpoint.cs')
     (Join-Path $sources 'RoutingDirections.cs')
     (Join-Path $sources 'RoutingCore.cs')
     (Join-Path $sources 'RoutingPolicy.cs')

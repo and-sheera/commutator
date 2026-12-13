@@ -210,6 +210,14 @@ namespace Commutator
     {
         public readonly Dictionary<IPAddress, DnsAddressBinding> Sites = new Dictionary<IPAddress, DnsAddressBinding>();
         public readonly Dictionary<string, DirectionRules> Rules = new Dictionary<string, DirectionRules>(StringComparer.OrdinalIgnoreCase);
+        private readonly Action<RoutingMemory> save;
+
+        public RoutingMemory(Action<RoutingMemory> save = null) { this.save = save; }
+
+        public void Save()
+        {
+            if (save != null) save(this);
+        }
     }
 
     internal sealed class RoutingUpdates
@@ -247,7 +255,7 @@ namespace Commutator
                 // cancelled generation must never install filters again.
                 if (stop) Stopping = true;
                 if (Session == null) return;
-                Session.RemoveProtection(memory.Sites);
+                Session.RemoveProtection();
                 currentSession = null;
             }
         }

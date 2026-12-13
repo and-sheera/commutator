@@ -82,7 +82,11 @@ namespace Commutator
             {
                 RejectsUnconfirmedEndpointRoutes();
                 foreach (string address in new[] { "203.0.113.42", "2001:db8::42" })
+                {
                     ProtectsNetworkHandoff(IPAddress.Parse(address));
+                    foreach (bool direct in new[] { false, true })
+                        ProtectsServiceRestart(IPAddress.Parse(address), direct);
+                }
                 KeepsWorkingTunnelAcrossOutages();
                 KeepsStartedTunnelsDuringDnsRetry();
                 Console.WriteLine("OK: protected paths survive network changes and wake.");
@@ -3855,6 +3859,9 @@ namespace Commutator
             public Func<SecurityIdentifier, bool?> Indirect = user => false;
             private string boot = Guid.NewGuid().ToString("N");
             private RoutingController service;
+            public RunDirections Run;
+            public byte[] Snapshot;
+            public bool FailWrite;
 
             public OperatorTrial()
             {
@@ -3869,13 +3876,22 @@ namespace Commutator
                     service.BeginShutdown().GetAwaiter().GetResult();
                     if (previous != GuardMode.Off) Network.ExpectExit(0);
                 }
-                if (reboot) boot = Guid.NewGuid().ToString("N");
-                service = new RoutingController(Folder, (updates, stop, report) =>
+                if (reboot)
+                {
+                    boot = Guid.NewGuid().ToString("N");
+                    Snapshot = null;
+                }
+                service = new RoutingController(Folder, Run ?? ((updates, stop, report) =>
                 {
                     Network.Record("prepare");
                     updates.InitialPolicy.TrySetResult(true);
                     return Task.Delay(Timeout.Infinite, stop);
-                }, bootId: () => boot, networkIdentity: () => Identity, setGuard: Network.SetGuard);
+                }), bootId: () => boot, networkIdentity: () => Identity, setGuard: Network.SetGuard,
+                    checkpoint: new RoutingCheckpoint(() => Snapshot, data =>
+                    {
+                        if (FailWrite && data != null) throw new IOException();
+                        Snapshot = data;
+                    }));
                 service.RestoreNetwork(user => LocalOperators.IsMember(user, Members, Indirect), () => Network.Record("restore"));
                 return service;
             }
@@ -3884,6 +3900,99 @@ namespace Commutator
             {
                 if (service != null) service.BeginShutdown().GetAwaiter().GetResult();
                 Directory.Delete(Folder, true);
+            }
+        }
+
+        private static void ProtectsServiceRestart(IPAddress site, bool direct)
+        {
+            using (var trial = new OperatorTrial())
+            {
+                var network = trial.Network;
+                network.Watched = site;
+                SplitRoutingSession session = null;
+                trial.Run = async (updates, stop, report) =>
+                {
+                    var gateway = new IPv4Route { InterfaceIndex = network.Physical, NextHop = 0x0100000A };
+                    session = new SplitRoutingSession(trial.Folder, gateway, new IPv6Gateway(IPAddress.Parse("fe80::1")),
+                        new[] { IPAddress.Parse("192.0.2.53") }, updates.Diagnostics, network);
+                    updates.BeginSession(session);
+                    updates.InitialPolicy.TrySetResult(true);
+                    try { await Task.Delay(Timeout.Infinite, stop); }
+                    catch (OperationCanceledException) { }
+                    finally
+                    {
+                        updates.EndSession();
+                        session.StopAsync().GetAwaiter().GetResult();
+                    }
+                };
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test");
+                var other = new RoutingDirection("other", "Остальное", true, "other.ovpn", "");
+                var settings = new RoutingDirections(direct ? "" : "other", new[] { work, other });
+                bool connected = true;
+                var pushed = DirectionRules.Parse("pushed.test\n198.18.0.0/24");
+                Action<uint> configure = index => session.Configure(settings, new Dictionary<string, DnsUpstream>
+                {
+                    { work.Profile, new DnsUpstream(index) { Connected = connected, SupportsIPv6 = true,
+                        ServerRules = connected ? pushed : DirectionRules.Empty,
+                        AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } } },
+                    { other.Profile, new DnsUpstream(12) { Connected = true, SupportsIPv6 = true,
+                        AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } } }
+                });
+                Action<string> answer = name =>
+                {
+                    var server = session.SelectUpstream(name);
+                    session.AcceptAnswers(name, server, server.Servers, new[] { site });
+                };
+                trial.Restart().StartSavedDirections(Alice).GetAwaiter().GetResult();
+                configure(11);
+                answer(RoutingTrial.Work);
+                network.ExpectSitePackets(site, 11);
+                var snapshot = trial.Snapshot;
+                network.Clock = network.Clock.AddSeconds(40);
+                trial.Identity = "wifi";
+                if (!trial.Restart().ResumeIfWanted().Result) throw new Exception("Service failed to resume.");
+                if (snapshot != trial.Snapshot) throw new Exception("Handoff depended on orderly shutdown.");
+                int start = network.History.Count;
+                connected = false;
+                configure(13);
+                network.ExpectSitePackets(site, 0);
+                network.ExpectSitePackets(IPAddress.Parse("198.18.0.42"), 0);
+                if (session.SelectUpstream("pushed.test") != null)
+                    throw new Exception("OpenVPN rules were lost before the next push.");
+                connected = true;
+                configure(13);
+                network.ExpectSitePackets(site, 13);
+                if (network.History.Skip(start).Any(step => step.Exit != 0 && step.Exit != 13))
+                    throw new Exception("Cached traffic escaped before verification.");
+                Reject(() => answer(RoutingTrial.Personal));
+                if (!trial.Restart().ResumeSavedDirections().Result) throw new Exception("Update failed to resume.");
+                configure(11);
+                network.ExpectSitePackets(site, 0);
+                // Only the first answer should expire. A restart must not renew its deadline.
+                network.Clock = network.Clock.AddSeconds(25);
+                session.MaintainBindings();
+                network.ExpectSitePackets(site, direct ? 7u : 12u);
+                Reject(() => answer(RoutingTrial.Work));
+                network.ExpectSitePackets(site, 0);
+                settings = new RoutingDirections(settings.Fallback, new[] { other });
+                configure(11);
+                network.ExpectSitePackets(site, direct ? 7u : 12u);
+                trial.FailWrite = true;
+                Reject(() => answer(RoutingTrial.Personal));
+                network.ExpectExit(0);
+                trial.FailWrite = false;
+                trial.Snapshot[0] ^= 1;
+                var service = trial.Restart();
+                if (service.ResumeIfWanted().Result) throw new Exception("Corrupt checkpoint opened the fallback.");
+                network.ExpectExit(0);
+                Reject(() => service.ResumeSavedDirections());
+                service.Dispatch(new[] { "directions.stop" }, Bob);
+                if (trial.Snapshot != null) throw new Exception("Explicit stop retained cached sites.");
+                network.ExpectExit(7);
+                service.StartSavedDirections(Bob).GetAwaiter().GetResult();
+                settings = new RoutingDirections(settings.Fallback, new[] { work, other });
+                configure(11);
+                network.ExpectSitePackets(site, direct ? 7u : 12u);
             }
         }
 

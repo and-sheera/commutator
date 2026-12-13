@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 
@@ -33,6 +34,26 @@ namespace Commutator
         public void Observe(string name, DateTime now)
         {
             names[name] = now.AddSeconds(Lifetime);
+        }
+
+        public void Write(BinaryWriter writer)
+        {
+            writer.Write(names.Count);
+            foreach (var pair in names)
+            {
+                writer.Write(pair.Key);
+                writer.Write(pair.Value.Ticks);
+            }
+        }
+
+        public static DnsAddressBinding Read(BinaryReader reader)
+        {
+            var binding = new DnsAddressBinding();
+            int count = reader.ReadInt32();
+            if (count < 1) throw new InvalidDataException();
+            for (int i = 0; i < count; i++)
+                binding.names.Add(reader.ReadString(), new DateTime(reader.ReadInt64(), DateTimeKind.Utc));
+            return binding;
         }
 
         public bool Maintain(DateTime now, bool inUse)

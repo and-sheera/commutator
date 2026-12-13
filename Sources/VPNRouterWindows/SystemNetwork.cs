@@ -12,6 +12,43 @@ namespace Commutator
     // and NRPT rules change none of these.
     internal static class SystemNetwork
     {
+        private const string ServiceKey = @"SYSTEM\CurrentControlSet\Services\CommutatorRouting";
+
+        public static RoutingCheckpoint Checkpoint()
+        {
+            // BootId creates the volatile parent. Never recreate it here or
+            // fall back to writing the service's persistent registry key.
+            return new RoutingCheckpoint(() =>
+            {
+                using (var boot = Registry.LocalMachine.OpenSubKey(ServiceKey + @"\Boot"))
+                {
+                    if (boot == null) throw new InvalidOperationException();
+                    var data = boot.GetValue("Routing");
+                    // A version predating checkpoints can only supply the intent.
+                    if (data == null && !boot.GetValueNames().Any(name =>
+                        name.Equals("RoutingRequired", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("Routing", StringComparison.OrdinalIgnoreCase))) return null;
+                    if (!(data is byte[])) throw new InvalidOperationException();
+                    return (byte[])data;
+                }
+            }, data =>
+            {
+                using (var boot = Registry.LocalMachine.OpenSubKey(ServiceKey + @"\Boot", true))
+                {
+                    if (data == null)
+                    {
+                        if (boot == null) return;
+                        boot.DeleteValue("Routing", false);
+                        boot.DeleteValue("RoutingRequired", false);
+                        return;
+                    }
+                    if (boot == null) throw new InvalidOperationException();
+                    if (boot.GetValue("RoutingRequired") == null) boot.SetValue("RoutingRequired", 1);
+                    boot.SetValue("Routing", data, RegistryValueKind.Binary);
+                }
+            });
+        }
+
         public static string Identity()
         {
             try
@@ -48,7 +85,7 @@ namespace Commutator
         // under the service's own key, so removing the service removes it too.
         public static string BootId()
         {
-            using (var service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\CommutatorRouting", true))
+            using (var service = Registry.LocalMachine.OpenSubKey(ServiceKey, true))
             {
                 if (service == null)
                     return "";
