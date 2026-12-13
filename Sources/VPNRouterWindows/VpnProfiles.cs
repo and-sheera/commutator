@@ -356,6 +356,8 @@ namespace Commutator
                 var host = remotes[0].Groups["host"];
                 IPAddress[] addresses;
                 try { addresses = resolve(host.Value); }
+                // With no alternative remote, let the startup retry handle late DNS or a pending /32.
+                catch (VpnEndpointPendingException) { throw; }
                 catch (OpenVpnSessionException) { return path; }
                 if (addresses.Length != 1 || addresses[0].ToString() == host.Value)
                     return path;

@@ -667,8 +667,9 @@ namespace Commutator
                     // selection when the answer or the administrator's layout is ambiguous.
                     Equal(original, profiles.PrepareTrusted(original, files,
                         host => new[] { server, IPAddress.Parse("192.0.2.11") }, out networks));
+                    File.WriteAllText(original, source.Replace("vpn.example", server.ToString()));
                     Equal(original, profiles.PrepareTrusted(original, files,
-                        host => { throw new VpnEndpointDnsException(); }, out networks));
+                        host => SplitDnsProxy.ResolveEndpoints(host, 7, Array.Empty<IPAddress>(), CancellationToken.None), out networks));
                     foreach (string advanced in new[] { source + block, source + "config other.ovpn\n",
                         source + "socks-proxy proxy.example 1080\n", source + "remote-random-hostname\n",
                         source + "<connection>\nremote \"other.example\" 443\n</connection>\n",
@@ -676,6 +677,8 @@ namespace Commutator
                     {
                         File.WriteAllText(original, advanced);
                         Equal(original, profiles.PrepareTrusted(original, files, host => new[] { server }, out networks));
+                        Equal(original, profiles.PrepareTrusted(original, files,
+                            host => { throw new VpnEndpointDnsException(); }, out networks));
                     }
                 }
                 finally { VpnProfiles.ClearRuntimeDirectories(files); }
@@ -3766,22 +3769,35 @@ namespace Commutator
                 try
                 {
                     if (stage == HandoffStage.FailedStart) throw new OpenVpnSessionException("Synthetic failure");
-                    if (stage == HandoffStage.LateDns)
-                    {
-                        network.Record("late DNS");
-                        throw new VpnEndpointDnsException();
-                    }
-                    if (stage == HandoffStage.LateEndpoint || stage == HandoffStage.Awakened)
+                    if (stage >= HandoffStage.LateDns)
                     {
                         // On the stand the VPN server is also the gateway. Windows lists the
                         // on-link /32 before it can select it after the adapter comes back.
                         var endpoint = IPAddress.Parse("10.0.0.1");
                         network.StartingResolver = endpoint;
                         if (stage == HandoffStage.LateEndpoint) network.HostUnreachableLookups = 1;
-                        var release = session.ReserveTransport(new TransportPermission("openvpn.exe", endpoint, false));
-                        if (stage == HandoffStage.LateEndpoint)
-                            throw new Exception("Transport was allowed before Windows selected the endpoint route.");
-                        release();
+                        var profile = Path.Combine(folder, "work.ovpn");
+                        File.WriteAllText(profile, "<connection>\nremote vpn.example\n</connection>\n");
+                        IPv4Network[] networks;
+                        var files = new List<string>();
+                        try
+                        {
+                            new VpnProfiles(folder).PrepareTrusted(profile, files, host =>
+                            {
+                                network.ExpectExit(0);
+                                if (stage == HandoffStage.LateDns)
+                                {
+                                    network.Record("late DNS");
+                                    throw new VpnEndpointDnsException();
+                                }
+                                var release = session.ReserveTransport(new TransportPermission("openvpn.exe", endpoint, false));
+                                release();
+                                return new[] { endpoint };
+                            }, out networks);
+                            if (stage != HandoffStage.Awakened)
+                                throw new Exception("OpenVPN started before DNS and the endpoint route were ready.");
+                        }
+                        finally { VpnProfiles.ClearRuntimeDirectories(files); }
                     }
                     var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "");
                     var tunnel = new DnsUpstream(10 + (uint)stage) { SupportsIPv6 = true,
@@ -3957,28 +3973,43 @@ namespace Commutator
 
         private static void KeepsStartedTunnelsDuringDnsRetry()
         {
-            foreach (bool recovers in new[] { false, true })
+            foreach (int failures in new[] { 1, 2, 3 })
             foreach (bool first in new[] { false, true })
+            using (var trial = new RoutingTrial())
             {
-                var pool = new TunnelPool<object>();
+                const string source = "<connection>\nremote vpn.example 1194 udp\n</connection>\n";
+                var profiles = new VpnProfiles(trial.folder);
+                var original = Path.Combine(trial.folder, "personal.ovpn");
+                File.WriteAllText(original, source);
+                var files = new List<string>();
+                var pool = new TunnelPool<string>();
                 int healthy = 0, delayed = 0;
-                var tunnel = new object();
-                Func<string, Task<object>> start = profile =>
+                Func<string, Task<string>> start = profile =>
                 {
                     if (profile == "work")
                     {
                         healthy++;
-                        return Task.FromResult(tunnel);
+                        return Task.FromResult("running");
                     }
-                    if (++delayed < 3 || !recovers) throw new VpnEndpointDnsException();
-                    return Task.FromResult(new object());
+                    IPv4Network[] networks;
+                    string path = profiles.PrepareTrusted(profile, files, host =>
+                    {
+                        Equal("vpn.example", host);
+                        if (++delayed <= failures) throw new VpnEndpointDnsException();
+                        return new[] { IPAddress.Parse("192.0.2.10") };
+                    }, out networks);
+                    if (path == original) throw new Exception("OpenVPN started without a pinned endpoint after a DNS failure.");
+                    return Task.FromResult(path);
                 };
-                var desired = first ? new[] { "personal", "work" } : new[] { "work", "personal" };
+                var desired = first ? new[] { original, "work" } : new[] { "work", original };
                 bool complete = pool.ApplyAsync(desired, start, item => { throw new Exception("A working VPN was stopped."); },
                     beforeDnsRetry: () => Task.FromResult(0)).GetAwaiter().GetResult();
-                if (complete != recovers || healthy != 1 || delayed != 3 || pool.Items["work"] != tunnel ||
-                    pool.Items.ContainsKey("personal") != recovers)
+                bool recovers = failures < 3;
+                if (complete != recovers || healthy != 1 || delayed != Math.Min(failures + 1, 3) ||
+                    pool.Items["work"] != "running" || pool.Items.ContainsKey(original) != recovers || files.Count != (recovers ? 1 : 0))
                     throw new Exception("Only the profile waiting for DNS should be retried.");
+                Equal(source, File.ReadAllText(original));
+                if (recovers) Equal(source.Replace("vpn.example", "192.0.2.10"), File.ReadAllText(pool.Items[original]));
             }
         }
 
