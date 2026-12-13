@@ -15,25 +15,30 @@ foreach ($file in 'run.ps1', 'guest-setup.ps1', 'capture-check.ps1', 'transition
 . (Join-Path $PSScriptRoot 'capture-check.ps1')
 $query = 'IP 172.23.88.3.49184 > 172.23.88.1.53: 25527+ A? gateway.direct.commutator.test. (48)'
 $answer = 'IP 172.23.88.1.53 > 172.23.88.3.49184: 25527* 1/0/0 A 198.51.100.21 (64)'
-$captures = @{ outer = "$query`n$answer"; personal = ''; work = ''; third = '' }
-Assert-DnsExchange $captures outer gateway.direct.commutator.test 172.23.88.1 198.51.100.21
+$nextQuery = $query.Replace('25527','25528')
+$nextAnswer = $answer.Replace('25527','25528')
+$captures = @{ outer = "$query`n$nextQuery`n$nextAnswer`n$answer"; personal = ''; work = ''; third = '' }
+$probe = @($captures, 'outer', 'gateway.direct.commutator.test', '172.23.88.1', '198.51.100.21')
+Assert-DnsExchange @probe
 foreach ($invalid in '', $answer.Replace('25527','25528'), $answer.Replace('49184','49185'),
-    $answer.Replace('100.21','100.20'), $answer.Replace('88.1.53','88.2.53')) {
+    $answer.Replace('100.21','100.20'), $answer.Replace('88.1.53','88.2.53'), "$answer`n$nextQuery") {
     $captures.outer = "$query`n$invalid"
     try {
-        Assert-DnsExchange $captures outer gateway.direct.commutator.test 172.23.88.1 198.51.100.21
+        Assert-DnsExchange @probe
         throw 'Accepted a missing or unrelated DNS reply.'
     } catch {
         if ($_.Exception.Message -notlike 'Missing DNS exchange*') { throw }
     }
 }
 $captures.outer = "$query`n$answer"
-$captures.work = $query
-try {
-    Assert-DnsExchange $captures outer gateway.direct.commutator.test 172.23.88.1 198.51.100.21
-    throw 'Accepted the same DNS query on another interface.'
-} catch {
-    if ($_.Exception.Message -notlike 'Unexpected DNS path*') { throw }
+foreach ($packet in $query, $answer) {
+    $captures.work = $packet
+    try {
+        Assert-DnsExchange @probe
+        throw 'Accepted a DNS packet on another interface.'
+    } catch {
+        if ($_.Exception.Message -notlike 'Unexpected DNS path*') { throw }
+    }
 }
 
 $reports = @('SYN 41001 personal earlier', 'SYN 41002 personal later', 'SYN 41003 blocked outage')

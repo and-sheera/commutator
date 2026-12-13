@@ -1,24 +1,32 @@
+function Assert-CaptureSet([hashtable]$captures) {
+    foreach ($path in 'outer','personal','work','third') {
+        if (!$captures.ContainsKey($path)) { throw "Missing capture: $path." }
+    }
+}
+
 function Assert-DnsExchange([hashtable]$captures, [string]$path, [string]$name, [string]$resolver, [string]$address) {
+    Assert-CaptureSet $captures
     $hostPattern = [regex]::Escape($name) + '\. '
-    foreach ($candidate in 'outer','personal','work','third') {
-        if (!$captures.ContainsKey($candidate)) { throw "Missing capture: $candidate." }
-        if ($candidate -ne $path -and $captures[$candidate] -match ('\? ' + $hostPattern)) {
-            throw "Unexpected DNS path for $name on $candidate."
+    $pattern = '\bIP (\S+) > (\S+): (\d+)\+ A\? ' + $hostPattern
+    $queries = [regex]::Matches($captures[$path], $pattern, 'IgnoreCase')
+    if (!$queries.Count) { throw "Missing DNS exchange for $name on $path." }
+    foreach ($query in $queries) {
+        $client = $query.Groups[1].Value
+        $server = $query.Groups[2].Value
+        $id = $query.Groups[3].Value
+        if ($server -ne "$resolver.53") { throw "Unexpected DNS server for $name on $path." }
+        # tcpdump omits the question in responses. Each lookup has its own return socket and ID.
+        $reply = [regex]::Escape("IP $server > $($client): $id* 1/0/0 A $address ")
+        foreach ($candidate in $captures.Keys) {
+            if ($candidate -eq $path) { continue }
+            if ($captures[$candidate] -match ('\? ' + $hostPattern) -or $captures[$candidate] -match $reply) {
+                throw "Unexpected DNS path for $name on $candidate."
+            }
+        }
+        if ($captures[$path].Substring($query.Index + $query.Length) -notmatch $reply) {
+            throw "Missing DNS exchange for $name on $path (ID $id)."
         }
     }
-    $server = [regex]::Escape($resolver) + '\.53'
-    $query = '\bIP (\S+) > ' + $server + ': (\d+)\+ A\? ' + $hostPattern
-    $reply = $null
-    foreach ($line in ($captures[$path] -split '\r?\n')) {
-        if ($line -match $query) {
-            # tcpdump omits the question in responses. Match the return socket and transaction ID.
-            $reply = '\bIP ' + $server + ' > ' + [regex]::Escape($Matches[1]) + ': ' + $Matches[2] +
-                '\* 1/0/0 A ' + [regex]::Escape($address) + ' '
-        } elseif ($reply -and $line -match $reply) {
-            return
-        }
-    }
-    throw "Missing DNS exchange for $name on $path."
 }
 
 function Assert-InitialDns([string[]]$report) {
@@ -57,9 +65,7 @@ function Assert-TransitionPaths([string]$runId, [string]$step, [int]$basePort, [
         @{ Domain = 'work.direct'; Interface = 'work'; Address = '198.51.100.22' },
         @{ Domain = 'third'; Interface = 'third'; Address = '198.51.100.23' }
     )
-    foreach ($path in 'outer','personal','work','third') {
-        if (!$captures.ContainsKey($path)) { throw "Missing capture: $path." }
-    }
+    Assert-CaptureSet $captures
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $target = $targets[$i % 2]
         $n = 1 + [math]::Floor($i / 2)
