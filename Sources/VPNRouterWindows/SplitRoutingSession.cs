@@ -200,6 +200,10 @@ namespace Commutator
                 int count;
                 if (IPAddress.IsLoopback(endpoint))
                     throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
+#if FAKEIP_TEST
+                if (VirtualAddress(endpoint)) throw new OpenVpnSessionException(RouteNotSelected);
+                CloseVirtualFlows(endpoint);
+#endif
                 endpoints.TryGetValue(endpoint, out count);
                 if (count == 0)
                 {
@@ -360,6 +364,9 @@ namespace Commutator
         {
             lock (gate)
             {
+#if FAKEIP_TEST
+                DetachVirtualAdapter();
+#endif
                 policyReady = false;
                 foreach (var binding in bindings.Values) binding.Queries = null;
                 if (retired || protection == null)
@@ -893,6 +900,9 @@ namespace Commutator
                 var distinct = answers.Where(address => endpoint
                     ? address.AddressFamily == AddressFamily.InterNetwork
                     : address.IsIPv4MappedToIPv6 || !IPAddress.IsLoopback(address)).Distinct().ToArray();
+#if FAKEIP_TEST
+                if (distinct.Any(VirtualAddress)) throw new OpenVpnSessionException(RouteNotSelected);
+#endif
                 if (distinct.Any(address => !IsUnicast(address) || endpoints.ContainsKey(address) != endpoint ||
                     (!endpoint && IPv4LinkLocal.Contains(address))))
                 {
@@ -1025,6 +1035,9 @@ namespace Commutator
             }
             if (!reconfigure && changes.Count == 0)
                 return false;
+#if FAKEIP_TEST
+            foreach (var address in changes.Keys) CloseVirtualFlows(address);
+#endif
             pendingPaths.UnionWith(changes.Keys);
             try
             {
@@ -1267,6 +1280,9 @@ namespace Commutator
                 if (tcp == null) return;
                 var open = new HashSet<IPAddress>(tcp);
                 if (!protection.AddUdpPeers(open)) return;
+#if FAKEIP_TEST
+                MaintainVirtualFlows(open);
+#endif
                 tcpSampleTime = now;
                 foreach (var binding in bindings.Values) binding.SampledTcp = 0;
                 foreach (var remote in tcp)
@@ -1485,6 +1501,9 @@ namespace Commutator
 
         public async Task StopAsync()
         {
+#if FAKEIP_TEST
+            lock (gate) DetachVirtualAdapter();
+#endif
             if (policyAttempted)
             {
                 await dnsPolicy.RestoreAsync();
@@ -1505,6 +1524,9 @@ namespace Commutator
             {
                 // Invalidate in-flight DNS before releasing the lock, even if
                 // closing WFP fails and cleanup has to retry.
+#if FAKEIP_TEST
+                DetachVirtualAdapter();
+#endif
                 retired = true;
                 policyReady = false;
                 if (protection != null)

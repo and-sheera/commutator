@@ -7,26 +7,74 @@ using System.Threading;
 
 namespace Commutator
 {
-    // Compiled only into the offline harness. No privileged socket or packet injection.
     internal sealed partial class SplitRoutingSession
     {
         private RoutingPolicy virtualPolicy;
         private Func<IPAddress, uint, bool> confirmVirtual;
+        private readonly RoutingCore.VirtualTable[] virtualTables = new RoutingCore.VirtualTable[2];
+        private readonly IPPrefix?[] virtualPools = new IPPrefix?[2];
 
-        internal void AttachVirtualAdapter(Func<IPAddress, uint, bool> confirm)
+        // Prefer the half outside Xray's adapter range. Never reinterpret an old
+        // checkpoint in a different pool, even when the new network overlaps it.
+        internal void AttachVirtualAdapter(Func<IPAddress, uint, bool> confirm, params IPPrefix[] attachedNetworks)
         {
             lock (gate)
             {
-                if (!policyReady || virtualPolicy != null) throw new InvalidOperationException();
-                virtualPolicy = policy;
-                confirmVirtual = confirm;
+                if (!policyReady || retired || confirm == null || attachedNetworks == null || !memory.CanCheckpoint)
+                    throw new InvalidOperationException();
+                DetachVirtualAdapter();
+                var occupied = networks.Keys.Concat(attachedNetworks).Select(net => net.ToString()).Concat(
+                    bindings.Keys.Concat(endpoints.Keys).Concat(resolvers.Keys).Concat(networkDns)
+                        .Select(ip => ip.ToString())).Distinct().ToArray();
+                try
+                {
+                    OpenVirtualTable(0, new[] { "198.19.0.0/16", "198.18.0.0/16" }, occupied, memory.Virtual4);
+                    OpenVirtualTable(1, new[] { "fd00:face::/112", "fd01:face::/112" }, occupied, memory.Virtual6);
+                    virtualPolicy = policy;
+                    confirmVirtual = confirm;
+                }
+                catch { DetachVirtualAdapter(); throw; }
+            }
+        }
+
+        private void OpenVirtualTable(int family, string[] pools, string[] occupied, string snapshot)
+        {
+            Dictionary<string, object> info;
+            var table = RoutingCore.VirtualTable.Candidate(null, new { pools, occupied, snapshot }, out info);
+            if (table == null)
+            {
+                if (snapshot != "new") throw new OpenVpnSessionException("Не удалось восстановить виртуальные адреса.");
+                virtualPools[family] = null;
+                return;
+            }
+            virtualTables[family] = table;
+            IPPrefix prefix;
+            if (!IPPrefix.TryParse((string)info["pool"], out prefix)) throw new InvalidOperationException();
+            virtualPools[family] = prefix;
+        }
+
+        private bool VirtualAddress(IPAddress address)
+        {
+            return virtualPools.Any(pool => pool.HasValue && pool.Value.Contains(address));
+        }
+
+        private void DetachVirtualAdapter()
+        {
+            virtualPolicy = null;
+            confirmVirtual = null;
+            CloseVirtualFlows();
+            for (int i = 0; i < virtualTables.Length; i++)
+            {
+                if (virtualTables[i] != null) virtualTables[i].Dispose();
+                virtualTables[i] = null;
+                // Keep the reservation until it can be checked against a new network.
             }
         }
 
         private uint VirtualPath(string name, IPAddress real)
         {
             Binding binding;
-            if (retired || !policyReady || policy != virtualPolicy || protection == null || !memory.CanCheckpoint ||
+            if (retired || !policyReady || policy != virtualPolicy || protection == null ||
                 endpoints.ContainsKey(real) || resolvers.ContainsKey(real) || pendingPaths.Contains(real) ||
                 !bindings.TryGetValue(real, out binding) || binding.Conflict == null ||
                 binding.Path != AddressPath.Blocked || !binding.Dns.HasLiveName(name)) return 0;
@@ -39,72 +87,77 @@ namespace Commutator
             return confirmVirtual(real, index) ? index : 0;
         }
 
-        // A live adapter needs a lookup that does not copy the entire table.
-        private Dictionary<string, object> VirtualCall(bool ipv6, byte[] message,
-            byte[] query = null, string name = null, IPAddress real = null)
-        {
-            string snapshot = ipv6 ? memory.Virtual6 : memory.Virtual4;
-            if (snapshot == "new" && query == null) return null;
-            return (Dictionary<string, object>)RoutingCore.Call(query == null ? "fakeip_packet" : "fakeip_answer",
-                new {
-                    pool = ipv6 ? "fd00:face::/112" : "198.18.0.0/16",
-                    occupied = networks.Keys.Select(net => net.ToString()).Concat(
-                        bindings.Keys.Concat(endpoints.Keys).Concat(resolvers.Keys).Select(ip => ip.ToString())).ToArray(),
-                    now = system.Now.Ticks / TimeSpan.TicksPerSecond, snapshot, name,
-                    message = Convert.ToBase64String(message),
-                    query = query == null ? null : Convert.ToBase64String(query),
-                    real = real == null ? null : real.ToString()
-                });
-        }
+        private ulong VirtualTime { get { return (ulong)(system.Now.Ticks / TimeSpan.TicksPerSecond); } }
 
         internal byte[] VirtualAnswer(DnsSelection selection, DnsServer server, IPAddress real,
             byte[] query, byte[] answer, CancellationToken stop)
         {
             lock (gate)
             {
-                if (selection.IsEndpoint || selection.IsProbe || !CanQuery(selection, server) ||
+                int family = IPPrefix.Host(real).IsIPv6 ? 1 : 0;
+                var previous = virtualTables[family];
+                if (previous == null || selection.IsEndpoint || selection.IsProbe || !CanQuery(selection, server) ||
                     VirtualPath(selection.Name, real) == 0) return null;
+                Dictionary<string, object> result;
+                var candidate = RoutingCore.VirtualTable.Candidate(previous, new {
+                    now = VirtualTime, name = selection.Name, real = real.ToString(),
+                    query = Convert.ToBase64String(query), message = Convert.ToBase64String(answer)
+                }, out result);
+                if (candidate == null) return null;
                 try
                 {
-                    bool ipv6 = IPPrefix.Host(real).IsIPv6;
-                    var candidate = VirtualCall(ipv6, answer, query, selection.Name, real);
-                    var reply = Convert.FromBase64String((string)candidate["answer"]);
-                    string previous = ipv6 ? memory.Virtual6 : memory.Virtual4;
-                    string next = (string)candidate["snapshot"];
-                    if (ipv6) memory.Virtual6 = next;
-                    else memory.Virtual4 = next;
-                    // AcceptAnswers already committed the real-address block. A failed
-                    // virtual commit must preserve that block and all previous leases.
-                    try { memory.Save(); }
-                    catch
+                    var reply = Convert.FromBase64String((string)result["answer"]);
+                    var snapshot = (string)result["snapshot"];
+                    string old = family == 1 ? memory.Virtual6 : memory.Virtual4;
+                    if (family == 1) memory.Virtual6 = snapshot;
+                    else memory.Virtual4 = snapshot;
+                    bool saved = false;
+                    try { memory.Save(); saved = true; }
+                    finally
                     {
-                        if (ipv6) memory.Virtual6 = previous;
-                        else memory.Virtual4 = previous;
-                        throw;
+                        if (!saved)
+                        {
+                            if (family == 1) memory.Virtual6 = old;
+                            else memory.Virtual4 = old;
+                        }
                     }
+                    virtualTables[family] = candidate;
+                    candidate = null;
+                    previous.Dispose();
                     return !stop.IsCancellationRequested && CanQuery(selection, server) &&
                         VirtualPath(selection.Name, real) != 0 ? reply : null;
                 }
                 catch (OpenVpnSessionException) { return null; }
+                finally { if (candidate != null) candidate.Dispose(); }
             }
+        }
+
+        private VirtualTarget VirtualDestination(byte[] packet)
+        {
+            if (packet.Length == 0 || !policyReady || policy != virtualPolicy) return null;
+            var table = virtualTables[packet[0] >> 4 == 6 ? 1 : 0];
+            if (table == null) return null;
+            var target = table.Lookup(packet, VirtualTime);
+            // The virtual transport is never a second DNS forwarder.
+            if (target == null || (int)target["port"] == 53) return null;
+            var client = IPAddress.Parse((string)target["source"]);
+            if (!IsUnicast(client) || VirtualAddress(client) || IPv4LinkLocal.Contains(client)) return null;
+            var real = IPAddress.Parse((string)target["real"]);
+            var name = (string)target["name"];
+            var index = VirtualPath(name, real);
+            if (index == 0) return null;
+            return new VirtualTarget(name, index, (bool)target["tcp"],
+                new IPEndPoint(client, (int)target["source_port"]),
+                new IPEndPoint(IPAddress.Parse((string)target["virtual"]), (int)target["port"]),
+                new IPEndPoint(real, (int)target["port"]));
         }
 
         internal uint VirtualPacket(byte[] packet, Func<IPEndPoint, bool, uint, bool> confirmSocket)
         {
             lock (gate)
             {
-                if (packet.Length == 0 || !policyReady || policy != virtualPolicy) return 0;
-                try
-                {
-                    var target = VirtualCall(packet[0] >> 4 == 6, packet);
-                    if (target == null) return 0;
-                    var real = IPAddress.Parse((string)target["real"]);
-                    var index = VirtualPath((string)target["name"], real);
-                    if (index == 0) return 0;
-                    var remote = new IPEndPoint(real, (int)target["port"]);
-                    return confirmSocket(remote, (bool)target["tcp"], index) ? index : 0;
-                }
-                catch (OpenVpnSessionException) { return 0; }
+                var target = VirtualDestination(packet);
+                return target != null && confirmSocket(target.Remote, target.Tcp, target.Index) ? target.Index : 0;
             }
         }
     }

@@ -7,16 +7,24 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+// Leave room for base64, the occupied ranges and DNS envelope in the
+// service's 8 MiB JSON limit. Refuse before publishing an unreadable checkpoint.
+const MAX_SNAPSHOT: usize = 4 * 1024 * 1024;
+
 #[derive(Deserialize)]
-struct Request {
-    now: u64,
-    pool: String,
+struct Open {
+    pools: Vec<String>,
     occupied: Vec<String>,
     snapshot: String,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    now: u64,
     message: String,
-    query: Option<String>,
-    name: Option<String>,
-    real: Option<IpAddr>,
+    query: String,
+    name: String,
+    real: IpAddr,
 }
 
 fn offset(ip: IpAddr) -> u128 {
@@ -26,20 +34,31 @@ fn offset(ip: IpAddr) -> u128 {
     }
 }
 
-fn restore(request: &Request) -> Option<Table> {
+fn restore(request: Open) -> Option<Table> {
     let occupied = request
         .occupied
         .iter()
         .map(|s| Network::parse(s))
         .collect::<Option<Vec<_>>>()?;
-    let mut table = Table::new(Network::parse(&request.pool)?, &occupied).ok()?;
+    let pools = request
+        .pools
+        .iter()
+        .map(|s| Network::parse(s))
+        .collect::<Option<Vec<_>>>()?;
     if request.snapshot == "new" {
-        return Some(table);
+        return pools
+            .into_iter()
+            .find_map(|pool| Table::new(pool, &occupied).ok());
     }
-    let bytes = STANDARD.decode(&request.snapshot).ok()?;
+    // A cached address must never acquire a different meaning after a network change.
+    let bytes = STANDARD.decode(request.snapshot).ok()?;
+    if bytes.len() > MAX_SNAPSHOT {
+        return None;
+    }
     let (pool, high, leases): (String, u64, BTreeMap<IpAddr, Lease>) =
         serde_json::from_slice(&bytes).ok()?;
-    if pool != table.pool.to_string() || high > table.limit() {
+    let mut table = Table::new(Network::parse(&pool)?, &occupied).ok()?;
+    if !pools.contains(&table.pool) || pool != table.pool.to_string() || high > table.limit() {
         return None;
     }
     for (&ip, lease) in &leases {
@@ -60,31 +79,61 @@ fn restore(request: &Request) -> Option<Table> {
     Some(table)
 }
 
-pub(crate) fn call(operation: &str, value: Value) -> Option<Value> {
-    let request: Request = serde_json::from_value(value).ok()?;
-    let mut table = restore(&request)?;
-    let message = STANDARD.decode(&request.message).ok()?;
-    if operation == "fakeip_packet" {
-        let packet = Packet::read(&message)?;
-        let (name, real) = table.lookup(packet.destination.ip(), request.now)?;
-        return Some(json!({
-            "name": name, "real": real, "port": packet.destination.port(),
-            "tcp": packet.protocol == Protocol::Tcp
-        }));
-    }
-    let query = STANDARD.decode(request.query?).ok()?;
-    let name = request.name?;
-    let real = request.real?;
-    let answer = table
-        .answer(
-            &query,
-            &message,
-            request.now,
-            |host, ip| host == name && ip == real,
-            |_| true,
-        )
+fn prepare(table: &Table, request: Answer) -> Option<(Table, Value)> {
+    let query = STANDARD.decode(request.query).ok()?;
+    let message = STANDARD.decode(request.message).ok()?;
+    let (next, answer) = table
+        .prepare(&query, &message, request.now, |host, ip| {
+            host == request.name && ip == request.real
+        })
         .ok()?;
     let snapshot =
-        serde_json::to_vec(&(table.pool.to_string(), table.high_water, table.leases)).ok()?;
-    Some(json!({"answer": STANDARD.encode(answer), "snapshot": STANDARD.encode(snapshot)}))
+        serde_json::to_vec(&(next.pool.to_string(), next.high_water, &next.leases)).ok()?;
+    if snapshot.len() > MAX_SNAPSHOT {
+        return None;
+    }
+    Some((
+        next,
+        json!({"answer": STANDARD.encode(answer), "snapshot": STANDARD.encode(snapshot)}),
+    ))
+}
+
+pub(crate) fn packet(table: &Table, bytes: &[u8], now: u64) -> Option<Value> {
+    let packet = Packet::read(bytes)?;
+    let (name, real) = table.lookup(packet.destination.ip(), now)?;
+    Some(json!({
+        "name": name, "real": real, "port": packet.destination.port(),
+        "tcp": packet.protocol == Protocol::Tcp, "virtual":packet.destination.ip(),
+        "source":packet.source.ip(), "source_port":packet.source.port()
+    }))
+}
+
+pub(crate) fn open(bytes: &[u8]) -> Option<(Table, Value)> {
+    let table = restore(serde_json::from_slice(bytes).ok()?)?;
+    let info = json!({"pool":table.pool.to_string()});
+    Some((table, info))
+}
+
+pub(crate) fn answer(table: &Table, bytes: &[u8]) -> Option<(Table, Value)> {
+    prepare(table, serde_json::from_slice(bytes).ok()?)
+}
+
+// The stateless test entry point exercises the same operations without a native handle.
+pub(crate) fn call(operation: &str, mut value: Value) -> Option<Value> {
+    if value.get("pools").is_none() {
+        let pool = value.get("pool")?.as_str()?.to_owned();
+        value["pools"] = json!([pool]);
+    }
+    let bytes = serde_json::to_vec(&value).ok()?;
+    let (table, info) = open(&bytes)?;
+    match operation {
+        "fakeip_open" => Some(info),
+        "fakeip_packet" => packet(
+            &table,
+            &STANDARD.decode(value["message"].as_str()?).ok()?,
+            value["now"].as_u64()?,
+        ),
+        "fakeip_answer" => Some(answer(&table, &bytes)?.1),
+        _ => None,
+    }
 }

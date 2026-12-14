@@ -1,6 +1,8 @@
 #if FAKEIP_TEST
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Net.Sockets;
 using System.Net;
 using System.Threading;
 
@@ -91,6 +93,228 @@ namespace Commutator
             }
         }
 
+        // Both logical paths deliberately terminate at the same local endpoint.
+        // Each stream or datagram must return to the client of the owning socket.
+        private sealed class LoopbackTransport : SplitRoutingSession.IVirtualConnector, IDisposable
+        {
+            private readonly Socket server;
+            private readonly IPEndPoint expected;
+            private readonly bool stream;
+            private readonly List<Socket> peers = new List<Socket>();
+            private readonly List<Socket> clients = new List<Socket>();
+            private readonly List<uint> indices = new List<uint>();
+            public uint Denied;
+            public Action Connecting;
+            public int Count { get { return clients.Count; } }
+
+            public LoopbackTransport(IPAddress real, bool tcp)
+            {
+                expected = new IPEndPoint(real, 443);
+                stream = tcp;
+                server = NewSocket();
+                if (tcp) server.Listen(4);
+            }
+
+            private Socket NewSocket()
+            {
+                var socket = new Socket(expected.AddressFamily, stream ? SocketType.Stream : SocketType.Dgram,
+                    stream ? ProtocolType.Tcp : ProtocolType.Udp);
+                socket.ExclusiveAddressUse = true;
+                socket.ReceiveTimeout = socket.SendTimeout = 3000;
+                socket.Bind(new IPEndPoint(expected.AddressFamily == AddressFamily.InterNetwork
+                    ? IPAddress.Loopback : IPAddress.IPv6Loopback, 0));
+                return socket;
+            }
+
+            public bool Connect(Socket client, IPEndPoint remote, bool tcp, uint index)
+            {
+                if (!expected.Equals(remote) || tcp != stream || (index != 7 && index != 12))
+                    throw new Exception("Unexpected virtual target");
+                client.ExclusiveAddressUse = true;
+                client.Bind(new IPEndPoint(((IPEndPoint)server.LocalEndPoint).Address, 0));
+                clients.Add(client);
+                indices.Add(index);
+                client.Connect(server.LocalEndPoint);
+                if (stream)
+                {
+                    var peer = server.Accept();
+                    peer.ReceiveTimeout = peer.SendTimeout = 3000;
+                    peers.Add(peer);
+                }
+                if (Connecting != null) Connecting();
+                return true;
+            }
+
+            public bool Confirm(Socket socket, IPEndPoint remote, bool tcp, uint index)
+            {
+                int id = clients.IndexOf(socket);
+                return id >= 0 && indices[id] == index && index != Denied && expected.Equals(remote) &&
+                    tcp == stream && socket.RemoteEndPoint.Equals(server.LocalEndPoint);
+            }
+
+            public void CheckRequest(int id, uint index, byte value)
+            {
+                Equal(index.ToString(), indices[id].ToString());
+                var data = new byte[8];
+                EndPoint sender = clients[id].LocalEndPoint;
+                int count = stream ? peers[id].Receive(data) : server.ReceiveFrom(data, ref sender);
+                if (count != 1 || data[0] != value || !sender.Equals(clients[id].LocalEndPoint))
+                    throw new Exception("Request crossed virtual flows");
+            }
+
+            public void Reply(int id, byte value)
+            {
+                var data = new[] { value };
+                int count = stream ? peers[id].Send(data) : server.SendTo(data, clients[id].LocalEndPoint);
+                Equal("1", count.ToString());
+            }
+
+            public void Dispose()
+            {
+                foreach (var socket in clients.Concat(peers)) socket.Dispose();
+                server.Dispose();
+            }
+        }
+
+        private static void CheckVirtualReply(SplitRoutingSession.VirtualFlow flow, IPAddress address, byte value)
+        {
+            var data = new byte[10];
+            IPEndPoint from = null, to = null;
+            int count = -2;
+            if (!SpinWait.SpinUntil(() => (count = flow.Receive(data, out from, out to)) != SplitRoutingSession.VirtualFlow.WouldBlock, 3000))
+                throw new Exception("No virtual reply");
+            var client = address.AddressFamily == AddressFamily.InterNetwork ? "192.0.2.1" : "2001:db8::1";
+            if (count != 1 || data[0] != value || !from.Equals(new IPEndPoint(address, 443)) ||
+                !to.Equals(new IPEndPoint(IPAddress.Parse(client), 49152)))
+                throw new Exception("Reply crossed virtual flows");
+        }
+
+        private static void ChecksVirtualSockets()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            foreach (bool tcp in new[] { false, true })
+            {
+                var real = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
+                using (var wire = new LoopbackTransport(real, tcp))
+                using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
+                    socketQuery: (server, index, request, stream, stop) => AnswerWithAddress(request, real)))
+                {
+                    trial.Configure(11);
+                    var session = trial.Session;
+                    session.AttachVirtualAdapter((ip, index) => ip.Equals(real));
+                    VirtualQuery(trial, RoutingTrial.Direct, ipv6);
+                    var personal = VirtualQuery(trial, RoutingTrial.Personal, ipv6);
+                    var direct = VirtualQuery(trial, RoutingTrial.Direct, ipv6);
+                    var first = VirtualDatagram(personal, tcp);
+                    var second = VirtualDatagram(direct, tcp);
+                    var dns = (byte[])first.Clone();
+                    int header = ipv6 ? 40 : 20;
+                    dns[header + 2] = 0;
+                    dns[header + 3] = 53;
+                    var invalid = (byte[])second.Clone();
+                    Array.Clear(invalid, ipv6 ? 8 : 12, ipv6 ? 16 : 4);
+                    if (SplitRoutingSession.VirtualFlow.Open(session, dns, wire) != null ||
+                        SplitRoutingSession.VirtualFlow.Open(session, invalid, wire) != null || wire.Count != 0)
+                        throw new Exception("Invalid virtual source or DNS opened a socket");
+                    using (var a = SplitRoutingSession.VirtualFlow.Open(session, first, wire))
+                    using (var b = SplitRoutingSession.VirtualFlow.Open(session, second, wire))
+                    {
+                        if (a == null || b == null) throw new Exception("Virtual flow did not open");
+                        if (SplitRoutingSession.VirtualFlow.Open(session, first, wire) != null || wire.Count != 2)
+                            throw new Exception("Duplicate connect for virtual flow");
+                        Equal("1", a.Send(new byte[] { 11 }, 0, 1).ToString());
+                        wire.CheckRequest(0, 12, 11);
+                        Equal("1", b.Send(new byte[] { 22 }, 0, 1).ToString());
+                        wire.CheckRequest(1, 7, 22);
+                        wire.Reply(1, 44);
+                        wire.Reply(0, 33);
+                        CheckVirtualReply(a, personal, 33);
+                        CheckVirtualReply(b, direct, 44);
+                        Equal("0", trial.Network.Paths[real]);
+
+                        trial.Advance(61);
+                        session.MaintainBindings();
+                        if (SplitRoutingSession.VirtualFlow.Open(session, first, wire) != null || wire.Count != 2)
+                            throw new Exception("Expired lease opened a socket");
+                        Equal("1", b.Send(new byte[] { 55 }, 0, 1).ToString());
+                        wire.CheckRequest(1, 7, 55);
+                        wire.Reply(1, 66);
+                        CheckVirtualReply(b, direct, 66);
+                        wire.Reply(0, 77);
+                        wire.Denied = 12;
+                        IPEndPoint from, to;
+                        Equal("-1", a.Receive(new byte[8], out from, out to).ToString());
+                        if (from != null || to != null) throw new Exception("Revoked socket published an endpoint");
+                        wire.Denied = 0;
+                        Equal("-1", a.Send(new byte[] { 88 }, 0, 1).ToString());
+                        Equal("0", trial.Network.Paths[real]);
+                        if (!tcp)
+                        {
+                            trial.Advance(120);
+                            session.MaintainBindings();
+                            Equal("-1", b.Send(new byte[] { 99 }, 0, 1).ToString());
+                            VirtualQuery(trial, RoutingTrial.Personal, ipv6);
+                        }
+                        trial.Configure(11);
+                        Equal("-1", b.Send(new byte[] { 99 }, 0, 1).ToString());
+                    }
+                    session.AttachVirtualAdapter((ip, index) => true);
+                    var fresh = VirtualQuery(trial, RoutingTrial.Direct, ipv6);
+                    wire.Connecting = () => trial.Configure(11);
+                    if (SplitRoutingSession.VirtualFlow.Open(session, VirtualDatagram(fresh, tcp), wire) != null)
+                        throw new Exception("Stale socket accepted after policy change");
+                }
+            }
+        }
+
+        private static void ChecksVirtualPools()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            {
+                var real = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
+                var occupied = IPPrefix.Host(IPAddress.Parse(ipv6 ? "fd00:face::2" : "198.19.5.1"));
+                var remaining = IPPrefix.Host(IPAddress.Parse(ipv6 ? "fd01:face::2" : "198.18.5.1"));
+                var answer = real;
+                var memory = new RoutingMemory(current => { });
+                using (var wire = new LoopbackTransport(real, true))
+                using (var trial = new RoutingTrial(memory: memory, socketQuery: (server, index, request, tcp, stop) =>
+                    AnswerWithAddress(request, answer)))
+                {
+                    trial.Configure(11);
+                    var session = trial.Session;
+                    session.AttachVirtualAdapter((ip, index) => true, occupied, remaining);
+                    VirtualQuery(trial, RoutingTrial.Direct, ipv6);
+                    VirtualQuery(trial, RoutingTrial.Personal, ipv6, true);
+                    Equal("0", trial.Network.Paths[real]);
+                    session.AttachVirtualAdapter((ip, index) => true, occupied);
+                    var alias = VirtualQuery(trial, RoutingTrial.Personal, ipv6);
+                    Equal(ipv6 ? "fd01:face::1" : "198.18.0.1", alias.ToString());
+                    var frame = VirtualDatagram(alias, true);
+                    answer = alias;
+                    VirtualQuery(trial, RoutingTrial.Work, ipv6, true);
+                    if (trial.Network.Paths.ContainsKey(alias)) throw new Exception("Reserved pool became an ordinary route");
+                    answer = real;
+                    using (var flow = SplitRoutingSession.VirtualFlow.Open(session, frame, wire))
+                    {
+                        if (flow == null) throw new Exception("No test stream");
+                        try
+                        {
+                            session.AttachVirtualAdapter((ip, index) => true, remaining);
+                            throw new Exception("Relocated a live pool");
+                        }
+                        catch (OpenVpnSessionException) { }
+                        Equal("-1", flow.Send(new byte[] { 1 }, 0, 1).ToString());
+                        VirtualQuery(trial, RoutingTrial.Personal, ipv6, true);
+                        Equal("0", session.VirtualPacket(frame, (remote, tcp, index) => true).ToString());
+                        session.AttachVirtualAdapter((ip, index) => true);
+                        Equal("12", session.VirtualPacket(frame, (remote, tcp, index) => true).ToString());
+                        Equal("-1", flow.Send(new byte[] { 1 }, 0, 1).ToString());
+                    }
+                    Equal("0", trial.Network.Paths[real]);
+                }
+            }
+        }
+
         private static void ChecksFakeIp()
         {
             foreach (bool ipv6 in new[] { false, true })
@@ -161,6 +385,8 @@ namespace Commutator
             }
 
             ChecksVirtualHandoff();
+            ChecksVirtualSockets();
+            ChecksVirtualPools();
             var secondary = IPAddress.Parse("192.0.2.54");
             var safe = IPAddress.Parse("203.0.113.43");
             var guarded = new RoutingMemory(current =>

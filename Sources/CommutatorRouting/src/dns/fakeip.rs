@@ -83,9 +83,24 @@ impl Table {
         query: &[u8],
         upstream: &[u8],
         now: u64,
-        mut permitted: impl FnMut(&str, IpAddr) -> bool,
+        permitted: impl FnMut(&str, IpAddr) -> bool,
         checkpoint: impl FnOnce(&Self) -> bool,
     ) -> Result<Vec<u8>, Refusal> {
+        let (next, packet) = self.prepare(query, upstream, now, permitted)?;
+        if !checkpoint(&next) {
+            return Err(Refusal::Storage);
+        }
+        *self = next;
+        Ok(packet)
+    }
+
+    fn prepare(
+        &self,
+        query: &[u8],
+        upstream: &[u8],
+        now: u64,
+        mut permitted: impl FnMut(&str, IpAddr) -> bool,
+    ) -> Result<(Self, Vec<u8>), Refusal> {
         let input = checked_set(query, upstream).ok_or(Refusal::Unsupported)?;
         if input.real.iter().any(|&ip| {
             ip.is_ipv4() != self.pool.address.is_ipv4()
@@ -151,11 +166,7 @@ impl Table {
         if packet.len() > 512 {
             return Err(Refusal::Unsupported);
         }
-        if !checkpoint(&next) {
-            return Err(Refusal::Storage);
-        }
-        *self = next;
-        Ok(packet)
+        Ok((next, packet))
     }
 
     /// Resolves only the virtual destination. The current policy must still allow the path.

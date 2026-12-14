@@ -59,6 +59,11 @@ namespace Commutator
         {
             var json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
             IntPtr reply = commutator_call(Terminated(operation), Terminated(input == null ? "" : json.Serialize(input)));
+            return ReadResult(reply, json);
+        }
+
+        private static object ReadResult(IntPtr reply, JavaScriptSerializer json)
+        {
             if (reply == IntPtr.Zero)
                 throw new InvalidDataException();
             string text;
@@ -82,6 +87,59 @@ namespace Commutator
                 throw new InvalidDataException();
             return value;
         }
+
+#if FAKEIP_TEST
+        internal sealed class VirtualTable : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            private VirtualTable() : base(true) { }
+
+            [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "commutator_virtual_table")]
+            [DefaultDllImportSearchPaths(Search)]
+            private static extern VirtualTable Restore(IntPtr empty, byte[] input, uint length, out IntPtr reply);
+
+            [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "commutator_virtual_table")]
+            [DefaultDllImportSearchPaths(Search)]
+            private static extern VirtualTable Prepare(VirtualTable previous, byte[] input, uint length, out IntPtr reply);
+
+            [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+            [DefaultDllImportSearchPaths(Search)]
+            private static extern IntPtr commutator_virtual_packet(VirtualTable table, byte[] packet, uint length, ulong now);
+
+            [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+            [DefaultDllImportSearchPaths(Search)]
+            private static extern void commutator_virtual_free(IntPtr table);
+
+            protected override bool ReleaseHandle()
+            {
+                commutator_virtual_free(handle);
+                return true;
+            }
+
+            internal static VirtualTable Candidate(VirtualTable previous, object input, out Dictionary<string, object> result)
+            {
+                var json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+                var bytes = Encoding.UTF8.GetBytes(json.Serialize(input));
+                IntPtr reply;
+                var next = previous == null ? Restore(IntPtr.Zero, bytes, (uint)bytes.Length, out reply)
+                    : Prepare(previous, bytes, (uint)bytes.Length, out reply);
+                result = null;
+                if (next.IsInvalid) { next.Dispose(); return null; }
+                try
+                {
+                    result = (Dictionary<string, object>)ReadResult(reply, json);
+                    return next;
+                }
+                catch { next.Dispose(); throw; }
+            }
+
+            internal Dictionary<string, object> Lookup(byte[] packet, ulong now)
+            {
+                var reply = commutator_virtual_packet(this, packet, (uint)packet.Length, now);
+                return reply == IntPtr.Zero ? null :
+                    (Dictionary<string, object>)ReadResult(reply, new JavaScriptSerializer());
+            }
+        }
+#endif
 
         internal sealed class SiteRule
         {

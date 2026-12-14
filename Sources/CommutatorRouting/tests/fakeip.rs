@@ -101,6 +101,33 @@ fn bridge_requires_the_approved_pair_and_an_intact_snapshot() {
     }
 }
 
+#[test]
+fn choose_a_free_pool_but_never_relocate_a_checkpoint() {
+    use serde_json::{Value, json};
+    let open = |request: &Value| -> Value {
+        serde_json::from_str(&commutator_routing::call(
+            "fakeip_open",
+            &request.to_string(),
+        ))
+        .unwrap()
+    };
+    for (a, b, busy) in [
+        ("198.19.0.0/16", "198.18.0.0/16", "198.19.0.1/32"),
+        ("fd00:face::/112", "fd01:face::/112", "fd00::/16"),
+    ] {
+        let mut req = json!({"pools":[a,b],"occupied":[busy],"snapshot":"new"});
+        assert_eq!(open(&req)["ok"]["pool"], b);
+        req["occupied"] = json!([busy, b]);
+        assert!(open(&req)["error"].is_string());
+    }
+    let mut req = json!({"pools":["198.19.0.0/16","198.18.0.0/16"], "occupied":[],
+        "snapshot":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,
+            json!(["198.18.0.0/16",2,{}]).to_string())});
+    assert_eq!(open(&req)["ok"]["pool"], "198.18.0.0/16");
+    req["occupied"] = json!(["198.18.0.0/30"]);
+    assert!(open(&req)["error"].is_string());
+}
+
 fn paths() -> Policy {
     let mut policy = Policy::new(3, Some(2));
     policy.add_domain(1, "a.test".into());
