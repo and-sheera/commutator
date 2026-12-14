@@ -11,6 +11,7 @@ namespace Commutator
     internal sealed partial class DnsDiagnostics
     {
         private string virtualState = "off";
+        private string lastRefusal = "-", lastFamily = "-";
         private int generation;
         private long issued, tcpOpened, udpOpened, refused, sent, received, failed;
         private string[] tcpDetails = new string[0];
@@ -23,11 +24,24 @@ namespace Commutator
                 issued = tcpOpened = udpOpened = refused = sent = received = failed = 0;
                 tcpDetails = new string[0];
                 virtualState = "off";
+                lastRefusal = lastFamily = "-";
             }
         }
 
         internal void VirtualState(string state) { lock (failures) virtualState = state; }
-        internal void VirtualReply(bool success) { lock (failures) { if (success) issued++; else refused++; } }
+        internal void VirtualReply(bool success, bool ipv6, string reason)
+        {
+            lock (failures)
+            {
+                if (success) issued++;
+                else
+                {
+                    refused++;
+                    lastFamily = ipv6 ? "IPv6" : "IPv4";
+                    lastRefusal = reason;
+                }
+            }
+        }
         internal void VirtualOpened(bool tcp) { lock (failures) { if (tcp) tcpOpened++; else udpOpened++; } }
 
         internal void VirtualConnectFailed() { lock (failures) failed++; }
@@ -44,8 +58,8 @@ namespace Commutator
             if (generation == 0) return new string[0];
             var status = string.Format(CultureInfo.InvariantCulture,
                 "{0:yyyy-MM-dd HH:mm:ss.fff} UTC FakeIpStats generation={1} state={2} issued={3} refused={4} tcp={5} udp={6} " +
-                "connectFailed={7} sentBytes={8} receivedBytes={9}",
-                DateTime.UtcNow, generation, virtualState, issued, refused, tcpOpened, udpOpened, failed, sent, received);
+                "connectFailed={7} sentBytes={8} receivedBytes={9} lastRefusalFamily={10} lastRefusal={11}",
+                DateTime.UtcNow, generation, virtualState, issued, refused, tcpOpened, udpOpened, failed, sent, received, lastFamily, lastRefusal);
             return new[] { status }.Concat(tcpDetails);
         }
     }
@@ -54,6 +68,8 @@ namespace Commutator
     {
         public readonly uint Index;
         public bool Truncated;
+        public uint FirstExpected;
+        public string FirstRule = "-", FirstFamily = "-";
         public readonly HashSet<IPAddress> Unique = new HashSet<IPAddress>();
         public long Count, Other, Unknown, NetworkOther, DnsMismatch, Initial, InitialMismatch, NewMismatch,
             Match, Uncertain, UserNetwork, OpenVpn, Domain, Fallback, Ambiguous, Missing, Expired, Restored,
@@ -71,10 +87,11 @@ namespace Commutator
                 "TcpPaths interface={0} generation={1} network={2} openvpn={3} domain={4} fallback={5} " +
                 "matched={6} initial={7} initialMismatch={8} newMismatch={9} uncertain={10} " +
                 "otherNetwork={11} otherUnexplained={12} dnsMismatch={13} ambiguous={14} missing={15} " +
-                "expired={16} restored={17} noQuery={18} noReply={19} engine={20} fakeIp={21}",
+                "expired={16} restored={17} noQuery={18} noReply={19} engine={20} fakeIp={21} " +
+                "initialExpected={22} initialRule={23} initialFamily={24}",
                 Index, generation, UserNetwork, OpenVpn, Domain, Fallback, Match, Initial, InitialMismatch,
                 NewMismatch, Uncertain, NetworkOther, Other - NetworkOther, DnsMismatch, Ambiguous,
-                Missing, Expired, Restored, NoQuery, NoReply, Engine, Virtual);
+                Missing, Expired, Restored, NoQuery, NoReply, Engine, Virtual, FirstExpected, FirstRule, FirstFamily);
         }
     }
 
@@ -181,7 +198,15 @@ namespace Commutator
             }
             if (expected == 0) total.Uncertain++;
             else if (expected == total.Index) total.Match++;
-            else if (initial) total.InitialMismatch++;
+            else if (initial)
+            {
+                if (total.InitialMismatch++ == 0)
+                {
+                    total.FirstExpected = expected;
+                    total.FirstRule = rule;
+                    total.FirstFamily = remote.AddressFamily == AddressFamily.InterNetwork ? "IPv4" : "IPv6";
+                }
+            }
             else total.NewMismatch++;
 
             AnswerPath evidence;

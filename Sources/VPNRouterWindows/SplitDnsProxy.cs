@@ -137,6 +137,9 @@ namespace Commutator
     internal sealed class DnsConflictException : OpenVpnSessionException
     {
         public readonly bool Retry;
+#if FAKEIP
+        internal Action<bool> Report = delegate { };
+#endif
         public DnsConflictException(string message, bool retry) : base(message) { Retry = retry; }
     }
 
@@ -313,6 +316,7 @@ namespace Commutator
             public Func<DnsSelection, bool> ConfirmVirtual;
 #endif
             public int Retries, Timeouts;
+            public long RouteMs, ApplyMs;
             public int QueryType, Budget;
             public bool ClientTcp, DeadlineExpired, Truncated;
             public DnsStep Step;
@@ -343,7 +347,7 @@ namespace Commutator
             {
                 int code = answer == null ? -1 : answer[3] & 15;
                 diagnostics.RecordExchange(selection, progress.Clock.ElapsedMilliseconds, progress.Retries,
-                    progress.Timeouts, code == 0 || code == 3);
+                    progress.Timeouts, code == 0 || code == 3, progress.RouteMs, progress.ApplyMs);
             }
             return answer;
         }
@@ -405,8 +409,10 @@ namespace Commutator
                         progress.Step = DnsStep.Route;
                         progress.DeadlineExpired = false;
                         progress.Budget = 0;
-                        if (stop.IsCancellationRequested || !routing.CanQuery(selection, server))
-                            return null;
+                        long started = progress.Clock.ElapsedMilliseconds;
+                        bool allowed = !stop.IsCancellationRequested && routing.CanQuery(selection, server);
+                        progress.RouteMs += progress.Clock.ElapsedMilliseconds - started;
+                        if (!allowed) return null;
                         int left = until - (int)progress.Clock.ElapsedMilliseconds;
                         if (left <= 0) throw new SocketException((int)SocketError.TimedOut);
                         progress.SocketIndex = server.TunnelQuery == null ? (uint?)server.Index : null;
@@ -444,18 +450,32 @@ namespace Commutator
                     if (alternative && !question.IsAddressSet(addresses)) continue;
                     try
                     {
-                        routing.AcceptAnswers(question.Name, upstream, servers, addresses, server, alternative);
+                        long started = progress.Clock.ElapsedMilliseconds;
+                        try
+                        {
+                            await routing.AcceptAnswersAsync(selection, server, addresses, alternative, stop).ConfigureAwait(false);
+                        }
+                        finally { progress.ApplyMs += progress.Clock.ElapsedMilliseconds - started; }
                     }
                     catch (DnsConflictException conflict)
                     {
                         // Keep the entire rejected set under the existing policy. Only a fresh,
                         // complete reply from this selection can satisfy the original question.
-                        if (!conflict.Retry || !question.IsAddressSet(addresses)) return null;
+                        bool eligible = conflict.Retry && question.IsAddressSet(addresses);
 #if FAKEIP
-                        if (attempt + 1 == servers.Length && addresses.Length == 1 && !stop.IsCancellationRequested)
-                            return routing.VirtualAnswer(selection, server, addresses[0], query, answer, stop,
-                                out progress.ConfirmVirtual);
+                        byte[] replacement = null;
+                        try
+                        {
+                            if (eligible && attempt + 1 == servers.Length && addresses.Length == 1 && !stop.IsCancellationRequested)
+                            {
+                                replacement = routing.VirtualAnswer(selection, server, addresses[0], query, answer, stop,
+                                    out progress.ConfirmVirtual);
+                                return replacement;
+                            }
+                        }
+                        finally { conflict.Report(replacement != null); }
 #endif
+                        if (!eligible) return null;
                         alternative = true;
                         continue;
                     }

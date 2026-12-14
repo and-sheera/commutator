@@ -12,7 +12,7 @@ namespace Commutator
         NoUpstream, Busy, NoResolvers, ResolverIo, InvalidReply, Socket, UpstreamChanged,
         AnswerRejected, Windows, AddressConflict, RouteConflict, AddRoute, RouteNotSelected,
         ResolverRouteNotSelected, AnswerRouteNotSelected, AnswerBlocked, NoIPv6Gateway, ResolverMismatch, IPv6GatewayLookupFailed,
-        TunnelAddressUnavailable, DnsRecovered, DnsAlternative
+        TunnelAddressUnavailable, DnsRecovered, DnsAlternative, FakeIpAnswer
     }
 
     internal enum DnsTransport { Udp, Tcp, Tunnel }
@@ -33,7 +33,8 @@ namespace Commutator
             public long Queries, Elapsed, Retries, Timeouts, Busy, Joined, Probes;
             public long Received, Rules, Fallback, Endpoints, A, AAAA, Https, FailedExchanges;
             public int PeakActive, PeakQueued;
-            public long Waits, WaitTime, MaxWait;
+            public long Waits, WaitTime, MaxWait, MaxRoute, MaxApply;
+            public long Commits, MaxBatch, MaxSave;
             public WeakReference Source;
             public DateTime LastClient;
             public DateTime Updated;
@@ -52,6 +53,8 @@ namespace Commutator
                     " active=" + (source == null ? 0 : source.Active) + " peakActive=" + PeakActive +
                     " queued=" + (source == null ? 0 : source.Queued) + " peakQueued=" + PeakQueued +
                     " waits=" + Waits + " averageWaitMs=" + (Waits == 0 ? 0 : WaitTime / Waits) + " maxWaitMs=" + MaxWait +
+                    " maxRouteMs=" + MaxRoute + " maxApplyMs=" + MaxApply +
+                    " commits=" + Commits + " maxBatch=" + MaxBatch + " maxSaveMs=" + MaxSave +
                     " lastClientUtc=" + (Received == 0 ? "-" : LastClient.ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture));
             }
         }
@@ -67,6 +70,17 @@ namespace Commutator
             }
             value.Updated = DateTime.UtcNow;
             return value;
+        }
+
+        internal void RecordCommit(uint index, int count, long elapsed)
+        {
+            lock (failures)
+            {
+                var stats = Counters(index);
+                stats.Commits++;
+                stats.MaxBatch = Math.Max(stats.MaxBatch, count);
+                stats.MaxSave = Math.Max(stats.MaxSave, elapsed);
+            }
         }
 
         public void Received(DnsSelection selection, int type)
@@ -109,7 +123,7 @@ namespace Commutator
             lock (failures) Counters(index).Joined++;
         }
 
-        public void RecordExchange(DnsSelection selection, long elapsed, int retries, int timeouts, bool answered)
+        public void RecordExchange(DnsSelection selection, long elapsed, int retries, int timeouts, bool answered, long routeMs, long applyMs)
         {
             lock (failures)
             {
@@ -122,6 +136,8 @@ namespace Commutator
                     stats.Queries++;
                     if (!answered) stats.FailedExchanges++;
                     stats.Elapsed += elapsed;
+                    stats.MaxRoute = Math.Max(stats.MaxRoute, routeMs);
+                    stats.MaxApply = Math.Max(stats.MaxApply, applyMs);
                     stats.Retries += retries;
                     stats.Timeouts += timeouts;
                 }
@@ -193,9 +209,9 @@ namespace Commutator
                 timing: " active=" + source.Active + " queued=" + source.Queued + " waitMs=" + waitMs);
         }
 
-        public void RecordConflict(uint index, IPAddress address, string counts, string sample)
+        public void RecordConflict(uint index, IPAddress address, string counts, string sample, bool resolved = false)
         {
-            Record(DnsFailure.AnswerBlocked, index, 0, " reason=conflict family=" +
+            Record(resolved ? DnsFailure.FakeIpAnswer : DnsFailure.AnswerBlocked, index, 0, " reason=conflict family=" +
                 (IPPrefix.Host(address).IsIPv6 ? "IPv6" : "IPv4") + counts, " ip=" + address, sample);
         }
 

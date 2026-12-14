@@ -12,9 +12,12 @@ namespace Commutator
 
         // Start after the final policy for this generation is ready, before DNS
         // is exposed. Intermediate policies during tunnel replacement stay closed.
-        internal void EnsureVirtualAdapter(CancellationToken stop) { StartVirtualReader(stop, null); }
+        internal void EnsureVirtualAdapter(CancellationToken stop, Action<string> trace = null)
+        {
+            StartVirtualReader(stop, null, trace);
+        }
 
-        internal Task StartVirtualReader(CancellationToken stop, Func<VirtualAdapter> open)
+        internal Task StartVirtualReader(CancellationToken stop, Func<VirtualAdapter> open, Action<string> trace = null)
         {
             lock (gate)
             {
@@ -30,7 +33,7 @@ namespace Commutator
 
                 try
                 {
-                    var reader = open == null ? OpenVirtualWintun(catalog, stop) : open();
+                    var reader = open == null ? OpenVirtualWintun(catalog, stop, trace) : open();
                     if (reader == null || reader != virtualAdapter) throw new InvalidOperationException();
                     stop.ThrowIfCancellationRequested();
                     virtualWorker = Task.Run(() => DriveAdapter(reader, stop));

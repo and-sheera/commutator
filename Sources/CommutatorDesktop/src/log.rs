@@ -495,6 +495,14 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 Success,
                 format!("{} · другой DNS вернул доступный адрес", source()),
             ),
+            "FakeIpAnswer" => (
+                Success,
+                format!(
+                    "{} · общий {} · выдан виртуальный адрес FakeIP",
+                    source(),
+                    e.field("family=")
+                ),
+            ),
             "FakeIpStats" => {
                 let (level, state) = match e.field("state=") {
                     "ready" => (Info, "работает"),

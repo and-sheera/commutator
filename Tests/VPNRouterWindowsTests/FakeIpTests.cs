@@ -325,6 +325,8 @@ namespace Commutator
                     VirtualQuery(trial, RoutingTrial.Direct, ipv6);
                     VirtualQuery(trial, RoutingTrial.Personal, ipv6, true);
                     Equal("0", trial.Network.Paths[real]);
+                    CheckStats(trial, "FakeIpStats", "lastRefusal=noPool");
+                    CheckStats(trial, "AnswerBlocked", "reason=conflict");
                     session.AttachVirtualAdapter((ip, index) => true, occupied);
                     var alias = VirtualQuery(trial, RoutingTrial.Personal, ipv6);
                     Equal(ipv6 ? "fd01:face::1" : "198.18.0.1", alias.ToString());
@@ -383,13 +385,83 @@ namespace Commutator
                 DnsQuestion.Read(second).ValidateResponse(second, shared);
                 var alias = DnsQuestion.Read(first).Answers(answer).Single();
                 if (alias.Equals(real)) throw new Exception("Shared answer exposed the blocked address");
+                CheckStats(trial, "FakeIpAnswer", "interface=12", "family=IPv4");
+                if (trial.Diagnostics.Snapshot().Any(line => line.Contains("AnswerBlocked")))
+                    throw new Exception("Successful virtual reply logged as a failure");
                 Equal(alias.ToString(), DnsQuestion.Read(second).Answers(shared).Single().ToString());
                 Equal("0", trial.Network.Paths[real]);
             }
         }
 
+        private static void CheckFailedDnsCommit()
+        {
+            bool reject = false;
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(value =>
+            {
+                if (reject) throw new OpenVpnSessionException("Отказ сохранения");
+            }), asyncQuery: async (server, index, request, tcp, stop, progress) =>
+            {
+                await release.Task.ConfigureAwait(false);
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                trial.Configure(11);
+                reject = true;
+                var dns = trial.Session.Forwarder;
+                var pending = Enumerable.Range(0, 16).Select(i => dns.ResolveAsync(
+                    DnsQuestion.AddressQuery("fail" + i + ".test"), false, CancellationToken.None)).ToArray();
+                release.SetResult(true);
+                var replies = Task.WhenAll(pending).GetAwaiter().GetResult();
+                if (replies.Any(r => (r[3] & 15) != 2) || trial.Network.Paths.ContainsKey(trial.Site))
+                    throw new Exception("Uncommitted DNS burst opened a path");
+                reject = false;
+            }
+        }
+
+        private static void CheckVirtualDnsBurst(bool warm)
+        {
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int writes = 0;
+            bool slow = false;
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(value =>
+            {
+                if (!slow) return;
+                Interlocked.Increment(ref writes);
+                Thread.Sleep(80);
+            }), asyncQuery: async (server, index, request, tcp, stop, progress) =>
+            {
+                if (slow) await release.Task.ConfigureAwait(false);
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                trial.Configure(11);
+                var dns = trial.Session.Forwarder;
+                var names = Enumerable.Range(0, 50).Select(i => "burst" + i + ".test").ToArray();
+                if (warm)
+                {
+                    foreach (var name in names) VirtualQuery(trial, name, false);
+                    trial.Advance(1);
+                }
+                slow = true;
+                var pending = names.Select(name => dns.ResolveAsync(DnsQuestion.AddressQuery(name),
+                    false, CancellationToken.None)).ToArray();
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                release.SetResult(true);
+                var replies = Task.WhenAll(pending).GetAwaiter().GetResult();
+                int failed = replies.Count(r => (r[3] & 15) != 0);
+                Console.WriteLine("DNS burst: failed={0}, writes={1}, elapsed={2} ms", failed, writes, timer.ElapsedMilliseconds);
+                Equal("0", failed.ToString());
+                CheckStats(trial, "DnsStats", "busy=0", "commits=" + (writes + (warm ? names.Length : 0)));
+                if (writes < 1 || writes >= 25) throw new Exception("DNS replies were not checkpointed together.");
+            }
+        }
+
         private static void ChecksFakeIp()
         {
+            CheckVirtualDnsBurst(false);
+            CheckVirtualDnsBurst(true);
+            CheckFailedDnsCommit();
             CheckSharedVirtualReply();
             foreach (bool ipv6 in new[] { false, true })
             foreach (bool reverse in new[] { false, true })
@@ -413,6 +485,7 @@ namespace Commutator
                     session.AttachVirtualAdapter((ip, index) => available && ip.Equals(real));
                     Equal(real.ToString(), VirtualQuery(trial, first, ipv6).ToString());
                     VirtualQuery(trial, second, ipv6, true);
+                    CheckStats(trial, "FakeIpStats", "lastRefusal=checkpoint", ipv6 ? "lastRefusalFamily=IPv6" : "lastRefusalFamily=IPv4");
                     Equal("1", saves.ToString());
                     Equal("new", memory.Virtual4);
                     Equal("new", memory.Virtual6);
@@ -439,6 +512,7 @@ namespace Commutator
                         available = false;
                         Equal("0", session.VirtualPacket(direct, confirm).ToString());
                         VirtualQuery(trial, first, ipv6, true);
+                        CheckStats(trial, "FakeIpStats", "lastRefusal=path");
                         available = true;
                     }
                     var packet = VirtualDatagram(a, true);

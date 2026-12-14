@@ -97,18 +97,28 @@ namespace Commutator
 
         private uint VirtualPath(string name, IPAddress real)
         {
+            string reason;
+            return VirtualPath(name, real, out reason);
+        }
+
+        private uint VirtualPath(string name, IPAddress real, out string reason)
+        {
             Binding binding;
+            reason = "adapter";
             if (system is WindowsRoutingSystem && (virtualAdapter == null || confirmAlias == null)) return 0;
+            reason = "binding";
             if (retired || !policyReady || policy != virtualPolicy || protection == null ||
                 endpoints.ContainsKey(real) || resolvers.ContainsKey(real) || pendingPaths.Contains(real) ||
                 !bindings.TryGetValue(real, out binding) || binding.Conflict == null ||
                 binding.Path != AddressPath.Blocked || !binding.Dns.HasLiveName(name)) return 0;
             var ipv6 = IPPrefix.Host(real).IsIPv6;
             var decision = policy.DecisionFor(policy.ForAddress(real, name), ipv6);
-            if (decision.Reason != RouteReason.Normal) return 0;
+            if (decision.Reason != RouteReason.Normal) { reason = decision.Reason.ToString(); return 0; }
             uint index = PathIndex(decision);
-            if (index == 0 || !protection.IsCurrentAdapter(index) ||
-                (index == direct.Index && ipv6 && gateway6.Missing)) return 0;
+            reason = "interface";
+            if (index == 0 || !protection.IsCurrentAdapter(index)) return 0;
+            if (index == direct.Index && ipv6 && gateway6.Missing) { reason = "noGateway"; return 0; }
+            reason = "path";
             return confirmVirtual(real, index) ? index : 0;
         }
 
@@ -120,21 +130,26 @@ namespace Commutator
             confirm = null;
             lock (gate)
             {
-                if (!CanQuery(selection, server)) return null;
-                var result = PrepareVirtualAnswer(selection, server, real, query, answer, stop, out confirm);
-                diagnostics.VirtualReply(result != null);
+                string reason;
+                var result = PrepareVirtualAnswer(selection, server, real, query, answer, stop, out confirm, out reason);
+                diagnostics.VirtualReply(result != null, IPPrefix.Host(real).IsIPv6, reason);
                 return result;
             }
         }
 
         private byte[] PrepareVirtualAnswer(DnsSelection selection, DnsServer server, IPAddress real,
-            byte[] query, byte[] answer, CancellationToken stop, out Func<DnsSelection, bool> confirm)
+            byte[] query, byte[] answer, CancellationToken stop, out Func<DnsSelection, bool> confirm,
+            out string reason)
         {
             confirm = null;
             int family = IPPrefix.Host(real).IsIPv6 ? 1 : 0;
             var previous = virtualTables[family];
-            if (previous == null || selection.IsEndpoint || selection.IsProbe || !CanQuery(selection, server) ||
-                VirtualPath(selection.Name, real) == 0) return null;
+            reason = "noPool";
+            if (previous == null) return null;
+            reason = "selection";
+            if (selection.IsEndpoint || selection.IsProbe || !CanQuery(selection, server)) return null;
+            if (VirtualPath(selection.Name, real, out reason) == 0) return null;
+            reason = "candidate";
             Dictionary<string, object> result;
             var candidate = RoutingCore.VirtualTable.Candidate(previous, new {
                 now = VirtualTime, name = selection.Name, real = real.ToString(),
@@ -143,6 +158,7 @@ namespace Commutator
             if (candidate == null) return null;
             try
             {
+                reason = "alias";
                 var reply = Convert.FromBase64String((string)result["answer"]);
                 var aliases = DnsQuestion.Read(query).Answers(reply).ToArray();
                 if (aliases.Length == 0 || (confirmAlias != null && !aliases.All(confirmAlias))) return null;
@@ -150,6 +166,7 @@ namespace Commutator
                 string old = family == 1 ? memory.Virtual6 : memory.Virtual4;
                 if (family == 1) memory.Virtual6 = snapshot;
                 else memory.Virtual4 = snapshot;
+                reason = "checkpoint";
                 bool saved = false;
                 try { memory.Save(); saved = true; }
                 finally
@@ -172,6 +189,7 @@ namespace Commutator
                             waiting.Name == selection.Name && CanQuery(waiting, server) && VirtualPath(waiting.Name, real) != 0 &&
                             (confirmAlias == null || aliases.All(confirmAlias));
                 };
+                reason = "recheck";
                 if (!confirm(selection)) return null;
                 AnswerPath evidence;
                 var observations = bindings[real].Queries;

@@ -480,7 +480,7 @@ namespace Commutator
                                 }
                                 completed("проверка маршрутов");
 #if FAKEIP
-                                routing.EnsureVirtualAdapter(stop);
+                                routing.EnsureVirtualAdapter(stop, updates.Trace);
                                 completed("подготовка FakeIP");
 #endif
                                 if (!updates.ConfirmStartup()) break;

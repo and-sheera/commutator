@@ -1036,69 +1036,181 @@ namespace Commutator
             }
         }
 
+        private sealed class PendingAnswer
+        {
+            public DnsSelection Selection;
+            public DnsServer Server;
+            public IPAddress[] Addresses;
+            public CancellationToken Stop;
+            public Exception Rejected;
+            public bool Alternative;
+            public AnswerPath Evidence;
+        }
+
+        private sealed class AnswerBatch
+        {
+            public readonly List<PendingAnswer> Items = new List<PendingAnswer>();
+            public Task Commit;
+        }
+
+        private readonly Dictionary<DnsUpstream, AnswerBatch> batches = new Dictionary<DnsUpstream, AnswerBatch>();
+
+        internal async Task AcceptAnswersAsync(DnsSelection selection, DnsServer server, IPAddress[] addresses,
+            bool alternative, CancellationToken stop)
+        {
+            var upstream = selection.Upstream;
+            // Keep isolated replies synchronous. Under load collect only answers already
+            // received on this upstream; no extra resolver slots or persistent reply cache.
+            if (selection.IsEndpoint || addresses.Length == 0 || upstream.Active < 4)
+            {
+                AcceptAnswers(selection.Name, upstream, selection.Servers, addresses, server, alternative);
+                return;
+            }
+            var item = new PendingAnswer { Selection = selection, Server = server, Addresses = addresses,
+                Alternative = alternative, Stop = stop };
+            AnswerBatch batch;
+            lock (batches)
+            {
+                if (!batches.TryGetValue(upstream, out batch))
+                {
+                    batch = new AnswerBatch();
+                    batches.Add(upstream, batch);
+                    batch.Items.Add(item);
+                    batch.Commit = CommitBurstAsync(upstream, batch);
+                }
+                else batch.Items.Add(item);
+            }
+            await batch.Commit.ConfigureAwait(false);
+            stop.ThrowIfCancellationRequested();
+            if (item.Rejected != null) throw item.Rejected;
+            if (!CanShareAnswer(selection, item.Addresses)) throw new DnsAnswerBlockedException(RouteNotSelected);
+        }
+
+        private async Task CommitBurstAsync(DnsUpstream upstream, AnswerBatch batch)
+        {
+            await Task.Delay(3).ConfigureAwait(false);
+            lock (batches) batches.Remove(upstream);
+            lock (gate)
+            {
+                var now = system.Now;
+                foreach (var item in batch.Items)
+                {
+                    if (item.Stop.IsCancellationRequested) continue;
+                    try
+                    {
+                        var selection = item.Selection;
+                        if (!CanQuery(selection, item.Server)) throw new DnsAnswerBlockedException(RouteNotSelected);
+                        item.Addresses = ValidateAnswer(selection.Name, upstream, selection.Servers, item.Addresses);
+                    }
+                    catch (OpenVpnSessionException error) { item.Rejected = error; }
+                }
+                var affected = new HashSet<IPAddress>();
+                int accepted = 0;
+                foreach (var item in batch.Items)
+                {
+                    if (item.Rejected != null || item.Stop.IsCancellationRequested) continue;
+                    accepted++;
+                    item.Evidence = ObserveAnswer(item.Selection.Name, item.Addresses, item.Server, now);
+                    affected.UnionWith(item.Addresses);
+                }
+                // All claims, including incompatible ones, must be durable and protected
+                // before any caller can return an address. Fail the group on commit failure.
+                if (affected.Count != 0) CommitAnswers(affected, upstream, accepted);
+                foreach (var item in batch.Items)
+                {
+                    if (item.Rejected != null || item.Stop.IsCancellationRequested) continue;
+                    try
+                    {
+                        ConfirmAnswer(item.Selection.Name, upstream, item.Addresses, item.Alternative, item.Evidence, now);
+                    }
+                    catch (OpenVpnSessionException error) { item.Rejected = error; }
+                }
+            }
+        }
+
         internal void AcceptAnswers(string name, DnsUpstream upstream, DnsServer[] servers, IPAddress[] answers,
             DnsServer? answeredBy = null, bool alternative = false)
         {
             lock (gate)
             {
-                if (upstream != SelectUpstream(name) || !ReferenceEquals(upstream.Servers, servers))
-                {
-                    diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
-                    throw new DnsAnswerBlockedException("DNS направления недоступен.");
-                }
-
-                bool endpoint = IsEndpoint(name);
-                // VPN servers are reached over IPv4 only, so their IPv6 answers bind nothing.
-                // Site loopback addresses can be returned as-is: Windows keeps them on this PC.
-                var distinct = answers.Where(address => endpoint
-                    ? address.AddressFamily == AddressFamily.InterNetwork
-                    : address.IsIPv4MappedToIPv6 || !IPAddress.IsLoopback(address)).Distinct().ToArray();
-#if FAKEIP
-                if (distinct.Any(VirtualAddress)) throw new OpenVpnSessionException(RouteNotSelected);
-#endif
-                if (distinct.Any(address => !IsUnicast(address) || endpoints.ContainsKey(address) != endpoint ||
-                    (!endpoint && IPv4LinkLocal.Contains(address))))
-                {
-                    diagnostics.Record(DnsFailure.AddressConflict, upstream.Index);
-                    throw new DnsAnswerBlockedException(RouteNotSelected);
-                }
-                if (endpoint)
-                    return;
-
+                var distinct = ValidateAnswer(name, upstream, servers, answers);
+                if (distinct.Length == 0) return;
                 var now = system.Now;
-                var answer = answeredBy.HasValue ? new AnswerPath {
-                    Index = answeredBy.Value.TunnelQuery == null ? answeredBy.Value.Index : 0
-                } : null;
-                foreach (var address in distinct)
-                {
-                    var binding = GetBinding(address);
-                    binding.Dns.Observe(name, now);
-                    memory.Sites[address] = binding.Dns;
-                    // This evidence belongs to a validated reply, not to the
-                    // selected resolver or a socket that failed to bind.
-                    if (answer != null)
-                    {
-                        if (binding.Queries == null)
-                            binding.Queries = new Dictionary<string, AnswerPath>(StringComparer.OrdinalIgnoreCase);
-                        binding.Queries[name] = answer;
-                    }
-                    else if (binding.Queries != null) binding.Queries.Remove(name);
-                }
-                if (distinct.Length != 0)
-                {
-                    SaveBindings();
-                    if (ApplyPaths(false, distinct)) UpdateResolvers();
-                    CheckConflicts(upstream.Index, distinct, now);
-                }
-                foreach (var address in distinct)
-                    if (!CanReturnAddress(name, upstream, address) ||
-                        (alternative && bindings[address].Path.Index == 0))
-                        throw new DnsAnswerBlockedException(RouteNotSelected);
-                if (answer != null) answer.Accepted = true;
+                var answer = ObserveAnswer(name, distinct, answeredBy, now);
+                CommitAnswers(distinct, upstream, 1);
+                ConfirmAnswer(name, upstream, distinct, alternative, answer, now);
             }
         }
 
-        private void CheckConflicts(uint index, IPAddress[] addresses, DateTime now)
+        private IPAddress[] ValidateAnswer(string name, DnsUpstream upstream, DnsServer[] servers, IPAddress[] answers)
+        {
+            if (upstream != SelectUpstream(name) || !ReferenceEquals(upstream.Servers, servers))
+            {
+                diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
+                throw new DnsAnswerBlockedException("DNS направления недоступен.");
+            }
+
+            bool endpoint = IsEndpoint(name);
+            // VPN servers are reached over IPv4 only, so their IPv6 answers bind nothing.
+            // Site loopback addresses can be returned as-is: Windows keeps them on this PC.
+            var distinct = answers.Where(address => endpoint
+                ? address.AddressFamily == AddressFamily.InterNetwork
+                : address.IsIPv4MappedToIPv6 || !IPAddress.IsLoopback(address)).Distinct().ToArray();
+#if FAKEIP
+            if (distinct.Any(VirtualAddress)) throw new OpenVpnSessionException(RouteNotSelected);
+#endif
+            if (distinct.Any(address => !IsUnicast(address) || endpoints.ContainsKey(address) != endpoint ||
+                (!endpoint && IPv4LinkLocal.Contains(address))))
+            {
+                diagnostics.Record(DnsFailure.AddressConflict, upstream.Index);
+                throw new DnsAnswerBlockedException(RouteNotSelected);
+            }
+            return endpoint ? Array.Empty<IPAddress>() : distinct;
+        }
+
+        private AnswerPath ObserveAnswer(string name, IPAddress[] distinct, DnsServer? answeredBy, DateTime now)
+        {
+            var answer = answeredBy.HasValue ? new AnswerPath {
+                Index = answeredBy.Value.TunnelQuery == null ? answeredBy.Value.Index : 0
+            } : null;
+            foreach (var address in distinct)
+            {
+                var binding = GetBinding(address);
+                binding.Dns.Observe(name, now);
+                memory.Sites[address] = binding.Dns;
+                // This evidence belongs to a validated reply, not to the
+                // selected resolver or a socket that failed to bind.
+                if (answer != null)
+                {
+                    if (binding.Queries == null)
+                        binding.Queries = new Dictionary<string, AnswerPath>(StringComparer.OrdinalIgnoreCase);
+                    binding.Queries[name] = answer;
+                }
+                else if (binding.Queries != null) binding.Queries.Remove(name);
+            }
+            return answer;
+        }
+
+        private void CommitAnswers(IEnumerable<IPAddress> affected, DnsUpstream upstream, int count)
+        {
+            var timer = Stopwatch.StartNew();
+            SaveBindings();
+            diagnostics.RecordCommit(upstream.Index, count, timer.ElapsedMilliseconds);
+            if (ApplyPaths(false, affected)) UpdateResolvers();
+        }
+
+        private void ConfirmAnswer(string name, DnsUpstream upstream, IPAddress[] distinct, bool alternative,
+            AnswerPath answer, DateTime now)
+        {
+            if (distinct.Length != 0) CheckConflicts(upstream.Index, distinct, now, answer != null);
+            foreach (var address in distinct)
+                if (!CanReturnAddress(name, upstream, address) ||
+                    (alternative && bindings[address].Path.Index == 0))
+                    throw new DnsAnswerBlockedException(RouteNotSelected);
+            if (answer != null) answer.Accepted = true;
+        }
+
+        private void CheckConflicts(uint index, IPAddress[] addresses, DateTime now, bool forwarded)
         {
             IPAddress first = null;
             bool retry = true;
@@ -1130,8 +1242,16 @@ namespace Commutator
                 " conflictReplies=" + shared.Conflict.Replies +
                 " conflictSeconds=" + Math.Max(0, (long)(now - shared.Conflict.Since).TotalSeconds) +
                 " sampledTcp=" + (recent ? shared.SampledTcp.ToString(CultureInfo.InvariantCulture) : "unknown");
-            diagnostics.RecordConflict(index, first, counts, sample);
-            throw new DnsConflictException(RouteNotSelected, retry && usable + conflicts == addresses.Length);
+            var failure = new DnsConflictException(RouteNotSelected, retry && usable + conflicts == addresses.Length);
+#if FAKEIP
+            // The real address stays blocked. Only the forwarder knows whether a
+            // verified alias was ultimately returned for this specific response.
+            if (forwarded && virtualPolicy != null && failure.Retry && addresses.Length == 1)
+                failure.Report = resolved => diagnostics.RecordConflict(index, first, counts, sample, resolved);
+            else
+#endif
+                diagnostics.RecordConflict(index, first, counts, sample);
+            throw failure;
         }
 
         private static readonly IPPrefix IPv4LinkLocal = new IPPrefix(IPAddress.Parse("169.254.0.0"), 16);

@@ -20,8 +20,42 @@ namespace Commutator
                 throw new Exception("Private fields in traffic diagnostics");
         }
 
+        private static void ChecksVirtualPoolStartup()
+        {
+            var pools = new[] { new IPPrefix(IPAddress.Parse("198.19.0.0"), 16),
+                new IPPrefix(IPAddress.Parse("fd00:face::"), 112) };
+            int started = 0, waits = 0, published = 0;
+            WindowsIPv4.ConfigureVirtualPools(pools, pool =>
+            {
+                int start = waits;
+                started++;
+                return () => waits - start >= (pool.IsIPv6 ? 4 : 2);
+            }, pool =>
+            {
+                Equal("4", waits.ToString());
+                published++;
+            }, () => { Equal("2", started.ToString()); waits++; }, CancellationToken.None);
+            Equal("2", published.ToString());
+            foreach (bool cancel in new[] { false, true })
+            using (var source = new CancellationTokenSource())
+            {
+                waits = 0;
+                try
+                {
+                    WindowsIPv4.ConfigureVirtualPools(pools, pool => () => !pool.IsIPv6,
+                        pool => published++, () => { waits++; if (cancel) source.Cancel(); }, source.Token);
+                    throw new Exception("Unconfirmed address accepted");
+                }
+                catch (InvalidOperationException) { if (cancel) throw; }
+                catch (OperationCanceledException) { if (!cancel) throw; }
+                Equal(cancel ? "1" : "50", waits.ToString());
+                Equal("2", published.ToString());
+            }
+        }
+
         private static void ChecksAdapterRuntime()
         {
+            ChecksVirtualPoolStartup();
             byte[] saved = null;
             var checkpoint = new RoutingCheckpoint(() => saved, value => saved = value);
             var real = IPAddress.Parse("203.0.113.42");
@@ -158,7 +192,8 @@ namespace Commutator
                 session.ObserveTcp(rows.Skip(known + 1), index, trial.Network.Clock);
                 session.ObserveTcp(rows.Skip(known), index, trial.Network.Clock);
                 CheckStats(trial, "TcpPaths", "generation=2", "interface=71", "initialMismatch=" + (count - known),
-                    "newMismatch=1", "otherNetwork=0");
+                    "newMismatch=1", "otherNetwork=0", "initialExpected=3", "initialFamily=IPv4",
+                    pushed ? "initialRule=openvpn" : "initialRule=network");
             }
         }
 

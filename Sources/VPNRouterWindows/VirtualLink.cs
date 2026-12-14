@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -51,10 +52,8 @@ namespace Commutator
         // Address zero is never leased by the table. Use it as a /32 or /128,
         // with a separate on-link route. Both rows belong to a fresh, disposable
         // Wintun adapter, never to an adapter recovered by name or recycled index.
-        internal static void ConfigureVirtualPool(IPPrefix pool, ulong luid, uint index, CancellationToken stop)
+        private static Func<bool> BeginVirtualAddress(IPPrefix pool, ulong luid, uint index)
         {
-            var route = Route(VirtualRoute(pool, index));
-            route.InterfaceLuid = luid;
             UnicastRow row;
             InitializeUnicastIpAddressEntry(out row);
             row.InterfaceLuid = luid;
@@ -63,20 +62,53 @@ namespace Commutator
             row.SkipAsSource = 0;
             uint result = CreateUnicastIpAddressEntry(ref row);
             if (result != 0) throw new Win32Exception((int)result);
-            const uint tentative = 1, preferred = 4;
+            return () =>
+            {
+                const uint tentative = 1, preferred = 4;
+                uint status = GetUnicastIpAddressEntry(ref row);
+                if (status != 0) throw new Win32Exception((int)status);
+                if (row.InterfaceIndex != index || row.InterfaceLuid != luid || row.SkipAsSource != 0 ||
+                    (row.DadState != preferred && row.DadState != tentative)) throw new InvalidOperationException();
+                return row.DadState == preferred;
+            };
+        }
+
+        internal static void ConfigureVirtualPools(IPPrefix[] pools, Func<IPPrefix, Func<bool>> begin,
+            Action<IPPrefix> publish, Action wait, CancellationToken stop)
+        {
+            // Let Windows validate both families concurrently. A partial set must
+            // never be advertised as ready, even if the first address is usable.
+            var checks = new List<Func<bool>>();
+            foreach (var pool in pools)
+            {
+                stop.ThrowIfCancellationRequested();
+                checks.Add(begin(pool));
+            }
             for (int attempt = 0; ; attempt++)
             {
                 stop.ThrowIfCancellationRequested();
-                result = GetUnicastIpAddressEntry(ref row);
-                if (result != 0) throw new Win32Exception((int)result);
-                if (row.InterfaceIndex != index || row.InterfaceLuid != luid || row.SkipAsSource != 0)
-                    throw new InvalidOperationException();
-                if (row.DadState == preferred) break;
-                if (row.DadState != tentative || attempt >= 10) throw new InvalidOperationException();
-                stop.WaitHandle.WaitOne(500);
+                bool ready = true;
+                foreach (var check in checks) ready &= check();
+                if (ready) break;
+                if (attempt >= 50) throw new InvalidOperationException();
+                wait();
             }
-            result = CreateIpForwardEntry2(ref route);
-            if (result != 0) throw new Win32Exception((int)result);
+            foreach (var pool in pools)
+            {
+                stop.ThrowIfCancellationRequested();
+                publish(pool);
+            }
+        }
+
+        internal static void InstallVirtualPools(IPPrefix[] pools, ulong luid, uint index, CancellationToken stop)
+        {
+            ConfigureVirtualPools(pools, pool => BeginVirtualAddress(pool, luid, index), pool =>
+            {
+                var route = Route(VirtualRoute(pool, index));
+                route.InterfaceLuid = luid;
+                uint result = CreateIpForwardEntry2(ref route);
+                if (result != 0) throw new Win32Exception((int)result);
+            }, () => stop.WaitHandle.WaitOne(100), stop);
         }
     }
 
@@ -121,14 +153,21 @@ namespace Commutator
         }
 
         // Only the explicit preview service opens a Windows adapter.
-        internal VirtualAdapter OpenVirtualWintun(string catalog, CancellationToken stop)
+        internal VirtualAdapter OpenVirtualWintun(string catalog, CancellationToken stop, Action<string> trace)
         {
             lock (gate)
             {
                 var filters = protection as LeakProtection;
                 if (filters == null || !(system is WindowsRoutingSystem)) throw new InvalidOperationException();
+                var timer = Stopwatch.StartNew();
+                Action<string> measured = stage =>
+                {
+                    if (trace != null) trace("Запуск · FakeIP · " + stage + " · этап=" + timer.ElapsedMilliseconds + " мс");
+                    timer.Restart();
+                };
                 var connector = new LeakProtection.VirtualConnector(filters);
                 AttachVirtualAdapter(connector.Available);
+                measured("выбор пулов");
                 VirtualWintun device = null;
                 try
                 {
@@ -138,8 +177,11 @@ namespace Commutator
                     ulong luid;
                     device = VirtualWintun.Create(catalog, out luid);
                     uint index = WindowsIPv4.VirtualIndex(luid);
+                    measured("создание Wintun");
                     withdrawPools = filters.ProtectPools(pools, luid, index);
-                    foreach (var pool in pools) WindowsIPv4.ConfigureVirtualPool(pool, luid, index, stop);
+                    measured("защита WFP");
+                    WindowsIPv4.InstallVirtualPools(pools, luid, index, stop);
+                    measured("адреса и маршруты");
                     confirmAlias = alias =>
                     {
                         IPAddress source;
