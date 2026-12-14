@@ -28,6 +28,28 @@ extension CommandRunner {
     }
 }
 
+/// A client can keep a DNS result longer than its TTL, including across
+/// daemon restarts. Persist only the boot identity and the next free subnet.
+struct NativePoolCursor: Codable {
+    let boot: UUID
+    let next: Int
+
+    static func reserve(boot: UUID, file: URL) throws -> Int {
+        let start: Int
+        do {
+            let previous = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+            start = previous.boot == boot ? previous.next : 0
+        } catch CocoaError.fileReadNoSuchFile {
+            start = 0
+        }
+        guard (0..<16).contains(start) else {
+            throw RouterErrorInfo(.routingFailure, "Исчерпаны диапазоны FakeIP. Для нового запуска перезагрузите Mac.")
+        }
+        try JSONEncoder().encode(Self(boot: boot, next: start + 1)).write(to: file, options: .atomic)
+        return start
+    }
+}
+
 /// Access is serialized by RouterCoordinator. Never let a superseded child
 /// change the state of its replacement.
 final class NativeEngine {
@@ -35,8 +57,6 @@ final class NativeEngine {
     private var active: NativePlan?
     private(set) var token: UUID?
     private(set) var interface: String?
-    private var slot = Int.random(in: 0..<16)
-    private var used: [Int: ContinuousClock.Instant] = [:]
     var ready: Bool { child?.isRunning == true && interface != nil }
 
     func stop() {
@@ -44,7 +64,6 @@ final class NativeEngine {
         interface = nil
         active = nil
         guard let child else { return }
-        used[slot] = ContinuousClock().now.advanced(by: .seconds(120))
         if child.isRunning {
             child.terminate()
             for _ in 0..<50 where child.isRunning { usleep(20_000) }
@@ -67,12 +86,11 @@ final class NativeEngine {
         let current = try runner.checked("/sbin/ifconfig", ["-l"]).stdout.split(whereSeparator: \.isWhitespace)
         guard let name = (80...99).map({ "utun\($0)" }).first(where: { !current.contains(Substring($0)) })
         else { throw failure }
-        // Quarantine recently used subnets across restarts of this daemon session.
-        let now = ContinuousClock().now
-        used = used.filter { $0.value > now }
-        slot = (slot + 1) % 16
-        guard used[slot] == nil else { throw failure }
-        used[slot] = now.advanced(by: .seconds(120))
+        let bootID = try runner.checked("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])
+        guard let boot = UUID(uuidString: bootID.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { throw failure }
+        let slot = try NativePoolCursor.reserve(boot: boot,
+            file: URL(fileURLWithPath: "/var/db/com.vpnrouter/native-pool.json"))
         let subnet = "198.19.\(slot * 16)"
         let id = UUID()
         let probe = "\(id.uuidString.lowercased()).commutator.test"

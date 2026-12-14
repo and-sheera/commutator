@@ -158,6 +158,7 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
             let request: Query = input(value)?;
             json!(STANDARD.encode(dns::query(&request.name, request.id)?))
         }
+        "engine_plan" => json!(crate::plan::compile(input(value)?)?),
         "route_decision" => json!(input::<crate::RouteRequest>(value)?.decide()),
         "address_owner" => {
             let claims = input::<Vec<crate::AddressClaim>>(value)?;

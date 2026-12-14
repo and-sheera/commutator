@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$Test,
     [switch]$TestFakeIp,
+    [switch]$TestSingBox,
     [switch]$FakeIpPreview,
     [switch]$SingBoxPreview,
     [switch]$Package,
@@ -13,6 +14,7 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $features = @()
+if ($TestSingBox) { $SingBoxPreview = $true }
 if ($SingBoxPreview) {
     if ($FakeIpPreview) { throw 'Выберите один вариант FakeIP.' }
     $FakeIpPreview = $true
@@ -173,7 +175,7 @@ if (-not $TestFakeIp) {
     Write-Output $output
 }
 
-if ($Test -or $TestFakeIp) {
+if ($Test -or $TestFakeIp -or $TestSingBox) {
     $testOutput = Join-Path $outputDirectory 'ServiceTests.exe'
     $testSource = Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\ServiceTests.cs'
     # Override the entry point, output and subsystem while keeping the application build settings.
@@ -184,9 +186,22 @@ if ($Test -or $TestFakeIp) {
         $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\VirtualDeviceTests.cs'
         $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\VirtualRuntimeTests.cs'
     }
+    if ($TestSingBox) {
+        $testArguments += '/define:SINGBOX_TEST'
+        $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\SingBoxTests.cs'
+    }
     $policyCases = Join-Path $projectRoot 'Sources\CommutatorRouting\tests\policy.json'
     & $compiler /target:exe /main:Commutator.ServiceTests "/out:$testOutput" "/resource:$policyCases,policy.json" @testArguments $testSource
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать проверки службы Коммутатора.' }
+    if ($TestSingBox) {
+        $nativeConfig = & $testOutput --sing-box-config
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось построить план sing-box.' }
+        $nativeConfig | & (Join-Path $engine 'sing-box.exe') check -c stdin
+        if ($LASTEXITCODE -ne 0) { throw 'sing-box отклонил план ядра.' }
+        & $testOutput --check-sing-box
+        if ($LASTEXITCODE -ne 0) { throw 'Проверки sing-box завершились ошибкой.' }
+        return
+    }
     if ($TestFakeIp) {
         & $testOutput --check-fakeip
         if ($LASTEXITCODE -ne 0) { throw 'Проверки FakeIP завершились ошибкой.' }

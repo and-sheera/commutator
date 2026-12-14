@@ -28,6 +28,19 @@ namespace Commutator
 
         private static int Main(string[] args)
         {
+#if SINGBOX_TEST
+            if (args.SequenceEqual(new[] { "--sing-box-config" }))
+            {
+                Console.WriteLine(NativeTestConfiguration());
+                return 0;
+            }
+            if (args.SequenceEqual(new[] { "--check-sing-box" }))
+            {
+                ChecksSingBox();
+                Console.WriteLine("SINGBOX tests passed.");
+                return 0;
+            }
+#endif
 #if FAKEIP_TEST
             if (args.SequenceEqual(new[] { "--check-fakeip" }))
             {

@@ -1,6 +1,7 @@
 #if SINGBOX
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -20,22 +21,40 @@ namespace Commutator
             lock (gate)
             {
                 reader = virtualAdapter;
-                if (reader == null || !reader.Alive || selection.Upstream == null ||
-                    !IsCurrentSelection(selection) || !selection.Servers.Any(server => CanQuery(selection, server)))
+                // Escaped wire labels cannot round-trip through AddressQuery on replay.
+                string refusal = question.Name.Length == 0 || question.Name.IndexOf('\\') >= 0 ? "name" :
+                    reader == null || !reader.Alive ? "engine" :
+                    selection.Upstream == null || selection.Servers.Length == 0 ? "no-dns" :
+                    !IsCurrentSelection(selection) ? "changed" :
+                    !selection.Servers.Any(server => CanQuery(selection, server)) ? "dns-path" : null;
+                if (refusal != null)
+                {
+                    diagnostics.AliasResult(selection, ipv6, refusal);
                     return question.Failure(query);
+                }
                 var target = policy.DecisionFor(policy.ForName(selection.Name), ipv6);
                 if (ipv6 && (target.Reason == RouteReason.NoIPv6 ||
-                    (PathIndex(target) == direct.Index && gateway6.Missing))) return question.NoData(query);
-                if (PathIndex(target) == 0 || !virtualPools[ipv6 ? 1 : 0].HasValue) return question.Failure(query);
+                    (PathIndex(target) == direct.Index && gateway6.Missing)))
+                {
+                    diagnostics.AliasResult(selection, ipv6, "no-data");
+                    return question.NoData(query);
+                }
+                if (PathIndex(target) == 0 || !virtualPools[ipv6 ? 1 : 0].HasValue)
+                {
+                    diagnostics.AliasResult(selection, ipv6, "no-path");
+                    return question.Failure(query);
+                }
             }
             try
             {
                 return await reader.SyntheticAnswer(selection, question, query, stop).ConfigureAwait(false);
             }
-            catch (Exception)
+            catch (Exception error)
             {
                 stop.ThrowIfCancellationRequested();
-                diagnostics.VirtualReply(false, ipv6, "engine");
+                diagnostics.AliasResult(selection, ipv6, error is TimeoutException ? "queue" :
+                    error is OpenVpnSessionException ? "checkpoint" : error is InvalidDataException ? "alias" :
+                    error is OperationCanceledException ? "changed" : "engine");
                 return question.Failure(query);
             }
         }
@@ -121,7 +140,7 @@ namespace Commutator
             }
             lock (gate)
                 if (reader == virtualAdapter && !stop.IsCancellationRequested)
-                    trace(verified ? "Сквозная проверка DNS · Windows и sing-box подтвердили ответ" :
+                    trace(verified ? "Сквозная проверка DNS · Windows и sing-box подтвердили ответ локально, внешний выход не проверен" :
                         "Сквозная проверка DNS · нет подтверждения от Windows или sing-box");
         }
 
@@ -173,7 +192,12 @@ namespace Commutator
 
             private readonly Dictionary<IPAddress,string> aliases = new Dictionary<IPAddress,string>();
             private readonly HashSet<string>[] names = { new HashSet<string>(), new HashSet<string>() };
-            private readonly SemaphoreSlim assignment = new SemaphoreSlim(1, 1);
+            private readonly SemaphoreSlim[] assignments = { new SemaphoreSlim(1, 1), new SemaphoreSlim(1, 1) };
+            private readonly TcpClient[] channels = new TcpClient[2];
+#if SINGBOX_TEST
+            internal Func<byte[], Task<byte[]>> TestExchange;
+            internal Func<IPAddress, uint, bool> TestGrant;
+#endif
             private const int MaxAliases = 60000;
 
             internal string AliasName(IPAddress address)
@@ -198,17 +222,40 @@ namespace Commutator
 
             internal bool Authorize(IPAddress address, uint index)
             {
+#if SINGBOX_TEST
+                if (TestGrant != null) return TestGrant(address, index);
+#endif
                 return exits.ContainsKey(index) && filters.GrantEngineHost(address, index);
+            }
+
+            internal bool ValidatePaths()
+            {
+#if SINGBOX_TEST
+                if (TestGrant != null) return true;
+#endif
+                return exits.Keys.All(filters.IsCurrentAdapter) &&
+                    owner.virtualPools.Where(p => p.HasValue).All(p =>
+                    {
+                        var bytes = p.Value.Address.GetAddressBytes();
+                        bytes[bytes.Length - 1] = 2;
+                        return owner.confirmAlias(new IPAddress(bytes));
+                    }) && filters.EnginePathsCurrent();
             }
 
             internal void RevokeChanged(IEnumerable<IPAddress> addresses)
             {
                 var affected = new HashSet<IPAddress>(addresses);
+#if SINGBOX_TEST
+                if (TestGrant != null) return;
+#endif
                 filters.RevokeEngineHosts((ip, index) => affected.Contains(ip));
             }
 
             internal void RevokeExpired()
             {
+#if SINGBOX_TEST
+                if (TestGrant != null) return;
+#endif
                 filters.RevokeEngineHosts((ip, index) =>
                 {
                     Binding binding;
@@ -245,43 +292,66 @@ namespace Commutator
                 }
             }
 
-            // Serialize only first-party loopback allocations so their order is
-            // reproducible after a crash. Internet DNS and data remain concurrent.
+            // Each family has its own allocator in sing-box. Preserve order within
+            // that family, including a late answer after a caller has gone away.
             internal async Task<byte[]> SyntheticAnswer(DnsSelection selection, DnsQuestion question,
                 byte[] query, CancellationToken stop)
             {
                 bool v6 = question.QueryType == 28;
+                int family = v6 ? 1 : 0;
+                var assignment = assignments[family];
                 byte[] reply;
                 IPAddress alias;
                 Task saved;
-                if (!await assignment.WaitAsync(1750, stop).ConfigureAwait(false)) throw new TimeoutException();
+                if (!assignment.Wait(0, stop))
+                {
+                    var clock = Stopwatch.StartNew();
+                    try
+                    {
+                        if (!await assignment.WaitAsync(DnsUpstream.TotalBudget, stop).ConfigureAwait(false))
+                            throw new TimeoutException();
+                    }
+                    finally { owner.diagnostics.AliasWait(selection, clock.ElapsedMilliseconds); }
+                }
                 try
                 {
-                    if (stopping || (names[v6 ? 1 : 0].Count >= MaxAliases && !HasName(question.Name, v6)))
+                    stop.ThrowIfCancellationRequested();
+                    if (stopping || failed || (names[family].Count >= MaxAliases && !HasName(question.Name, v6)))
                         throw new IOException();
-                    reply = await Exchange(query, stop).ConfigureAwait(false);
-                    alias = ReadAlias(question, query, reply);
-                    lock (owner.gate)
+                    try
                     {
-                        if (this != owner.virtualAdapter || !Alive || !owner.IsCurrentSelection(selection) ||
-                            !selection.Servers.Any(server => owner.CanQuery(selection, server)) ||
-                            !owner.confirmAlias(alias)) throw new IOException();
-                        if (!OwnsAlias(alias, question.Name))
+                        reply = await Exchange(query, lifetime.Token, family).ConfigureAwait(false);
+                        alias = ReadAlias(question, query, reply);
+                        lock (owner.gate)
                         {
-                            AddLease(question.Name, alias, v6);
-                            if (checkpoint == null) checkpoint = SaveLeases();
+                            if (this != owner.virtualAdapter || !Alive || !owner.confirmAlias(alias))
+                                throw new InvalidDataException();
+                            if (!OwnsAlias(alias, question.Name))
+                            {
+                                AddLease(question.Name, alias, v6);
+                                if (checkpoint == null) checkpoint = SaveLeases();
+                            }
+                            saved = checkpoint;
                         }
-                        saved = checkpoint;
+                    }
+                    catch
+                    {
+                        // An untracked allocation would shift every subsequent
+                        // lease on replay. Never publish another one from this child.
+                        uint code;
+                        if (!UnexpectedExit(out code)) failed = true;
+                        throw;
                     }
                 }
                 finally { assignment.Release(); }
                 if (saved != null) await saved.ConfigureAwait(false);
+                stop.ThrowIfCancellationRequested();
                 lock (owner.gate)
                 {
                     if (this != owner.virtualAdapter || !Alive || !owner.IsCurrentSelection(selection) ||
                         !owner.confirmAlias(alias) || !selection.Servers.Any(server => owner.CanQuery(selection, server)))
-                        throw new IOException();
-                    owner.diagnostics.VirtualReply(true, v6, null);
+                        throw new OperationCanceledException();
+                    owner.diagnostics.AliasResult(selection, v6);
                     return reply;
                 }
             }
@@ -305,47 +375,83 @@ namespace Commutator
                 aliases.Add(alias, host);
                 if (replay) return;
                 string entry = "\n" + alias + " " + host;
-                if (v6) owner.memory.Virtual6 += entry;
-                else owner.memory.Virtual4 += entry;
+                owner.memory.Leases[v6 ? 1 : 0].Append(entry);
             }
 
             // Never let an old cached IP acquire a new owner after a service
             // handoff. Replay in memory from the protected per-boot checkpoint.
             internal void RestoreAliases(CancellationToken stop)
             {
-                foreach (bool v6 in new[] { false, true })
+                Task.WhenAll(RestoreFamily(0, stop), RestoreFamily(1, stop)).GetAwaiter().GetResult();
+                foreach (var address in aliases.Keys)
                 {
-                    string saved = v6 ? owner.memory.Virtual6 : owner.memory.Virtual4;
-                    if (!saved.StartsWith("new", StringComparison.Ordinal)) throw new InvalidDataException();
-                    foreach (string entry in saved.Split('\n').Skip(1))
+                    stop.ThrowIfCancellationRequested();
+                    if (!owner.confirmAlias(address)) throw new InvalidDataException();
+                }
+            }
+
+            internal int LeaseCount { get { return aliases.Count; } }
+
+            private async Task RestoreFamily(int family, CancellationToken stop)
+            {
+                bool v6 = family == 1;
+                using (var saved = new StringReader(owner.memory.Leases[family].ToString()))
+                {
+                    if (saved.ReadLine() != "new") throw new InvalidDataException();
+                    string entry;
+                    while ((entry = saved.ReadLine()) != null)
                     {
                         stop.ThrowIfCancellationRequested();
                         var fields = entry.Split(' ');
-                        if (fields.Length != 2) throw new InvalidDataException();
+                        if (fields.Length != 2 || names[family].Count >= MaxAliases) throw new InvalidDataException();
                         var query = DnsQuestion.AddressQuery(fields[1]);
                         if (v6) query[query.Length - 3] = 28;
                         var question = DnsQuestion.Read(query);
-                        var answer = Exchange(query, stop).GetAwaiter().GetResult();
+                        if (question.Name != fields[1]) throw new InvalidDataException();
+                        var answer = await Exchange(query, stop, family).ConfigureAwait(false);
                         var alias = ReadAlias(question, query, answer);
-                        if (!alias.Equals(IPAddress.Parse(fields[0])) || !owner.confirmAlias(alias))
-                            throw new InvalidDataException();
-                        AddLease(question.Name, alias, v6, true);
+                        if (!alias.Equals(IPAddress.Parse(fields[0]))) throw new InvalidDataException();
+                        lock (aliases) AddLease(question.Name, alias, v6, true);
                     }
                 }
             }
 
-            private async Task<byte[]> Exchange(byte[] query, CancellationToken stop)
+            private async Task<byte[]> Exchange(byte[] query, CancellationToken stop, int family = -1)
             {
-                using (var client = new TcpClient(AddressFamily.InterNetwork))
+#if SINGBOX_TEST
+                if (TestExchange != null) return await TestExchange(query).ConfigureAwait(false);
+#endif
                 using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop, lifetime.Token))
-                using (deadline.Token.Register(client.Close))
                 {
                     deadline.CancelAfter(2000);
-                    await client.ConnectAsync(IPAddress.Loopback, dnsPort).ConfigureAwait(false);
-                    using (var stream = client.GetStream())
+                    // A peer may close an idle stream. Retrying the identical
+                    // question is idempotent while this process generation lives.
+                    for (int attempt = 0; ; attempt++)
                     {
-                        await WriteFrame(stream, query).ConfigureAwait(false);
-                        return await ReadFrame(stream).ConfigureAwait(false);
+                        deadline.Token.ThrowIfCancellationRequested();
+                        var client = family < 0 ? null : channels[family];
+                        bool reused = client != null;
+                        if (!reused) client = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
+                        try
+                        {
+                            using (deadline.Token.Register(client.Close))
+                            {
+                                if (!reused)
+                                    await client.ConnectAsync(IPAddress.Loopback, dnsPort).ConfigureAwait(false);
+                                var stream = client.GetStream();
+                                await WriteFrame(stream, query).ConfigureAwait(false);
+                                var result = await ReadFrame(stream).ConfigureAwait(false);
+                                if (family >= 0) channels[family] = client;
+                                return result;
+                            }
+                        }
+                        catch (Exception error)
+                        {
+                            client.Close();
+                            if (family >= 0) channels[family] = null;
+                            if (!reused || attempt != 0 || !(error is IOException || error is SocketException)) throw;
+                        }
+                        finally { if (family < 0 || stopping) client.Close(); }
                     }
                 }
             }

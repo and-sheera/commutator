@@ -118,7 +118,20 @@ namespace Commutator
 
 #if SINGBOX
         internal ulong VirtualLuid(uint index) { return Luid(index); }
+
+        internal void CloseNativePools(IPPrefix[] pools)
+        {
+            Update(() => { foreach (var pool in pools) BlockPool(pool); });
+            guardedPools.UnionWith(pools);
+        }
 #endif
+
+        private void BlockPool(IPPrefix pool)
+        {
+            if (!guardedPools.Contains(pool))
+                foreach (var layer in Ale(pool.IsIPv6).Concat(new[] { Packet(pool.IsIPv6) }))
+                    Add(layer, ClosedHostWeight, Block, Address(pool));
+        }
 
         internal Action ProtectPools(IPPrefix[] pools, ulong luid, uint index)
         {
@@ -130,9 +143,7 @@ namespace Commutator
             {
                 foreach (var pool in pools)
                 {
-                    if (!guardedPools.Contains(pool))
-                        foreach (var layer in Ale(pool.IsIPv6).Concat(new[] { Packet(pool.IsIPv6) }))
-                            Add(layer, ClosedHostWeight, Block, Address(pool));
+                    BlockPool(pool);
                     const byte weight = ClosedHostWeight + 1;
                     foreach (var layer in Ale(pool.IsIPv6))
                         permits.Add(Add(layer, weight, Permit, Address(pool), Number(LocalInterface, luid)));
@@ -183,6 +194,7 @@ namespace Commutator
                     if (pools.Length == 0) throw new InvalidOperationException();
                     stop.ThrowIfCancellationRequested();
 #if SINGBOX
+                    filters.CloseNativePools(pools);
                     var reader = new VirtualAdapter(this, filters);
                     virtualAdapter = reader;
                     uint index = reader.Start(catalog, pools, stop);
@@ -196,9 +208,9 @@ namespace Commutator
                     device = VirtualWintun.Create(catalog, out luid);
                     uint index = WindowsIPv4.VirtualIndex(luid);
                     measured("создание Wintun");
-#endif
                     withdrawPools = filters.ProtectPools(pools, luid, index);
                     measured("защита WFP");
+#endif
 #if SINGBOX
                     reader.StartupStage = "маршруты виртуальных адресов";
                     // The TUN owner has already assigned the host addresses.
@@ -229,7 +241,11 @@ namespace Commutator
 #if SINGBOX
                     reader.StartupStage = "восстановление виртуальных адресов";
                     reader.RestoreAliases(stop);
-                    measured("восстановление адресов");
+                    measured("восстановление адресов · проверено=" + reader.LeaseCount);
+                    stop.ThrowIfCancellationRequested();
+                    reader.StartupStage = "разрешение проверенных пулов";
+                    withdrawPools = filters.ProtectPools(pools, luid, index);
+                    measured("защита WFP");
                     return reader;
 #else
                     return new VirtualAdapter(this, device, connector, pools.Select(p => p.Address).ToArray());

@@ -118,9 +118,10 @@ namespace Commutator
         public readonly bool IsEndpoint;
         public readonly bool IsFallback;
         public readonly uint ExpectedIndex;
+        public readonly string DirectionId;
 
         public DnsSelection(DnsUpstream upstream, string name = null, bool isEndpoint = false, uint expectedIndex = 0,
-            bool isFallback = false)
+            bool isFallback = false, string directionId = null)
         {
             Upstream = upstream;
             Servers = upstream == null ? Array.Empty<DnsServer>() : upstream.Servers;
@@ -128,6 +129,7 @@ namespace Commutator
             Name = name;
             IsEndpoint = isEndpoint;
             IsFallback = isFallback;
+            DirectionId = directionId;
         }
 
         public bool IsProbe { get { return Name == null; } }
@@ -180,11 +182,14 @@ namespace Commutator
             }
 #endif
             var selection = routing.SelectDns(question.Name);
+            diagnostics.Received(selection, question.QueryType);
 #if SINGBOX
+            // HTTPS and SVCB can carry real IP hints outside the FakeIP mapping.
+            if (!selection.IsEndpoint && (question.QueryType == 64 || question.QueryType == 65))
+                return question.NoData(query);
             if (!selection.IsEndpoint && (question.QueryType == 1 || question.QueryType == 28))
                 return await routing.NativeDnsAnswer(selection, question, query, stop).ConfigureAwait(false);
 #endif
-            diagnostics.Received(selection, question.QueryType);
             var upstream = selection.Upstream;
             if (upstream == null)
             {
@@ -214,12 +219,21 @@ namespace Commutator
             var question = DnsQuestion.Read(query);
             var selection = routing.SelectDns(question.Name);
             var upstream = selection.Upstream;
+            diagnostics.EngineLookup(selection);
             if ((query[2] & 0x80) != 0 || (question.QueryType != 1 && question.QueryType != 28) ||
                 selection.IsEndpoint || expected == 0 || upstream == null || upstream.Index != expected ||
-                selection.Servers.Length == 0 || !upstream.Clients.Wait(0)) return question.Failure(query);
+                selection.Servers.Length == 0)
+            {
+                diagnostics.Record(DnsFailure.ResolverMismatch, expected);
+                return question.Failure(query);
+            }
+            if (!upstream.Clients.Wait(0))
+            {
+                diagnostics.RecordBusy(upstream, DnsUpstream.Admission.Clients);
+                return question.Failure(query);
+            }
             try
             {
-                diagnostics.Received(selection, question.QueryType);
                 return await ResolveSharedAsync(selection, question, query, false, stop).ConfigureAwait(false);
             }
             finally { upstream.Clients.Release(); }

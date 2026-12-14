@@ -51,6 +51,27 @@ private func samplePlan() -> NativePlan {
     }
 }
 
+@Test func nativePoolIsNotReusedDuringBoot() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let boot = UUID()
+    for slot in 0..<16 {
+        #expect(try NativePoolCursor.reserve(boot: boot, file: file) == slot)
+    }
+    #expect(throws: RouterErrorInfo.self) { try NativePoolCursor.reserve(boot: boot, file: file) }
+    #expect(try NativePoolCursor.reserve(boot: UUID(), file: file) == 0)
+    try Data([0]).write(to: file)
+    #expect(throws: DecodingError.self) { try NativePoolCursor.reserve(boot: boot, file: file) }
+}
+
+@Test func nativePlanBlocksMissingTunnelDNS() throws {
+    let blocked = EngineLane(domains: ["a.test"], networks: [], interface: "utun3", direct: false, dns: false)
+    let direct = EngineLane(domains: [], networks: [], interface: "en0", direct: true, dns: true)
+    let plan = try EngineLane.compile([blocked, direct])
+    #expect(plan[0].resolver == nil && plan[0].exit4 == nil)
+    #expect(plan[1].resolver == "en0" && plan[1].exit6 == nil)
+}
+
 @Test func nativePoolRejectsBothBroaderAndNarrowerRoutes() throws {
     try samplePlan().validate(["192.168.0.0/16", "10.0.0.2", "fd00::/8", "198.18.0.1/30"])
     for value in ["198.19.1.1", "198.19.0.0/24", "198.0.0.0/8"] {
@@ -64,7 +85,7 @@ private func samplePlan() -> NativePlan {
     policy.directPeers = ["192.0.2.1"]
     let text = try FirewallPolicyRenderer.render(policy)
     #expect(text.contains("pass out quick on utun3 all no state"))
-    #expect(text.contains("to <direct_peers> user root no state"))
+    #expect(text.contains("to <direct_peers> port != 53 user root no state"))
     #expect(!text.contains("pass out quick on en0 all"))
     #expect(text.hasSuffix("block drop out quick all\n"))
     policy.directPeers = ["0.0.0.0/0"]

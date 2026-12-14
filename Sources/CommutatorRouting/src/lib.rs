@@ -9,6 +9,7 @@ mod ffi;
 pub mod legacy;
 pub mod network;
 pub mod openvpn;
+mod plan;
 pub mod redact;
 pub mod rules;
 pub mod settings;

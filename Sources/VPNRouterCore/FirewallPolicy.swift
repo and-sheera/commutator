@@ -94,7 +94,7 @@ public enum FirewallPolicyRenderer {
                 throw RouterErrorInfo(.firewallFailure, "Некорректный адрес прямого выхода FakeIP")
             }
             lines.append(table("direct_peers", peers))
-            rules.append("pass out quick on \(physical) inet proto { tcp udp } from any to <direct_peers> user root no state")
+            rules.append("pass out quick on \(physical) inet proto { tcp udp } from any to <direct_peers> port != 53 user root no state")
         }
         #endif
         if input.directByDefault { rules.append("pass out quick on \(physical) all no state") }

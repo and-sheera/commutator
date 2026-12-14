@@ -129,7 +129,14 @@ namespace Commutator
 
             internal bool Alive
             {
-                get { return !stopping && !failed && !process.WaitForExit(0); }
+                get
+                {
+                    if (stopping || failed) return false;
+#if SINGBOX_TEST
+                    if (TestExchange != null) return true;
+#endif
+                    return !process.WaitForExit(0);
+                }
             }
 
             internal bool Poll()
@@ -148,8 +155,21 @@ namespace Commutator
             {
                 stopping = true;
                 lifetime.Cancel();
+                foreach (var channel in channels) if (channel != null) channel.Close();
                 foreach (var listener in resolvers.Values) listener.Stop();
                 lock (peers) foreach (var peer in peers.ToArray()) peer.Close();
+                try
+                {
+                    if (withdrawEngine != null) filters.RevokeEngineHosts((ip, index) => true);
+                }
+                finally
+                {
+                    StopProcess();
+                }
+            }
+
+            private void StopProcess()
+            {
                 try
                 {
                     if (process != null && !process.WaitForExit(0))

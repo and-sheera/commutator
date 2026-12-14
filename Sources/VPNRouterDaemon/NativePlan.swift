@@ -65,14 +65,20 @@ struct NativePlan: Equatable, Sendable {
             ["inbound": "aliases", "ip_cidr": [Self.reserved], "action": "reject"]
         ]
         var exits: [Object] = [["type": "direct", "tag": "network", "bind_interface": physical]]
-        for (index, lane) in (lanes + [fallback]).enumerated() {
+        let inputs = lanes + [fallback]
+        let plan = try EngineLane.compile(inputs.map {
+            EngineLane(domains: $0.domains, networks: $0.networks,
+                       interface: $0.direct ? physical : $0.interface,
+                       direct: $0.direct, dns: $0.direct || $0.resolver != nil)
+        })
+        for (index, lane) in plan.enumerated() {
             let last = index == lanes.count
             var target: String?
             var resolver: String?
-            if lane.direct {
+            if lane.exit4 != nil && inputs[index].direct {
                 target = "network"
                 resolver = "physical"
-            } else if let interface = lane.interface, let server = lane.resolver {
+            } else if let interface = lane.resolver, let server = inputs[index].resolver {
                 let tag = "vpn-\(index)"
                 exits.append(["type": "direct", "tag": tag, "bind_interface": interface])
                 servers.append(["type": "udp", "tag": tag, "server": server, "bind_interface": interface])
@@ -102,8 +108,8 @@ struct NativePlan: Equatable, Sendable {
             if last { route["domain_regex"] = [".+"] }
             else {
                 if !lane.domains.isEmpty { route["domain_suffix"] = lane.domains }
-                if !lane.networks.isEmpty { route["ip_cidr"] = lane.networks }
-                if lane.domains.isEmpty && lane.networks.isEmpty { continue }
+                if !lane.networks4.isEmpty { route["ip_cidr"] = lane.networks4 }
+                if lane.domains.isEmpty && lane.networks4.isEmpty { continue }
             }
             if let target {
                 route["action"] = "route"

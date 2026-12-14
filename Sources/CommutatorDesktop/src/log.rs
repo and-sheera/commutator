@@ -12,6 +12,7 @@ pub struct Status {
     level: LogLevel,
     rows: Vec<LogDirection>,
     sources: HashMap<u32, Source>,
+    lanes: HashMap<String, String>,
     utc: HashMap<String, String>,
 }
 
@@ -154,6 +155,11 @@ impl Status {
             level,
             rows,
             sources,
+            lanes: state
+                .routes
+                .iter()
+                .map(|r| (r.id.clone(), r.name.clone()))
+                .collect(),
             utc: log.utc.clone(),
         }
     }
@@ -649,6 +655,25 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                     ),
                 )
             }
+            "DnsLane" => {
+                let name = status
+                    .lanes
+                    .get(e.field("lane="))
+                    .map_or_else(source, |name| format!("«{name}»"));
+                (
+                    Info,
+                    format!(
+                        "{name} · DNS · входящих {}, FakeIP выдано {}, отказов {}, восстановлений {}, ожидание до {} мс, запросов движка {}, обменов {}",
+                        e.field("received="),
+                        e.field("fakeIssued="),
+                        e.field("fakeRefused="),
+                        e.field("fakeRecovered="),
+                        e.field("fakeMaxWaitMs="),
+                        e.field("engineQueries="),
+                        e.field("queries=")
+                    ),
+                )
+            }
             "DnsStats" => {
                 let volume = if e.field("received=").is_empty() {
                     format!("запросов {}", e.field("queries="))
@@ -669,6 +694,19 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                     e.field("timeouts="),
                     e.field("busy=")
                 );
+                if !e.field("engineQueries=").is_empty() {
+                    title.push_str(&format!(
+                        " · FakeIP выдано {}, без данных {}, отказов {} (последний {}), восстановлений {}, ожиданий {} до {} мс, запросов движка {}",
+                        e.field("fakeIssued="),
+                        e.field("fakeNoData="),
+                        e.field("fakeRefused="),
+                        e.field("fakeFailure="),
+                        e.field("fakeRecovered="),
+                        e.field("fakeWaits="),
+                        e.field("fakeMaxWaitMs="),
+                        e.field("engineQueries=")
+                    ));
+                }
                 match e.field("lastFailure=") {
                     "" | "-" => {}
                     "no-reply" => title.push_str(", последний сбой без ответа"),

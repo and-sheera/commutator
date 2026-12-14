@@ -59,10 +59,9 @@ namespace Commutator
         // only the currently running image on the independently verified path.
         internal bool GrantEngineHost(IPAddress remote, uint index)
         {
-            if (enginePath == null || !closedHosts.Contains(remote) || !IsCurrentAdapter(index)) return false;
-            IPAddress source;
-            if (!WindowsIPv4.BestRouteOnInterface(remote, index, out source).UsesAdapter(index) ||
-                source == null || !SplitRoutingSession.IsUnicast(source) || source.Equals(remote)) return false;
+            if (enginePath == null) return false;
+            var source = VirtualSocketSource(remote, index);
+            if (source == null) return false;
             var key = Tuple.Create(remote, index);
             if (engineHosts.ContainsKey(key)) return true;
             bool ipv6 = remote.AddressFamily == AddressFamily.InterNetworkV6;
@@ -88,6 +87,11 @@ namespace Commutator
                 return true;
             }
             finally { if (app != IntPtr.Zero) FwpmFreeMemory0(ref app); }
+        }
+
+        internal bool EnginePathsCurrent()
+        {
+            return engineHosts.Keys.All(pair => VirtualAvailable(pair.Item1, pair.Item2));
         }
 
         internal void RevokeEngineHosts(Func<IPAddress, uint, bool> remove)

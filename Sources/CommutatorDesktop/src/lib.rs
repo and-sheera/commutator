@@ -5866,6 +5866,28 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_dns_lane_on_shared_adapter() {
+        let routes = json!([
+            route("one", "Работа", true, ""),
+            route("two", "Дом", true, "")
+        ]);
+        let snapshot = state(true, routes);
+        let harness = Harness::new(snapshot.clone());
+        harness.window.set_page(4);
+        let line = "10:00:00 UTC DnsLane interface=7 lane=two received=4 fakeIssued=3 fakeRefused=1 fakeRecovered=1 fakeMaxWaitMs=2 engineQueries=2 queries=2";
+        harness.reply(
+            "poll",
+            json!({"state":snapshot,"log":{"summary":LOG_SUMMARY,"lines":[line]}}),
+        );
+        let rows = harness.window.get_log_events().iter().collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].title,
+            "«Дом» · DNS · входящих 4, FakeIP выдано 3, отказов 1, восстановлений 1, ожидание до 2 мс, запросов движка 2, обменов 2"
+        );
+    }
+
+    #[test]
     fn log_tab_startup_details_and_dns_failures() {
         let harness = Harness::new(state(true, json!([])));
         let window = &harness.window;
@@ -5877,7 +5899,7 @@ mod tests {
                 "10:00:01 UTC Сеанс 2 · Запуск · подготовка FakeIP · этап=97 мс".into(),
                 "10:00:02 UTC Сеанс 2 · Запуск · все направления готовы · от начала включения=301 мс".into(),
                 "10:00:03 UTC Сеанс 2 · Сквозная проверка DNS · нет подтверждения от Windows или sing-box".into(),
-                "10:00:04 UTC DnsStats interface=71 queries=45 averageMs=83 retries=0 timeouts=0 busy=0 lastFailure=2 peakQueued=0 waits=0".into(),
+                "10:00:04 UTC DnsStats interface=71 queries=45 averageMs=83 retries=0 timeouts=0 busy=0 lastFailure=2 peakQueued=0 waits=0 engineQueries=8 fakeIssued=75 fakeRefused=3 fakeNoData=4 fakeWaits=6 fakeMaxWaitMs=80 fakeFailure=queue fakeRecovered=2".into(),
             ],
         );
         let rows = window.get_log_events().iter().collect::<Vec<_>>();
@@ -5887,6 +5909,8 @@ mod tests {
         assert!(rows[1].raw.contains("этап=97"));
         assert_eq!(rows[2].level, LogLevel::Warning);
         assert!(rows[3].title.contains("SERVFAIL"));
+        assert!(rows[3].title.contains("FakeIP выдано 75"));
+        assert!(rows[3].title.contains("запросов движка 8"));
         assert!(!rows[3].title.contains("пик"));
     }
 

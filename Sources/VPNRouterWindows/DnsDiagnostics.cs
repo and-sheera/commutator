@@ -30,6 +30,11 @@ namespace Commutator
 
         private sealed class Statistics
         {
+#if SINGBOX
+            public long Engine, Issued, Refused, NoData, AliasWaits, AliasMaxWait, Recovered;
+            public string AliasFailure = "-";
+            public bool AwaitingRecovery;
+#endif
             public long Queries, Elapsed, Retries, Timeouts, Busy, Joined, Probes;
             public string LastFailure = "-";
             public long Received, Rules, Fallback, Endpoints, A, AAAA, Https, FailedExchanges;
@@ -56,6 +61,11 @@ namespace Commutator
                     " waits=" + Waits + " averageWaitMs=" + (Waits == 0 ? 0 : WaitTime / Waits) + " maxWaitMs=" + MaxWait +
                     " maxRouteMs=" + MaxRoute + " maxApplyMs=" + MaxApply +
                     " commits=" + Commits + " maxBatch=" + MaxBatch + " maxSaveMs=" + MaxSave +
+#if SINGBOX
+                    " engineQueries=" + Engine + " fakeIssued=" + Issued + " fakeRefused=" + Refused +
+                    " fakeNoData=" + NoData + " fakeWaits=" + AliasWaits + " fakeMaxWaitMs=" + AliasMaxWait +
+                    " fakeFailure=" + AliasFailure + " fakeRecovered=" + Recovered +
+#endif
                     " lastClientUtc=" + (Received == 0 ? "-" : LastClient.ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture));
             }
         }
@@ -84,12 +94,108 @@ namespace Commutator
             }
         }
 
+#if SINGBOX
+        // A shared adapter cannot identify the winning lane. Keep a separate
+        // small breakdown for these cases, keyed by the validated settings ID.
+        private readonly Dictionary<Tuple<uint, string>, Statistics> lanes =
+            new Dictionary<Tuple<uint, string>, Statistics>();
+
+        private Statistics Lane(DnsSelection selection)
+        {
+            if (selection.DirectionId == null) return null;
+            var key = Tuple.Create(selection.ExpectedIndex, selection.DirectionId);
+            Statistics lane;
+            if (!lanes.TryGetValue(key, out lane))
+            {
+                if (lanes.Count >= RoutingDirections.MaxDirections)
+                    lanes.Remove(lanes.OrderBy(pair => pair.Value.Updated).First().Key);
+                lanes[key] = lane = new Statistics();
+            }
+            lane.Updated = DateTime.UtcNow;
+            return lane;
+        }
+
+        private IEnumerable<string> LaneSnapshot()
+        {
+            foreach (var pair in lanes)
+            {
+                uint index = pair.Key.Item1;
+                string id = pair.Key.Item2;
+                if (index != 0 && Identifies(index, id)) continue;
+                var s = pair.Value;
+                yield return string.Format(CultureInfo.InvariantCulture,
+                    "{0:yyyy-MM-dd HH:mm:ss.fff} UTC DnsLane interface={1} lane={2} received={3} fakeIssued={4} " +
+                    "fakeRefused={5} fakeFailure={6} fakeRecovered={7} fakeMaxWaitMs={8} engineQueries={9} queries={10}",
+                    s.Updated, index, id, s.Received, s.Issued, s.Refused, s.AliasFailure, s.Recovered,
+                    s.AliasMaxWait, s.Engine, s.Queries);
+            }
+        }
+
+        internal void EngineLookup(DnsSelection selection)
+        {
+            lock (failures)
+            {
+                Counters(selection.ExpectedIndex).Engine++;
+                var lane = Lane(selection);
+                if (lane != null) lane.Engine++;
+            }
+        }
+
+        internal void AliasWait(DnsSelection selection, long elapsed)
+        {
+            lock (failures)
+            {
+                var stats = Counters(selection.ExpectedIndex);
+                var lane = Lane(selection);
+                if (lane != null) lane.AliasMaxWait = Math.Max(lane.AliasMaxWait, elapsed);
+                stats.AliasWaits++;
+                stats.AliasMaxWait = Math.Max(stats.AliasMaxWait, elapsed);
+            }
+        }
+
+        internal void AliasResult(DnsSelection selection, bool ipv6, string failure = null)
+        {
+            lock (failures)
+            {
+                if (failure != "no-data") VirtualReply(failure == null, ipv6, failure);
+                CountAlias(Counters(selection.ExpectedIndex), failure);
+                var lane = Lane(selection);
+                if (lane != null) CountAlias(lane, failure);
+            }
+        }
+
+        private static void CountAlias(Statistics stats, string failure)
+        {
+            if (failure == "no-data") { stats.NoData++; return; }
+            if (failure == null)
+            {
+                stats.Issued++;
+                if (stats.AwaitingRecovery) stats.Recovered++;
+                stats.AwaitingRecovery = false;
+            }
+            else
+            {
+                stats.Refused++;
+                stats.AwaitingRecovery = true;
+                stats.AliasFailure = failure;
+            }
+        }
+#endif
+
         public void Received(DnsSelection selection, int type)
         {
             lock (failures)
             {
                 var stats = Counters(selection.ExpectedIndex);
                 stats.Received++;
+#if SINGBOX
+                var lane = Lane(selection);
+                if (lane != null)
+                {
+                    lane.Received++;
+                    ObserveInterface(selection.ExpectedIndex, selection.DirectionId);
+                }
+#endif
                 stats.LastClient = stats.Updated;
                 if (selection.IsEndpoint) stats.Endpoints++;
                 else if (selection.IsFallback) stats.Fallback++;
@@ -136,6 +242,10 @@ namespace Commutator
                 else
                 {
                     stats.Queries++;
+#if SINGBOX
+                    var lane = Lane(selection);
+                    if (lane != null) lane.Queries++;
+#endif
                     if (!answered)
                     {
                         stats.FailedExchanges++;
@@ -215,16 +325,25 @@ namespace Commutator
                 timing: " active=" + source.Active + " queued=" + source.Queued + " waitMs=" + waitMs);
         }
 
+        private static string AddressDetail(IPAddress address)
+        {
+#if SINGBOX
+            return "";
+#else
+            return " ip=" + address;
+#endif
+        }
+
         public void RecordConflict(uint index, IPAddress address, string counts, string sample, bool resolved = false)
         {
             Record(resolved ? DnsFailure.FakeIpAnswer : DnsFailure.AnswerBlocked, index, 0, " reason=conflict family=" +
-                (IPPrefix.Host(address).IsIPv6 ? "IPv6" : "IPv4") + counts, " ip=" + address, sample);
+                (IPPrefix.Host(address).IsIPv6 ? "IPv6" : "IPv4") + counts, AddressDetail(address), sample);
         }
 
         public void RecordBlocked(uint index, string reason, IPAddress address, string paths)
         {
             Record(DnsFailure.AnswerBlocked, index, 0, " reason=" + reason + " family=" +
-                (IPPrefix.Host(address).IsIPv6 ? "IPv6" : "IPv4"), " ip=" + address + paths);
+                (IPPrefix.Host(address).IsIPv6 ? "IPv6" : "IPv4"), AddressDetail(address) + paths);
         }
 
         public void RecordResolver(DnsFailure stage, DnsSelection selection, long code, DnsTransport transport, int attempt,
@@ -241,7 +360,7 @@ namespace Commutator
                     " resolverInterface={0} transport={1} resolver={2}/{3} socketInterface={4}", resolverIndex, transport,
                     attempt + 1, selection.Servers.Length,
                     transport == DnsTransport.Tunnel ? "none" : resolverIndex.ToString(CultureInfo.InvariantCulture)),
-                    " ip=" + selection.Servers[attempt].Address + " probe=" + selection.IsProbe + progress.Describe(),
+                    AddressDetail(selection.Servers[attempt].Address) + " probe=" + selection.IsProbe + progress.Describe(),
                     " attemptBudgetMs=" + progress.Budget + " elapsedMs=" + progress.Clock.ElapsedMilliseconds);
             }
         }
@@ -262,7 +381,7 @@ namespace Commutator
         {
             Record(stage, index, selected.Code, string.Format(CultureInfo.InvariantCulture,
                 " family={0} minimumPrefix={1} selectedInterface={2} selectedPrefix={3}", IPPrefix.Host(address).IsIPv6 ? "IPv6" : "IPv4",
-                minimumPrefix, selected.Index, selected.Prefix), " ip=" + address +
+                minimumPrefix, selected.Index, selected.Prefix), AddressDetail(address) +
                 (current.HasValue ? " adapterCurrent=" + current.Value : "") +
                 (snapshot == null ? "" : " " + DescribeTable(snapshot)));
         }
@@ -337,6 +456,9 @@ namespace Commutator
                     .Concat(statistics.OrderBy(pair => pair.Key).Select(pair => pair.Value.Describe(pair.Key)))
 #if FAKEIP
                     .Concat(VirtualSnapshot())
+#if SINGBOX
+                    .Concat(LaneSnapshot())
+#endif
 #endif
                     .ToArray();
         }

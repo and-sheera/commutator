@@ -17,7 +17,7 @@ for _ in {1..150}; do
     sleep 0.2
 done
 /bin/rm -rf -- /Library/PrivilegedHelperTools/com.vpnrouter /Library/LaunchDaemons/com.vpnrouter.daemon.plist \
-    /var/db/com.vpnrouter /var/db/com.vpnrouter.trusted-profiles /var/db/com.vpnrouter.resolver-backup.json \
+    /var/db/com.vpnrouter/native-pool.json /var/db/com.vpnrouter /var/db/com.vpnrouter.trusted-profiles /var/db/com.vpnrouter.resolver-backup.json \
     /var/run/com.vpnrouter /var/log/vpn-router.log
 # Left by an update interrupted mid-way, a reboot say: the old app inside.
 /bin/rm -rf -- /Applications/.Commutator-update.*(N)

@@ -443,6 +443,34 @@ namespace Commutator
         {
             lock (gate)
             {
+#if SINGBOX
+                Dictionary<string, DnsUpstream> next;
+                Dictionary<string, IPAddress[]> fallbackDns;
+                object[] inputs;
+                try
+                {
+                    next = tunnels.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+                    fallbackDns = next.ToDictionary(pair => pair.Key,
+                        pair => pair.Value.HasOwnDns ? Array.Empty<IPAddress>() : ReadFallbackDns(pair.Key), next.Comparer);
+                    inputs = NativeInputs(settings, next, fallbackDns);
+                    if (KeepNative(inputs))
+                    {
+                        configured = settings;
+                        if (nativeTrace != null) nativeTrace("План sing-box без изменений · процесс сохранён");
+                        return;
+                    }
+                }
+                catch
+                {
+                    policyReady = false;
+                    try { DetachVirtualAdapter(); }
+                    finally { if (protection != null && !retired) CloseUnconfirmedPolicy(); }
+                    throw;
+                }
+                if (virtualAdapter != null && nativeTrace != null)
+                    nativeTrace("Замена sing-box · изменились правила, туннели или доступность пути");
+                nativeInputs = null;
+#endif
 #if FAKEIP
                 DetachVirtualAdapter();
                 BeginTcpGeneration();
@@ -454,7 +482,11 @@ namespace Commutator
                 // Invalidate in-flight queries even for tunnels removed by this configuration.
                 foreach (var old in upstreams.Values)
                     old.Servers = Array.Empty<DnsServer>();
+#if SINGBOX
+                upstreams = next;
+#else
                 upstreams = tunnels.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+#endif
                 foreach (var direction in settings.Items.Where(item => item.Enabled))
                 {
                     var adapter = DiagnosticAdapter(direction);
@@ -466,7 +498,11 @@ namespace Commutator
                 try
                 {
                     foreach (var pair in upstreams)
+#if SINGBOX
+                        pair.Value.FallbackDns = fallbackDns[pair.Key];
+#else
                         pair.Value.FallbackDns = pair.Value.HasOwnDns ? Array.Empty<IPAddress>() : ReadFallbackDns(pair.Key);
+#endif
                     configured = settings;
                     rejectedAdapters = RejectedAdapters();
                     policy = new RoutingPolicy(settings, ServerRules, upstreams, policyCall, rejectedAdapters);
@@ -478,11 +514,7 @@ namespace Commutator
                 }
                 catch
                 {
-                    // Without a complete layout even a former direct exception may now be
-                    // protected. Reapply every invalidated host when the next plan succeeds.
-                    pendingPaths.UnionWith(bindings.Keys.Where(address => !endpoints.ContainsKey(address)));
-                    RevokeAfterFailure(() => InstallPolicy(new FilterPolicy(0, 0, TunnelAdapters(),
-                        new Dictionary<IPPrefix, uint>()), pendingPaths));
+                    CloseUnconfirmedPolicy();
                     throw;
                 }
                 fallbackIndex = PathIndex(policy.DecisionFor(policy.Fallback));
@@ -515,8 +547,20 @@ namespace Commutator
                 ApplyPaths(true);
                 if (WaitingForResolvers) return;
                 UpdateResolvers(newPolicy: true);
+#if SINGBOX
+                nativeInputs = inputs;
+#endif
                 policyReady = true;
             }
+        }
+
+        private void CloseUnconfirmedPolicy()
+        {
+            // Without a complete layout even a former direct exception may now be
+            // protected. Reapply every invalidated host when the next plan succeeds.
+            pendingPaths.UnionWith(bindings.Keys.Where(address => !endpoints.ContainsKey(address)));
+            RevokeAfterFailure(() => InstallPolicy(new FilterPolicy(0, 0, TunnelAdapters(),
+                new Dictionary<IPPrefix, uint>()), pendingPaths));
         }
 
         private void ReportNoGateway6()
@@ -964,7 +1008,7 @@ namespace Commutator
                 var direction = policy.ForName(name);
                 var decision = policy.DecisionFor(direction);
                 return new DnsSelection(Upstream(decision.Resolver), name, expectedIndex: PathIndex(decision),
-                    isFallback: direction == policy.Fallback);
+                    isFallback: direction == policy.Fallback, directionId: direction == null ? null : direction.Id);
             }
         }
 

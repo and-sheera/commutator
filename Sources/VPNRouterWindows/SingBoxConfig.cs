@@ -12,16 +12,51 @@ namespace Commutator
 {
     internal sealed partial class SplitRoutingSession
     {
+        // Compile immutable, ordered rules before allocating any ephemeral ports.
+        internal Dictionary<string, object>[] EnginePlan()
+        {
+            var lanes = policy.EngineLanes.Concat(new[] { policy.Fallback }).Select(lane =>
+            {
+                var rules = lane == null ? DirectionRules.Empty : policy.EngineRules(lane);
+                var decision = policy.DecisionFor(lane);
+                uint index = PathIndex(decision);
+                var resolver = Upstream(decision.Resolver);
+                return new {
+                    domains = rules.Domains,
+                    networks = rules.Networks.Select(IPPrefix.From).Concat(rules.Networks6).Select(net => net.ToString()).ToArray(),
+                    @interface = index == 0 ? null : index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    direct = index == direct.Index,
+                    dns = resolver != null && resolver.Index == index,
+                    ipv6 = index != 0 && PathIndex(policy.DecisionFor(lane, true)) == index &&
+                        (index != direct.Index || !gateway6.Missing)
+                };
+            }).ToArray();
+            var plan = ((object[])RoutingCore.Call("engine_plan", lanes)).Cast<Dictionary<string, object>>().ToArray();
+            if (plan.Length != lanes.Length) throw new InvalidDataException();
+            for (int i = 0; i < lanes.Length; i++)
+            {
+                var expected = lanes[i].dns ? lanes[i].@interface : null;
+                if (!Equals(plan[i]["resolver"], expected) || !Equals(plan[i]["exit4"], expected) ||
+                    !Equals(plan[i]["exit6"], lanes[i].ipv6 ? expected : null)) throw new InvalidDataException();
+            }
+            return plan;
+        }
+
         internal sealed partial class VirtualAdapter
         {
             private readonly Dictionary<uint, TcpListener> resolvers = new Dictionary<uint, TcpListener>();
             private readonly Dictionary<uint, string> exits = new Dictionary<uint, string>();
             private int dnsPort;
 
-            private string ResolverTag(RoutingDirection lane)
+            private string ResolverTag(uint index)
             {
-                var upstream = owner.Upstream(owner.policy.DecisionFor(lane).Resolver);
-                uint index = upstream == null ? 0 : upstream.Index;
+#if SINGBOX_TEST
+                if (TestExchange != null)
+                {
+                    TestPorts[index] = 55000 + (int)index;
+                    return "resolver-" + index;
+                }
+#endif
                 if (!resolvers.ContainsKey(index))
                 {
                     var listener = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true };
@@ -31,10 +66,12 @@ namespace Commutator
                 return "resolver-" + index;
             }
 
-            private string Outbound(RoutingDirection lane, bool ipv6)
+            private string Outbound(uint index, bool ipv6)
             {
-                uint index = owner.PathIndex(owner.policy.DecisionFor(lane, ipv6));
-                if (index == 0 || (ipv6 && index == owner.direct.Index && owner.gateway6.Missing)) return null;
+                if (index == 0) return null;
+#if SINGBOX_TEST
+                if (TestExchange != null) exits[index] = "test-" + index;
+#endif
                 if (!exits.ContainsKey(index))
                 {
                     if (!owner.protection.IsCurrentAdapter(index)) throw new IOException();
@@ -47,19 +84,18 @@ namespace Commutator
                 return "exit-" + index;
             }
 
-            private void AddRoute(List<object> rules, IPPrefix pool, RoutingDirection lane, DirectionRules match)
+            private void AddRoute(List<object> rules, IPPrefix pool, Dictionary<string, object> lane,
+                object[] domains, bool last)
             {
-                string[] networks = match == null ? new string[0] : pool.IsIPv6
-                    ? match.Networks6.Select(prefix => prefix.ToString()).ToArray()
-                    : match.Networks.Select(net => IPPrefix.From(net).ToString()).ToArray();
-                if (match != null && networks.Length == 0 && match.Domains.Length == 0) return;
+                var networks = (object[])lane[pool.IsIPv6 ? "networks6" : "networks4"];
+                if (!last && networks.Length == 0 && domains.Length == 0) return;
                 // The original destination is a domain after FakeIP reverse lookup.
                 // The TUN source still identifies the requested address family.
                 var rule = new Dictionary<string, object> { { "inbound", "aliases" },
                     { "source_ip_cidr", new[] { pool.ToString() } } };
-                if (match != null && match.Domains.Length > 0) rule.Add("domain_suffix", match.Domains);
+                if (domains.Length > 0) rule.Add("domain_suffix", domains);
                 if (networks.Length > 0) rule.Add("ip_cidr", networks);
-                string outbound = Outbound(lane, pool.IsIPv6);
+                string outbound = Outbound(Convert.ToUInt32(lane[pool.IsIPv6 ? "exit6" : "exit4"]), pool.IsIPv6);
                 rule.Add("action", outbound == null ? "reject" : "route");
                 if (outbound != null)
                 {
@@ -85,16 +121,20 @@ namespace Commutator
             {
                 var dnsRules = new List<object>();
                 var routes = new List<object>();
-                foreach (var lane in owner.policy.EngineLanes)
+                var plan = owner.EnginePlan();
+                foreach (var lane in plan)
                 {
-                    var match = owner.policy.EngineRules(lane);
-                    if (match.Domains.Length != 0)
-                        dnsRules.Add(new { domain_suffix = match.Domains, action = "route", server = ResolverTag(lane) });
-                    foreach (var pool in pools) AddRoute(routes, pool, lane, match);
+                    var domains = (object[])lane["domains"];
+                    if (domains.Length != 0)
+                        dnsRules.Add(new { domain_suffix = domains, action = "route",
+                            server = ResolverTag(Convert.ToUInt32(lane["resolver"])) });
+                    foreach (var pool in pools) AddRoute(routes, pool, lane, domains, lane == plan.Last());
                 }
-                foreach (var pool in pools) AddRoute(routes, pool, owner.policy.Fallback, null);
-                var finalDns = ResolverTag(owner.policy.Fallback);
+                var finalDns = ResolverTag(Convert.ToUInt32(plan.Last()["resolver"]));
                 var ports = resolvers.ToDictionary(pair => pair.Key, pair => ((IPEndPoint)pair.Value.LocalEndpoint).Port);
+#if SINGBOX_TEST
+                if (TestExchange != null) ports = TestPorts;
+#endif
                 return RenderConfiguration(name, dnsPort, pools, ports, exits, finalDns, dnsRules, routes);
             }
 
@@ -121,7 +161,7 @@ namespace Commutator
                     new { inbound = "system-dns", domain = new[] { probe }, query_type = new[] { "A" },
                         action = "predefined", rcode = "NOERROR", answer = new[] { probe + ". 0 IN A " + ProbeAddress } },
                     new { inbound = "system-dns", query_type = new[] { "A", "AAAA" },
-                        action = "route", server = "synthetic" }
+                        action = "route", server = "synthetic", rewrite_ttl = 1 }
                 };
                 var routes = new List<object> {
                     new { inbound = "system-dns", action = "hijack-dns" },

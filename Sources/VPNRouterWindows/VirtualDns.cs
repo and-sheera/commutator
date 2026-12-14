@@ -59,8 +59,8 @@ namespace Commutator
                         .Select(ip => ip.ToString())).Distinct().ToArray();
                 try
                 {
-                    OpenVirtualTable(0, new[] { "198.19.0.0/16", "198.18.0.0/16" }, occupied, memory.Virtual4);
-                    OpenVirtualTable(1, new[] { "fd00:face::/112", "fd01:face::/112" }, occupied, memory.Virtual6);
+                    OpenVirtualTable(0, new[] { "198.19.0.0/16", "198.18.0.0/16" }, occupied);
+                    OpenVirtualTable(1, new[] { "fd00:face::/112", "fd01:face::/112" }, occupied);
                     virtualEpoch = new object();
                     virtualPolicy = policy;
                     confirmVirtual = confirm;
@@ -70,17 +70,24 @@ namespace Commutator
             }
         }
 
-        private void OpenVirtualTable(int family, string[] pools, string[] occupied, string snapshot)
+        private void OpenVirtualTable(int family, string[] pools, string[] occupied)
         {
 #if SINGBOX
             // The core only checks pool collisions. sing-box owns all leases.
-            snapshot = "new";
+            string snapshot = "new";
+#else
+            string snapshot = family == 0 ? memory.Virtual4 : memory.Virtual6;
 #endif
             Dictionary<string, object> info;
             var table = RoutingCore.VirtualTable.Candidate(null, new { pools, occupied, snapshot }, out info);
             if (table == null)
             {
-                if (snapshot != "new") throw new OpenVpnSessionException("Не удалось восстановить виртуальные адреса.");
+#if SINGBOX
+                if (memory.Leases[family].Length != 3)
+#else
+                if (snapshot != "new")
+#endif
+                    throw new OpenVpnSessionException("Не удалось восстановить виртуальные адреса.");
                 virtualPools[family] = null;
                 return;
             }

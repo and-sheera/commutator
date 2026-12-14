@@ -212,7 +212,16 @@ namespace Commutator
         public readonly Dictionary<IPAddress, DnsAddressBinding> Sites = new Dictionary<IPAddress, DnsAddressBinding>();
         public readonly Dictionary<string, DirectionRules> Rules = new Dictionary<string, DirectionRules>(StringComparer.OrdinalIgnoreCase);
 #if FAKEIP
+#if SINGBOX
+        internal readonly RoutingCheckpoint.LeasePages[] Pages = {
+            new RoutingCheckpoint.LeasePages(), new RoutingCheckpoint.LeasePages()
+        };
+        internal readonly System.Text.StringBuilder[] Leases = {
+            new System.Text.StringBuilder("new"), new System.Text.StringBuilder("new")
+        };
+#else
         internal string Virtual4 = "new", Virtual6 = "new";
+#endif
         internal bool CanCheckpoint { get { return save != null; } }
 #endif
         private readonly Action<RoutingMemory> save;

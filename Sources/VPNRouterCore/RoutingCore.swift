@@ -108,3 +108,43 @@ enum CoreCall {
         return value
     }
 }
+
+/// Keep the ABI private and share only the engine's immutable routing inputs.
+public struct EngineLane: Encodable {
+    let domains: [String]
+    let networks: [String]
+    let interface: String?
+    let direct: Bool
+    let dns: Bool
+    let ipv6 = false
+
+    public init(domains: [String], networks: [String], interface: String?, direct: Bool, dns: Bool) {
+        self.domains = domains
+        self.networks = networks
+        self.interface = interface
+        self.direct = direct
+        self.dns = dns
+    }
+
+    public struct Rule: Decodable {
+        public let domains: [String]
+        public let networks4: [String]
+        public let exit4: String?
+        public let exit6: String?
+        public let resolver: String?
+    }
+
+    public static func compile(_ lanes: [EngineLane]) throws -> [Rule] {
+        let rules = try CoreCall.run("engine_plan", lanes, as: [Rule].self)
+        guard rules.count == lanes.count, !rules.isEmpty else {
+            throw RouterErrorInfo(.routingFailure, "Не удалось получить план маршрутизации")
+        }
+        for (lane, rule) in zip(lanes, rules) {
+            let expected = lane.dns ? lane.interface : nil
+            guard rule.exit4 == expected, rule.resolver == expected, rule.exit6 == nil else {
+                throw RouterErrorInfo(.routingFailure, "Не подтверждён интерфейс DNS")
+            }
+        }
+        return rules
+    }
+}

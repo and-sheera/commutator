@@ -1080,6 +1080,7 @@ actor RouterCoordinator {
         native.stop()
         nativeFailed = true
         blocked.lanes[0].interface = nil
+        blocked.directPeers.removeAll()
         containNativeFailure(blocked)
         status.protection = .error
         status.lastError = .init(.routingFailure, "sing-box остановился. Перевключите маршрутизацию.")
@@ -1100,6 +1101,7 @@ actor RouterCoordinator {
         }
         var blocked = state
         blocked.lanes.insert(PolicyLane(addresses: [NativePlan.reserved]), at: 0)
+        blocked.directPeers.removeAll()
         var validated = false
         do {
             let plan = try nativePlan(for: state)
@@ -1115,6 +1117,7 @@ actor RouterCoordinator {
             }
             var next = blocked
             next.lanes[0].interface = native.interface
+            next.directPeers = state.directPeers
             if !replace && next == policy { return }
             try routes.reconcile(next)
             if replace {
@@ -1137,6 +1140,7 @@ actor RouterCoordinator {
             } else if var previous = policy, previous.lanes.first?.addresses == [NativePlan.reserved] {
                 // A conflicting candidate must never add routes, even during rollback.
                 previous.lanes[0].interface = nil
+                previous.directPeers.removeAll()
                 containNativeFailure(previous)
             }
             status.protection = .error
