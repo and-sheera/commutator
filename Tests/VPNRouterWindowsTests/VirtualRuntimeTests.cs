@@ -149,8 +149,80 @@ namespace Commutator
             }
         }
 
+        private static void ChecksWorkVirtualPath()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            foreach (string kind in new[] { "host", "network", "domain" })
+            foreach (bool pushed in new[] { false, true })
+            {
+                bool domain = kind == "domain";
+                if (domain && pushed) continue;
+                var real = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
+                int width = ipv6 ? 128 : 32;
+                int prefix = kind == "network" ? width - 1 : width;
+                string rule = domain ? RoutingTrial.Work : real + "/" + prefix;
+                using (var trial = new RoutingTrial(memory: new RoutingMemory(value => { }),
+                    socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, real)))
+                {
+                    var work = new DnsUpstream(3) { Connected = true, SupportsIPv6 = true,
+                        AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
+                    if (pushed) work.ServerRules = DirectionRules.Parse(rule);
+                    var settings = new RoutingDirections("personal", new[] {
+                        new RoutingDirection("work", "Работа", true, "work.ovpn", pushed ? "" : rule),
+                        new RoutingDirection("personal", "Личный", true, "personal.ovpn", "")
+                    });
+                    var paths = new Dictionary<string, DnsUpstream> {
+                        { "work.ovpn", work },
+                        { "personal.ovpn", new DnsUpstream(65) { Connected = true, SupportsIPv6 = true,
+                            AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } } }
+                    };
+                    var session = trial.Session;
+                    session.Configure(settings, paths);
+                    // Do not stub the egress as always available. Split OpenVPN
+                    // has no default route and needs its own row for this IP.
+                    Func<IPAddress, uint, bool> available = (ip, index) =>
+                        trial.Network.BestRouteOnInterface(ip, index).UsesAdapter(index);
+                    session.AttachVirtualAdapter(available);
+                    Func<IPAddress, uint> send = alias => session.VirtualPacket(VirtualDatagram(alias, true),
+                        (ep, tcp, index) => tcp && ep.Address.Equals(real));
+                    IPAddress other = null;
+                    if (domain)
+                    {
+                        other = VirtualQuery(trial, RoutingTrial.Personal, ipv6);
+                        Equal("65", send(other).ToString());
+                        trial.Network.FailNextAdd = real;
+                        VirtualQuery(trial, RoutingTrial.Work, ipv6, true);
+                        CheckStats(trial, "FakeIpStats", "lastRefusal=path");
+                        Equal("0", trial.Network.Paths[real]);
+                        Equal("65", send(other).ToString());
+                    }
+                    else Equal(prefix.ToString(), trial.Network.BestRouteOnInterface(real, 3).Prefix.ToString());
+
+                    var name = domain ? RoutingTrial.Work : RoutingTrial.Personal;
+                    Equal(domain ? "3" : "65", session.SelectUpstream(name).Index.ToString());
+                    var first = VirtualQuery(trial, name, ipv6);
+                    Equal("0", trial.Network.Paths[real]);
+                    Equal(prefix.ToString(), trial.Network.BestRouteOnInterface(real, 3).Prefix.ToString());
+                    Equal("3", send(first).ToString());
+                    Equal("0", send(real).ToString());
+                    if (other != null) Equal("65", send(other).ToString());
+
+                    session.Configure(settings, paths);
+                    session.AttachVirtualAdapter(available);
+                    Equal("3", send(first).ToString());
+                    Equal("0", trial.Network.Paths[real]);
+                    if (other != null) Equal("65", send(other).ToString());
+                    trial.Advance(61);
+                    session.MaintainBindings();
+                    Equal("0", send(first).ToString());
+                    Equal(domain ? "-1" : prefix.ToString(), trial.Network.BestRouteOnInterface(real, 3).Prefix.ToString());
+                }
+            }
+        }
+
         private static void ChecksTcpReasons()
         {
+            ChecksWorkVirtualPath();
             foreach (bool pushed in new[] { false, true })
             using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
                 socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, IPAddress.Parse("203.0.113.42"))))

@@ -113,6 +113,37 @@ namespace Commutator
             }
         }
 
+        private bool IsVirtualClaim(IPAddress address)
+        {
+            Binding binding;
+            return bindings.TryGetValue(address, out binding) && binding.Dns.HasLiveNames &&
+                NeedsVirtualAddress(address);
+        }
+
+        // A split tunnel may have no default route. A name rule needs the same
+        // host route as ordinary routing, while WFP keeps the real IP closed.
+        private ManagedRoute? VirtualTunnelRoute(IPAddress address, string name)
+        {
+            bool ipv6 = IPPrefix.Host(address).IsIPv6;
+            var decision = policy.DecisionFor(policy.ForAddress(address, name), ipv6);
+            if (decision.Reason != RouteReason.Normal) return null;
+            uint index = PathIndex(decision);
+            if (index == 0 || index == direct.Index || index == (ipv6 ? fallbackIndex6 : fallbackIndex)) return null;
+            ManagedRoute route;
+            if (!TryRoute(address, index, IPPrefix.HostPrefix(address), out route)) return null;
+            return route;
+        }
+
+        private IEnumerable<ManagedRoute> VirtualTunnelRoutes(IPAddress address)
+        {
+            if (!IsVirtualClaim(address)) yield break;
+            foreach (var name in bindings[address].Dns.LiveNames)
+            {
+                var route = VirtualTunnelRoute(address, name);
+                if (route.HasValue) yield return route.Value;
+            }
+        }
+
         private uint VirtualPath(string name, IPAddress real)
         {
             string reason;
@@ -176,6 +207,20 @@ namespace Commutator
                     old.Dispose();
                 }
                 if (ApplyPaths(false, affected)) UpdateResolvers();
+                // Another name can require an additional tunnel even if the
+                // application block did not change. Do not close the first flow.
+                var required = new HashSet<ManagedRoute>();
+                foreach (var item in items)
+                {
+                    if (!item.Virtual || item.Rejected != null || item.Stop.IsCancellationRequested) continue;
+                    foreach (var address in item.Addresses)
+                    {
+                        if (bindings[address].Path != AddressPath.Blocked || pendingPaths.Contains(address)) continue;
+                        var route = VirtualTunnelRoute(address, item.Selection.Name);
+                        if (route.HasValue) required.Add(route.Value);
+                    }
+                }
+                foreach (var route in required) CheckRoute(route);
             }
             finally
             {

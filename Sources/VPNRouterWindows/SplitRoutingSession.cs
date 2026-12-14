@@ -1544,6 +1544,11 @@ namespace Commutator
 
             // A learned host can override a static host route from a lower direction.
             wantedRoutes.RemoveWhere(route => HostRouteChanged(route, hostPaths));
+#if FAKEIP
+            // Restore the bound routes before accepting packets for cached aliases.
+            foreach (var pair in hostPaths.Where(pair => pair.Value == AddressPath.Blocked))
+                wantedRoutes.UnionWith(VirtualTunnelRoutes(pair.Key));
+#endif
             foreach (var pair in hostPaths.Where(pair => pair.Value.Index != 0))
                 want(pair.Key, pair.Value.Index, IPPrefix.HostPrefix(pair.Key));
 
@@ -1553,10 +1558,19 @@ namespace Commutator
                 CheckRoute(route);
         }
 
-        private static bool HostRouteChanged(ManagedRoute route, Dictionary<IPAddress, AddressPath> paths)
+        private bool HostRouteChanged(ManagedRoute route, Dictionary<IPAddress, AddressPath> paths)
         {
             AddressPath path;
-            return route.IsHost && paths.TryGetValue(route.Address, out path) && (path == null || path.Index != route.Index);
+            if (!route.IsHost || !paths.TryGetValue(route.Address, out path)) return false;
+#if FAKEIP
+            // A WFP block for applications must not withdraw a configured /32 or
+            // /128 that the service itself needs on the selected tunnel.
+            uint configuredIndex;
+            if (path == AddressPath.Blocked && IsVirtualClaim(route.Address) &&
+                networks.TryGetValue(IPPrefix.Host(route.Address), out configuredIndex) &&
+                configuredIndex == route.Index) return false;
+#endif
+            return path == null || path.Index != route.Index;
         }
 
         private void ReplaceHostRoutes(Dictionary<IPAddress, AddressPath> changes)
