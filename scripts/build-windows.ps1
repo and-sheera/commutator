@@ -2,6 +2,7 @@
     [switch]$Test,
     [switch]$TestFakeIp,
     [switch]$FakeIpPreview,
+    [switch]$SingBoxPreview,
     [switch]$Package,
     [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
     [string]$Target = 'x86_64-pc-windows-msvc',
@@ -12,9 +13,14 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $features = @()
+if ($SingBoxPreview) {
+    if ($FakeIpPreview) { throw 'Выберите один вариант FakeIP.' }
+    $FakeIpPreview = $true
+}
 if ($FakeIpPreview) {
     if ($TestFakeIp -or $Package -or $Test -or $OutputDirectory) { throw 'Для пробной сборки FakeIP нужен отдельный каталог.' }
     $OutputDirectory = Join-Path $projectRoot 'Build\WindowsFakeIpPreview'
+    if ($SingBoxPreview) { $OutputDirectory = Join-Path $projectRoot 'Build\WindowsSingBoxPreview' }
     $features = @('--features', 'fakeip')
 }
 if ($TestFakeIp) {
@@ -125,10 +131,28 @@ if ($FakeIpPreview -or $TestFakeIp) {
     $arguments += '/define:FAKEIP'
     $arguments += Join-Path $sources 'VirtualDns.cs'
     $arguments += Join-Path $sources 'VirtualFlow.cs'
-    $arguments += Join-Path $sources 'VirtualAdapter.cs'
-    $arguments += Join-Path $sources 'VirtualTcp.cs'
     $arguments += Join-Path $sources 'VirtualFilters.cs'
-    $arguments += Join-Path $sources 'VirtualWintun.cs'
+    if ($SingBoxPreview) {
+        $engine = Join-Path $projectRoot 'local\build-tools\sing-box-1.14.9\sing-box-1.14.9-windows-amd64'
+        $hashes = @{
+            'sing-box.exe' = '3B05BED4DCBFCAF2CEA3DE786486D8BCC0354582B104A31DB67C3A7C27FF9B2C'
+            'libcronet.dll' = '605AF9EFEB8DAEAB3926F6C3F34E0F075EDF31645E2952BE2E2A5DCA13A97FC2'
+        }
+        foreach ($name in $hashes.Keys) {
+            $file = Join-Path $engine $name
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $hashes[$name]) {
+                throw "Не совпала контрольная сумма $name."
+            }
+            $arguments += "/resource:$file,Commutator.$name"
+        }
+        $arguments += '/define:SINGBOX'
+        $arguments += Join-Path $sources 'SingBoxAdapter.cs'
+        $arguments += Join-Path $sources 'SingBoxRelay.cs'
+    } else {
+        $arguments += Join-Path $sources 'VirtualAdapter.cs'
+        $arguments += Join-Path $sources 'VirtualTcp.cs'
+        $arguments += Join-Path $sources 'VirtualWintun.cs'
+    }
     $arguments += Join-Path $sources 'VirtualLink.cs'
     $arguments += Join-Path $sources 'VirtualRuntime.cs'
     $arguments += Join-Path $sources 'VirtualDiagnostics.cs'

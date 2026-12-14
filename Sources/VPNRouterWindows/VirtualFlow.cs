@@ -4,12 +4,15 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+#if SINGBOX
+using System.Threading.Tasks;
+#endif
 
 namespace Commutator
 {
     internal sealed partial class SplitRoutingSession
     {
-        private sealed class VirtualTarget
+        internal sealed class VirtualTarget
         {
             public readonly string Name;
             public readonly uint Index;
@@ -58,7 +61,7 @@ namespace Commutator
             foreach (var flow in virtualFlows.ToArray()) flow.Maintain(open);
         }
 
-        internal sealed class VirtualFlow : IDisposable
+        internal sealed partial class VirtualFlow : IDisposable
         {
             private readonly SplitRoutingSession owner;
             private readonly IVirtualConnector connector;
@@ -85,17 +88,34 @@ namespace Commutator
             internal const int Closed = -1, WouldBlock = -2;
             private bool opening = true;
 
+#if SINGBOX
+            internal static async Task<VirtualFlow> OpenTarget(SplitRoutingSession owner, Func<VirtualTarget> resolve,
+                IVirtualConnector connector, VirtualAdapter reader)
+#else
             internal static VirtualFlow Open(SplitRoutingSession owner, byte[] packet, IVirtualConnector connector,
                 VirtualAdapter reader = null)
+            {
+                return OpenTarget(owner, () => owner.VirtualDestination(packet), connector, reader);
+            }
+
+            internal static VirtualFlow OpenTarget(SplitRoutingSession owner, Func<VirtualTarget> resolve,
+                IVirtualConnector connector, VirtualAdapter reader)
+#endif
             {
                 VirtualFlow flow;
                 lock (owner.gate)
                 {
                     if (reader != null && owner.virtualAdapter != reader) return null;
-                    var target = owner.VirtualDestination(packet);
+                    var target = resolve();
                     if (target == null || owner.virtualFlows.Any(existing =>
                         existing.target.Tcp == target.Tcp && existing.target.Client.Equals(target.Client) &&
-                        existing.target.Destination.Equals(target.Destination))) return null;
+                        existing.target.Destination.Equals(target.Destination)))
+                    {
+#if SINGBOX
+                        owner.diagnostics.VirtualConnectFailed();
+#endif
+                        return null;
+                    }
 
                     // Reserve the tuple and socket before connecting. Revocation can
                     // then cancel even a pending connect, without holding up DNS.
@@ -107,7 +127,11 @@ namespace Commutator
                 bool ready = false;
                 try
                 {
-                    ready = flow.Connect(packet);
+#if SINGBOX
+                    ready = await flow.Connect(resolve).ConfigureAwait(false);
+#else
+                    ready = flow.Connect(resolve);
+#endif
                     return ready ? flow : null;
                 }
                 catch (SocketException) { return null; }
@@ -125,7 +149,11 @@ namespace Commutator
                 }
             }
 
-            private bool Connect(byte[] packet)
+#if SINGBOX
+            private async Task<bool> Connect(Func<VirtualTarget> resolve)
+#else
+            private bool Connect(Func<VirtualTarget> resolve)
+#endif
             {
                 lock (owner.gate)
                 {
@@ -134,16 +162,36 @@ namespace Commutator
                     revoke = connector.Reserve(socket, Copy(target.Remote), target.Tcp, target.Index);
                     if (revoke == null || !socket.IsBound || !socket.ExclusiveAddressUse) return false;
                 }
+#if SINGBOX
+                // Do not occupy a worker per slow SYN. The reservation stays live
+                // until Dispose revokes it, including on timeout or policy change.
+                var connecting = Task.Factory.FromAsync(socket.BeginConnect, socket.EndConnect,
+                    (EndPoint)Copy(target.Remote), null);
+                using (var deadline = new System.Threading.CancellationTokenSource())
+                {
+                    if (await Task.WhenAny(connecting, Task.Delay(10000, deadline.Token)).ConfigureAwait(false) != connecting)
+                    {
+                        Dispose();
+                        await connecting.ConfigureAwait(false);
+                        return false;
+                    }
+                    deadline.Cancel();
+                    await connecting.ConfigureAwait(false);
+                }
+#else
                 if (!connector.Connect(socket, Copy(target.Remote), target.Tcp, target.Index)) return false;
+#endif
                 lock (owner.gate)
                 {
                     if (closed || !socket.Connected) return false;
-                    var current = owner.VirtualDestination(packet);
+                    var current = resolve();
                     if (current == null || current.Index != target.Index || current.Name != target.Name ||
                         current.Tcp != target.Tcp || !current.Client.Equals(target.Client) ||
                         !current.Destination.Equals(target.Destination) || !current.Remote.Equals(target.Remote))
                         return false;
+#if !SINGBOX
                     socket.Blocking = false;
+#endif
                     opening = false;
                     if (!Valid()) return false;
                     owner.diagnostics.VirtualOpened(target.Tcp);

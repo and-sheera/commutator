@@ -45,7 +45,11 @@ namespace Commutator
                     DetachVirtualAdapter();
                     diagnostics.VirtualState("failed");
                     stop.ThrowIfCancellationRequested();
+#if SINGBOX
+                    throw new OpenVpnSessionException("Не удалось подготовить адаптер FakeIP с sing-box.");
+#else
                     throw new OpenVpnSessionException("Не удалось подготовить виртуальный адаптер FakeIP.");
+#endif
                 }
             }
         }
@@ -57,7 +61,11 @@ namespace Commutator
                 while (!stop.IsCancellationRequested && reader.Poll())
                 {
                     if (reader.MoreWork) await Task.Yield();
+#if SINGBOX
+                    else await Task.Delay(250, stop).ConfigureAwait(false);
+#else
                     else await Task.Delay(10, stop).ConfigureAwait(false);
+#endif
                 }
             }
             catch (TaskCanceledException) { }

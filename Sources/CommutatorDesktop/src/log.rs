@@ -516,6 +516,10 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                     e.field("tcp="),
                     e.field("udp=")
                 );
+                #[cfg(windows)]
+                if e.field("engine=") == "sing-box-1.14.9" {
+                    title.push_str(" · sing-box 1.14.9");
+                }
                 let mut pressure = false;
                 for (key, label) in [
                     ("tcpLimited=", "SYN сверх лимита TCP"),

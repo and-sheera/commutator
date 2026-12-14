@@ -63,7 +63,11 @@ namespace Commutator
             var status = string.Format(CultureInfo.InvariantCulture,
                 "{0:yyyy-MM-dd HH:mm:ss.fff} UTC FakeIpStats generation={1} state={2} issued={3} refused={4} tcp={5} udp={6} " +
                 "connectFailed={7} sentBytes={8} receivedBytes={9} lastRefusalFamily={10} lastRefusal={11} " +
+#if SINGBOX
+                "tcpLimited={12} udpLimited={13} udpRingDrops={14} engine=sing-box-1.14.9",
+#else
                 "tcpLimited={12} udpLimited={13} udpRingDrops={14}",
+#endif
                 DateTime.UtcNow, generation, virtualState, issued, refused, tcpOpened, udpOpened, failed, sent, received,
                 lastFamily, lastRefusal, tcpLimited, udpLimited, ringDrops);
             return new[] { status }.Concat(tcpDetails);

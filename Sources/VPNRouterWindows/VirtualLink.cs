@@ -116,6 +116,10 @@ namespace Commutator
     {
         private readonly HashSet<IPPrefix> guardedPools = new HashSet<IPPrefix>();
 
+#if SINGBOX
+        internal ulong VirtualLuid(uint index) { return Luid(index); }
+#endif
+
         internal Action ProtectPools(IPPrefix[] pools, ulong luid, uint index)
         {
             if (Luid(index) != luid) throw new InvalidOperationException();
@@ -168,36 +172,68 @@ namespace Commutator
                 var connector = new LeakProtection.VirtualConnector(filters);
                 AttachVirtualAdapter(connector.Available);
                 measured("выбор пулов");
+#if !SINGBOX
                 VirtualWintun device = null;
+#endif
                 try
                 {
                     var pools = virtualPools.Where(p => p.HasValue).Select(p => p.Value).ToArray();
                     if (pools.Length == 0) throw new InvalidOperationException();
                     stop.ThrowIfCancellationRequested();
+#if SINGBOX
+                    var reader = new VirtualAdapter(this, connector);
+                    virtualAdapter = reader;
+                    uint index = reader.Start(catalog, pools, stop);
+                    ulong luid = filters.VirtualLuid(index);
+                    measured("sing-box 1.14.9 · gVisor");
+#else
                     ulong luid;
                     device = VirtualWintun.Create(catalog, out luid);
                     uint index = WindowsIPv4.VirtualIndex(luid);
                     measured("создание Wintun");
+#endif
                     withdrawPools = filters.ProtectPools(pools, luid, index);
                     measured("защита WFP");
+#if SINGBOX
+                    // The TUN owner has already assigned the host addresses.
+                    foreach (var pool in pools)
+                    {
+                        stop.ThrowIfCancellationRequested();
+                        var route = WindowsIPv4.VirtualRoute(pool, index);
+                        if (!filters.IsCurrentAdapter(index) || WindowsIPv4.AddRoute(route) != 0 ||
+                            !WindowsIPv4.RouteExists(route)) throw new InvalidOperationException();
+                    }
+#else
                     WindowsIPv4.InstallVirtualPools(pools, luid, index, stop);
+#endif
                     measured("адреса и маршруты");
                     confirmAlias = alias =>
                     {
                         IPAddress source;
                         var pool = virtualPools[IPPrefix.Host(alias).IsIPv6 ? 1 : 0];
                         return pool.HasValue && pool.Value.Contains(alias) && !pool.Value.Address.Equals(alias) &&
+#if SINGBOX
+                            reader.Alive &&
+#endif
                             filters.IsCurrentAdapter(index) &&
                             WindowsIPv4.BestRouteOnInterface(alias, 0, out source).UsesAdapter(index, pool.Value.Prefix) &&
                             pool.Value.Address.Equals(source);
                     };
                     stop.ThrowIfCancellationRequested();
+#if SINGBOX
+                    return reader;
+#else
                     return new VirtualAdapter(this, device, connector, pools.Select(p => p.Address).ToArray());
+#endif
                 }
                 catch
                 {
+#if SINGBOX
+                    DetachVirtualAdapter();
+#else
                     try { DetachVirtualAdapter(); }
                     finally { if (device != null) device.Dispose(); }
+#endif
                     throw;
                 }
             }

@@ -7,6 +7,7 @@
     [switch]$Test,
     [switch]$AcceptanceFixtures,
     [switch]$FakeIpPreview,
+    [switch]$SingBoxPreview,
     [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
     [string]$DesktopTarget = 'x86_64-pc-windows-msvc'
 )
@@ -40,22 +41,33 @@ foreach ($key in 'OpenVPN', 'AmneziaWG', 'Xray', 'TAP') {
     $inputs[$key] = $file
 }
 
-if ($FakeIpPreview -and $AcceptanceFixtures) { throw 'Проверочные пакеты отката собираются отдельно от FakeIP.' }
-$application = & (Join-Path $PSScriptRoot 'build-windows.ps1') -Target $DesktopTarget -FakeIpPreview:$FakeIpPreview
+if (($FakeIpPreview -or $SingBoxPreview) -and $AcceptanceFixtures) { throw 'Проверочные пакеты отката собираются отдельно от FakeIP.' }
+$application = & (Join-Path $PSScriptRoot 'build-windows.ps1') -Target $DesktopTarget -FakeIpPreview:$FakeIpPreview -SingBoxPreview:$SingBoxPreview
+if ($SingBoxPreview) { $FakeIpPreview = $true }
 $desktop = & (Join-Path $PSScriptRoot 'build-desktop-windows.ps1') -Target $DesktopTarget
 # The package ships the license text of every Rust crate the core and the window link.
 $licenses = Join-Path $PSScriptRoot 'third-party-licenses.ps1'
 $build = Split-Path -Parent $application
 $licenseFile = Join-Path $project 'THIRD_PARTY_LICENSES.txt'
 if ($FakeIpPreview) {
-    & pwsh -NoProfile -File $licenses -FakeIpPreview | Out-Host
+    & pwsh -NoProfile -File $licenses -FakeIpPreview -SingBoxPreview:$SingBoxPreview | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать лицензии пробной версии.' }
     $licenseFile = Join-Path $build 'THIRD_PARTY_LICENSES.txt'
 }
-& $licenses -Check -Target $DesktopTarget -FakeIpPreview:$FakeIpPreview
+& $licenses -Check -Target $DesktopTarget -FakeIpPreview:$FakeIpPreview -SingBoxPreview:$SingBoxPreview
+if ($SingBoxPreview) {
+    $notice = Join-Path $project 'local\build-tools\sing-box-1.14.9\sing-box-1.14.9-windows-amd64\LICENSE'
+    Add-Content -LiteralPath $licenseFile -Encoding UTF8 -Value @(
+        ''
+        'sing-box v1.14.9 (unmodified Windows amd64 release)'
+        'Source: https://github.com/SagerNet/sing-box/tree/v1.14.9'
+        (Get-Content -Raw -LiteralPath $notice -Encoding UTF8)
+    )
+}
 $packageName = 'Commutator-Setup-x64.exe'
 $output = Join-Path $build $packageName
 if ($FakeIpPreview) { $output = Join-Path $build 'Commutator-FakeIP-Setup-x64.exe' }
+if ($SingBoxPreview) { $output = Join-Path $build 'Commutator-SingBox-Setup-x64.exe' }
 $stage = Join-Path $build ('installer-input-' + [guid]::NewGuid().ToString('N'))
 $payloadDirectory = Join-Path $stage 'payload'
 $openVpn = Join-Path $stage 'OpenVPN'

@@ -31,7 +31,8 @@ namespace Commutator
         private const string RuntimeConfigFile = "client.ovpn";
         private const string RuntimeLogFile = "openvpn.log";
         private static readonly string[] RuntimeFiles = { OpenVpnProfile.AuthFile, OpenVpnProfile.KeyFile, RuntimeConfigFile, RuntimeLogFile,
-            OpenVpnTapDns.FileName, OpenVpnTapDns.FileName + ".tmp", XrayTunnel.RuntimeConfigFile };
+            OpenVpnTapDns.FileName, OpenVpnTapDns.FileName + ".tmp", XrayTunnel.RuntimeConfigFile,
+            "sing-box.exe", "libcronet.dll", "sing-box.json" };
         private readonly string catalog;
 
         public VpnProfiles(string catalog)
