@@ -60,6 +60,47 @@ fn datagram(dst: IpAddr, protocol: Protocol) -> Vec<u8> {
     packet
 }
 
+#[test]
+fn bridge_requires_the_approved_pair_and_an_intact_snapshot() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::{Value, json};
+    let ask = |operation: &str, input: &Value| -> Value {
+        serde_json::from_str(&commutator_routing::call(operation, &input.to_string())).unwrap()
+    };
+    let (query, answer) = sample("a.test", &["203.0.113.42"]);
+    let mut request = json!({
+        "pool":"198.18.0.0/24", "occupied":[], "now":10, "snapshot":"new",
+        "name":"b.test", "real":"203.0.113.42",
+        "query":STANDARD.encode(query), "message":STANDARD.encode(answer)
+    });
+    let denied = ask("fakeip_answer", &request);
+    assert!(denied["error"].is_string() && !denied.to_string().contains(".test"));
+    request["name"] = json!("a.test");
+    request["real"] = json!("203.0.113.43");
+    assert!(ask("fakeip_answer", &request)["error"].is_string());
+    request["real"] = json!("203.0.113.42");
+    let mut dns = request.clone();
+    let issued = ask("fakeip_answer", &request);
+    request["snapshot"] = issued["ok"]["snapshot"].clone();
+    request["message"] = json!(STANDARD.encode(datagram(ip("198.18.0.1"), Protocol::Tcp)));
+    assert_eq!(ask("fakeip_packet", &request)["ok"]["name"], "a.test");
+    request["occupied"] = json!(["198.18.0.4/32"]);
+    assert!(ask("fakeip_packet", &request)["error"].is_string());
+    request["occupied"] = json!([]);
+    for state in [
+        json!(["198.18.0.0/24", 0, {"198.18.0.1": {"name":"a.test", "real":"203.0.113.42","expires":20}}]),
+        json!(["198.18.0.0/24", 1, {"198.18.0.1": {"name":"a.test", "real":"127.0.0.1","expires":20}}]),
+        json!(["198.18.0.0/24", u64::MAX, {}]),
+        json!(["198.19.0.0/24", 0, {}]),
+        json!(null),
+    ] {
+        request["snapshot"] = json!(STANDARD.encode(state.to_string()));
+        assert!(ask("fakeip_packet", &request)["error"].is_string());
+        dns["snapshot"] = request["snapshot"].clone();
+        assert!(ask("fakeip_answer", &dns)["error"].is_string());
+    }
+}
+
 fn paths() -> Policy {
     let mut policy = Policy::new(3, Some(2));
     policy.add_domain(1, "a.test".into());

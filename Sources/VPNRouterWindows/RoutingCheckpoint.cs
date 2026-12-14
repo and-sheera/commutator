@@ -26,11 +26,19 @@ namespace Commutator
             try
             {
                 var data = resume ? read() : null;
+#if FAKEIP_TEST
+                if (resume && data == null) throw new InvalidDataException();
+#endif
                 if (data != null)
                 {
                     using (var stream = new MemoryStream(ProtectedData.Unprotect(data, scope, DataProtectionScope.CurrentUser)))
                     using (var reader = new BinaryReader(stream))
                     {
+#if FAKEIP_TEST
+                        if (reader.ReadInt32() != -1) throw new InvalidDataException();
+                        memory.Virtual4 = reader.ReadString();
+                        memory.Virtual6 = reader.ReadString();
+#endif
                         int profiles = reader.ReadInt32();
                         if (profiles < 0) throw new InvalidDataException();
                         for (int i = 0; i < profiles; i++)
@@ -56,6 +64,12 @@ namespace Commutator
                 using (var stream = new MemoryStream())
                 using (var writer = new BinaryWriter(stream))
                 {
+#if FAKEIP_TEST
+                    // A production reader must reject the experimental snapshot as a whole.
+                    writer.Write(-1);
+                    writer.Write(memory.Virtual4);
+                    writer.Write(memory.Virtual6);
+#endif
                     writer.Write(memory.Rules.Count);
                     foreach (var pair in memory.Rules)
                     {

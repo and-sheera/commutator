@@ -5,6 +5,7 @@ use crate::{network::Network, rules::normalize_domain};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+pub(crate) mod bridge;
 mod flow;
 pub use flow::{Destination, Flow, Packet, Protocol, Routes};
 
@@ -17,7 +18,7 @@ pub enum Refusal {
     Storage,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Lease {
     name: String,
     real: IpAddr,
@@ -56,11 +57,14 @@ impl Table {
         })
     }
 
-    fn allocate(&mut self) -> Result<IpAddr, Refusal> {
+    fn limit(&self) -> u64 {
         // Never reassign expired addresses. A client can retain them past DNS expiry.
         let width = if self.pool.address.is_ipv4() { 32 } else { 128 };
-        let end = (1_u64 << (width - self.pool.prefix).min(17)) - 1;
-        if self.high_water + 1 >= end {
+        (1_u64 << (width - self.pool.prefix).min(17)) - 2
+    }
+
+    fn allocate(&mut self) -> Result<IpAddr, Refusal> {
+        if self.high_water >= self.limit() {
             return Err(Refusal::Exhausted);
         }
         self.high_water += 1;
@@ -177,6 +181,14 @@ fn plain_tail(bytes: &[u8], at: usize) -> Option<()> {
     }
 }
 
+fn unsupported_target(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || matches!(ip, IpAddr::V4(v) if v.is_link_local() || v.is_broadcast())
+        || matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local() || v.to_ipv4_mapped().is_some())
+}
+
 fn checked_set(query: &[u8], upstream: &[u8]) -> Option<Set> {
     let q = question(query).ok()?;
     if !matches!(q.kind, A | AAAA)
@@ -227,14 +239,7 @@ fn checked_set(query: &[u8], upstream: &[u8]) -> Option<Set> {
     let mut real = Vec::new();
     for record in decoded.addresses {
         let ip: IpAddr = record.address.parse().ok()?;
-        if record.name != owner
-            || record.ttl == 0
-            || ip.is_loopback()
-            || ip.is_multicast()
-            || ip.is_unspecified()
-            || matches!(ip, IpAddr::V4(v) if v.is_link_local() || v.is_broadcast())
-            || matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local() || v.to_ipv4_mapped().is_some())
-        {
+        if record.name != owner || record.ttl == 0 || unsupported_target(ip) {
             return None;
         }
         ttl = ttl.min(record.ttl);

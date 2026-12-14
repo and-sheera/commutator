@@ -15,7 +15,7 @@ using System.Web.Script.Serialization;
 
 namespace Commutator
 {
-    internal static class ServiceTests
+    internal static partial class ServiceTests
     {
         private static readonly SecurityIdentifier Alice = new SecurityIdentifier("S-1-5-21-1-2-3-1001");
         private static readonly SecurityIdentifier Bob = new SecurityIdentifier("S-1-5-21-1-2-3-1002");
@@ -28,6 +28,14 @@ namespace Commutator
 
         private static int Main(string[] args)
         {
+#if FAKEIP_TEST
+            if (args.SequenceEqual(new[] { "--check-fakeip" }))
+            {
+                ChecksFakeIp();
+                Console.WriteLine("FakeIP tests passed.");
+                return 0;
+            }
+#endif
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-traffic" }))
             {
                 RecordsBothTcpTables();
@@ -3063,18 +3071,19 @@ namespace Commutator
             public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
 
             private readonly IPv6Gateway gateway6;
-            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null, IPv6Gateway? gateway6 = null, IPAddress secondaryDns = null)
+            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null, IPv6Gateway? gateway6 = null, IPAddress secondaryDns = null,
+                RoutingMemory memory = null)
             {
                 this.secondaryDns = secondaryDns;
                 this.gateway6 = gateway6 ?? new IPv6Gateway(IPAddress.Parse("fe80::1"));
                 this.decide = decide;
                 this.socketQuery = socketQuery;
                 Network.Watched = Site;
-                Start();
+                Start(memory);
                 Directory.CreateDirectory(folder);
             }
 
-            private void Start()
+            private void Start(RoutingMemory memory = null)
             {
                 Network.SetGuard(GuardMode.UntilReboot);
                 var gateway = new IPv4Route { InterfaceIndex = Network.Physical,
@@ -3082,16 +3091,16 @@ namespace Commutator
                 var resolvers = secondaryDns == null ? new[] { networkDns } : new[] { networkDns, secondaryDns };
                 Session = new SplitRoutingSession(folder, gateway, gateway6, resolvers,
                     Diagnostics, Network, decide, socketQuery);
-                Session.InstallProtection();
+                Session.InstallProtection(memory);
             }
 
-            public void Restart()
+            public void Restart(RoutingMemory memory = null)
             {
                 // Losing the process drops dynamic filters but leaves the OS routes and journal.
                 // Calling StopAsync here would silently turn a crash into a graceful shutdown.
                 Network.Close();
                 SplitRoutingSession.ClearPreviousRoutes(folder, Network);
-                Start();
+                Start(memory);
             }
 
             public void Advance(int seconds)

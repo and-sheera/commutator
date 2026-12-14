@@ -205,6 +205,10 @@ namespace Commutator
                         // Keep the entire rejected set under the existing policy. Only a fresh,
                         // complete reply from this selection can satisfy the original question.
                         if (!conflict.Retry || !question.IsAddressSet(addresses)) return null;
+#if FAKEIP_TEST
+                        if (attempt + 1 == servers.Length && addresses.Length == 1 && !stop.IsCancellationRequested)
+                            return routing.VirtualAnswer(selection, server, addresses[0], query, answer, stop);
+#endif
                         alternative = true;
                         continue;
                     }

@@ -46,7 +46,7 @@ namespace Commutator
         }
     }
 
-    internal sealed class SplitRoutingSession
+    internal sealed partial class SplitRoutingSession
     {
         // IPv6 rows live in a file of their own: a version that knows only IPv4 refuses a list it
         // cannot read, and would then fail to start after a rollback.

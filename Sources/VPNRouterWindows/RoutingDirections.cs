@@ -210,6 +210,10 @@ namespace Commutator
     {
         public readonly Dictionary<IPAddress, DnsAddressBinding> Sites = new Dictionary<IPAddress, DnsAddressBinding>();
         public readonly Dictionary<string, DirectionRules> Rules = new Dictionary<string, DirectionRules>(StringComparer.OrdinalIgnoreCase);
+#if FAKEIP_TEST
+        internal string Virtual4 = "new", Virtual6 = "new";
+        internal bool CanCheckpoint { get { return save != null; } }
+#endif
         private readonly Action<RoutingMemory> save;
 
         public RoutingMemory(Action<RoutingMemory> save = null) { this.save = save; }
