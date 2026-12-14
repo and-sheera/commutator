@@ -89,6 +89,15 @@ namespace Commutator
         }
 
 #if FAKEIP_TEST
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        [DefaultDllImportSearchPaths(Search)]
+        private static extern uint commutator_virtual_udp([In, Out] byte[] frame, uint length, uint seal);
+
+        internal static int VirtualUdpHeader(byte[] frame, bool seal)
+        {
+            return (int)commutator_virtual_udp(frame, (uint)frame.Length, seal ? 1u : 0u);
+        }
+
         internal sealed class VirtualTable : SafeHandleZeroOrMinusOneIsInvalid
         {
             private VirtualTable() : base(true) { }

@@ -32,6 +32,9 @@ namespace Commutator
         // socket on each exchange. Only a loopback connector exists in the harness.
         internal interface IVirtualConnector
         {
+            // Bind an exclusive local endpoint and reserve this exact socket.
+            // Null means denial. The action revokes permission before port reuse.
+            Action Reserve(Socket socket, IPEndPoint remote, bool tcp, uint index);
             bool Connect(Socket socket, IPEndPoint remote, bool tcp, uint index);
             bool Confirm(Socket socket, IPEndPoint remote, bool tcp, uint index);
         }
@@ -40,8 +43,14 @@ namespace Commutator
 
         private void CloseVirtualFlows(IPAddress address = null)
         {
+            bool failed = false;
             foreach (var flow in virtualFlows.ToArray())
-                if (address == null || flow.ForAddress(address)) flow.Dispose();
+            {
+                if (address != null && !flow.ForAddress(address)) continue;
+                try { flow.Dispose(); }
+                catch (OpenVpnSessionException) { failed = true; }
+            }
+            if (failed) throw new OpenVpnSessionException("Не удалось закрыть виртуальные соединения.");
         }
 
         private void MaintainVirtualFlows(HashSet<IPAddress> open)
@@ -55,6 +64,7 @@ namespace Commutator
             private readonly IVirtualConnector connector;
             private readonly VirtualTarget target;
             private readonly Socket socket;
+            private Action revoke;
             private DateTime lastExchange;
             private bool closed;
 
@@ -75,11 +85,13 @@ namespace Commutator
             internal const int Closed = -1, WouldBlock = -2;
             private bool opening = true;
 
-            internal static VirtualFlow Open(SplitRoutingSession owner, byte[] packet, IVirtualConnector connector)
+            internal static VirtualFlow Open(SplitRoutingSession owner, byte[] packet, IVirtualConnector connector,
+                VirtualUdp reader = null)
             {
                 VirtualFlow flow;
                 lock (owner.gate)
                 {
+                    if (reader != null && owner.virtualUdp != reader) return null;
                     var target = owner.VirtualDestination(packet);
                     if (target == null || owner.virtualFlows.Any(existing =>
                         existing.target.Tcp == target.Tcp && existing.target.Client.Equals(target.Client) &&
@@ -105,6 +117,13 @@ namespace Commutator
 
             private bool Connect(byte[] packet)
             {
+                lock (owner.gate)
+                {
+                    if (closed || owner.VirtualPath(target.Name, target.Remote.Address) != target.Index) return false;
+                    socket.ExclusiveAddressUse = true;
+                    revoke = connector.Reserve(socket, Copy(target.Remote), target.Tcp, target.Index);
+                    if (revoke == null || !socket.IsBound || !socket.ExclusiveAddressUse) return false;
+                }
                 if (!connector.Connect(socket, Copy(target.Remote), target.Tcp, target.Index)) return false;
                 lock (owner.gate)
                 {
@@ -181,8 +200,20 @@ namespace Commutator
             {
                 lock (owner.gate)
                 {
-                    if (closed) return;
+                    if (closed && revoke == null) return;
                     closed = true;
+                    if (revoke != null)
+                    {
+                        try { revoke(); }
+                        catch (Exception)
+                        {
+                            // Keep the exclusive port reserved until revocation
+                            // succeeds. No new flows can use this generation.
+                            owner.virtualPolicy = null;
+                            throw new OpenVpnSessionException("Не удалось отозвать разрешение виртуального соединения.");
+                        }
+                        revoke = null;
+                    }
                     owner.virtualFlows.Remove(this);
                     socket.Dispose();
                 }

@@ -127,7 +127,10 @@ if ($Test -or $TestFakeIp) {
         $testArguments += '/define:FAKEIP_TEST'
         $testArguments += Join-Path $sources 'VirtualDns.cs'
         $testArguments += Join-Path $sources 'VirtualFlow.cs'
+        $testArguments += Join-Path $sources 'VirtualUdp.cs'
+        $testArguments += Join-Path $sources 'VirtualWintun.cs'
         $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\FakeIpTests.cs'
+        $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\VirtualDeviceTests.cs'
     }
     $policyCases = Join-Path $projectRoot 'Sources\CommutatorRouting\tests\policy.json'
     & $compiler /target:exe /main:Commutator.ServiceTests "/out:$testOutput" "/resource:$policyCases,policy.json" @testArguments $testSource

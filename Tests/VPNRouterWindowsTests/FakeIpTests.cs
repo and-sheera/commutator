@@ -103,7 +103,10 @@ namespace Commutator
             private readonly List<Socket> peers = new List<Socket>();
             private readonly List<Socket> clients = new List<Socket>();
             private readonly List<uint> indices = new List<uint>();
-            public uint Denied;
+            private readonly Dictionary<Socket, Tuple<IPEndPoint, IPEndPoint, uint>> reservations =
+                new Dictionary<Socket, Tuple<IPEndPoint, IPEndPoint, uint>>();
+            public int Reserved { get { return reservations.Count; } }
+            public uint Denied, FailRevoke;
             public Action Connecting;
             public int Count { get { return clients.Count; } }
 
@@ -126,12 +129,32 @@ namespace Commutator
                 return socket;
             }
 
+            public Action Reserve(Socket client, IPEndPoint remote, bool tcp, uint index)
+            {
+                if (!expected.Equals(remote) || tcp != stream || (index != 7 && index != 12) || !client.ExclusiveAddressUse)
+                    throw new Exception("Unexpected virtual target");
+                if (Denied == index) return null;
+                client.Bind(new IPEndPoint(((IPEndPoint)server.LocalEndPoint).Address, 0));
+                var local = (IPEndPoint)client.LocalEndPoint;
+                reservations.Add(client, Tuple.Create(local, remote, index));
+                return () =>
+                {
+                    if (FailRevoke == index) throw new InvalidOperationException();
+                    if (!local.Equals(client.LocalEndPoint) || !reservations.Remove(client))
+                        throw new Exception("Permission was not revoked before port release");
+                };
+            }
+
+            private bool ReservedFor(Socket client, IPEndPoint remote, bool tcp, uint index)
+            {
+                Tuple<IPEndPoint, IPEndPoint, uint> permission;
+                return reservations.TryGetValue(client, out permission) && permission.Item1.Equals(client.LocalEndPoint) &&
+                    permission.Item2.Equals(remote) && permission.Item3 == index && tcp == stream;
+            }
+
             public bool Connect(Socket client, IPEndPoint remote, bool tcp, uint index)
             {
-                if (!expected.Equals(remote) || tcp != stream || (index != 7 && index != 12))
-                    throw new Exception("Unexpected virtual target");
-                client.ExclusiveAddressUse = true;
-                client.Bind(new IPEndPoint(((IPEndPoint)server.LocalEndPoint).Address, 0));
+                if (!ReservedFor(client, remote, tcp, index)) throw new Exception("Unreserved socket");
                 clients.Add(client);
                 indices.Add(index);
                 client.Connect(server.LocalEndPoint);
@@ -148,7 +171,7 @@ namespace Commutator
             public bool Confirm(Socket socket, IPEndPoint remote, bool tcp, uint index)
             {
                 int id = clients.IndexOf(socket);
-                return id >= 0 && indices[id] == index && index != Denied && expected.Equals(remote) &&
+                return ReservedFor(socket, remote, tcp, index) && id >= 0 && indices[id] == index && index != Denied && expected.Equals(remote) &&
                     tcp == stream && socket.RemoteEndPoint.Equals(server.LocalEndPoint);
             }
 
@@ -173,6 +196,7 @@ namespace Commutator
             {
                 foreach (var socket in clients.Concat(peers)) socket.Dispose();
                 server.Dispose();
+                if (Reserved != 0) throw new Exception("Orphaned socket permission");
             }
         }
 
@@ -216,10 +240,14 @@ namespace Commutator
                     if (SplitRoutingSession.VirtualFlow.Open(session, dns, wire) != null ||
                         SplitRoutingSession.VirtualFlow.Open(session, invalid, wire) != null || wire.Count != 0)
                         throw new Exception("Invalid virtual source or DNS opened a socket");
+                    wire.Denied = 12;
+                    if (SplitRoutingSession.VirtualFlow.Open(session, first, wire) != null || wire.Count != 0 || wire.Reserved != 0)
+                        throw new Exception("Denied socket reached Connect");
+                    wire.Denied = 0;
                     using (var a = SplitRoutingSession.VirtualFlow.Open(session, first, wire))
                     using (var b = SplitRoutingSession.VirtualFlow.Open(session, second, wire))
                     {
-                        if (a == null || b == null) throw new Exception("Virtual flow did not open");
+                        if (a == null || b == null || wire.Reserved != 2) throw new Exception("Virtual flow did not open");
                         if (SplitRoutingSession.VirtualFlow.Open(session, first, wire) != null || wire.Count != 2)
                             throw new Exception("Duplicate connect for virtual flow");
                         Equal("1", a.Send(new byte[] { 11 }, 0, 1).ToString());
@@ -244,7 +272,7 @@ namespace Commutator
                         wire.Denied = 12;
                         IPEndPoint from, to;
                         Equal("-1", a.Receive(new byte[8], out from, out to).ToString());
-                        if (from != null || to != null) throw new Exception("Revoked socket published an endpoint");
+                        if (from != null || to != null || wire.Reserved != 1) throw new Exception("Revoked socket published an endpoint");
                         wire.Denied = 0;
                         Equal("-1", a.Send(new byte[] { 88 }, 0, 1).ToString());
                         Equal("0", trial.Network.Paths[real]);
@@ -263,6 +291,7 @@ namespace Commutator
                     wire.Connecting = () => trial.Configure(11);
                     if (SplitRoutingSession.VirtualFlow.Open(session, VirtualDatagram(fresh, tcp), wire) != null)
                         throw new Exception("Stale socket accepted after policy change");
+                    Equal("0", wire.Reserved.ToString());
                 }
             }
         }
@@ -386,6 +415,7 @@ namespace Commutator
 
             ChecksVirtualHandoff();
             ChecksVirtualSockets();
+            ChecksVirtualDevice();
             ChecksVirtualPools();
             var secondary = IPAddress.Parse("192.0.2.54");
             var safe = IPAddress.Parse("203.0.113.43");

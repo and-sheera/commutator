@@ -200,6 +200,37 @@ namespace Commutator
             return route;
         }
 
+#if FAKEIP_TEST
+        // AF_UNSPEC includes on-link routes and host rows for both families.
+        // A failed read is not an empty set of occupied networks.
+        internal static IPPrefix[] VirtualNetworks(ISet<ManagedRoute> owned)
+        {
+            var occupied = new HashSet<IPPrefix>();
+            foreach (var row in ReadForwardRows(0))
+            {
+                ushort family = row.Destination.Address.Family;
+                if ((family != InterNetwork && family != InterNetworkV6) || row.NextHop.Family != family)
+                    throw new Win32Exception(13);
+                var route = new ManagedRoute { Address = Address(row.Destination.Address),
+                    NextHop = Address(row.NextHop), Index = row.InterfaceIndex, Prefix = row.Destination.Length };
+                AddVirtualNetwork(occupied, route, row.Metric == ManagedMetric &&
+                    row.Protocol == NetManagementProtocol && owned.Contains(route));
+            }
+            return occupied.ToArray();
+        }
+
+        internal static void AddVirtualNetwork(ISet<IPPrefix> occupied, ManagedRoute route, bool owned)
+        {
+            if (route.Prefix > IPPrefix.HostPrefix(route.Address)) throw new Win32Exception(13);
+            // The session installs two /1 routes for the fallback. Other /1s
+            // may belong to another tunnel and must stay in the occupancy set.
+            if (route.Prefix != 0 && !(route.Prefix == 1 && owned))
+                occupied.Add(new IPPrefix(route.Address, route.Prefix));
+            if (!route.NextHop.Equals(IPAddress.Any) && !route.NextHop.Equals(IPAddress.IPv6Any))
+                occupied.Add(IPPrefix.Host(route.NextHop));
+        }
+#endif
+
         private static ForwardRow[] ReadRoutes6()
         {
             return ReadForwardRows(InterNetworkV6);

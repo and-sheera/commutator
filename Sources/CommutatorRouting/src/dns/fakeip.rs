@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub(crate) mod bridge;
 mod flow;
+mod udp;
 pub use flow::{Destination, Flow, Packet, Protocol, Routes};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

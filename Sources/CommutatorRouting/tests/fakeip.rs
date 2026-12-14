@@ -128,6 +128,53 @@ fn choose_a_free_pool_but_never_relocate_a_checkpoint() {
     assert!(open(&req)["error"].is_string());
 }
 
+#[test]
+fn adapter_checks_the_entire_udp_datagram() {
+    for (address, header, checksum) in [
+        ("198.19.0.1", 20usize, 0xae4fu16),
+        ("fd55::1", 40usize, 0x0b55u16),
+    ] {
+        let mut frame = datagram(ip(address), Protocol::Udp);
+        frame.truncate(header + 8);
+        frame.extend([1, 2, 3]);
+        Packet::seal_udp(&mut frame).unwrap();
+        assert_eq!(Packet::udp_payload(&frame), Some(&[1, 2, 3][..]));
+        assert_eq!(frame[header + 6..header + 8], checksum.to_be_bytes());
+        if header == 20 {
+            assert_eq!(frame[10..12], [0xb2, 0xb7]);
+        }
+        for i in [
+            0,
+            header - 1,
+            header,
+            header + 2,
+            header + 4,
+            header + 6,
+            header + 10,
+        ] {
+            let mut bad = frame.clone();
+            bad[i] ^= if i == 0 { 0x10 } else { 1 };
+            assert!(Packet::udp_payload(&bad).is_none());
+        }
+        let mut bad = frame.clone();
+        bad[header + 6..header + 8].fill(0);
+        assert!(Packet::udp_payload(&bad).is_none());
+        assert!(Packet::udp_payload(&frame[..frame.len() - 1]).is_none());
+        frame.truncate(header + 8);
+        Packet::seal_udp(&mut frame).unwrap();
+        assert_eq!(Packet::udp_payload(&frame), Some(&[][..]));
+        frame.resize(65535, 0xff);
+        Packet::seal_udp(&mut frame).unwrap();
+        assert_eq!(
+            Packet::udp_payload(&frame).unwrap().len(),
+            65535 - header - 8
+        );
+        frame.push(0);
+        assert!(Packet::seal_udp(&mut frame).is_none());
+        assert!(Packet::udp_payload(&datagram(ip(address), Protocol::Tcp)).is_none());
+    }
+}
+
 fn paths() -> Policy {
     let mut policy = Policy::new(3, Some(2));
     policy.add_domain(1, "a.test".into());

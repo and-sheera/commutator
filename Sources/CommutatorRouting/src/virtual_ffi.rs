@@ -4,6 +4,25 @@ use crate::dns::fakeip::{Table, bridge};
 use std::ffi::{CString, c_char};
 use std::{panic::catch_unwind, ptr, slice};
 
+// The adapter owns this buffer exclusively. For validation only, return
+// the payload offset so even a zero-length datagram is distinguishable from failure.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_virtual_udp(frame: *mut u8, len: u32, seal: u32) -> u32 {
+    if frame.is_null() || !(28..=65535).contains(&len) {
+        return 0;
+    }
+    catch_unwind(|| {
+        let bytes = unsafe { slice::from_raw_parts_mut(frame, len as usize) };
+        match seal {
+            0 => crate::dns::fakeip::Packet::udp_payload(bytes)
+                .map_or(0, |payload| len - payload.len() as u32),
+            1 => u32::from(crate::dns::fakeip::Packet::seal_udp(bytes).is_some()),
+            _ => 0,
+        }
+    })
+    .unwrap_or(0)
+}
+
 fn response(value: serde_json::Value) -> Option<CString> {
     CString::new(serde_json::json!({"ok": value}).to_string()).ok()
 }

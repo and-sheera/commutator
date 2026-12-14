@@ -18,11 +18,19 @@ namespace Commutator
         // checkpoint in a different pool, even when the new network overlaps it.
         internal void AttachVirtualAdapter(Func<IPAddress, uint, bool> confirm, params IPPrefix[] attachedNetworks)
         {
+            RefreshVirtualAdapter(confirm, () => system is WindowsRoutingSystem
+                ? WindowsIPv4.VirtualNetworks(routes).Concat(attachedNetworks).ToArray() : attachedNetworks);
+        }
+
+        internal void RefreshVirtualAdapter(Func<IPAddress, uint, bool> confirm, Func<IPPrefix[]> readNetworks)
+        {
             lock (gate)
             {
-                if (!policyReady || retired || confirm == null || attachedNetworks == null || !memory.CanCheckpoint)
-                    throw new InvalidOperationException();
                 DetachVirtualAdapter();
+                if (!policyReady || retired || confirm == null || readNetworks == null || !memory.CanCheckpoint)
+                    throw new InvalidOperationException();
+                var attachedNetworks = readNetworks();
+                if (attachedNetworks == null) throw new InvalidOperationException();
                 var occupied = networks.Keys.Concat(attachedNetworks).Select(net => net.ToString()).Concat(
                     bindings.Keys.Concat(endpoints.Keys).Concat(resolvers.Keys).Concat(networkDns)
                         .Select(ip => ip.ToString())).Distinct().ToArray();
@@ -62,12 +70,18 @@ namespace Commutator
         {
             virtualPolicy = null;
             confirmVirtual = null;
-            CloseVirtualFlows();
-            for (int i = 0; i < virtualTables.Length; i++)
+            var reader = virtualUdp;
+            virtualUdp = null;
+            try { CloseVirtualFlows(); }
+            finally
             {
-                if (virtualTables[i] != null) virtualTables[i].Dispose();
-                virtualTables[i] = null;
-                // Keep the reservation until it can be checked against a new network.
+                // Preserve pool reservations until the replacement network is checked.
+                for (int i = 0; i < virtualTables.Length; i++)
+                {
+                    if (virtualTables[i] != null) virtualTables[i].Dispose();
+                    virtualTables[i] = null;
+                }
+                if (reader != null) reader.Stop();
             }
         }
 
