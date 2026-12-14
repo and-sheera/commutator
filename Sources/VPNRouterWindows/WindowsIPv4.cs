@@ -35,7 +35,7 @@ namespace Commutator
         }
     }
 
-    internal static class WindowsIPv4
+    internal static partial class WindowsIPv4
     {
         private const uint ManagedMetric = 2718, NetManagementProtocol = 3;
         private const ushort InterNetwork = 2, InterNetworkV6 = 23;
@@ -113,9 +113,24 @@ namespace Commutator
 
         public static RouteSelection BestRouteOnInterface(IPAddress address, uint index)
         {
+            SocketAddress ignored;
+            return SelectRoute(address, index, out ignored);
+        }
+
+#if FAKEIP_TEST
+        internal static RouteSelection BestRouteOnInterface(IPAddress address, uint index, out IPAddress local)
+        {
+            SocketAddress source;
+            var route = SelectRoute(address, index, out source);
+            local = route.Code == 0 && source.Family == (ushort)address.AddressFamily ? Address(source) : null;
+            return route;
+        }
+#endif
+
+        private static RouteSelection SelectRoute(IPAddress address, uint index, out SocketAddress source)
+        {
             var destination = Socket(address);
             ForwardRow best;
-            SocketAddress source;
             uint result = GetBestRoute2(IntPtr.Zero, index, IntPtr.Zero, ref destination, 0, out best, out source);
             return result == 0 ? new RouteSelection(0, best.InterfaceIndex, best.Destination.Length) :
                 new RouteSelection(result, 0, -1);

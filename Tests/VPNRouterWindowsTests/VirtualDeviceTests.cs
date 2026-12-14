@@ -6,7 +6,8 @@ using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Udp = Commutator.SplitRoutingSession.VirtualUdp;
+using Field = Commutator.LeakProtection.VirtualField;
+using Adapter = Commutator.SplitRoutingSession.VirtualAdapter;
 
 namespace Commutator
 {
@@ -69,7 +70,7 @@ namespace Commutator
 
         private static byte[] Datagram(IPEndPoint source, IPEndPoint target, byte value)
         {
-            return Udp.Frame(source, target, new[] { value }, 1);
+            return Adapter.Frame(source, target, new[] { value }, 1);
         }
 
         private static void ChecksVirtualRouteSnapshot()
@@ -144,10 +145,215 @@ namespace Commutator
             }
         }
 
+        private static ushort TcpChecksum(byte[] bytes, int start, int end, int sum)
+        {
+            for (int i = start; i < end; i += 2)
+                sum += (bytes[i] << 8) | (i + 1 < end ? bytes[i + 1] : 0);
+            while (sum > 65535) sum = (sum & 65535) + (sum >> 16);
+            return (ushort)~sum;
+        }
+
+        private static void PutTcpNumber(byte[] frame, int position, uint value)
+        {
+            for (int i = 3; i >= 0; i--) { frame[position + i] = (byte)value; value >>= 8; }
+        }
+
+        private static uint TcpNumber(byte[] frame, int position)
+        {
+            uint result = 0;
+            for (int i = 0; i < 4; i++) result = (result << 8) | frame[position + i];
+            return result;
+        }
+
+        private static byte[] Segment(IPAddress alias, uint seq, uint ack, byte flags, params byte[] data)
+        {
+            var frame = VirtualDatagram(alias, true);
+            int header = frame.Length - 20;
+            bool v6 = header == 40;
+            Array.Resize(ref frame, frame.Length + data.Length);
+            data.CopyTo(frame, header + 20);
+            frame[v6 ? 7 : 8] = 64;
+            frame[v6 ? 5 : 3] += (byte)data.Length;
+            if (!v6)
+            {
+                ushort ip = TcpChecksum(frame, 0, header, 0);
+                frame[10] = (byte)(ip >> 8);
+                frame[11] = (byte)ip;
+            }
+            PutTcpNumber(frame, header + 4, seq);
+            PutTcpNumber(frame, header + 8, ack);
+            frame[header + 13] = flags;
+            frame[header + 14] = 64;
+            ushort checksum = TcpChecksum(frame, v6 ? 8 : 12, frame.Length, frame.Length - header + 6);
+            frame[header + 16] = (byte)(checksum >> 8);
+            frame[header + 17] = (byte)checksum;
+            return frame;
+        }
+
+        private static byte[] ReadSegment(Adapter reader, TestRing ring, IPAddress alias, byte flags, int length)
+        {
+            int width = alias.GetAddressBytes().Length, h = width == 4 ? 20 : 40;
+            byte[] result = null;
+            if (!SpinWait.SpinUntil(() =>
+            {
+                if (!reader.Poll()) throw new Exception("Stale TCP adapter");
+                result = ring.Output.FirstOrDefault(p => p.Skip(h - width * 2).Take(width).SequenceEqual(alias.GetAddressBytes()) &&
+                    (p[h + 13] & flags) == flags && p.Length - h - (p[h + 12] >> 4) * 4 == length);
+                return result != null;
+            }, 5000)) throw new Exception("Missing TCP frame " + flags + "/" + length);
+            ring.Output.Remove(result);
+            if ((h == 20 && TcpChecksum(result, 0, h, 0) != 0) ||
+                TcpChecksum(result, h - width * 2, result.Length, result.Length - h + 6) != 0 ||
+                TcpNumber(result, h) != 0x01bbc000 || !result.Skip(h - width).Take(width).SequenceEqual(
+                    IPAddress.Parse(h == 20 ? "192.0.2.1" : "2001:db8::1").GetAddressBytes()))
+                throw new Exception("Invalid TCP reply");
+            return result;
+        }
+
+        private static void ChecksTcpPackets(bool ipv6)
+        {
+            int h = ipv6 ? 40 : 20;
+            var real = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
+            var ring = new TestRing();
+            using (var device = new VirtualWintun(ring))
+            using (var wire = new LoopbackTransport(real, true))
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
+                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                session.AttachVirtualAdapter((ip, index) => ip.Equals(real));
+                var reader = new Adapter(session, device, wire, IPAddress.Parse(ipv6 ? "2001:db8::1" : "192.0.2.1"));
+                VirtualQuery(trial, RoutingTrial.Direct, ipv6);
+                var a = VirtualQuery(trial, RoutingTrial.Personal, ipv6);
+                var b = VirtualQuery(trial, RoutingTrial.Direct, ipv6);
+                var corrupt = Segment(a, 100, 0, 2);
+                corrupt[h + 16] ^= 1;
+                ring.Input.Enqueue(corrupt);
+                ring.Input.Enqueue(Segment(a, 100, 0, 16));
+                ring.Input.Enqueue(Segment(real, 100, 0, 2));
+                reader.Poll();
+                if (wire.Count != 0 || ring.Output.Count != 0) throw new Exception("Invalid SYN accepted");
+
+                ring.Input.Enqueue(Segment(a, 100, 0, 2));
+                var syn = ReadSegment(reader, ring, a, 18, 0);
+                uint first = TcpNumber(syn, h + 4) + 1;
+                Equal("101", TcpNumber(syn, h + 8).ToString());
+                ring.Input.Enqueue(Segment(a, 101, first, 16));
+                ring.Input.Enqueue(Segment(b, 200, 0, 2));
+                uint second = TcpNumber(ReadSegment(reader, ring, b, 18, 0), h + 4) + 1;
+                ring.Input.Enqueue(Segment(b, 201, second, 16));
+                ring.Input.Enqueue(Segment(a, 101, first, 24, 11));
+                ring.Input.Enqueue(Segment(a, 101, first, 24, 11));
+                ring.Input.Enqueue(Segment(b, 201, second, 24, 22));
+                reader.Poll();
+                wire.CheckRequest(0, 12, 11);
+                wire.CheckRequest(1, 7, 22);
+                Equal("2", wire.Count.ToString());
+                Equal("0", trial.Network.Paths[real]);
+
+                ring.Input.Enqueue(Segment(a, 102, first, 17));
+                reader.Poll();
+                wire.ExpectEnd(0);
+                wire.Reply(1, 44);
+                wire.Reply(0, 33);
+                var reply = ReadSegment(reader, ring, a, 16, 1);
+                Equal("33", reply.Last().ToString());
+                Equal("103", TcpNumber(reply, h + 8).ToString());
+                Equal("44", ReadSegment(reader, ring, b, 16, 1).Last().ToString());
+                ring.Input.Enqueue(Segment(a, 103, first + 1, 16));
+                reader.Poll();
+                wire.Finish(0);
+                ReadSegment(reader, ring, a, 17, 0);
+                ring.Input.Enqueue(Segment(a, 103, first + 2, 16));
+                reader.Poll();
+                Equal("1", wire.Reserved.ToString());
+                ring.Input.Enqueue(Segment(b, 202, second + 1, 20));
+                reader.Poll();
+                Equal("0", wire.Reserved.ToString());
+                trial.Configure(11);
+                if (reader.Poll()) throw new Exception("Stale TCP adapter");
+            }
+        }
+
+        private static void ChecksVirtualFilters(bool v6)
+        {
+            var pool = new IPPrefix(IPAddress.Parse(v6 ? "fd00:face::" : "198.19.0.0"), (byte)(v6 ? 112 : 16));
+            var route = WindowsIPv4.VirtualRoute(pool, 77);
+            if (!pool.Address.Equals(route.Address) || route.Index != 77 || route.Prefix != pool.Prefix ||
+                !route.NextHop.Equals(v6 ? IPAddress.IPv6Any : IPAddress.Any))
+                throw new Exception("Invalid Wintun route");
+            var rules = LeakProtection.VirtualRule.For(v6).ToArray();
+            var block = rules.Single(rule => !rule.Allow);
+            var transport = rules.Single(rule => rule.Allow && rule.Layer == block.Layer);
+            var application = rules.Single(rule => rule.Fields.Contains(Field.Application));
+            var packet = rules.Single(rule => rule.Allow && rule != transport && rule != application);
+            if (block.Layer != new Guid(v6 ? "e1735bde-013f-4655-b351-a49e15762df0" : "09e61aea-d214-46e2-9b21-b26b0b2f28c8") ||
+                application.Layer != new Guid(v6 ? "4a72393b-319f-44bc-84c3-ba54dcb3b6b4" : "c38d57d1-05a7-4c33-904f-7fbceee60e82") ||
+                packet.Layer != new Guid(v6 ? "a3b3ab6b-3564-488c-9117-f34e82142763" : "1e5c9fae-8a84-4135-a331-950b54229ecd") ||
+                !block.Fields.SequenceEqual(new[] { Field.Remote }))
+                throw new Exception("Missing shared-IP transport block");
+            var pair = new[] { Field.Remote, Field.Local, Field.Interface };
+            var tuple = pair.Concat(new[] { Field.LocalPort, Field.RemotePort, Field.Protocol });
+            if (!new HashSet<Field>(application.Fields).SetEquals(tuple.Concat(new[] { Field.Application, Field.System })) ||
+                !new HashSet<Field>(transport.Fields).SetEquals(tuple.Concat(new[] { Field.Index })) ||
+                !new HashSet<Field>(packet.Fields).SetEquals(pair.Concat(new[] { Field.Index })))
+                throw new Exception("Overbroad virtual socket permission");
+        }
+
+        private static void ChecksAdapterChange()
+        {
+            var real = IPAddress.Parse("203.0.113.42");
+            var ring = new TestRing();
+            using (var device = new VirtualWintun(ring))
+            using (var wire = new LoopbackTransport(real, true))
+            using (var connected = new ManualResetEventSlim())
+            using (var resume = new ManualResetEventSlim())
+            using (var finished = new ManualResetEventSlim())
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
+                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                bool available = false;
+                session.RefreshVirtualAdapter((ip, index) => ip.Equals(real), () => new IPPrefix[0], alias => available);
+                VirtualQuery(trial, RoutingTrial.Direct, false);
+                VirtualQuery(trial, RoutingTrial.Personal, false, true);
+                Equal("0", trial.Network.Paths[real]);
+                available = true;
+                var aliasIp = VirtualQuery(trial, RoutingTrial.Personal, false);
+                Equal("198.19.0.1", aliasIp.ToString());
+                var reader = new Adapter(session, device, wire, IPAddress.Parse("192.0.2.1"));
+                wire.Connecting = () =>
+                {
+                    connected.Set();
+                    resume.Wait(5000);
+                    finished.Set();
+                };
+                ring.Input.Enqueue(Segment(aliasIp, 100, 0, 2));
+                reader.Poll();
+                try
+                {
+                    if (!connected.Wait(3000) || !reader.Poll() || ring.Output.Count != 0)
+                        throw new Exception("Premature SYN-ACK");
+                    trial.Configure(11);
+                    if (reader.Poll() || wire.Reserved != 0 || ring.Stops != 1)
+                        throw new Exception("Pending stream outlived adapter");
+                }
+                finally { resume.Set(); finished.Wait(3000); }
+                if (ring.Output.Count != 0) throw new Exception("Stale reply after network change");
+            }
+        }
+
         private static void ChecksVirtualDevice()
         {
             ChecksVirtualRouteSnapshot();
             ChecksVirtualRevocation();
+            ChecksVirtualFilters(false);
+            ChecksVirtualFilters(true);
+            ChecksTcpPackets(false);
+            ChecksTcpPackets(true);
+            ChecksAdapterChange();
             foreach (bool ipv6 in new[] { false, true })
             {
                 var real = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
@@ -162,7 +368,7 @@ namespace Commutator
                     trial.Configure(11);
                     var session = trial.Session;
                     session.AttachVirtualAdapter((ip, index) => ip.Equals(real));
-                    var reader = new Udp(session, device, wire, client.Address);
+                    var reader = new Adapter(session, device, wire, client.Address);
                     VirtualQuery(trial, RoutingTrial.Direct, ipv6);
                     var personal = new IPEndPoint(VirtualQuery(trial, RoutingTrial.Personal, ipv6), 443);
                     var direct = new IPEndPoint(VirtualQuery(trial, RoutingTrial.Direct, ipv6), 443);

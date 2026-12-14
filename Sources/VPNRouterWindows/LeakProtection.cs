@@ -12,7 +12,7 @@ namespace Commutator
 
     // IPv4 and IPv6 get the same rules on their own layers, as the Mac's PF policy gives both
     // families one table per direction.
-    internal sealed class LeakProtection : IRoutingFilters
+    internal sealed partial class LeakProtection : IRoutingFilters
     {
         private const string Name = "Commutator";
         private const uint Permit = 0x1002, Block = 0x1001;
@@ -368,6 +368,9 @@ namespace Commutator
             policy.AddRange(next);
             foreach (var pair in blocked)
                 paths[pair.Key] = pair.Value;
+#if FAKEIP_TEST
+            closedHosts.UnionWith(blocked.Keys);
+#endif
         }
 
         private struct AdapterGuard
@@ -387,6 +390,9 @@ namespace Commutator
             });
             foreach (var address in removed)
                 paths.Remove(address);
+#if FAKEIP_TEST
+            closedHosts.ExceptWith(removed);
+#endif
         }
 
         public void AllowDestinations(uint index, IEnumerable<IPAddress> destinations, bool resolver = false,
@@ -408,6 +414,10 @@ namespace Commutator
             });
             foreach (var pair in next)
                 paths[pair.Key] = pair.Value;
+#if FAKEIP_TEST
+            if (index == 0) closedHosts.UnionWith(next.Keys);
+            else closedHosts.ExceptWith(next.Keys);
+#endif
         }
 
         private IEnumerable<ulong> AddPath(IPAddress address, uint index, bool resolver, bool allowTraffic)

@@ -8,7 +8,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Commutator
 {
-    internal sealed class RoutingCore : SafeHandleZeroOrMinusOneIsInvalid
+    internal sealed partial class RoutingCore : SafeHandleZeroOrMinusOneIsInvalid
     {
         private const string Library = "commutator_routing.dll";
         private const DllImportSearchPath Search = DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32;

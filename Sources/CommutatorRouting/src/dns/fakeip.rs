@@ -7,6 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub(crate) mod bridge;
 mod flow;
+#[cfg(feature = "ffi")]
+pub(crate) mod tcp;
 mod udp;
 pub use flow::{Destination, Flow, Packet, Protocol, Routes};
 

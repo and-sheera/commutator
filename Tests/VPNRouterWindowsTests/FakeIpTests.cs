@@ -185,6 +185,13 @@ namespace Commutator
                     throw new Exception("Request crossed virtual flows");
             }
 
+            public void ExpectEnd(int id)
+            {
+                Equal("0", peers[id].Receive(new byte[8]).ToString());
+            }
+
+            public void Finish(int id) { peers[id].Shutdown(SocketShutdown.Send); }
+
             public void Reply(int id, byte value)
             {
                 var data = new[] { value };

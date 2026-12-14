@@ -23,6 +23,54 @@ unsafe extern "C" fn commutator_virtual_udp(frame: *mut u8, len: u32, seal: u32)
     .unwrap_or(0)
 }
 
+use crate::dns::fakeip::tcp::Stream;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_tcp_accept(input: *const u8, len: u32, seed: u64) -> *mut Stream {
+    if input.is_null() || !(40..=65535).contains(&len) {
+        return ptr::null_mut();
+    }
+    catch_unwind(|| {
+        let bytes = unsafe { slice::from_raw_parts(input, len as usize) };
+        Stream::accept(bytes, seed).map(|stream| Box::into_raw(Box::new(stream)))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
+}
+
+// SafeHandle pins the stream for the call. The adapter lock serializes all
+// mutations and the caller supplies exactly len writable bytes for this operation.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_tcp_io(
+    stream: *mut Stream,
+    op: u32,
+    data: *mut u8,
+    len: u32,
+) -> i32 {
+    if stream.is_null() || len > 65535 || (data.is_null() && len != 0) {
+        return -1;
+    }
+    catch_unwind(|| {
+        let bytes = if len == 0 {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(data, len as usize) }
+        };
+        unsafe { &mut *stream }.exchange(op, bytes)
+    })
+    .ok()
+    .flatten()
+    .map_or(-1, |n| n as i32)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_tcp_free(stream: *mut Stream) {
+    if !stream.is_null() {
+        drop(unsafe { Box::from_raw(stream) });
+    }
+}
+
 fn response(value: serde_json::Value) -> Option<CString> {
     CString::new(serde_json::json!({"ok": value}).to_string()).ok()
 }

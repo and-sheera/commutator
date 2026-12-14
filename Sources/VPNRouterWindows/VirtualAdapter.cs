@@ -15,11 +15,11 @@ namespace Commutator
 
     internal sealed partial class SplitRoutingSession
     {
-        private VirtualUdp virtualUdp;
+        private VirtualAdapter virtualAdapter;
 
         // One reader drives both directions. The device is nonblocking and
         // belongs to this policy generation, including when a connect is pending.
-        internal sealed class VirtualUdp
+        internal sealed partial class VirtualAdapter
         {
             private readonly SplitRoutingSession owner;
             private readonly IVirtualDevice device;
@@ -30,7 +30,7 @@ namespace Commutator
             private readonly byte[] payload = new byte[65535];
             private const int MaxFlows = 1024;
 
-            internal VirtualUdp(SplitRoutingSession owner, IVirtualDevice device,
+            internal VirtualAdapter(SplitRoutingSession owner, IVirtualDevice device,
                 IVirtualConnector connector, params IPAddress[] sources)
             {
                 this.owner = owner;
@@ -39,11 +39,11 @@ namespace Commutator
                 this.sources = new HashSet<IPAddress>(sources);
                 lock (owner.gate)
                 {
-                    if (owner.virtualPolicy == null || owner.virtualPolicy != owner.policy || owner.virtualUdp != null ||
+                    if (owner.virtualPolicy == null || owner.virtualPolicy != owner.policy || owner.virtualAdapter != null ||
                         connector == null || device == null || sources.Length == 0 ||
-                        sources.Any(ip => !IsUnicast(ip) || owner.VirtualAddress(ip)))
+                        sources.Any(ip => !owner.VirtualSource(ip)))
                         throw new InvalidOperationException();
-                    owner.virtualUdp = this;
+                    owner.virtualAdapter = this;
                 }
             }
 
@@ -84,7 +84,7 @@ namespace Commutator
                 VirtualFlow flow;
                 lock (owner.gate)
                 {
-                    if (owner.virtualUdp != this) return;
+                    if (owner.virtualAdapter != this) return;
                     if (flows.TryGetValue(key, out flow))
                     {
                         if (flow.Send(frame, offset, frame.Length - offset) == VirtualFlow.Closed)
@@ -97,7 +97,7 @@ namespace Commutator
                 if (flow == null) return;
                 lock (owner.gate)
                 {
-                    if (owner.virtualUdp == this && flow.Send(frame, offset, frame.Length - offset) >= 0)
+                    if (owner.virtualAdapter == this && flow.Send(frame, offset, frame.Length - offset) >= 0)
                         flows.Add(key, flow);
                     else flow.Dispose();
                 }
@@ -113,15 +113,18 @@ namespace Commutator
                         byte[] packet;
                         lock (owner.gate)
                         {
-                            if (owner.virtualUdp != this) return false;
+                            if (owner.virtualAdapter != this) return false;
                             packet = device.Read();
                         }
                         if (packet == null) break;
-                        Outbound(packet);
+                        if (packet.Length >= 40 && packet[0] == 0x45 && packet[9] == 6) TcpInput(packet, 20);
+                        else if (packet.Length >= 60 && packet[0] >> 4 == 6 && packet[6] == 6) TcpInput(packet, 40);
+                        else Outbound(packet);
                     }
                     lock (owner.gate)
                     {
-                        if (owner.virtualUdp != this) return false;
+                        if (owner.virtualAdapter != this) return false;
+                        PollStreams();
                         foreach (var pair in flows.ToArray())
                         {
                             IPEndPoint from, to;
@@ -139,13 +142,15 @@ namespace Commutator
                 catch
                 {
                     lock (owner.gate)
-                        if (owner.virtualUdp == this) owner.DetachVirtualAdapter();
+                        if (owner.virtualAdapter == this) owner.DetachVirtualAdapter();
                     throw;
                 }
             }
 
             internal void Stop()
             {
+                foreach (var stream in streams.Values) stream.Tcp.Dispose();
+                streams.Clear();
                 flows.Clear();
                 device.Dispose();
             }

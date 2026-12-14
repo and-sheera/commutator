@@ -8,10 +8,11 @@ publish = false
 [features]
 default = ["ffi"]
 ffi = []
-fakeip = []
+fakeip = ["dep:smoltcp"]
 
 # Agreed in local/rust-desktop-shell/issues/04: serde, serde_json, idna, base64 and miniz_oxide.
 [dependencies]
+smoltcp = { version = "0.14", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 base64 = "0.23"
 idna = "1.1"
 miniz_oxide = "0.8"

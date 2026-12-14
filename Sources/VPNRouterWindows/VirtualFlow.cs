@@ -29,7 +29,7 @@ namespace Commutator
 
         // The adapter owns TCP reassembly and datagram boundaries. Its connector
         // must authorize the selected path before connecting, then verify the exact
-        // socket on each exchange. Only a loopback connector exists in the harness.
+        // socket on each exchange. The automatic suite only uses loopback.
         internal interface IVirtualConnector
         {
             // Bind an exclusive local endpoint and reserve this exact socket.
@@ -86,12 +86,12 @@ namespace Commutator
             private bool opening = true;
 
             internal static VirtualFlow Open(SplitRoutingSession owner, byte[] packet, IVirtualConnector connector,
-                VirtualUdp reader = null)
+                VirtualAdapter reader = null)
             {
                 VirtualFlow flow;
                 lock (owner.gate)
                 {
-                    if (reader != null && owner.virtualUdp != reader) return null;
+                    if (reader != null && owner.virtualAdapter != reader) return null;
                     var target = owner.VirtualDestination(packet);
                     if (target == null || owner.virtualFlows.Any(existing =>
                         existing.target.Tcp == target.Tcp && existing.target.Client.Equals(target.Client) &&
@@ -145,6 +145,7 @@ namespace Commutator
             {
                 return !closed && (target.Tcp || owner.system.Now - lastExchange < TimeSpan.FromMinutes(2)) &&
                     owner.VirtualPath(target.Name, target.Remote.Address) == target.Index &&
+                    (owner.confirmAlias == null || owner.confirmAlias(target.Destination.Address)) &&
                     connector.Confirm(socket, Copy(target.Remote), target.Tcp, target.Index);
             }
 
@@ -175,16 +176,28 @@ namespace Commutator
                 }
             }
 
-            internal int Receive(byte[] buffer, out IPEndPoint from, out IPEndPoint to)
+            internal bool Confirmed { get { lock (owner.gate) return Valid(); } }
+
+            internal bool FinishSending()
+            {
+                lock (owner.gate)
+                {
+                    if (!target.Tcp || !Valid()) return false;
+                    try { socket.Shutdown(SocketShutdown.Send); return true; }
+                    catch (SocketException) { return false; }
+                }
+            }
+
+            internal int Receive(byte[] buffer, out IPEndPoint from, out IPEndPoint to, int window = -1)
             {
                 lock (owner.gate)
                 {
                     from = to = null;
                     if (!Valid()) { Dispose(); return Closed; }
                     SocketError error;
-                    int count = socket.Receive(buffer, 0, buffer.Length, SocketFlags.None, out error);
+                    int count = socket.Receive(buffer, 0, window < 0 ? buffer.Length : Math.Min(window, buffer.Length), SocketFlags.None, out error);
                     if (error == SocketError.WouldBlock) return WouldBlock;
-                    if (error != SocketError.Success || (target.Tcp && count == 0))
+                    if (error != SocketError.Success || (target.Tcp && count == 0 && window < 0))
                     {
                         Dispose();
                         return Closed;

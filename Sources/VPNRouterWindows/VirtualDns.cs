@@ -22,7 +22,8 @@ namespace Commutator
                 ? WindowsIPv4.VirtualNetworks(routes).Concat(attachedNetworks).ToArray() : attachedNetworks);
         }
 
-        internal void RefreshVirtualAdapter(Func<IPAddress, uint, bool> confirm, Func<IPPrefix[]> readNetworks)
+        internal void RefreshVirtualAdapter(Func<IPAddress, uint, bool> confirm, Func<IPPrefix[]> readNetworks,
+            Func<IPAddress, bool> verifyAlias = null)
         {
             lock (gate)
             {
@@ -40,6 +41,7 @@ namespace Commutator
                     OpenVirtualTable(1, new[] { "fd00:face::/112", "fd01:face::/112" }, occupied, memory.Virtual6);
                     virtualPolicy = policy;
                     confirmVirtual = confirm;
+                    confirmAlias = verifyAlias;
                 }
                 catch { DetachVirtualAdapter(); throw; }
             }
@@ -70,8 +72,9 @@ namespace Commutator
         {
             virtualPolicy = null;
             confirmVirtual = null;
-            var reader = virtualUdp;
-            virtualUdp = null;
+            confirmAlias = null;
+            var reader = virtualAdapter;
+            virtualAdapter = null;
             try { CloseVirtualFlows(); }
             finally
             {
@@ -81,13 +84,19 @@ namespace Commutator
                     if (virtualTables[i] != null) virtualTables[i].Dispose();
                     virtualTables[i] = null;
                 }
-                if (reader != null) reader.Stop();
+                try
+                {
+                    if (withdrawPools != null) withdrawPools();
+                    withdrawPools = null;
+                }
+                finally { if (reader != null) reader.Stop(); }
             }
         }
 
         private uint VirtualPath(string name, IPAddress real)
         {
             Binding binding;
+            if (system is WindowsRoutingSystem && (virtualAdapter == null || confirmAlias == null)) return 0;
             if (retired || !policyReady || policy != virtualPolicy || protection == null ||
                 endpoints.ContainsKey(real) || resolvers.ContainsKey(real) || pendingPaths.Contains(real) ||
                 !bindings.TryGetValue(real, out binding) || binding.Conflict == null ||
@@ -121,6 +130,8 @@ namespace Commutator
                 try
                 {
                     var reply = Convert.FromBase64String((string)result["answer"]);
+                    var aliases = DnsQuestion.Read(query).Answers(reply).ToArray();
+                    if (aliases.Length == 0 || (confirmAlias != null && !aliases.All(confirmAlias))) return null;
                     var snapshot = (string)result["snapshot"];
                     string old = family == 1 ? memory.Virtual6 : memory.Virtual4;
                     if (family == 1) memory.Virtual6 = snapshot;
@@ -139,7 +150,8 @@ namespace Commutator
                     candidate = null;
                     previous.Dispose();
                     return !stop.IsCancellationRequested && CanQuery(selection, server) &&
-                        VirtualPath(selection.Name, real) != 0 ? reply : null;
+                        VirtualPath(selection.Name, real) != 0 &&
+                        (confirmAlias == null || aliases.All(confirmAlias)) ? reply : null;
                 }
                 catch (OpenVpnSessionException) { return null; }
                 finally { if (candidate != null) candidate.Dispose(); }
@@ -155,14 +167,16 @@ namespace Commutator
             // The virtual transport is never a second DNS forwarder.
             if (target == null || (int)target["port"] == 53) return null;
             var client = IPAddress.Parse((string)target["source"]);
-            if (!IsUnicast(client) || VirtualAddress(client) || IPv4LinkLocal.Contains(client)) return null;
+            if (!VirtualSource(client) || IPv4LinkLocal.Contains(client)) return null;
+            var alias = IPAddress.Parse((string)target["virtual"]);
+            if (confirmAlias != null && !confirmAlias(alias)) return null;
             var real = IPAddress.Parse((string)target["real"]);
             var name = (string)target["name"];
             var index = VirtualPath(name, real);
             if (index == 0) return null;
             return new VirtualTarget(name, index, (bool)target["tcp"],
                 new IPEndPoint(client, (int)target["source_port"]),
-                new IPEndPoint(IPAddress.Parse((string)target["virtual"]), (int)target["port"]),
+                new IPEndPoint(alias, (int)target["port"]),
                 new IPEndPoint(real, (int)target["port"]));
         }
 

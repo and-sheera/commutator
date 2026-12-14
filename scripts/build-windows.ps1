@@ -127,8 +127,11 @@ if ($Test -or $TestFakeIp) {
         $testArguments += '/define:FAKEIP_TEST'
         $testArguments += Join-Path $sources 'VirtualDns.cs'
         $testArguments += Join-Path $sources 'VirtualFlow.cs'
-        $testArguments += Join-Path $sources 'VirtualUdp.cs'
+        $testArguments += Join-Path $sources 'VirtualAdapter.cs'
+        $testArguments += Join-Path $sources 'VirtualTcp.cs'
+        $testArguments += Join-Path $sources 'VirtualFilters.cs'
         $testArguments += Join-Path $sources 'VirtualWintun.cs'
+        $testArguments += Join-Path $sources 'VirtualLink.cs'
         $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\FakeIpTests.cs'
         $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\VirtualDeviceTests.cs'
     }
