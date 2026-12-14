@@ -609,14 +609,18 @@ namespace Commutator
             var decision = SiteRoute.Parse(Send("directions.site-route", literal == null ? host : "", ip));
             // The rule and description can contain hostnames. The DNS labels
             // carry only the configured source and the last observed answer.
+            // A connection to Wintun observes only the local leg. The external
+            // socket belongs to the service and cannot be inferred from policy.
+            bool viaAlias = decision.Status == "fakeip";
             string target = tested == null ? "адрес не получен" : "ip=" + ip;
             string tcp = tested == null ? "TCP не проверялся" : connection == null ? "TCP не подключён" :
+                viaAlias ? "TCP · FakeIP · внешний интерфейс не измерен" :
                 "TCP · " + (connection.Index == 0 ? "интерфейс неизвестен" : "интерфейс " + connection.Index) +
                 " · " + connection.Milliseconds + " мс";
             string expected = decision.Expected == 0 ? "нет подтверждённого интерфейса по правилам" :
                 "по правилам интерфейс " + decision.Expected;
             string dns = literal != null ? "DNS не требуется" : decision.Dns + " · последний ответ DNS · " + decision.Query;
-            string detail = decision.Status == SplitRoutingSession.SharedAddressConflict ? " · конфликт маршрутов" :
+            string detail = viaAlias ? "" : decision.Status == SplitRoutingSession.SharedAddressConflict ? " · конфликт маршрутов" :
                 decision.Status == "shared" ? " · общий IP" :
                 connection != null && connection.Index != 0 && decision.Expected != 0 && connection.Index != decision.Expected
                     ? " · TCP расходится с правилами" : "";
@@ -624,8 +628,8 @@ namespace Commutator
             var path = new
             {
                 expected = decision.Expected,
-                actual = connection == null ? 0 : connection.Index,
-                adapter = connection == null ? "" : connection.Adapter,
+                actual = connection == null || viaAlias ? 0 : connection.Index,
+                adapter = connection == null || viaAlias ? "" : connection.Adapter,
                 direction = decision.Direction,
                 rule = decision.Rule,
                 dns = literal == null ? decision.Dns : "DNS не требуется",
@@ -680,6 +684,8 @@ namespace Commutator
         private string DescribeSiteRoute(string host, IPAddress address, IPAddress source)
         {
             var decision = Send("directions.site-route", host, address.ToString());
+            if (decision.ElementAtOrDefault(2) == "fakeip")
+                return "по правилам " + decision[0] + " · внешний интерфейс не измерен";
             var adapter = SourceAdapter(source);
             uint expected;
             if (adapter == null)

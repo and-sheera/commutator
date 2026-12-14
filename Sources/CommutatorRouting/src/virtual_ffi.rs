@@ -111,6 +111,32 @@ unsafe extern "C" fn commutator_virtual_free(table: *mut Table) {
     }
 }
 
+// Diagnostics resolve the alias through the same live lease as a packet.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn commutator_virtual_alias(
+    table: *const Table,
+    input: *const u8,
+    len: u32,
+    now: u64,
+) -> *mut c_char {
+    if input.is_null() || !matches!(len, 4 | 16) {
+        return ptr::null_mut();
+    }
+    catch_unwind(|| {
+        let table = unsafe { table.as_ref() }?;
+        let bytes = unsafe { slice::from_raw_parts(input, len as usize) };
+        let ip = match len {
+            4 => std::net::IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?),
+            _ => std::net::IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
+        };
+        let (name, real) = table.lookup(ip, now)?;
+        Some(response(serde_json::json!({"name": name, "real": real}))?.into_raw())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn commutator_virtual_packet(
     table: *const Table,

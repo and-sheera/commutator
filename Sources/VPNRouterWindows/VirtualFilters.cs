@@ -96,7 +96,7 @@ namespace Commutator
         }
 
         // All operations except Connect execute under the routing session lock.
-        // VirtualPath requires an active conflict and a blocked real address.
+        // VirtualPath requires a live name binding and a blocked real address.
         internal sealed class VirtualConnector : SplitRoutingSession.IVirtualConnector
         {
             private readonly LeakProtection filters;

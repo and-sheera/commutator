@@ -10,6 +10,22 @@ namespace Commutator
     internal sealed partial class SplitRoutingSession
     {
         private RoutingPolicy virtualPolicy;
+        private object virtualEpoch;
+        private static readonly IPPrefix[] LocalDestinations = {
+            new IPPrefix(IPAddress.Parse("10.0.0.0"), 8),
+            new IPPrefix(IPAddress.Parse("172.16.0.0"), 12),
+            new IPPrefix(IPAddress.Parse("192.168.0.0"), 16),
+            new IPPrefix(IPAddress.Parse("100.64.0.0"), 10),
+            new IPPrefix(IPAddress.Parse("fc00::"), 7)
+        };
+
+        // Local and infrastructure addresses keep the ordinary routing checks.
+        // Application DNS cannot authorize a resolver or an endpoint as a relay.
+        private bool NeedsVirtualAddress(IPAddress address)
+        {
+            return !endpoints.ContainsKey(address) && !resolvers.ContainsKey(address) &&
+                !networkDns.Contains(address) && !LocalDestinations.Any(prefix => prefix.Contains(address));
+        }
         private Func<IPAddress, uint, bool> confirmVirtual;
         private readonly RoutingCore.VirtualTable[] virtualTables = new RoutingCore.VirtualTable[2];
         private readonly IPPrefix?[] virtualPools = new IPPrefix?[2];
@@ -39,6 +55,7 @@ namespace Commutator
                 {
                     OpenVirtualTable(0, new[] { "198.19.0.0/16", "198.18.0.0/16" }, occupied, memory.Virtual4);
                     OpenVirtualTable(1, new[] { "fd00:face::/112", "fd01:face::/112" }, occupied, memory.Virtual6);
+                    virtualEpoch = new object();
                     virtualPolicy = policy;
                     confirmVirtual = confirm;
                     confirmAlias = verifyAlias;
@@ -70,6 +87,7 @@ namespace Commutator
 
         private void DetachVirtualAdapter()
         {
+            virtualEpoch = null;
             virtualPolicy = null;
             confirmVirtual = null;
             confirmAlias = null;
@@ -109,7 +127,7 @@ namespace Commutator
             reason = "binding";
             if (retired || !policyReady || policy != virtualPolicy || protection == null ||
                 endpoints.ContainsKey(real) || resolvers.ContainsKey(real) || pendingPaths.Contains(real) ||
-                !bindings.TryGetValue(real, out binding) || binding.Conflict == null ||
+                !bindings.TryGetValue(real, out binding) || !NeedsVirtualAddress(real) ||
                 binding.Path != AddressPath.Blocked || !binding.Dns.HasLiveName(name)) return 0;
             var ipv6 = IPPrefix.Host(real).IsIPv6;
             var decision = policy.DecisionFor(policy.ForAddress(real, name), ipv6);
@@ -124,81 +142,160 @@ namespace Commutator
 
         private ulong VirtualTime { get { return (ulong)(system.Now.Ticks / TimeSpan.TicksPerSecond); } }
 
-        internal byte[] VirtualAnswer(DnsSelection selection, DnsServer server, IPAddress real,
-            byte[] query, byte[] answer, CancellationToken stop, out Func<DnsSelection, bool> confirm)
+        // Stage both families against immutable handles. Only the last snapshot
+        // per family is persisted, together with the real claims in this batch.
+        private void CommitVirtualBatch(IList<PendingAnswer> items, HashSet<IPAddress> affected,
+            DnsUpstream upstream, int accepted)
         {
-            confirm = null;
-            lock (gate)
+            var next = new RoutingCore.VirtualTable[2];
+            string old4 = memory.Virtual4, old6 = memory.Virtual6;
+            bool committed = false;
+            try
             {
-                string reason;
-                var result = PrepareVirtualAnswer(selection, server, real, query, answer, stop, out confirm, out reason);
-                diagnostics.VirtualReply(result != null, IPPrefix.Host(real).IsIPv6, reason);
-                return result;
+                foreach (var group in items.Where(item => item.Virtual && item.Rejected == null &&
+                    !item.Stop.IsCancellationRequested).GroupBy(item => item.Progress.Question.QueryType == 28))
+                {
+                    bool ipv6 = group.Key;
+                    var batch = group.Where(item => !SuppressUnavailableFamily(item, ipv6)).ToArray();
+                    if (batch.Length == 0) continue;
+                    string refusal = StageVirtualAnswers(batch, ipv6, next);
+                    if (refusal != null)
+                        foreach (var item in batch)
+                            if (item.Rejected == null) RejectVirtual(item, ipv6, refusal);
+                }
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                SaveBindings();
+                committed = true;
+                diagnostics.RecordCommit(upstream.Index, accepted, timer.ElapsedMilliseconds);
+                for (int i = 0; i < next.Length; i++)
+                {
+                    if (next[i] == null) continue;
+                    var old = virtualTables[i];
+                    virtualTables[i] = next[i];
+                    next[i] = null;
+                    old.Dispose();
+                }
+                if (ApplyPaths(false, affected)) UpdateResolvers();
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    memory.Virtual4 = old4;
+                    memory.Virtual6 = old6;
+                    foreach (var item in items)
+                        if (item.Virtual && item.Rejected == null)
+                            diagnostics.VirtualReply(false, item.Progress.Question.QueryType == 28, "checkpoint");
+                }
+                foreach (var table in next) if (table != null) table.Dispose();
             }
         }
 
-        private byte[] PrepareVirtualAnswer(DnsSelection selection, DnsServer server, IPAddress real,
-            byte[] query, byte[] answer, CancellationToken stop, out Func<DnsSelection, bool> confirm,
-            out string reason)
+        private void RejectVirtual(PendingAnswer item, bool ipv6, string reason)
         {
-            confirm = null;
-            int family = IPPrefix.Host(real).IsIPv6 ? 1 : 0;
+            diagnostics.VirtualReply(false, ipv6, reason);
+            item.Rejected = new DnsAnswerBlockedException(RouteNotSelected);
+        }
+
+        private bool SuppressUnavailableFamily(PendingAnswer item, bool ipv6)
+        {
+            // Let dual-stack clients use A without falling back to another direction.
+            if (!ipv6 || !item.Addresses.All(real =>
+            {
+                var decision = policy.DecisionFor(policy.ForAddress(real, item.Selection.Name), true);
+                return decision.Reason == RouteReason.NoIPv6 ||
+                    (decision.Reason == RouteReason.Normal && PathIndex(decision) == direct.Index && gateway6.Missing);
+            })) return false;
+            var epoch = virtualEpoch;
+            var progress = item.Progress;
+            progress.VirtualResponse = progress.Question.NoData(progress.Query);
+            progress.ConfirmVirtual = waiting =>
+            {
+                lock (gate) return epoch == virtualEpoch && CanQuery(waiting, item.Server) ? null : "recheck";
+            };
+            return true;
+        }
+
+        private string StageVirtualAnswers(PendingAnswer[] batch, bool ipv6, RoutingCore.VirtualTable[] staged)
+        {
+            if (virtualEpoch == null || policy != virtualPolicy || retired || !policyReady) return "adapter";
+            int family = ipv6 ? 1 : 0;
             var previous = virtualTables[family];
-            reason = "noPool";
-            if (previous == null) return null;
-            reason = "selection";
-            if (selection.IsEndpoint || selection.IsProbe || !CanQuery(selection, server)) return null;
-            if (VirtualPath(selection.Name, real, out reason) == 0) return null;
-            reason = "candidate";
+            if (previous == null) return "noPool";
+            var answers = batch.Select(item => new {
+                name = item.Selection.Name, real = item.Addresses.Select(ip => ip.ToString()).ToArray(),
+                query = Convert.ToBase64String(item.Progress.Query), message = Convert.ToBase64String(item.Progress.Message)
+            }).ToArray();
             Dictionary<string, object> result;
-            var candidate = RoutingCore.VirtualTable.Candidate(previous, new {
-                now = VirtualTime, name = selection.Name, real = real.ToString(),
-                query = Convert.ToBase64String(query), message = Convert.ToBase64String(answer)
-            }, out result);
-            if (candidate == null) return null;
+            var candidate = RoutingCore.VirtualTable.Candidate(previous, new { now = VirtualTime, answers }, out result);
+            if (candidate == null) return "candidate";
             try
             {
-                reason = "alias";
-                var reply = Convert.FromBase64String((string)result["answer"]);
-                var aliases = DnsQuestion.Read(query).Answers(reply).ToArray();
-                if (aliases.Length == 0 || (confirmAlias != null && !aliases.All(confirmAlias))) return null;
-                var snapshot = (string)result["snapshot"];
-                string old = family == 1 ? memory.Virtual6 : memory.Virtual4;
-                if (family == 1) memory.Virtual6 = snapshot;
-                else memory.Virtual4 = snapshot;
-                reason = "checkpoint";
-                bool saved = false;
-                try { memory.Save(); saved = true; }
-                finally
+                var replies = (object[])result["replies"];
+                if (replies.Length != batch.Length) return "candidate";
+                for (int i = 0; i < batch.Length; i++)
                 {
-                    if (!saved)
-                    {
-                        if (family == 1) memory.Virtual6 = old;
-                        else memory.Virtual4 = old;
-                    }
+                    var reply = (Dictionary<string, object>)replies[i];
+                    if (reply == null) RejectVirtual(batch[i], ipv6, "candidate");
+                    else if (!PrepareVirtualReply(batch[i], family, reply)) return "alias";
                 }
-                virtualTables[family] = candidate;
+                var snapshot = (string)result["snapshot"];
+                if (ipv6) memory.Virtual6 = snapshot;
+                else memory.Virtual4 = snapshot;
+                staged[family] = candidate;
                 candidate = null;
-                previous.Dispose();
-                var table = virtualTables[family];
-                ulong expires = Convert.ToUInt64(result["expires"]);
-                confirm = waiting =>
-                {
-                    lock (gate)
-                        return !stop.IsCancellationRequested && table == virtualTables[family] && VirtualTime < expires &&
-                            waiting.Name == selection.Name && CanQuery(waiting, server) && VirtualPath(waiting.Name, real) != 0 &&
-                            (confirmAlias == null || aliases.All(confirmAlias));
-                };
-                reason = "recheck";
-                if (!confirm(selection)) return null;
-                AnswerPath evidence;
-                var observations = bindings[real].Queries;
-                if (observations != null && observations.TryGetValue(selection.Name, out evidence))
-                    evidence.Accepted = true;
-                return reply;
+                return null;
             }
-            catch (OpenVpnSessionException) { return null; }
             finally { if (candidate != null) candidate.Dispose(); }
+        }
+
+        private bool PrepareVirtualReply(PendingAnswer item, int family, Dictionary<string, object> result)
+        {
+            var progress = item.Progress;
+            var epoch = virtualEpoch;
+            var reply = Convert.FromBase64String((string)result["answer"]);
+            var aliases = progress.Question.Answers(reply).Distinct().ToArray();
+            var pool = virtualPools[family];
+            if (!pool.HasValue || aliases.Length != item.Addresses.Length ||
+                aliases.Any(ip => !pool.Value.Contains(ip) || pool.Value.Address.Equals(ip)) ||
+                (confirmAlias != null && !aliases.All(confirmAlias))) return false;
+            ulong expires = Convert.ToUInt64(result["expires"]);
+            progress.VirtualResponse = reply;
+            // Another batch can advance the table before a coalesced waiter runs.
+            // Aliases never change owner within an adapter epoch.
+            progress.ConfirmVirtual = waiting =>
+            {
+                lock (gate)
+                {
+                    if (epoch != virtualEpoch || VirtualTime >= expires || waiting.Name != item.Selection.Name ||
+                        !CanQuery(waiting, item.Server)) return "recheck";
+                    if (confirmAlias != null && !aliases.All(confirmAlias)) return "alias";
+                    foreach (var real in item.Addresses)
+                    {
+                        string reason;
+                        if (VirtualPath(waiting.Name, real, out reason) == 0) return reason;
+                    }
+                    return null;
+                }
+            };
+            return true;
+        }
+
+        private void ConfirmVirtualAnswer(PendingAnswer item, DateTime now)
+        {
+            bool ipv6 = item.Progress.Question.QueryType == 28;
+            bool empty = DnsQuestion.ReadUInt16(item.Progress.VirtualResponse, 6) == 0;
+            string reason = item.Progress.ConfirmVirtual(item.Selection);
+            if (reason != null)
+            {
+                RejectVirtual(item, ipv6, reason);
+                return;
+            }
+            if (empty) return;
+            item.Evidence.Accepted = true;
+            diagnostics.VirtualReply(true, ipv6, null);
+            if (item.Addresses.Any(ip => bindings[ip].Conflict != null))
+                CheckConflicts(item.Selection.Upstream.Index, item.Addresses, now, true);
         }
 
         private VirtualTarget VirtualDestination(byte[] packet)

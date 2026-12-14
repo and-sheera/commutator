@@ -55,7 +55,10 @@ namespace Commutator
             try
             {
                 while (!stop.IsCancellationRequested && reader.Poll())
-                    await Task.Delay(10, stop).ConfigureAwait(false);
+                {
+                    if (reader.MoreWork) await Task.Yield();
+                    else await Task.Delay(10, stop).ConfigureAwait(false);
+                }
             }
             catch (TaskCanceledException) { }
             catch (Exception)

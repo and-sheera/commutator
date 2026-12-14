@@ -83,22 +83,23 @@ if ($service.State -ne 'Running' -or !$service.ProcessId -or
     !(Get-NetUDPEndpoint -LocalAddress 127.0.0.1 -LocalPort 53 | Where-Object OwningProcess -eq $service.ProcessId)) {
     throw 'Проверьте, что служба и DNS Коммутатора запущены.'
 }
-# The first real answer precedes discovery of the conflict. Never connect to it directly.
-$null = Get-CommutatorAlias $DirectName
-$null = Get-CommutatorAlias $PersonalName
-$aliases = @(Get-CommutatorAlias $DirectName; Get-CommutatorAlias $PersonalName)
-if ($aliases.Count -ne 2 -or $aliases[0] -eq $aliases[1]) { throw 'Два разных виртуальных адреса не получены.' }
-foreach ($aliasIp in $aliases) {
-    if ($aliasIp -notmatch '^198\.(18|19)\.') { throw 'Условия FakeIP не выполнены. Подключение к обычному адресу отменено.' }
+function Confirm-CommutatorAlias([string]$AliasIp) {
+    if ($AliasIp -notmatch '^198\.(18|19)\.') { throw 'Условия FakeIP не выполнены. Подключение к обычному адресу отменено.' }
     $pool = "198.$($Matches[1]).0.0/16"
     if (!(Get-NetRoute -DestinationPrefix $pool | Where-Object InterfaceAlias -like 'cmip-*')) {
         throw 'Маршрут виртуальной сети Коммутатора отсутствует.'
     }
 }
+$aliases = @()
 $opened = @()
 $peers = @()
 try {
     for ($i = 0; $i -lt 2; $i++) {
+        # Open the first connection before the second lookup can expose a shared IP.
+        $aliasIp = Get-CommutatorAlias $names[$i]
+        Confirm-CommutatorAlias $aliasIp
+        if ($aliasIp -in $aliases) { throw 'Оба имени получили одинаковый виртуальный адрес.' }
+        $aliases += $aliasIp
         $before = @(Get-CommutatorSockets $service.ProcessId)
         $client = [Net.Sockets.TcpClient]::new()
         $opened += $client
@@ -111,6 +112,9 @@ try {
         $peers += Get-CommutatorPeer $before $after @(Get-NetIPAddress -AddressFamily IPv4) $indices[$i]
     }
     Confirm-CommutatorPair $peers[0] $peers[1]
+    if ((Get-CommutatorAlias $names[0]) -ne $aliases[0]) {
+        throw 'При повторном запросе изменился первый адрес. Проверьте срок действия ответа и повторите тест.'
+    }
     $last = @(Get-CommutatorSockets $service.ProcessId)
     if ($peers[0].Key -notin $last.Key -or $peers[1].Key -notin $last.Key) { throw 'Сокеты не удалось наблюдать одновременно.' }
     Write-Output "TCP и TLS подтверждены. Один реальный IP $($peers[0].RemoteAddress), «Напрямую» — интерфейс $DirectIndex, «Личный» — $PersonalIndex."

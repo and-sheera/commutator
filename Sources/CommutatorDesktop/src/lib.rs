@@ -5989,7 +5989,7 @@ mod tests {
         window.set_page(4);
         let lines = [
             "22:01:00 UTC TcpStats interface=3 connections=234 unique=10 dnsOther=204 dnsUnknown=30",
-            "22:01:01 UTC FakeIpStats generation=2 state=ready issued=15 refused=0 tcp=3 udp=2",
+            "22:01:01 UTC FakeIpStats generation=2 state=ready issued=15 refused=0 tcp=3 udp=2 tcpLimited=2 udpLimited=0 udpRingDrops=7",
             "22:01:02 UTC TcpPaths interface=3 generation=2 otherNetwork=4 otherUnexplained=0 missing=4 ambiguous=0 fakeIp=0 initialMismatch=0 newMismatch=1 dnsMismatch=0",
             "22:01:03 UTC FakeIpStats generation=3 state=failed issued=0 refused=0 tcp=0 udp=0",
             "22:01:04 UTC FakeIpAnswer interface=3 code=0 reason=conflict family=IPv4 addresses=1 conflicts=1 usable=0",
@@ -6003,6 +6003,10 @@ mod tests {
         assert_eq!(events[5].level, LogLevel::Error);
         assert!(events[0].title.contains("DNS неизвестен 30"));
         assert!(events[1].title.contains("выдано ответов 15"));
+        assert_eq!(events[1].level, LogLevel::Warning);
+        assert!(events[1].title.contains("SYN сверх лимита TCP 2"));
+        assert!(events[1].title.contains("при заполнении буфера 7"));
+        assert!(!events[1].title.contains("сверх лимита UDP"));
         assert_eq!(events[2].level, LogLevel::Warning);
         assert!(events[2].title.contains("правилом сети 4"));
         assert_eq!(events[3].level, LogLevel::Error);

@@ -13,6 +13,7 @@ namespace Commutator
         private string virtualState = "off";
         private string lastRefusal = "-", lastFamily = "-";
         private int generation;
+        private long tcpLimited, udpLimited, ringDrops;
         private long issued, tcpOpened, udpOpened, refused, sent, received, failed;
         private string[] tcpDetails = new string[0];
 
@@ -21,6 +22,7 @@ namespace Commutator
             lock (failures)
             {
                 generation++;
+                tcpLimited = udpLimited = ringDrops = 0;
                 issued = tcpOpened = udpOpened = refused = sent = received = failed = 0;
                 tcpDetails = new string[0];
                 virtualState = "off";
@@ -44,6 +46,8 @@ namespace Commutator
         }
         internal void VirtualOpened(bool tcp) { lock (failures) { if (tcp) tcpOpened++; else udpOpened++; } }
 
+        internal void VirtualLimit(bool tcp) { lock (failures) { if (tcp) tcpLimited++; else udpLimited++; } }
+        internal void VirtualRingDrop() { lock (failures) ringDrops++; }
         internal void VirtualConnectFailed() { lock (failures) failed++; }
         internal void VirtualTraffic(int up, int down) { lock (failures) { sent += up; received += down; } }
 
@@ -58,8 +62,10 @@ namespace Commutator
             if (generation == 0) return new string[0];
             var status = string.Format(CultureInfo.InvariantCulture,
                 "{0:yyyy-MM-dd HH:mm:ss.fff} UTC FakeIpStats generation={1} state={2} issued={3} refused={4} tcp={5} udp={6} " +
-                "connectFailed={7} sentBytes={8} receivedBytes={9} lastRefusalFamily={10} lastRefusal={11}",
-                DateTime.UtcNow, generation, virtualState, issued, refused, tcpOpened, udpOpened, failed, sent, received, lastFamily, lastRefusal);
+                "connectFailed={7} sentBytes={8} receivedBytes={9} lastRefusalFamily={10} lastRefusal={11} " +
+                "tcpLimited={12} udpLimited={13} udpRingDrops={14}",
+                DateTime.UtcNow, generation, virtualState, issued, refused, tcpOpened, udpOpened, failed, sent, received,
+                lastFamily, lastRefusal, tcpLimited, udpLimited, ringDrops);
             return new[] { status }.Concat(tcpDetails);
         }
     }

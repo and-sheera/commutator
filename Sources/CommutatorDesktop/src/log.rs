@@ -509,15 +509,32 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                     "failed" => (Error, "ошибка адаптера"),
                     _ => (Info, "отключён"),
                 };
+                let mut title = format!(
+                    "FakeIP · {state} · выдано ответов {} · отказов {} · TCP {} · UDP {}",
+                    e.field("issued="),
+                    e.field("refused="),
+                    e.field("tcp="),
+                    e.field("udp=")
+                );
+                let mut pressure = false;
+                for (key, label) in [
+                    ("tcpLimited=", "SYN сверх лимита TCP"),
+                    ("udpLimited=", "пакетов сверх лимита UDP"),
+                    ("udpRingDrops=", "потеряно UDP при заполнении буфера"),
+                    ("connectFailed=", "неудачных подключений"),
+                ] {
+                    if let Ok(n @ 1..) = e.field(key).parse::<u64>() {
+                        pressure = true;
+                        title.push_str(&format!(" · {label} {n}"));
+                    }
+                }
                 (
-                    level,
-                    format!(
-                        "FakeIP · {state} · выдано ответов {} · отказов {} · TCP {} · UDP {}",
-                        e.field("issued="),
-                        e.field("refused="),
-                        e.field("tcp="),
-                        e.field("udp=")
-                    ),
+                    if pressure && state == "работает" {
+                        Warning
+                    } else {
+                        level
+                    },
+                    title,
                 )
             }
             "TcpPaths" => {

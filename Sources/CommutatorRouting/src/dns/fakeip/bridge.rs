@@ -4,7 +4,7 @@ use super::{Lease, Network, Packet, Protocol, Table, normalize_domain};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 // Leave room for base64, the occupied ranges and DNS envelope in the
@@ -19,12 +19,38 @@ struct Open {
 }
 
 #[derive(Deserialize)]
-struct Answer {
+struct Batch {
     now: u64,
+    answers: Vec<Answer>,
+}
+
+#[derive(Deserialize)]
+struct Single {
+    now: u64,
+    #[serde(flatten)]
+    answer: Answer,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Batch(Batch),
+    Single(Single),
+}
+
+#[derive(Deserialize)]
+struct Answer {
     message: String,
     query: String,
     name: String,
-    real: IpAddr,
+    real: Approved,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Approved {
+    One(IpAddr),
+    Set(BTreeSet<IpAddr>),
 }
 
 fn offset(ip: IpAddr) -> u128 {
@@ -79,28 +105,20 @@ fn restore(request: Open) -> Option<Table> {
     Some(table)
 }
 
-fn prepare(table: &Table, request: Answer) -> Option<(Table, Value)> {
+fn prepare(table: &mut Table, request: Answer, now: u64) -> Option<Value> {
     let query = STANDARD.decode(request.query).ok()?;
     let message = STANDARD.decode(request.message).ok()?;
-    let (next, answer) = table
-        .prepare(&query, &message, request.now, |host, ip| {
-            host == request.name && ip == request.real
-        })
-        .ok()?;
-    let expires = next
-        .leases
-        .values()
-        .find(|lease| lease.name == request.name && lease.real == request.real)?
-        .expires;
-    let snapshot =
-        serde_json::to_vec(&(next.pool.to_string(), next.high_water, &next.leases)).ok()?;
-    if snapshot.len() > MAX_SNAPSHOT {
+    let approved = match request.real {
+        Approved::One(ip) => BTreeSet::from([ip]),
+        Approved::Set(ips) => ips,
+    };
+    let input = super::checked_set(&query, &message)?;
+    if input.name != request.name || input.real.iter().copied().collect::<BTreeSet<_>>() != approved
+    {
         return None;
     }
-    Some((
-        next,
-        json!({"answer": STANDARD.encode(answer), "snapshot": STANDARD.encode(snapshot), "expires": expires}),
-    ))
+    let (answer, expires) = table.stage(&query, input, now).ok()?;
+    Some(json!({"answer": STANDARD.encode(answer), "expires": expires}))
 }
 
 pub(crate) fn packet(table: &Table, bytes: &[u8], now: u64) -> Option<Value> {
@@ -120,7 +138,32 @@ pub(crate) fn open(bytes: &[u8]) -> Option<(Table, Value)> {
 }
 
 pub(crate) fn answer(table: &Table, bytes: &[u8]) -> Option<(Table, Value)> {
-    prepare(table, serde_json::from_slice(bytes).ok()?)
+    let (next, mut result) = match serde_json::from_slice(bytes).ok()? {
+        Request::Single(request) => {
+            let mut next = table.candidate(request.now);
+            let result = prepare(&mut next, request.answer, request.now)?;
+            (next, result)
+        }
+        Request::Batch(batch) => {
+            if !(1..=16).contains(&batch.answers.len()) {
+                return None;
+            }
+            let mut next = table.candidate(batch.now);
+            let replies: Vec<_> = batch
+                .answers
+                .into_iter()
+                .map(|request| prepare(&mut next, request, batch.now))
+                .collect();
+            (next, json!({"replies":replies}))
+        }
+    };
+    let snapshot =
+        serde_json::to_vec(&(next.pool.to_string(), next.high_water, &next.leases)).ok()?;
+    if snapshot.len() > MAX_SNAPSHOT {
+        return None;
+    }
+    result["snapshot"] = json!(STANDARD.encode(snapshot));
+    Some((next, result))
 }
 
 // The stateless test entry point exercises the same operations without a native handle.

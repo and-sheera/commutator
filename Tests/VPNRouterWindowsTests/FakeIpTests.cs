@@ -322,11 +322,11 @@ namespace Commutator
                     trial.Configure(11);
                     var session = trial.Session;
                     session.AttachVirtualAdapter((ip, index) => true, occupied, remaining);
-                    VirtualQuery(trial, RoutingTrial.Direct, ipv6);
+                    VirtualQuery(trial, RoutingTrial.Direct, ipv6, true);
                     VirtualQuery(trial, RoutingTrial.Personal, ipv6, true);
                     Equal("0", trial.Network.Paths[real]);
                     CheckStats(trial, "FakeIpStats", "lastRefusal=noPool");
-                    CheckStats(trial, "AnswerBlocked", "reason=conflict");
+                    CheckStats(trial, "FakeIpStats", "refused=2", "issued=0");
                     session.AttachVirtualAdapter((ip, index) => true, occupied);
                     var alias = VirtualQuery(trial, RoutingTrial.Personal, ipv6);
                     Equal(ipv6 ? "fd01:face::1" : "198.18.0.1", alias.ToString());
@@ -407,6 +407,7 @@ namespace Commutator
             }))
             {
                 trial.Configure(11);
+                trial.Session.AttachVirtualAdapter((ip, index) => true);
                 reject = true;
                 var dns = trial.Session.Forwarder;
                 var pending = Enumerable.Range(0, 16).Select(i => dns.ResolveAsync(
@@ -415,6 +416,7 @@ namespace Commutator
                 var replies = Task.WhenAll(pending).GetAwaiter().GetResult();
                 if (replies.Any(r => (r[3] & 15) != 2) || trial.Network.Paths.ContainsKey(trial.Site))
                     throw new Exception("Uncommitted DNS burst opened a path");
+                CheckStats(trial, "FakeIpStats", "lastRefusal=checkpoint");
                 reject = false;
             }
         }
@@ -422,7 +424,9 @@ namespace Commutator
         private static void CheckVirtualDnsBurst(bool warm)
         {
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            int writes = 0;
+            int writes = 0, exchanges = 0;
+            var addresses = Enumerable.Range(1, 50).ToDictionary(i => "burst" + i + ".test",
+                i => IPAddress.Parse("203.0.113." + i));
             bool slow = false;
             using (var trial = new RoutingTrial(memory: new RoutingMemory(value =>
             {
@@ -431,34 +435,152 @@ namespace Commutator
                 Thread.Sleep(80);
             }), asyncQuery: async (server, index, request, tcp, stop, progress) =>
             {
-                if (slow) await release.Task.ConfigureAwait(false);
-                return AnswerA(request, "203.0.113.42");
+                if (slow)
+                {
+                    Interlocked.Increment(ref exchanges);
+                    await release.Task.ConfigureAwait(false);
+                }
+                return AnswerWithAddress(request, addresses[DnsQuestion.Read(request).Name]);
             }))
             {
                 trial.Configure(11);
                 var dns = trial.Session.Forwarder;
-                var names = Enumerable.Range(0, 50).Select(i => "burst" + i + ".test").ToArray();
+                trial.Session.AttachVirtualAdapter((ip, index) => true);
+                var names = addresses.Keys.ToArray();
                 if (warm)
                 {
                     foreach (var name in names) VirtualQuery(trial, name, false);
                     trial.Advance(1);
                 }
                 slow = true;
-                var pending = names.Select(name => dns.ResolveAsync(DnsQuestion.AddressQuery(name),
-                    false, CancellationToken.None)).ToArray();
+                var queries = names.Concat(names).Select((name, i) =>
+                {
+                    var q = DnsQuestion.AddressQuery(name);
+                    q[1] = (byte)i;
+                    return q;
+                }).ToArray();
+                var pending = queries.Select(q => dns.ResolveAsync(q, false, CancellationToken.None)).ToArray();
                 var timer = System.Diagnostics.Stopwatch.StartNew();
                 release.SetResult(true);
                 var replies = Task.WhenAll(pending).GetAwaiter().GetResult();
                 int failed = replies.Count(r => (r[3] & 15) != 0);
-                Console.WriteLine("DNS burst: failed={0}, writes={1}, elapsed={2} ms", failed, writes, timer.ElapsedMilliseconds);
+                Console.WriteLine("DNS burst: clients={0}, exchanges={1}, failed={2}, writes={3}, elapsed={4} ms",
+                    replies.Length, exchanges, failed, writes, timer.ElapsedMilliseconds);
+                if (failed > 0) Console.WriteLine(string.Join("\n", trial.Diagnostics.Snapshot().Take(8)));
                 Equal("0", failed.ToString());
-                CheckStats(trial, "DnsStats", "busy=0", "commits=" + (writes + (warm ? names.Length : 0)));
+                Equal("50", exchanges.ToString());
+                CheckStats(trial, "DnsStats", "busy=0", "joined=50", "commits=" + (writes + (warm ? names.Length : 0)));
+                var aliases = new HashSet<IPAddress>();
+                for (int i = 0; i < queries.Length; i++)
+                {
+                    var question = DnsQuestion.Read(queries[i]);
+                    question.ValidateResponse(queries[i], replies[i]);
+                    var alias = question.Answers(replies[i]).Single();
+                    if (aliases.Add(alias) != (i < names.Length)) throw new Exception("Alias mismatch");
+                    Equal("12", trial.Session.VirtualPacket(VirtualDatagram(alias, true),
+                        (ep, tcp, index) => ep.Address.Equals(addresses[question.Name])).ToString());
+                }
                 if (writes < 1 || writes >= 25) throw new Exception("DNS replies were not checkpointed together.");
+            }
+        }
+
+        private static void FirstReplyStaysUsable()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            foreach (bool tcp in new[] { false, true })
+            foreach (bool reverse in new[] { false, true })
+            {
+                var real = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
+                using (var wire = new LoopbackTransport(real, tcp))
+                using (var trial = new RoutingTrial(memory: new RoutingMemory(value => { }),
+                    socketQuery: (server, index, request, stream, stop, progress) => AnswerWithAddress(request, real)))
+                {
+                    trial.Configure(11);
+                    var session = trial.Session;
+                    session.AttachVirtualAdapter((ip, index) => ip.Equals(real));
+                    var first = reverse ? RoutingTrial.Personal : RoutingTrial.Direct;
+                    var second = reverse ? RoutingTrial.Direct : RoutingTrial.Personal;
+                    var cached = VirtualQuery(trial, first, ipv6);
+                    if (cached.Equals(real)) throw new Exception("First DNS reply exposed the real address");
+                    Equal("0", trial.Network.Paths[real]);
+                    using (var a = SplitRoutingSession.VirtualFlow.Open(session, VirtualDatagram(cached, tcp), wire))
+                    {
+                        if (a == null) throw new Exception("First flow did not open");
+                        var next = VirtualQuery(trial, second, ipv6);
+                        if (next.Equals(cached) || next.Equals(real)) throw new Exception("Shared alias");
+                        var route = SiteRoute.Parse(session.DescribeSite(first, cached.ToString()));
+                        Equal("fakeip", route.Status);
+                        Equal(reverse ? "12" : "7", route.Expected.ToString());
+                        Equal("0", SiteRoute.Parse(session.DescribeSite(second, cached.ToString())).Expected.ToString());
+                        using (var b = SplitRoutingSession.VirtualFlow.Open(session, VirtualDatagram(next, tcp), wire))
+                        {
+                            if (b == null) throw new Exception("Second flow did not open");
+                            Equal("1", a.Send(new byte[] { 11 }, 0, 1).ToString());
+                            Equal("1", b.Send(new byte[] { 22 }, 0, 1).ToString());
+                            wire.CheckRequest(0, reverse ? 12u : 7u, 11);
+                            wire.CheckRequest(1, reverse ? 7u : 12u, 22);
+                            Equal("0", trial.Network.Paths[real]);
+                            Equal(cached.ToString(), VirtualQuery(trial, first, ipv6).ToString());
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void ChecksVirtualAnswerSets()
+        {
+            var addresses = new[] { IPAddress.Parse("203.0.113.42"), IPAddress.Parse("203.0.113.43") };
+            int exchanges = 0;
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(value => { }),
+                socketQuery: (server, index, request, tcp, stop, progress) =>
+                {
+                    exchanges++;
+                    var answer = AnswerWithAddress(request, addresses[0]);
+                    if (addresses.Length == 1) return answer;
+                    answer[7] = 2;
+                    return answer.Concat(AnswerWithAddress(request, addresses[1]).Skip(request.Length)).ToArray();
+                }))
+            {
+                trial.Configure(11, supportsIPv6: false);
+                var session = trial.Session;
+                session.AttachVirtualAdapter((ip, index) => true);
+                var query = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                foreach (byte type in new byte[] { 64, 65 })
+                {
+                    query[query.Length - 3] = type;
+                    var empty = session.Forwarder.Resolve(query, false, CancellationToken.None);
+                    DnsQuestion.Read(query).ValidateResponse(query, empty);
+                    Equal("0", (empty[3] & 15).ToString());
+                    Equal("0", DnsQuestion.ReadUInt16(empty, 6).ToString());
+                }
+                Equal("0", exchanges.ToString());
+                query[query.Length - 3] = 1;
+                var reply = session.Forwarder.Resolve(query, false, CancellationToken.None);
+                var aliases = DnsQuestion.Read(query).Answers(reply);
+                Equal("2", aliases.Distinct().Count().ToString());
+                for (int i = 0; i < addresses.Length; i++)
+                {
+                    Equal("0", trial.Network.Paths[addresses[i]]);
+                    Equal("12", session.VirtualPacket(VirtualDatagram(aliases[i], false),
+                        (ep, tcp, index) => ep.Address.Equals(addresses[i])).ToString());
+                }
+                addresses[1] = IPAddress.Parse("10.2.3.4");
+                VirtualQuery(trial, RoutingTrial.Personal, false, true);
+                addresses = new[] { addresses[1] };
+                Equal("10.2.3.4", VirtualQuery(trial, RoutingTrial.Personal, false).ToString());
+                addresses = new[] { IPAddress.Parse("2001:db8::42") };
+                query[query.Length - 3] = 28;
+                reply = session.Forwarder.Resolve(query, false, CancellationToken.None);
+                Equal("0", (reply[3] & 15).ToString());
+                Equal("0", DnsQuestion.ReadUInt16(reply, 6).ToString());
+                Equal("0", trial.Network.Paths[addresses[0]]);
             }
         }
 
         private static void ChecksFakeIp()
         {
+            ChecksVirtualAnswerSets();
+            FirstReplyStaysUsable();
             CheckVirtualDnsBurst(false);
             CheckVirtualDnsBurst(true);
             CheckFailedDnsCommit();
@@ -469,30 +591,20 @@ namespace Commutator
                 string first = reverse ? RoutingTrial.Personal : RoutingTrial.Direct;
                 string second = reverse ? RoutingTrial.Direct : RoutingTrial.Personal;
                 var real = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
-                bool available = true, writable = false;
-                int saves = 0;
-                var memory = new RoutingMemory(current =>
-                {
-                    if (current.Virtual4 == "new" && current.Virtual6 == "new") return;
-                    saves++;
-                    if (!writable) throw new OpenVpnSessionException("Отказ записи");
-                });
+                bool available = true;
+                var memory = new RoutingMemory(current => { });
                 using (var trial = new RoutingTrial(memory: memory, socketQuery: (server, index, request, tcp, stop, progress) =>
                     AnswerWithAddress(request, real)))
                 {
                     trial.Configure(11);
                     var session = trial.Session;
                     session.AttachVirtualAdapter((ip, index) => available && ip.Equals(real));
-                    Equal(real.ToString(), VirtualQuery(trial, first, ipv6).ToString());
-                    VirtualQuery(trial, second, ipv6, true);
-                    CheckStats(trial, "FakeIpStats", "lastRefusal=checkpoint", ipv6 ? "lastRefusalFamily=IPv6" : "lastRefusalFamily=IPv4");
-                    Equal("1", saves.ToString());
-                    Equal("new", memory.Virtual4);
-                    Equal("new", memory.Virtual6);
+                    var original = VirtualQuery(trial, first, ipv6);
+                    if (original.Equals(real)) throw new Exception("Leaked real address");
                     Equal("0", trial.Network.Paths[real]);
-                    writable = true;
                     var b = VirtualQuery(trial, second, ipv6);
                     var a = VirtualQuery(trial, first, ipv6);
+                    Equal(original.ToString(), a.ToString());
                     if (a.Equals(b) || a.Equals(real) || b.Equals(real)) throw new Exception("Shared virtual IP");
                     Equal(a.ToString(), VirtualQuery(trial, first, ipv6).ToString());
                     Equal("0", trial.Network.Paths[real]);
@@ -520,7 +632,7 @@ namespace Commutator
                     trial.Advance(60);
                     Equal("0", session.VirtualPacket(packet, accept).ToString());
                     session.MaintainBindings();
-                    Equal(real.ToString(), VirtualQuery(trial, second, ipv6).ToString());
+                    if (VirtualQuery(trial, second, ipv6).Equals(real)) throw new Exception("Real address after expiry");
                     Equal("0", session.VirtualPacket(packet, accept).ToString());
                     var fresh = VirtualQuery(trial, first, ipv6);
                     if (a.Equals(fresh)) throw new Exception("Expired virtual IP was recycled");
@@ -542,17 +654,16 @@ namespace Commutator
             ChecksVirtualPools();
             var secondary = IPAddress.Parse("192.0.2.54");
             var safe = IPAddress.Parse("203.0.113.43");
-            var guarded = new RoutingMemory(current =>
-            {
-                if (current.Virtual4 != "new") throw new Exception("Premature FakeIP");
-            });
+            var guarded = new RoutingMemory(current => { });
             using (var trial = new RoutingTrial(memory: guarded, secondaryDns: secondary, socketQuery: (server, index, request, tcp, stop, progress) =>
                 AnswerWithAddress(request, server.Equals(secondary) ? safe : IPAddress.Parse("203.0.113.42"))))
             {
                 trial.Configure(11);
                 trial.Session.AttachVirtualAdapter((ip, index) => true);
-                trial.Answer(RoutingTrial.Personal);
-                Equal(safe.ToString(), VirtualQuery(trial, RoutingTrial.Direct, false).ToString());
+                VirtualQuery(trial, RoutingTrial.Personal, false);
+                var alias = VirtualQuery(trial, RoutingTrial.Direct, false);
+                Equal("7", trial.Session.VirtualPacket(VirtualDatagram(alias, true),
+                    (ep, tcp, index) => ep.Address.Equals(trial.Site)).ToString());
                 Equal("0", trial.Network.Paths[trial.Site]);
             }
         }

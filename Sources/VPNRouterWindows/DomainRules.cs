@@ -79,6 +79,17 @@ namespace Commutator
             Buffer.BlockCopy(capped, 0, answer, 0, answer.Length);
         }
 
+#if FAKEIP
+        internal byte[] NoData(byte[] query)
+        {
+            // Keep the transaction and question only. No hints, signatures or
+            // additional records from the original response can reach the client.
+            var response = Failure(query);
+            response[3] = 0x80;
+            return response;
+        }
+#endif
+
         public byte[] Failure(byte[] query)
         {
             return Convert.FromBase64String((string)Core("dns_failure", new { message = Convert.ToBase64String(query) }));

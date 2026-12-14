@@ -120,14 +120,14 @@ namespace Commutator
                 socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, answer)))
             {
                 trial.Configure(11);
-                trial.Session.AttachVirtualAdapter((ip, index) => true);
+                trial.Session.AttachVirtualAdapter((ip, selected) => true);
                 // Reproduce the two shared destinations and the three names in
                 // the report using reserved addresses and unrelated test names.
-                Equal(a.ToString(), VirtualQuery(trial, RoutingTrial.Direct, false).ToString());
+                if (VirtualQuery(trial, RoutingTrial.Direct, false).Equals(a)) throw new Exception("First A exposed");
                 var first = VirtualQuery(trial, RoutingTrial.Personal, false);
                 Equal(first.ToString(), VirtualQuery(trial, RoutingTrial.Personal, false).ToString());
                 answer = b;
-                Equal(b.ToString(), VirtualQuery(trial, "b.direct.test", false).ToString());
+                if (VirtualQuery(trial, "b.direct.test", false).Equals(b)) throw new Exception("First B exposed");
                 var second = VirtualQuery(trial, "b.test", false);
                 var third = VirtualQuery(trial, "c.test", false);
                 var direct = VirtualQuery(trial, "b.direct.test", false);
@@ -136,7 +136,7 @@ namespace Commutator
                 for (int i = 0; i < 2; i++) VirtualQuery(trial, "b.test", false);
                 trial.Advance(189);
                 trial.Session.MaintainBindings();
-                Equal(b.ToString(), VirtualQuery(trial, "b.test", false).ToString());
+                if (VirtualQuery(trial, "b.test", false).Equals(b)) throw new Exception("Real address after expiry");
                 for (int i = 0; i < 8; i++)
                 {
                     trial.Advance(5);
@@ -145,7 +145,7 @@ namespace Commutator
                         throw new Exception("Old shared destination reused");
                 }
                 Equal("0", trial.Network.Paths[b]);
-                CheckStats(trial, "FakeIpStats", "issued=15", "refused=0");
+                CheckStats(trial, "FakeIpStats", "issued=18", "refused=0");
             }
         }
 
@@ -167,6 +167,7 @@ namespace Commutator
                     { "personal.ovpn", new DnsUpstream(71) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } } }
                 };
                 trial.Session.Configure(settings, paths);
+                trial.Session.AttachVirtualAdapter((ip, selected) => true);
                 var local = IPAddress.Parse("192.0.2.2");
                 var other = IPAddress.Parse("203.0.113.43");
                 var index = new Dictionary<IPAddress, uint> { { local, 3 } };
@@ -216,10 +217,12 @@ namespace Commutator
                     ring.Input.Enqueue(Datagram(new IPEndPoint(client, 49000 + i), alias, 42));
                 reader.Poll();
                 Equal("32", ring.Releases.ToString());
+                if (!reader.MoreWork) throw new Exception("Full input burst stalled");
                 while (ring.Input.Count != 0)
                     if (!reader.Poll()) throw new Exception("Reader stopped under load");
                 Equal("1024", wire.Reserved.ToString());
                 Equal("1025", ring.Releases.ToString());
+                CheckStats(trial, "FakeIpStats", "udpLimited=1", "tcpLimited=0");
                 trial.Advance(120);
                 reader.Poll();
                 Equal("0", wire.Reserved.ToString());

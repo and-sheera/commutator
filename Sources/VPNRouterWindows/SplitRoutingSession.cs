@@ -828,6 +828,18 @@ namespace Commutator
                     return new[] { "напрямую: локальный или служебный адрес", "" };
                 if ((host.Length > 0 && IsEndpoint(host)) || (address != null && endpoints.ContainsKey(address)))
                     return new[] { "напрямую: адрес сервера VPN", "" };
+#if FAKEIP
+                bool alias = address != null && VirtualAddress(address);
+                if (alias)
+                {
+                    var table = virtualTables[IPPrefix.Host(address).IsIPv6 ? 1 : 0];
+                    var target = table == null ? null : table.LookupAlias(address, VirtualTime);
+                    if (target == null || !String.Equals(host, (string)target["name"], StringComparison.OrdinalIgnoreCase) ||
+                        (confirmAlias != null && !confirmAlias(address)) ||
+                        !IPAddress.TryParse((string)target["real"], out address) || VirtualPath(host, address) == 0)
+                        return new SiteRoute { Status = "fakeip" }.Fields("путь FakeIP не подтверждён");
+                }
+#endif
                 Binding binding = null;
                 if (address == null)
                 {
@@ -883,6 +895,14 @@ namespace Commutator
                     if (live && binding.Queries != null && binding.Queries.TryGetValue(host, out query))
                         reply.Query = query.Description;
                 }
+#if FAKEIP
+                if (alias)
+                {
+                    reply.Status = "fakeip";
+                    var path = index == direct.Index ? "напрямую" : "через " + name;
+                    return reply.Fields(path + " · FakeIP", index);
+                }
+#endif
                 if (conflict)
                 {
                     reply.Status = SharedAddressConflict;
@@ -1045,6 +1065,10 @@ namespace Commutator
             public Exception Rejected;
             public bool Alternative;
             public AnswerPath Evidence;
+#if FAKEIP
+            public DnsForwarder.ExchangeProgress Progress;
+            public bool Virtual;
+#endif
         }
 
         private sealed class AnswerBatch
@@ -1056,18 +1080,44 @@ namespace Commutator
         private readonly Dictionary<DnsUpstream, AnswerBatch> batches = new Dictionary<DnsUpstream, AnswerBatch>();
 
         internal async Task AcceptAnswersAsync(DnsSelection selection, DnsServer server, IPAddress[] addresses,
-            bool alternative, CancellationToken stop)
+            bool alternative, CancellationToken stop, DnsForwarder.ExchangeProgress progress)
         {
             var upstream = selection.Upstream;
             // Keep isolated replies synchronous. Under load collect only answers already
             // received on this upstream; no extra resolver slots or persistent reply cache.
-            if (selection.IsEndpoint || addresses.Length == 0 || upstream.Active < 4)
+            if (selection.IsEndpoint || addresses.Length == 0
+#if !FAKEIP
+                || upstream.Active < 4
+#endif
+                )
             {
                 AcceptAnswers(selection.Name, upstream, selection.Servers, addresses, server, alternative);
                 return;
             }
             var item = new PendingAnswer { Selection = selection, Server = server, Addresses = addresses,
                 Alternative = alternative, Stop = stop };
+#if FAKEIP
+            item.Progress = progress;
+            if (upstream.Active < 4)
+                CommitGroup(upstream, new[] { item });
+            else
+#endif
+                await JoinAnswerBatchAsync(upstream, item).ConfigureAwait(false);
+            stop.ThrowIfCancellationRequested();
+            if (item.Rejected != null) throw item.Rejected;
+#if FAKEIP
+            if (item.Virtual)
+            {
+                if (progress.VirtualResponse == null || progress.ConfirmVirtual(selection) != null)
+                    throw new DnsAnswerBlockedException(RouteNotSelected);
+                return;
+            }
+#endif
+            if (!CanShareAnswer(selection, item.Addresses)) throw new DnsAnswerBlockedException(RouteNotSelected);
+        }
+
+        private async Task JoinAnswerBatchAsync(DnsUpstream upstream, PendingAnswer item)
+        {
             AnswerBatch batch;
             lock (batches)
             {
@@ -1081,32 +1131,41 @@ namespace Commutator
                 else batch.Items.Add(item);
             }
             await batch.Commit.ConfigureAwait(false);
-            stop.ThrowIfCancellationRequested();
-            if (item.Rejected != null) throw item.Rejected;
-            if (!CanShareAnswer(selection, item.Addresses)) throw new DnsAnswerBlockedException(RouteNotSelected);
         }
 
         private async Task CommitBurstAsync(DnsUpstream upstream, AnswerBatch batch)
         {
             await Task.Delay(3).ConfigureAwait(false);
             lock (batches) batches.Remove(upstream);
+            CommitGroup(upstream, batch.Items);
+        }
+
+        private void CommitGroup(DnsUpstream upstream, IList<PendingAnswer> items)
+        {
             lock (gate)
             {
                 var now = system.Now;
-                foreach (var item in batch.Items)
+                foreach (var item in items)
                 {
                     if (item.Stop.IsCancellationRequested) continue;
                     try
                     {
                         var selection = item.Selection;
                         if (!CanQuery(selection, item.Server)) throw new DnsAnswerBlockedException(RouteNotSelected);
-                        item.Addresses = ValidateAnswer(selection.Name, upstream, selection.Servers, item.Addresses);
+                        var distinct = ValidateAnswer(selection.Name, upstream, selection.Servers, item.Addresses);
+#if FAKEIP
+                        item.Virtual = distinct.Any(NeedsVirtualAddress);
+                        if (item.Virtual && (distinct.Length != item.Addresses.Distinct().Count() ||
+                            !distinct.All(NeedsVirtualAddress) || !item.Progress.Question.IsAddressSet(distinct)))
+                            throw new DnsAnswerBlockedException(RouteNotSelected);
+#endif
+                        item.Addresses = distinct;
                     }
                     catch (OpenVpnSessionException error) { item.Rejected = error; }
                 }
                 var affected = new HashSet<IPAddress>();
                 int accepted = 0;
-                foreach (var item in batch.Items)
+                foreach (var item in items)
                 {
                     if (item.Rejected != null || item.Stop.IsCancellationRequested) continue;
                     accepted++;
@@ -1115,12 +1174,26 @@ namespace Commutator
                 }
                 // All claims, including incompatible ones, must be durable and protected
                 // before any caller can return an address. Fail the group on commit failure.
-                if (affected.Count != 0) CommitAnswers(affected, upstream, accepted);
-                foreach (var item in batch.Items)
+                if (affected.Count != 0)
+                {
+#if FAKEIP
+                    CommitVirtualBatch(items, affected, upstream, accepted);
+#else
+                    CommitAnswers(affected, upstream, accepted);
+#endif
+                }
+                foreach (var item in items)
                 {
                     if (item.Rejected != null || item.Stop.IsCancellationRequested) continue;
                     try
                     {
+#if FAKEIP
+                        if (item.Virtual)
+                        {
+                            ConfirmVirtualAnswer(item, now);
+                            continue;
+                        }
+#endif
                         ConfirmAnswer(item.Selection.Name, upstream, item.Addresses, item.Alternative, item.Evidence, now);
                     }
                     catch (OpenVpnSessionException error) { item.Rejected = error; }
@@ -1202,7 +1275,7 @@ namespace Commutator
         private void ConfirmAnswer(string name, DnsUpstream upstream, IPAddress[] distinct, bool alternative,
             AnswerPath answer, DateTime now)
         {
-            if (distinct.Length != 0) CheckConflicts(upstream.Index, distinct, now, answer != null);
+            if (distinct.Length != 0) CheckConflicts(upstream.Index, distinct, now);
             foreach (var address in distinct)
                 if (!CanReturnAddress(name, upstream, address) ||
                     (alternative && bindings[address].Path.Index == 0))
@@ -1210,7 +1283,7 @@ namespace Commutator
             if (answer != null) answer.Accepted = true;
         }
 
-        private void CheckConflicts(uint index, IPAddress[] addresses, DateTime now, bool forwarded)
+        private void CheckConflicts(uint index, IPAddress[] addresses, DateTime now, bool resolved = false)
         {
             IPAddress first = null;
             bool retry = true;
@@ -1242,16 +1315,8 @@ namespace Commutator
                 " conflictReplies=" + shared.Conflict.Replies +
                 " conflictSeconds=" + Math.Max(0, (long)(now - shared.Conflict.Since).TotalSeconds) +
                 " sampledTcp=" + (recent ? shared.SampledTcp.ToString(CultureInfo.InvariantCulture) : "unknown");
-            var failure = new DnsConflictException(RouteNotSelected, retry && usable + conflicts == addresses.Length);
-#if FAKEIP
-            // The real address stays blocked. Only the forwarder knows whether a
-            // verified alias was ultimately returned for this specific response.
-            if (forwarded && virtualPolicy != null && failure.Retry && addresses.Length == 1)
-                failure.Report = resolved => diagnostics.RecordConflict(index, first, counts, sample, resolved);
-            else
-#endif
-                diagnostics.RecordConflict(index, first, counts, sample);
-            throw failure;
+            diagnostics.RecordConflict(index, first, counts, sample, resolved);
+            if (!resolved) throw new DnsConflictException(RouteNotSelected, retry && usable + conflicts == addresses.Length);
         }
 
         private static readonly IPPrefix IPv4LinkLocal = new IPPrefix(IPAddress.Parse("169.254.0.0"), 16);
@@ -1264,6 +1329,11 @@ namespace Commutator
             var match = binding.Dns.Resolve(address, policy);
             if (match.Decision != RoutingDecision.Conflict) binding.Conflict = null;
             else if (binding.Conflict == null) binding.Conflict = new Conflict { Since = system.Now };
+#if FAKEIP
+            // The very first answer must close the real IP. A later name then
+            // changes only the binding set, never the existing proxy sockets.
+            if (binding.Dns.HasLiveNames && NeedsVirtualAddress(address)) return AddressPath.Blocked;
+#endif
             DnsUpstream resolver;
             if (match.Decision == RoutingDecision.Conflict || match.Decision == RoutingDecision.Failed)
                 return resolvers.TryGetValue(address, out resolver)
@@ -1569,6 +1639,9 @@ namespace Commutator
                     // Outages retain their protection. A conflict still ages
                     // independently so one expired name can release another.
                     if (pair.Value.Path == AddressPath.Blocked &&
+#if FAKEIP
+                        !NeedsVirtualAddress(pair.Key) &&
+#endif
                         pair.Value.Dns.Resolve(pair.Key, policy).Decision != RoutingDecision.Conflict)
                         continue;
                     bool inUse = open.Contains(pair.Key);

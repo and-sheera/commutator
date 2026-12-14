@@ -82,7 +82,12 @@ namespace Commutator
                             connection.Failed = true;
                         return;
                     }
-                    if (streams.Count >= 256 || connecting >= 16 || owner.VirtualDestination(packet) == null) return;
+                    if (streams.Count >= 256 || connecting >= 16)
+                    {
+                        if ((packet[header + 13] & 2) != 0) owner.diagnostics.VirtualLimit(true);
+                        return;
+                    }
+                    if (owner.VirtualDestination(packet) == null) return;
                     var tcp = RoutingCore.VirtualTcp.Open(packet);
                     if (tcp.IsInvalid) { tcp.Dispose(); return; }
                     connection = new Connection { Tcp = tcp };
@@ -135,6 +140,7 @@ namespace Commutator
                 if (pending > 0)
                 {
                     int sent = flow.Send(payload, 0, pending);
+                    if (sent > 0) MoreWork = true;
                     if (sent == VirtualFlow.Closed || (sent > 0 && tcp.Run(Op.Consume, payload, sent) != sent))
                         return false;
                 }
@@ -168,6 +174,7 @@ namespace Commutator
                     Buffer.BlockCopy(payload, 0, frame, 0, size);
                     // If the ring is full the stack will retransmit unacknowledged bytes.
                     if (!device.Write(frame)) break;
+                    MoreWork = true;
                 }
                 return true;
             }

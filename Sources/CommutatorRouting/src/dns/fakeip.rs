@@ -66,16 +66,13 @@ impl Table {
         (1_u64 << (width - self.pool.prefix).min(17)) - 2
     }
 
-    fn allocate(&mut self) -> Result<IpAddr, Refusal> {
-        if self.high_water >= self.limit() {
+    fn address_at(&self, n: u64) -> Result<IpAddr, Refusal> {
+        if n > self.limit() {
             return Err(Refusal::Exhausted);
         }
-        self.high_water += 1;
         Ok(match self.pool.address {
-            IpAddr::V4(base) => Ipv4Addr::from(u32::from(base) + self.high_water as u32).into(),
-            IpAddr::V6(base) => {
-                Ipv6Addr::from(u128::from(base) + u128::from(self.high_water)).into()
-            }
+            IpAddr::V4(base) => Ipv4Addr::from(u32::from(base) + n as u32).into(),
+            IpAddr::V6(base) => Ipv6Addr::from(u128::from(base) + u128::from(n)).into(),
         })
     }
 
@@ -86,10 +83,15 @@ impl Table {
         query: &[u8],
         upstream: &[u8],
         now: u64,
-        permitted: impl FnMut(&str, IpAddr) -> bool,
+        mut permitted: impl FnMut(&str, IpAddr) -> bool,
         checkpoint: impl FnOnce(&Self) -> bool,
     ) -> Result<Vec<u8>, Refusal> {
-        let (next, packet) = self.prepare(query, upstream, now, permitted)?;
+        let input = checked_set(query, upstream).ok_or(Refusal::Unsupported)?;
+        if !input.real.iter().all(|&ip| permitted(&input.name, ip)) {
+            return Err(Refusal::Unconfirmed);
+        }
+        let mut next = self.candidate(now);
+        let (packet, _) = next.stage(query, input, now)?;
         if !checkpoint(&next) {
             return Err(Refusal::Storage);
         }
@@ -97,56 +99,50 @@ impl Table {
         Ok(packet)
     }
 
-    fn prepare(
-        &self,
-        query: &[u8],
-        upstream: &[u8],
-        now: u64,
-        mut permitted: impl FnMut(&str, IpAddr) -> bool,
-    ) -> Result<(Self, Vec<u8>), Refusal> {
-        let input = checked_set(query, upstream).ok_or(Refusal::Unsupported)?;
-        if input.real.iter().any(|&ip| {
-            ip.is_ipv4() != self.pool.address.is_ipv4()
-                || self.pool.contains(ip)
-                || !permitted(&input.name, ip)
-        }) {
+    fn candidate(&self, now: u64) -> Self {
+        let mut next = self.clone();
+        next.leases.retain(|_, lease| lease.expires > now);
+        next
+    }
+
+    // A bad reply must not consume slots or extend leases in the rest of the batch.
+    fn stage(&mut self, query: &[u8], input: Set, now: u64) -> Result<(Vec<u8>, u64), Refusal> {
+        if input
+            .real
+            .iter()
+            .any(|&ip| ip.is_ipv4() != self.pool.address.is_ipv4() || self.pool.contains(ip))
+        {
             return Err(Refusal::Unconfirmed);
         }
         let expires = now
             .checked_add(u64::from(input.ttl))
             .ok_or(Refusal::Unsupported)?;
-        let mut next = self.clone();
-        next.leases.retain(|_, lease| lease.expires > now);
-        let mut addresses = Vec::new();
-        for real in input.real {
-            let existing = next
-                .leases
-                .iter_mut()
-                .find(|(_, lease)| lease.name == input.name && lease.real == real);
-            let virtual_ip = if let Some((&ip, lease)) = existing {
-                // Older cached replies keep their original validity window.
-                lease.expires = lease.expires.max(expires);
-                ip
-            } else {
-                let ip = next.allocate()?;
-                next.leases.insert(
-                    ip,
-                    Lease {
-                        name: input.name.clone(),
-                        real,
-                        expires,
-                    },
-                );
-                ip
-            };
-            addresses.push(virtual_ip);
-        }
+        let mut high = self.high_water;
+        let mut changes = Vec::new();
         let mut packet = query[..input.question_end].to_vec();
         packet[2] = 0x80 | (query[2] & 1);
         packet[3] = 0x80;
-        packet[6..8].copy_from_slice(&(addresses.len() as u16).to_be_bytes());
+        packet[6..8].copy_from_slice(&(input.real.len() as u16).to_be_bytes());
         packet[8..HEADER].fill(0);
-        for address in addresses {
+        for real in input.real {
+            let existing = self
+                .leases
+                .iter()
+                .find(|(_, lease)| lease.name == input.name && lease.real == real);
+            let (address, until) = if let Some((&ip, lease)) = existing {
+                (ip, lease.expires.max(expires))
+            } else {
+                high += 1;
+                (self.address_at(high)?, expires)
+            };
+            changes.push((
+                address,
+                Lease {
+                    name: input.name.clone(),
+                    real,
+                    expires: until,
+                },
+            ));
             packet.extend([0xc0, 12]);
             packet.extend(&query[input.question_end - 4..input.question_end]);
             packet.extend(input.ttl.to_be_bytes());
@@ -169,7 +165,9 @@ impl Table {
         if packet.len() > 512 {
             return Err(Refusal::Unsupported);
         }
-        Ok((next, packet))
+        self.high_water = high;
+        self.leases.extend(changes);
+        Ok((packet, expires))
     }
 
     /// Resolves only the virtual destination. The current policy must still allow the path.

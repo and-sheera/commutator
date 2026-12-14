@@ -334,7 +334,7 @@ namespace Commutator
                 var session = trial.Session;
                 bool available = false;
                 session.RefreshVirtualAdapter((ip, index) => ip.Equals(real), () => new IPPrefix[0], alias => available);
-                VirtualQuery(trial, RoutingTrial.Direct, false);
+                VirtualQuery(trial, RoutingTrial.Direct, false, true);
                 VirtualQuery(trial, RoutingTrial.Personal, false, true);
                 Equal("0", trial.Network.Paths[real]);
                 available = true;
@@ -412,6 +412,18 @@ namespace Commutator
                         ring.Output.Any(frame => RoutingCore.VirtualUdpHeader(frame, false) == 0))
                         throw new Exception("Virtual datagram reply mismatch");
 
+                    // Both UDP flows get a turn, and an active socket must not
+                    // incur the idle sleep for each datagram in its backlog.
+                    for (int i = 0; i < 16; i++) wire.Reply(0, (byte)(60 + i));
+                    wire.Reply(1, 80);
+                    if (!SpinWait.SpinUntil(() =>
+                    {
+                        int before = ring.Output.Count;
+                        if (!reader.Poll()) throw new Exception("Stale adapter");
+                        if (ring.Output.Count > before && !reader.MoreWork) throw new Exception("UDP stalled");
+                        return ring.Output.Count == 19;
+                    }, 3000)) throw new Exception("UDP burst lost");
+                    if (!reader.Poll() || reader.MoreWork) throw new Exception("Idle reader spinning");
                     trial.Advance(61);
                     session.MaintainBindings();
                     ring.Input.Enqueue(Datagram(client, personal, 41));
@@ -429,7 +441,8 @@ namespace Commutator
                     wire.Denied = 12;
                     wire.Reply(0, 52);
                     reader.Poll();
-                    Equal("2", ring.Output.Count.ToString());
+                    Equal("19", ring.Output.Count.ToString());
+                    CheckStats(trial, "FakeIpStats", "udpRingDrops=1");
                     Equal("8", ring.Releases.ToString());
                     if (ipv6)
                     {

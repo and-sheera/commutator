@@ -141,6 +141,18 @@ namespace Commutator
                 catch { next.Dispose(); throw; }
             }
 
+            [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+            [DefaultDllImportSearchPaths(Search)]
+            private static extern IntPtr commutator_virtual_alias(VirtualTable table, byte[] input, uint length, ulong now);
+
+            internal Dictionary<string, object> LookupAlias(System.Net.IPAddress address, ulong now)
+            {
+                var bytes = address.GetAddressBytes();
+                var reply = commutator_virtual_alias(this, bytes, (uint)bytes.Length, now);
+                return reply == IntPtr.Zero ? null :
+                    (Dictionary<string, object>)ReadResult(reply, new JavaScriptSerializer());
+            }
+
             internal Dictionary<string, object> Lookup(byte[] packet, ulong now)
             {
                 var reply = commutator_virtual_packet(this, packet, (uint)packet.Length, now);

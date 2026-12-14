@@ -91,7 +91,7 @@ namespace Commutator
                             flows.Remove(key);
                         return;
                     }
-                    if (flows.Count >= MaxFlows) return;
+                    if (flows.Count >= MaxFlows) { owner.diagnostics.VirtualLimit(false); return; }
                 }
                 flow = VirtualFlow.Open(owner, frame, connector, this);
                 if (flow == null) return;
@@ -103,8 +103,13 @@ namespace Commutator
                 }
             }
 
+            // Only the device reader accesses this flag. A full input burst or
+            // socket activity merits another fair pass before the idle delay.
+            internal bool MoreWork { get; private set; }
+
             internal bool Poll()
             {
+                MoreWork = false;
                 try
                 {
                     // Bound the input burst so a busy sender cannot starve replies.
@@ -117,6 +122,7 @@ namespace Commutator
                             packet = device.Read();
                         }
                         if (packet == null) break;
+                        if (i == 31) MoreWork = true;
                         if (packet.Length >= 40 && packet[0] == 0x45 && packet[9] == 6) TcpInput(packet, 20);
                         else if (packet.Length >= 60 && packet[0] >> 4 == 6 && packet[6] == 6) TcpInput(packet, 40);
                         else Outbound(packet);
@@ -134,7 +140,8 @@ namespace Commutator
                             var frame = Frame(from, to, payload, n);
                             // A full ring drops this datagram. Never queue a reply
                             // for delivery after a policy or adapter change.
-                            if (frame != null) device.Write(frame);
+                            MoreWork = true;
+                            if (frame != null && !device.Write(frame)) owner.diagnostics.VirtualRingDrop();
                         }
                         return true;
                     }

@@ -102,6 +102,59 @@ fn bridge_requires_the_approved_pair_and_an_intact_snapshot() {
 }
 
 #[test]
+fn bridge_requires_the_complete_approved_set() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::{Value, json};
+    let (query, answer) = sample("cdn.test", &["203.0.113.1", "203.0.113.2"]);
+    let ask = |ips: &[&str]| -> Value {
+        let request = json!({
+            "pool":"198.18.0.0/24", "occupied":[], "now":10, "snapshot":"new",
+            "name":"cdn.test", "real":ips, "query":STANDARD.encode(&query),
+            "message":STANDARD.encode(&answer)
+        });
+        serde_json::from_str(&commutator_routing::call(
+            "fakeip_answer",
+            &request.to_string(),
+        ))
+        .unwrap()
+    };
+    assert!(ask(&["203.0.113.1"])["error"].is_string());
+    assert!(ask(&["203.0.113.1", "203.0.113.2", "203.0.113.3"])["error"].is_string());
+    let issued = ask(&["203.0.113.2", "203.0.113.1"]);
+    assert!(issued["ok"]["answer"].is_string());
+    assert!(issued["ok"]["expires"].as_u64().unwrap() > 10);
+}
+
+#[test]
+fn batch_isolates_bad_answers_and_commits_only_valid_leases() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::{Value, json};
+    let (query, answer) = sample("a.test", &["203.0.113.42"]);
+    let good = json!({"name":"a.test", "real":["203.0.113.42"],
+        "query":STANDARD.encode(query), "message":STANDARD.encode(answer)});
+    let mut bad = good.clone();
+    bad["real"] = json!(["203.0.113.43"]);
+    let request = json!({"pool":"198.18.0.0/24", "occupied":[], "now":10, "snapshot":"new",
+        "answers":[good,bad,good]});
+    let result: Value = serde_json::from_str(&commutator_routing::call(
+        "fakeip_answer",
+        &request.to_string(),
+    ))
+    .unwrap();
+    let replies = &result["ok"]["replies"];
+    assert!(replies[0]["answer"].is_string());
+    assert!(replies[1].is_null());
+    assert_eq!(replies[0], replies[2]);
+    assert!(replies[0].get("snapshot").is_none());
+    let bytes = STANDARD
+        .decode(result["ok"]["snapshot"].as_str().unwrap())
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved[1], 1);
+    assert_eq!(saved[2].as_object().unwrap().len(), 1);
+}
+
+#[test]
 fn choose_a_free_pool_but_never_relocate_a_checkpoint() {
     use serde_json::{Value, json};
     let open = |request: &Value| -> Value {

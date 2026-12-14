@@ -137,9 +137,6 @@ namespace Commutator
     internal sealed class DnsConflictException : OpenVpnSessionException
     {
         public readonly bool Retry;
-#if FAKEIP
-        internal Action<bool> Report = delegate { };
-#endif
         public DnsConflictException(string message, bool retry) : base(message) { Retry = retry; }
     }
 
@@ -159,7 +156,7 @@ namespace Commutator
             public long WaitMs;
             public IPAddress[] Addresses;
 #if FAKEIP
-            public Func<DnsSelection, bool> ConfirmVirtual;
+            public Func<DnsSelection, string> ConfirmVirtual;
 #endif
         }
 
@@ -232,7 +229,7 @@ namespace Commutator
                 if (result == null) return question.Failure(query);
 #if FAKEIP
                 // The real destination stays blocked even for a successful virtual answer.
-                bool valid = shared.ConfirmVirtual != null ? shared.ConfirmVirtual(selection) :
+                bool valid = shared.ConfirmVirtual != null ? shared.ConfirmVirtual(selection) == null :
                     routing.CanShareAnswer(selection, shared.Addresses);
 #else
                 bool valid = routing.CanShareAnswer(selection, shared.Addresses);
@@ -313,7 +310,9 @@ namespace Commutator
             public uint? SocketIndex;
             public IPAddress[] Addresses;
 #if FAKEIP
-            public Func<DnsSelection, bool> ConfirmVirtual;
+            public Func<DnsSelection, string> ConfirmVirtual;
+            public DnsQuestion Question;
+            public byte[] Query, Message, VirtualResponse;
 #endif
             public int Retries, Timeouts;
             public long RouteMs, ApplyMs;
@@ -415,6 +414,16 @@ namespace Commutator
                         if (!allowed) return null;
                         int left = until - (int)progress.Clock.ElapsedMilliseconds;
                         if (left <= 0) throw new SocketException((int)SocketError.TimedOut);
+#if FAKEIP
+                        // HTTPS/SVCB hints can bypass the protected A/AAAA answer.
+                        // A local empty response also saves a resolver slot on busy pages.
+                        if (!selection.IsEndpoint && !selection.IsProbe &&
+                            (question.QueryType == 64 || question.QueryType == 65))
+                        {
+                            progress.Addresses = Array.Empty<IPAddress>();
+                            return question.NoData(query);
+                        }
+#endif
                         progress.SocketIndex = server.TunnelQuery == null ? (uint?)server.Index : null;
                         // Only two extra sends per exchange, even when several resolvers are configured.
                         if (udpTimeouts != 0) progress.Retries++;
@@ -445,6 +454,13 @@ namespace Commutator
                         if (question.IPv4Answers(answer).Length != 0) return answer;
                         continue;
                     }
+#if FAKEIP
+                    progress.Question = question;
+                    progress.Query = query;
+                    progress.Message = answer;
+                    progress.VirtualResponse = null;
+                    progress.ConfirmVirtual = null;
+#endif
                     var addresses = progress.Addresses = question.Answers(answer);
                     progress.Step = DnsStep.Apply;
                     if (alternative && !question.IsAddressSet(addresses)) continue;
@@ -453,7 +469,10 @@ namespace Commutator
                         long started = progress.Clock.ElapsedMilliseconds;
                         try
                         {
-                            await routing.AcceptAnswersAsync(selection, server, addresses, alternative, stop).ConfigureAwait(false);
+                            await routing.AcceptAnswersAsync(selection, server, addresses, alternative, stop, progress).ConfigureAwait(false);
+#if FAKEIP
+                            if (progress.VirtualResponse != null) return progress.VirtualResponse;
+#endif
                         }
                         finally { progress.ApplyMs += progress.Clock.ElapsedMilliseconds - started; }
                     }
@@ -461,21 +480,7 @@ namespace Commutator
                     {
                         // Keep the entire rejected set under the existing policy. Only a fresh,
                         // complete reply from this selection can satisfy the original question.
-                        bool eligible = conflict.Retry && question.IsAddressSet(addresses);
-#if FAKEIP
-                        byte[] replacement = null;
-                        try
-                        {
-                            if (eligible && attempt + 1 == servers.Length && addresses.Length == 1 && !stop.IsCancellationRequested)
-                            {
-                                replacement = routing.VirtualAnswer(selection, server, addresses[0], query, answer, stop,
-                                    out progress.ConfirmVirtual);
-                                return replacement;
-                            }
-                        }
-                        finally { conflict.Report(replacement != null); }
-#endif
-                        if (!eligible) return null;
+                        if (!conflict.Retry || !question.IsAddressSet(addresses)) return null;
                         alternative = true;
                         continue;
                     }
