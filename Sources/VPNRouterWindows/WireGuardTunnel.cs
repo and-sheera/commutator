@@ -22,12 +22,18 @@ namespace Commutator
         private readonly string name = "cmwg-" + Guid.NewGuid().ToString("N").Substring(0, 10);
         private readonly string directory;
         private readonly Stopwatch pollInterval = new Stopwatch();
+        private int emptyStartupReads;
         private string adapterId, cli;
         private IPAddress[] addresses;
         private DuplicateAddressDetectionState addressState;
         private DuplicateAddressDetectionState? reportedAddressState;
-        private Task<long> handshake;
-        private long lastHandshake;
+        private Action<string> trace;
+        internal void SetTrace(Action<string> current) { trace = current; }
+        // A probe can trigger a new handshake after a long sleep. Refresh
+        // still requires a recent handshake before the tunnel is usable.
+        public override bool CanProbe { get { return !exited && addressState == DuplicateAddressDetectionState.Preferred; } }
+        private readonly HandshakeMonitor monitor = new HandshakeMonitor();
+        private Task<HandshakeRead> handshake;
         private bool exited;
         private const int StartupTimeout = 30000, StopTimeout = 15000;
         private const uint Stopped = 1, StopPending = 3, Running = 4;
@@ -53,13 +59,17 @@ namespace Commutator
                 new[] { folder, path, tool }.All(item => (File.GetAttributes(item) & FileAttributes.ReparsePoint) == 0) ? path : null;
         }
 
-        public WireGuardTunnel(string catalog)
+        public WireGuardTunnel(string catalog, Action<string> trace = null)
         {
+            this.trace = trace ?? delegate { };
             directory = Path.Combine(catalog, name);
         }
 
+        protected override void StartChecking() { Refresh(null); }
+
         public async Task StartAsync(string executable, WireGuardProfile config, IPAddress endpoint, CancellationToken stop)
         {
+            Protocol = config.Protocol;
             if (NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.GetIPProperties().UnicastAddresses
                 .Any(entry => config.Addresses.Contains(entry.Address))))
                 throw new OpenVpnSessionException("Адрес VPN уже назначен адаптеру Windows. Укажите другой профиль.");
@@ -159,14 +169,103 @@ namespace Commutator
             return Task.FromResult("Туннель AmneziaWG завершился. Проверьте профиль и перезапустите направление.");
         }
 
+        internal sealed class HandshakeRead
+        {
+            public readonly long Timestamp;
+            public readonly string Error;
+
+            private HandshakeRead(long timestamp, string error)
+            {
+                Timestamp = timestamp;
+                Error = error;
+            }
+
+            public static HandshakeRead Failure(string stage, int code)
+            {
+                return new HandshakeRead(0, stage + " код=" + code);
+            }
+
+            public static HandshakeRead Parse(string output)
+            {
+                // The first field is a peer key. Never send either CLI stream to the log.
+                string[] parts = output.Trim().Split('\t');
+                long timestamp;
+                if (parts.Length != 2 || !long.TryParse(parts[1], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out timestamp))
+                    return Failure("format", 0);
+                return new HandshakeRead(timestamp, null);
+            }
+        }
+
+        internal sealed class HandshakeMonitor
+        {
+            private long last;
+            private int failures;
+            private string reason;
+
+            public bool IsFresh(long now)
+            {
+                return last > 0 && now - last >= -5 && now - last < 180;
+            }
+
+            public string Describe(long now)
+            {
+                return last > 0 ? (now - last) + " с назад" : failures == 0 ? "нет" : "не удалось проверить";
+            }
+
+            // Only a previously verified timestamp may bridge one failed CLI read.
+            // The retry never refreshes its age. A successful zero is authoritative.
+            public bool Observe(HandshakeRead read, uint index, Action<string> write)
+            {
+                string prefix = "AmneziaWG · интерфейс " + index + " · ";
+                if (read.Error == null)
+                {
+                    last = read.Timestamp;
+                    int recovered = failures;
+                    failures = 0;
+                    reason = null;
+                    if (recovered != 0)
+                        write(prefix + "чтение рукопожатия восстановлено · ошибок подряд=" + recovered +
+                            " · рукопожатие=" + Describe(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+                    return false;
+                }
+                failures++;
+                if (failures >= 2) last = 0;
+                if (failures <= 2 || reason != read.Error)
+                    write(prefix + "ошибка чтения рукопожатия · этап=" + read.Error +
+                        " · ошибок подряд=" + failures + (failures == 1 ? " · повтор проверки" : " · нет подтверждения"));
+                reason = read.Error;
+                return failures == 1;
+            }
+        }
+
+        internal string HandshakeStatus
+        {
+            get
+            {
+                return " · адрес=" + addressState + " рукопожатие=" +
+                    monitor.Describe(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            }
+        }
+
+        internal static int PollMilliseconds(bool starting, int emptyReads)
+        {
+            // Limit the extra CLI processes when a peer never replies.
+            return starting && emptyReads > 0 && emptyReads <= 8 ? 500 : 2000;
+        }
+
         public override bool Refresh(Action<IPAddress> reserve)
         {
+            bool retry = false;
             if (handshake != null && handshake.IsCompleted)
             {
-                lastHandshake = handshake.GetAwaiter().GetResult();
+                var read = handshake.GetAwaiter().GetResult();
+                retry = monitor.Observe(read, Index, trace);
+                emptyStartupReads = Starting && read.Error == null && read.Timestamp == 0 ? emptyStartupReads + 1 : 0;
                 handshake = null;
             }
-            if (handshake == null && (!pollInterval.IsRunning || pollInterval.ElapsedMilliseconds >= 2000))
+            if (handshake == null && (retry || !pollInterval.IsRunning ||
+                pollInterval.ElapsedMilliseconds >= PollMilliseconds(Starting, emptyStartupReads)))
             {
                 exited = !IsRunning();
                 if (!exited)
@@ -187,8 +286,7 @@ namespace Commutator
                     });
             }
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            bool connected = addressState == DuplicateAddressDetectionState.Preferred && lastHandshake > 0 &&
-                now - lastHandshake >= -5 && now - lastHandshake < 180;
+            bool connected = addressState == DuplicateAddressDetectionState.Preferred && monitor.IsFresh(now);
             bool changed = connected != Upstream.Connected;
             Upstream.Connected = connected;
             return changed;
@@ -212,8 +310,9 @@ namespace Commutator
             }
         }
 
-        private async Task<long> ReadLatestHandshakeAsync()
+        private async Task<HandshakeRead> ReadLatestHandshakeAsync()
         {
+            string stage = "start";
             try
             {
                 var options = new ProcessStartInfo(cli, "show " + name + " latest-handshakes")
@@ -224,26 +323,26 @@ namespace Commutator
                 };
                 using (var process = Process.Start(options))
                 {
+                    stage = "read";
                     var output = process.StandardOutput.ReadToEndAsync();
                     var read = Task.WhenAll(output, process.StandardError.ReadToEndAsync());
-                    if (await Task.WhenAny(read, Task.Delay(1500)) != read || !process.WaitForExit(200))
+                    bool timeout = await Task.WhenAny(read, Task.Delay(1500)) != read;
+                    if (timeout || !process.WaitForExit(200))
                     {
+                        stage = "terminate";
                         if (!process.HasExited)
                             process.Kill();
-                        return 0;
+                        return HandshakeRead.Failure(timeout ? "read-timeout" : "exit-timeout", 1460);
                     }
                     await read;
                     if (process.ExitCode != 0)
-                        return 0;
-                    string[] parts = output.Result.Trim().Split('\t');
-                    long timestamp;
-                    return parts.Length == 2 && long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out timestamp)
-                        ? timestamp : 0;
+                        return HandshakeRead.Failure("exit", process.ExitCode);
+                    return HandshakeRead.Parse(output.Result);
                 }
             }
-            catch (IOException) { return 0; }
-            catch (Win32Exception) { return 0; }
-            catch (InvalidOperationException) { return 0; }
+            catch (IOException error) { return HandshakeRead.Failure(stage, error.HResult); }
+            catch (Win32Exception error) { return HandshakeRead.Failure(stage, error.NativeErrorCode); }
+            catch (InvalidOperationException error) { return HandshakeRead.Failure(stage, error.HResult); }
         }
 
         public override bool IsRestored()

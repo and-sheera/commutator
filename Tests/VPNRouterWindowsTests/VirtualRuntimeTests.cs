@@ -29,7 +29,7 @@ namespace Commutator
             using (var wire = new LoopbackTransport(real, false))
             using (var cancellation = new CancellationTokenSource())
             using (var trial = new RoutingTrial(memory: checkpoint.Open("boot", "owner", false),
-                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+                socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, real)))
             {
                 var ring = new TestRing();
                 Func<Adapter> factory = () =>
@@ -83,7 +83,7 @@ namespace Commutator
             var b = IPAddress.Parse("203.0.113.43");
             var answer = a;
             using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, answer)))
+                socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, answer)))
             {
                 trial.Configure(11);
                 trial.Session.AttachVirtualAdapter((ip, index) => true);
@@ -119,7 +119,7 @@ namespace Commutator
         {
             foreach (bool pushed in new[] { false, true })
             using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, IPAddress.Parse("203.0.113.42"))))
+                socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, IPAddress.Parse("203.0.113.42"))))
             {
                 var work = new DnsUpstream(3) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
                 string network = "203.0.113.42/31";
@@ -169,7 +169,7 @@ namespace Commutator
             var ring = new TestRing();
             using (var wire = new LoopbackTransport(real, false))
             using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+                socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, real)))
             {
                 trial.Configure(11);
                 var session = trial.Session;

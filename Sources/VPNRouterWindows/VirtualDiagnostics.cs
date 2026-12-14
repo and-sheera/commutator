@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 
 namespace Commutator
@@ -54,6 +53,7 @@ namespace Commutator
     internal sealed class TcpTotals
     {
         public readonly uint Index;
+        public bool Truncated;
         public readonly HashSet<IPAddress> Unique = new HashSet<IPAddress>();
         public long Count, Other, Unknown, NetworkOther, DnsMismatch, Initial, InitialMismatch, NewMismatch,
             Match, Uncertain, UserNetwork, OpenVpn, Domain, Fallback, Ambiguous, Missing, Expired, Restored,
@@ -66,7 +66,7 @@ namespace Commutator
             string stamp = now.ToString("yyyy-MM-dd HH:mm:ss.fff 'UTC' ", CultureInfo.InvariantCulture);
             yield return stamp + string.Format(CultureInfo.InvariantCulture,
                 "TcpStats interface={0} connections={1} unique={2} dnsOther={3} dnsUnknown={4} generation={5}",
-                Index, Count, Unique.Count, Other, Unknown, generation);
+                Index, Count, Unique.Count.ToString(CultureInfo.InvariantCulture) + (Truncated ? "+" : ""), Other, Unknown, generation);
             yield return stamp + string.Format(CultureInfo.InvariantCulture,
                 "TcpPaths interface={0} generation={1} network={2} openvpn={3} domain={4} fallback={5} " +
                 "matched={6} initial={7} initialMismatch={8} newMismatch={9} uncertain={10} " +
@@ -80,50 +80,46 @@ namespace Commutator
 
     internal sealed partial class SplitRoutingSession
     {
-        private sealed class ReplyEvidence
-        {
-            internal uint Resolver;
-            internal bool Delivered;
-        }
-
         private readonly Dictionary<uint, TcpTotals> tcpTotals = new Dictionary<uint, TcpTotals>();
         private HashSet<Tuple<IPEndPoint, IPEndPoint>> previousTcp;
+        private int uniqueTcpCount;
 
         private void BeginTcpGeneration()
         {
             diagnostics.BeginVirtualPolicy();
             previousTcp = null;
             tcpTotals.Clear();
-            foreach (var binding in bindings.Values) binding.Observed = null;
+            uniqueTcpCount = 0;
         }
 
-        // Reuse the maintenance scan for retention. Counting only established
-        // tuples avoids treating SYN retries and TIME_WAIT as new connections.
-        private ICollection<IPAddress> SampleTcp(DateTime now)
+        // Use the same sample as the traffic view, including only the proxy's known
+        // physical sockets among connections owned by this service.
+        private void SampleVirtualTcp(TcpSample sample, TrafficAdapter[] adapters, int pid, DateTime now,
+            Dictionary<uint, string> tunnels)
         {
-            if (!(system is WindowsRoutingSystem)) return system.OpenConnections();
-            try
+            var indices = new Dictionary<IPAddress, uint>();
+            foreach (var adapter in adapters)
+            foreach (var address in adapter.Addresses)
             {
-                var rows = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections();
-                var adapters = SystemTraffic.Adapters().ToArray();
-                var indices = new Dictionary<IPAddress, uint>();
-                foreach (var adapter in adapters)
-                foreach (var address in adapter.Addresses)
-                {
-                    if (indices.ContainsKey(address)) { indices[address] = 0; continue; }
-                    var face = SystemTraffic.InterfaceOf(address, new[] { adapter });
-                    indices[address] = face == null ? 0 : face.Index;
-                }
-                ObserveTcp(rows.Where(r => r.State == TcpState.Established)
-                    .Select(r => Tuple.Create(r.LocalEndPoint, r.RemoteEndPoint)), indices, now);
-                return rows.Where(r => r.State != TcpState.Closed && r.State != TcpState.TimeWait &&
-                    r.State != TcpState.DeleteTcb).Select(r => r.RemoteEndPoint.Address).ToArray();
+                if (indices.ContainsKey(address)) { indices[address] = 0; continue; }
+                var face = SystemTraffic.InterfaceOf(address, new[] { adapter });
+                indices[address] = face != null && (face.Index == direct.Index || tunnels.ContainsKey(face.Index))
+                    ? face.Index : 0;
             }
-            catch (NetworkInformationException) { return null; }
+            var rows = new List<Tuple<IPEndPoint, IPEndPoint>>();
+            foreach (var row in sample.Rows)
+            {
+                if (!row.Established || indices.ContainsKey(row.Remote)) continue;
+                var local = new IPEndPoint(row.Local, row.LocalPort);
+                var remote = new IPEndPoint(row.Remote, row.Port);
+                if (row.Pid != pid || virtualFlows.Any(f => f.MatchesTcp(local, remote)))
+                    rows.Add(Tuple.Create(local, remote));
+            }
+            ObserveTcp(rows, indices, now, sample.IPv4, sample.IPv6);
         }
 
         internal void ObserveTcp(IEnumerable<Tuple<IPEndPoint, IPEndPoint>> rows,
-            IDictionary<IPAddress, uint> indices, DateTime now)
+            IDictionary<IPAddress, uint> indices, DateTime now, bool ipv4 = true, bool ipv6 = true)
         {
             lock (gate)
             {
@@ -141,6 +137,10 @@ namespace Commutator
                     if (!tcpTotals.TryGetValue(index, out total)) tcpTotals[index] = total = new TcpTotals(index);
                     CountTcp(total, row.Item1, row.Item2, previousTcp == null);
                 }
+                if (previousTcp != null && (!ipv4 || !ipv6))
+                    foreach (var prior in previousTcp)
+                        if (prior.Item1.AddressFamily == AddressFamily.InterNetwork ? !ipv4 : !ipv6)
+                            current.Add(prior);
                 previousTcp = current;
                 diagnostics.PublishTcp(tcpTotals.Values, now);
             }
@@ -149,7 +149,11 @@ namespace Commutator
         private void CountTcp(TcpTotals total, IPEndPoint local, IPEndPoint remote, bool initial)
         {
             total.Count++;
-            total.Unique.Add(remote.Address);
+            if (uniqueTcpCount < TcpStatistics.AddressLimit)
+            {
+                if (total.Unique.Add(remote.Address)) uniqueTcpCount++;
+            }
+            else if (!total.Unique.Contains(remote.Address)) total.Truncated = true;
             if (initial) total.Initial++;
             Binding binding;
             bindings.TryGetValue(remote.Address, out binding);
@@ -180,26 +184,26 @@ namespace Commutator
             else if (initial) total.InitialMismatch++;
             else total.NewMismatch++;
 
-            ReplyEvidence evidence;
+            AnswerPath evidence;
             if (ambiguous) total.Ambiguous++;
             else if (name == null)
             {
                 if (binding != null && !binding.Dns.IsEmpty) total.Expired++;
                 else total.Missing++;
             }
-            else if (binding == null || binding.Observed == null || !binding.Observed.TryGetValue(name, out evidence))
+            else if (binding == null || binding.Queries == null || !binding.Queries.TryGetValue(name, out evidence))
             {
                 if (binding != null && binding.Restored) total.Restored++;
                 else total.NoQuery++;
             }
-            else if (!evidence.Delivered) total.NoReply++;
-            else if (evidence.Resolver == 0) total.Engine++;
+            else if (!evidence.Accepted) total.NoReply++;
+            else if (evidence.Index == 0) total.Engine++;
             else
             {
                 var planned = SelectUpstream(name);
-                bool samePlan = planned != null && planned.Index == evidence.Resolver;
+                bool samePlan = planned != null && planned.Index == evidence.Index;
                 if (planned != null && !samePlan) total.DnsMismatch++;
-                if (evidence.Resolver != total.Index)
+                if (evidence.Index != total.Index)
                 {
                     total.Other++;
                     if (network && expected == total.Index && samePlan) total.NetworkOther++;

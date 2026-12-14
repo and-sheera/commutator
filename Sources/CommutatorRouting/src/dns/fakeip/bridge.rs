@@ -87,6 +87,11 @@ fn prepare(table: &Table, request: Answer) -> Option<(Table, Value)> {
             host == request.name && ip == request.real
         })
         .ok()?;
+    let expires = next
+        .leases
+        .values()
+        .find(|lease| lease.name == request.name && lease.real == request.real)?
+        .expires;
     let snapshot =
         serde_json::to_vec(&(next.pool.to_string(), next.high_water, &next.leases)).ok()?;
     if snapshot.len() > MAX_SNAPSHOT {
@@ -94,7 +99,7 @@ fn prepare(table: &Table, request: Answer) -> Option<(Table, Value)> {
     }
     Some((
         next,
-        json!({"answer": STANDARD.encode(answer), "snapshot": STANDARD.encode(snapshot)}),
+        json!({"answer": STANDARD.encode(answer), "snapshot": STANDARD.encode(snapshot), "expires": expires}),
     ))
 }
 

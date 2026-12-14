@@ -61,8 +61,7 @@ namespace Commutator
         private CancellationTokenSource stopPipe;
         private Task listener;
         private Timer subscriptionTimer;
-        // Address changes come in bursts, our own tunnels' included: one look a second after the last.
-        private Timer networkTimer;
+        private WindowsNetworkEvents networkEvents;
 
         public RoutingService()
         {
@@ -72,8 +71,12 @@ namespace Commutator
             updateState = Path.Combine(catalog, "routing-update.v1");
             var profiles = new VpnProfiles(catalog);
             controller = new RoutingController(catalog, (updates, stop, status) =>
-                OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status), setGuard: LeakProtection.SetGuard,
-                checkpoint: SystemNetwork.Checkpoint());
+            {
+                ConnectivityTrace.Start(updates, stop);
+                return OpenVpnSession.RunDirectionsAsync(catalog, profiles, updates, stop, status);
+            }, setGuard: LeakProtection.SetGuard,
+                checkpoint: SystemNetwork.Checkpoint(),
+                dns: new RoutingDns(new WindowsDnsPolicy(catalog), route => new SplitDnsProxy(route)));
             ServiceName = NameInScm;
             CanShutdown = true;
             CanHandlePowerEvent = true;
@@ -135,6 +138,11 @@ namespace Commutator
                 controller.RestoreNetwork(LocalOperators.IsMember, () => ClearNetwork(catalog, WaitForPendingOperation));
                 // A failed native load must surface before Setup considers the service started.
                 using (RoutingCore.Create(0, -1)) { }
+                // Subscribe before starting tunnels so a reset during startup is not lost.
+                NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+                NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
+                networkEvents = new WindowsNetworkEvents(controller, controller.QueueNetworkChange);
+                networkEvents.Start();
                 if (args.Length == 1 && args[0] == "resume-directions")
                 {
                     var readiness = controller.ResumeSavedDirections();
@@ -142,14 +150,13 @@ namespace Commutator
                 }
                 else
                     controller.ResumeIfWanted();
-                networkTimer = new Timer(_ => CheckNetwork(), null, Timeout.Infinite, Timeout.Infinite);
-                NetworkChange.NetworkAddressChanged += OnNetworkChanged;
                 stopPipe = new CancellationTokenSource();
                 listener = RoutingPipe.ListenAsync(pipe, LocalOperators.ReadMembers, controller, stopPipe.Token);
                 subscriptionTimer = new Timer(_ => RefreshSubscriptions(), null, TimeSpan.Zero, TimeSpan.FromMinutes(1));
             }
             catch
             {
+                StopNetworkEvents();
                 pipe.Dispose();
                 throw;
             }
@@ -158,10 +165,10 @@ namespace Commutator
         protected override void OnStop()
         {
             bool upgrading = File.Exists(updateState) && File.ReadAllText(updateState) == "prepare";
-            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
             bool resume;
             WaitForPendingOperation(controller.BeginShutdown(out resume));
             controller.ConfirmShutdown();
+            StopNetworkEvents();
             subscriptionTimer.Dispose();
             stopPipe.Cancel();
             try { listener.GetAwaiter().GetResult(); }
@@ -170,17 +177,16 @@ namespace Commutator
                 WriteUpdateState(resume ? "active" : "off");
         }
 
-        private void CheckNetwork()
-        {
-            try { controller.NetworkChanged(); }
-            catch (OpenVpnSessionException) { /* The window shows the routing state. */ }
-            catch (IOException) { /* Retried on the next change. */ }
-            catch (UnauthorizedAccessException) { /* The catalog may be unavailable during maintenance. */ }
-        }
-
         private void OnNetworkChanged(object sender, EventArgs e)
         {
-            networkTimer.Change(1000, Timeout.Infinite);
+            controller.QueueNetworkChange();
+        }
+
+        private void StopNetworkEvents()
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkChanged;
+            if (networkEvents != null) networkEvents.Dispose();
         }
 
         protected override bool OnPowerEvent(PowerBroadcastStatus status)
@@ -190,15 +196,15 @@ namespace Commutator
             if (status == PowerBroadcastStatus.ResumeAutomatic || status == PowerBroadcastStatus.ResumeSuspend)
             {
                 controller.SetSuspended(false);
-                networkTimer.Change(1000, Timeout.Infinite);
+                controller.QueueNetworkChange();
             }
             return true;
         }
 
         protected override void OnShutdown()
         {
-            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
             controller.BeginShutdown().Wait(8000);
+            StopNetworkEvents();
             subscriptionTimer.Dispose();
             stopPipe.Cancel();
         }

@@ -33,7 +33,12 @@ namespace Commutator
         private readonly RoutingCheckpoint checkpoint;
         private RoutingMemory memory;
         private DnsDiagnostics dnsDiagnostics = new DnsDiagnostics();
-        private readonly Queue<string> stateEvents = new Queue<string>();
+        private readonly RoutingJournal stateEvents = new RoutingJournal(96);
+        private readonly RoutingJournal previousDns = new RoutingJournal(40);
+        private readonly RoutingJournal checks = new RoutingJournal(72);
+        private int generation;
+        private string networkFacts;
+        private bool waitingForNetwork;
         private string latestStateEvent;
         private IReadOnlyDictionary<string, DirectionRules> serverRules = new Dictionary<string, DirectionRules>();
         private IReadOnlyDictionary<string, DirectionHealth> directionHealth = new Dictionary<string, DirectionHealth>();
@@ -45,8 +50,10 @@ namespace Commutator
         // «Трафик»: the connections recorded while routing runs and the user asked for it, kept in
         // memory only; the choice to record is kept across restarts as the Mac keeps watchTraffic.
         private readonly TrafficMonitor traffic;
-        private readonly Func<IEnumerable<TrafficConnection>> trafficSample;
+        private readonly Func<TcpSample> trafficSample;
         private Timer trafficTimer;
+        private TcpStatistics tcpStatistics;
+        private string[] tcpSummary = Array.Empty<string>();
         private int trafficBusy;
         private bool watchTraffic;
 
@@ -61,17 +68,21 @@ namespace Commutator
         // on a different network and our own tunnels never restart it.
         private readonly Func<string> bootId, networkIdentity;
         private string sessionIdentity, lastResumeIdentity;
-        private bool resumeAfterStop, suspended;
+        private DateTime sessionStartedUtc;
+        private bool resumeAfterStop, suspended, modernStandby;
+        private readonly NetworkRecovery recovery;
         private readonly Action<GuardMode> setGuard;
+        private readonly RoutingDns dns;
+        private readonly TunnelHandoff handoff = new TunnelHandoff();
         private bool guarded, disabling;
         private SecurityIdentifier owner;
         private Func<SecurityIdentifier, bool?> isOperator;
 
         public RoutingController(string catalog, RunDirections run,
             Func<string, string, XraySubscriptionSnapshot> fetchSubscription = null,
-            TrafficMonitor traffic = null, Func<IEnumerable<TrafficConnection>> trafficSample = null,
+            TrafficMonitor traffic = null, Func<TcpSample> trafficSample = null,
             Func<string> bootId = null, Func<string> networkIdentity = null, Action<GuardMode> setGuard = null,
-            RoutingCheckpoint checkpoint = null)
+            RoutingCheckpoint checkpoint = null, Action<int, Action> scheduleRecovery = null, RoutingDns dns = null)
         {
             this.catalog = catalog;
             savedProfiles = new VpnProfiles(catalog);
@@ -82,9 +93,11 @@ namespace Commutator
             if (File.Exists(TrafficWatchPath))
                 WatchTraffic(true);
             this.bootId = bootId ?? SystemNetwork.SafeBootId;
-            this.networkIdentity = networkIdentity ?? SystemNetwork.Identity;
+            this.networkIdentity = networkIdentity;
             this.setGuard = setGuard;
+            this.dns = dns;
             this.checkpoint = checkpoint;
+            recovery = new NetworkRecovery(gate, scheduleRecovery, ObserveNetwork);
         }
 
         internal void RestoreNetwork(Func<SecurityIdentifier, bool?> checkOperator, Action cleanup)
@@ -181,58 +194,182 @@ namespace Commutator
 
         private void RecordEvent(string text)
         {
-            if (stateEvents.Count == 32)
-                stateEvents.Dequeue();
-            stateEvents.Enqueue(DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff' UTC'", CultureInfo.InvariantCulture) + " " + text);
+            stateEvents.Add(text);
         }
 
-        /// <summary>
-        /// Routing the user turned on comes back after a service restart, or after a boot when the
-        /// window opens at login, as RouterDaemon.resumeIfWanted. A start that failed is retried
-        /// only on a different network: the same one would fail the same way.
-        /// </summary>
-        public Task<bool> ResumeIfWanted()
+        private string ReadNetwork(bool requireReady = false)
+        {
+            if (networkIdentity == null) return SystemNetwork.Identity(out networkFacts, requireReady);
+            var identity = networkIdentity();
+            networkFacts = identity == null ? "нет сети" : "сеть доступна";
+            return identity;
+        }
+
+        internal void SystemEvent(string description, bool interrupted, DateTime? wifiResetUtc)
         {
             lock (gate)
             {
-                if (shuttingDown || suspended || phase != Off || !CanResume())
-                    return Task.FromResult(false);
-                string identity = networkIdentity();
-                if (identity == null)
+                if (shuttingDown || (phase == Off && !guarded)) return;
+                RecordEvent(description);
+                // A reset can precede removal of the default route by several seconds.
+                // Do not commit the first policy for a link Windows is already replacing.
+                if (wifiResetUtc >= sessionStartedUtc && phase == Active && guarded && reportedSettings == null)
                 {
-                    // The same Wi-Fi may return after a real disconnect. The
-                    // failure belonged to the previous attachment to it.
-                    lastResumeIdentity = null;
-                    message = "Нет подключения к сети. Маршрутизация включится, когда сеть появится.";
-                    RecordState();
-                    return Task.FromResult(false);
+                    RestartForNetwork("Windows перезапускает Wi-Fi во время подключения");
+                    return;
                 }
-                if (identity == lastResumeIdentity)
-                    return Task.FromResult(false);
-                lastResumeIdentity = identity;
-                RecordEvent("Восстановление включённой маршрутизации");
-                try { return StartDirections(LoadResolvedDirections(), owner, identity); }
-                catch (Exception error)
+                // Wi-Fi may disconnect and regain the same gateway between two polls.
+                if (interrupted && phase == Off && waitingForNetwork && !suspended)
                 {
-                    if (!(error is OpenVpnSessionException || error is IOException || error is InvalidDataException))
-                        throw;
-                    message = OpenVpnSession.FailureMessage(error);
-                    failed = true;
-                    RecordState();
-                    return Task.FromResult(false);
+                    recovery.Cancel();
+                    recovery.Changed();
                 }
             }
         }
 
-        // A wake can have the same gateway and addresses even though the
-        // tunnels and the adapter behind an index have changed.
-        public void SetSuspended(bool value)
+        internal void EventSourceError(string provider, Exception error)
+        {
+            RecordEvent("Ошибка подписки Windows · " + provider + " · " + RoutingJournal.Error(error));
+        }
+
+        internal void EndModernStandby()
         {
             lock (gate)
             {
-                if (shuttingDown || suspended == value) return;
+                if (!modernStandby || shuttingDown) return;
+                SetSuspended(false);
+            }
+        }
+
+        public void QueueNetworkChange()
+        {
+            lock (gate)
+            {
+                if (!shuttingDown && !suspended && (phase == Active || phase == Off && guarded))
+                    recovery.Changed();
+            }
+        }
+
+        private void ObserveNetwork(bool confirmation)
+        {
+            try
+            {
+                if (shuttingDown || suspended) return;
+                if (phase == Off)
+                {
+                    CheckRecovery(confirmation: confirmation);
+                    return;
+                }
+                if (phase != Active) return;
+                // Changes from our own virtual adapters leave the physical identity intact.
+                string identity = ReadNetwork(requireReady: guarded);
+                RecordEvent("Изменение адресов Windows · " + networkFacts +
+                    (identity == sessionIdentity ? " · без смены сети" : " · сеть изменилась"));
+                if (identity != sessionIdentity)
+                    RestartForNetwork(identity == null ? "Пропала сеть: маршрутизация перезапустится, когда она появится"
+                        : "Изменилась сеть: перезапуск маршрутизации");
+            }
+            catch (Exception error)
+            {
+                RecordEvent("Ошибка проверки сети · " + RoutingJournal.Error(error));
+                if (!shuttingDown && !suspended && guarded && (phase == Off || phase == Active))
+                    recovery.Offline();
+            }
+        }
+
+        public Task<bool> ResumeIfWanted()
+        {
+            lock (gate) return CheckRecovery(initial: true);
+        }
+
+        // A service start can use an already ready link. After an interruption,
+        // confirm the attachment once, irrespective of how many times it dropped.
+        private Task<bool> CheckRecovery(bool initial = false, bool confirmation = false)
+        {
+            if (shuttingDown || suspended || phase != Off || !File.Exists(EnabledPath))
+                return Task.FromResult(false);
+            if (!CanResume())
+            {
+                // Retry a temporarily unavailable membership check, never a revoked intent.
+                if (guarded && File.Exists(EnabledPath)) recovery.Offline();
+                return Task.FromResult(false);
+            }
+            string identity = ReadNetwork(requireReady: true);
+            if (initial) RecordEvent("Проверка перед восстановлением · " + networkFacts +
+                (identity != null && identity == lastResumeIdentity ? " · уже пробовали на этой сети" : ""));
+            if (identity == null)
+                return WaitForNetwork();
+
+            if (identity == lastResumeIdentity)
+            {
+                // A failed start must not loop on its own adapter notifications.
+                recovery.Cancel();
+                if (waitingForNetwork)
+                {
+                    waitingForNetwork = false;
+                    if (failed) message = "Восстановление уже завершилось ошибкой в этой сети.";
+                    RecordState();
+                }
+                return Task.FromResult(false);
+            }
+            if (!initial)
+            {
+                if (!recovery.Confirm(identity, confirmation))
+                {
+                    if (!waitingForNetwork) RecordEvent("Проверка стабильности сети · " + networkFacts);
+                    waitingForNetwork = true;
+                    message = "Проверка стабильности сети перед восстановлением VPN.";
+                    RecordState();
+                    return Task.FromResult(false);
+                }
+                RecordEvent("Сеть стабильна · " + networkFacts);
+            }
+            recovery.Cancel();
+            waitingForNetwork = false;
+            lastResumeIdentity = identity;
+            RecordEvent("Восстановление включённой маршрутизации");
+            try { return StartDirections(LoadResolvedDirections(), owner, identity); }
+            catch (Exception error)
+            {
+                if (!(error is OpenVpnSessionException || error is IOException || error is InvalidDataException))
+                    throw;
+                message = OpenVpnSession.FailureMessage(error);
+                RecordEvent("Ошибка восстановления · " + RoutingJournal.Error(error));
+                failed = true;
+                RecordState();
+                return Task.FromResult(false);
+            }
+        }
+
+        private Task<bool> WaitForNetwork()
+        {
+            if (!waitingForNetwork) RecordEvent("Ожидание сети · " + networkFacts);
+            lastResumeIdentity = null;
+            waitingForNetwork = true;
+            message = "Нет подключения к сети. Маршрутизация включится, когда сеть появится.";
+            RecordState();
+            recovery.Offline();
+            return Task.FromResult(false);
+        }
+
+        // A wake can have the same gateway and addresses even though the
+        // tunnels and the adapter behind an index have changed.
+        public void SetSuspended(bool value, bool modern = false)
+        {
+            lock (gate)
+            {
+                if (shuttingDown) return;
+                if (!value) modernStandby = false;
+                else if (modern) modernStandby = true;
+                if (suspended == value) return;
                 suspended = value;
-                if (!suspended) return;
+                RecordEvent((value ? "Переход в сон" : "Выход из сна") + " · состояние=" + phase + " защита=" + guarded);
+                if (!suspended)
+                {
+                    if (phase == Off && guarded) recovery.Changed();
+                    return;
+                }
+                recovery.Cancel();
                 lastResumeIdentity = null;
                 if (phase != Active) return;
                 resumeAfterStop = true;
@@ -240,30 +377,28 @@ namespace Commutator
             }
         }
 
-        /// <summary>
-        /// A network change, or a wake. A session on a network that is no longer there starts over,
-        /// as RouterDaemon.networkChanged; our own tunnels and DNS leave the identity as it was.
-        /// </summary>
         public void NetworkChanged()
+        {
+            lock (gate) ObserveNetwork(false);
+        }
+
+        private void RestartForNetwork(string reason)
+        {
+            RecordEvent(reason);
+            resumeAfterStop = true;
+            directionUpdates.InitialPolicy.TrySetResult(false);
+            Stop();
+        }
+
+        private bool ConfirmStartupNetwork(RoutingUpdates updates)
         {
             lock (gate)
             {
-                if (shuttingDown || suspended)
-                    return;
-                if (phase == Off)
-                {
-                    ResumeIfWanted();
-                    return;
-                }
-                if (phase != Active || resumeAfterStop)
-                    return;
-                string identity = networkIdentity();
-                if (identity == sessionIdentity)
-                    return;
-                RecordEvent(identity == null ? "Пропала сеть: маршрутизация перезапустится, когда она появится"
-                    : "Изменилась сеть: перезапуск маршрутизации");
-                resumeAfterStop = true;
-                Stop();
+                if (phase != Active || updates != directionUpdates) return false;
+                if (!guarded || reportedSettings != null || ReadNetwork(requireReady: true) == sessionIdentity)
+                    return true;
+                RestartForNetwork("Сеть изменилась во время подключения · " + networkFacts);
+                return false;
             }
         }
 
@@ -353,14 +488,7 @@ namespace Commutator
         private void WatchTraffic(bool enabled)
         {
             watchTraffic = enabled;
-            if (enabled && trafficTimer == null)
-                trafficTimer = new Timer(state => SampleTraffic(), null, 2000, 2000);
-            else if (!enabled && trafficTimer != null)
-            {
-                trafficTimer.Dispose();
-                trafficTimer = null;
-                traffic.Pause();
-            }
+            if (!enabled) traffic.Pause();
         }
 
         private string[] TrafficStatus()
@@ -376,21 +504,26 @@ namespace Commutator
                 return;
             try
             {
-                TrafficRoutes routes = null;
+                TrafficRoutes routes;
+                TcpStatistics statistics;
+                int? detailedEpoch;
                 lock (gate)
                 {
                     var updates = directionUpdates;
                     var session = updates == null ? null : updates.Session;
-                    if (watchTraffic && phase == Active && session != null)
-                        routes = session.TrafficRoutes((updates.Applied ?? updates.Current).Items);
+                    var applied = updates == null ? null : updates.Applied;
+                    if (phase != Active || session == null || applied == null || applied != updates.Current) return;
+                    routes = session.TrafficRoutes(applied.Items);
+                    statistics = tcpStatistics;
+                    detailedEpoch = watchTraffic ? (int?)traffic.RecordingEpoch : null;
                 }
-                if (routes == null)
+                var totals = traffic.Sample(trafficSample(), routes, DateTime.UtcNow, statistics, detailedEpoch);
+                lock (gate)
                 {
-                    traffic.Pause();
-                    return;
+                    if (phase == Active && tcpStatistics == statistics) tcpSummary = totals;
                 }
-                traffic.Record(trafficSample(), routes, DateTime.UtcNow);
             }
+            catch (System.Net.NetworkInformation.NetworkInformationException) { }
             catch (System.ComponentModel.Win32Exception) { }
             catch (OutOfMemoryException) { }
             finally
@@ -454,6 +587,7 @@ namespace Commutator
         private Task<bool> StartDirections(RoutingDirections settings, SecurityIdentifier user, string identity = null)
         {
             RequireOff();
+            var startup = System.Diagnostics.Stopwatch.StartNew();
             // While waiting for a network, the old intent and guard are still in force.
             if (guarded && owner != user)
                 throw new OpenVpnSessionException("Сначала выключите VPN, включённый другим оператором.");
@@ -461,7 +595,6 @@ namespace Commutator
             if (unassigned != null)
                 throw new OpenVpnSessionException("Направлению «" + unassigned.Name +
                     "» не выбран VPN: выберите его на странице «Маршруты» или выключите направление");
-            sessionIdentity = identity ?? networkIdentity();
             if (setGuard != null && !guarded)
             {
                 setGuard(WantedGuard(user));
@@ -483,20 +616,55 @@ namespace Commutator
                 }
                 throw;
             }
+            recovery.Cancel();
+            if (identity == null)
+            {
+                stateEvents.Clear();
+                previousDns.Clear();
+                checks.Clear();
+                generation = 0;
+                latestStateEvent = null;
+                lastResumeIdentity = null;
+            }
+            sessionStartedUtc = DateTime.UtcNow;
+            sessionIdentity = identity ?? ReadNetwork(requireReady: guarded);
+            if (guarded && sessionIdentity == null)
+            {
+                dnsDiagnostics = new DnsDiagnostics();
+                tcpSummary = Array.Empty<string>();
+                failed = false;
+                waitingForNetwork = false;
+                return WaitForNetwork();
+            }
             phase = Active;
             failed = false;
             message = "Включение маршрутизации…";
-            directionUpdates = new RoutingUpdates(settings, memory);
+            directionUpdates = new RoutingUpdates(settings, memory) { Dns = dns, Handoff = handoff };
+            if (identity != null && guarded) directionUpdates.TraceFromUtc = sessionStartedUtc.AddSeconds(-4);
             directionHealth = directionUpdates.Health;
             directionDegraded = false;
             reportedSettings = null;
-            dnsDiagnostics = directionUpdates.Diagnostics;
             // ResumeIfWanted supplies the network identity after recording why routing restarted.
-            if (identity == null) stateEvents.Clear();
+            if (identity != null && generation != 0)
+            {
+                // A new tunnel may reuse the same interface number for a different direction.
+                foreach (string line in dnsDiagnostics.Snapshot(extended: true).Concat(tcpSummary))
+                    previousDns.Append(line.Insert(line.IndexOf(" UTC ", StringComparison.Ordinal) + 5, "Сеанс " + generation + " · "));
+            }
+            tcpSummary = Array.Empty<string>();
+            tcpStatistics = new TcpStatistics();
+            trafficTimer = new Timer(state => SampleTraffic(), null, 2000, 2000);
+            waitingForNetwork = false;
+            string prefix = "Сеанс " + (++generation) + " · ";
+            directionUpdates.Trace = text => stateEvents.Add(prefix + text);
+            directionUpdates.Probe = text => checks.Add(prefix + text);
+            directionUpdates.Trace((identity == null ? "Ручной запуск" : "Автозапуск") + " · защита=" + guarded + " · " + networkFacts);
+            dnsDiagnostics = directionUpdates.Diagnostics;
             latestStateEvent = null;
             RecordState();
             stop = new CancellationTokenSource();
             var updates = directionUpdates;
+            updates.ConfirmStartup = () => ConfirmStartupNetwork(updates);
             var token = stop.Token;
             operation = Task.Run(async () =>
             {
@@ -504,7 +672,7 @@ namespace Commutator
                 {
                     lock (gate)
                     {
-                        if (phase != Active || updates != directionUpdates)
+                        if (!ConfirmStartupNetwork(updates))
                             return;
                         message = text;
                         directionStates = states;
@@ -514,6 +682,12 @@ namespace Commutator
                         reportedSettings = updates.Applied;
                         serverRules = updates.ServerRules;
                         RecordState(previous);
+                        if (startup.IsRunning && DesktopHealth() == RoutingHealth.Connected)
+                        {
+                            startup.Stop();
+                            updates.Trace("Запуск · все направления готовы · от начала включения=" +
+                                startup.ElapsedMilliseconds + " мс");
+                        }
                     }
                 }));
                 updates.InitialPolicy.TrySetResult(false);
@@ -525,6 +699,15 @@ namespace Commutator
         {
             try
             {
+                if (dns != null)
+                {
+                    token.ThrowIfCancellationRequested();
+                    bool reuse = dns.Owned;
+                    // Bind synchronously before launching engines. Windows publishes
+                    // NRPT in parallel, but no session can attach before verification.
+                    var ready = dns.PrepareAsync();
+                    updates.DnsReady = ConfirmDnsAsync(updates, ready, reuse);
+                }
                 while (true)
                 {
                     token.ThrowIfCancellationRequested();
@@ -533,11 +716,12 @@ namespace Commutator
                         await runDirections(updates, token, status);
                         return;
                     }
-                    catch (VpnEndpointPendingException)
+                    catch (VpnEndpointPendingException error)
                     {
                         token.ThrowIfCancellationRequested();
                         if (updates.InitialPolicy.Task.IsCompleted || !updates.EndpointRetries.TryTake())
                             throw;
+                        updates.Trace("Повтор запуска VPN · " + RoutingJournal.Error(error));
                     }
                     // The gateway can return before DNS or the endpoint route is usable.
                     // Cleanup has finished. Retry under the base guard with a fresh snapshot.
@@ -545,6 +729,14 @@ namespace Commutator
                 }
             }
             catch (OperationCanceledException) { if (!token.IsCancellationRequested) throw; }
+        }
+
+        private static async Task ConfirmDnsAsync(RoutingUpdates updates, Task ready, bool reuse)
+        {
+            updates.Trace(reuse ? "Системный DNS · прокси сохранён, проверка правил" :
+                "Системный DNS · прокси запущен, установка правил");
+            await ready;
+            updates.Trace("Системный DNS · правила Windows подтверждены");
         }
 
         public string[] Dispatch(string[] request, SecurityIdentifier caller)
@@ -951,11 +1143,12 @@ namespace Commutator
         private void Disable()
         {
             if (shuttingDown) return;
+            recovery.Cancel();
             resumeAfterStop = false;
             ClearRoutingIntent();
             memory = null;
             disabling = guarded;
-            if (phase == Off && disabling)
+            if (phase == Off && disabling && !handoff.Owned && (dns == null || !dns.Owned))
                 ReleaseGuard();
             else
                 Stop();
@@ -973,6 +1166,7 @@ namespace Commutator
             catch (OpenVpnSessionException error)
             {
                 phase = CleanupRequired;
+                RecordEvent("Ошибка снятия базовой защиты · " + RoutingJournal.Error(error));
                 message = error.Message;
                 retryCleanup = () => Task.FromResult(0);
                 return;
@@ -983,26 +1177,40 @@ namespace Commutator
 
         private void Stop()
         {
+            recovery.Cancel();
             if (phase == Active)
             {
                 phase = Stopping;
                 message = StoppingMessage;
                 RecordState();
-                // Cancellation can immediately signal the engines to tear down
-                // their routes. Withdraw the old policy first, retaining the base guard.
+                // Only an automatic transition under the persistent guard can
+                // outlive the dynamic filters. The worker still owns the engines.
+                directionUpdates.KeepTunnels = guarded && resumeAfterStop && !disabling && !shuttingDown;
                 try { directionUpdates.EndSession(stop: true); }
-                catch (OpenVpnSessionException)
+                catch (OpenVpnSessionException first)
                 {
+                    RecordEvent("Повтор снятия разрешений · " + RoutingJournal.Error(first));
                     try { directionUpdates.EndSession(); }
                     catch (OpenVpnSessionException error)
                     {
                         // The worker observes Stopping independently. Its
                         // cleanup must confirm revocation before signaling VPNs.
                         message = error.Message;
+                        RecordEvent("Ошибка снятия разрешений · " + RoutingJournal.Error(error));
                         return;
                     }
                 }
+                RecordEvent(directionUpdates.KeepTunnels ? "Разрешения сеанса сняты · пауза VPN под защитой" :
+                    "Разрешения сеанса сняты · остановка туннелей");
                 stop.Cancel();
+            }
+            else if (phase == Off && (handoff.Owned || dns != null && dns.Owned) && (disabling || shuttingDown))
+            {
+                // No tunnel worker is left when the operator stops while offline.
+                phase = Stopping;
+                message = StoppingMessage;
+                RecordState();
+                operation = Task.Run(() => CompleteAsync(StopResourcesAsync, retrying: true));
             }
             else if (phase == CleanupRequired)
             {
@@ -1010,6 +1218,7 @@ namespace Commutator
                 message = StoppingMessage;
                 RecordState();
                 operation = Task.Run(() => CompleteAsync(retryCleanup, retrying: true));
+                RecordEvent("Повтор очистки сетевых настроек");
             }
         }
 
@@ -1042,6 +1251,12 @@ namespace Commutator
             }
         }
 
+        private async Task StopResourcesAsync()
+        {
+            await handoff.StopAsync(RecordEvent);
+            if (dns != null && dns.Owned) await dns.StopAsync();
+        }
+
         private async Task CompleteAsync(Func<Task> action, bool retrying = false)
         {
             string result = OffMessage;
@@ -1050,36 +1265,73 @@ namespace Commutator
             catch (OpenVpnSessionException error)
             {
                 result = error.Message;
+                RecordEvent("Ошибка сеанса · " + RoutingJournal.Error(error));
                 cleanup = error.RetryCleanup ?? (retrying ? action : null);
             }
             catch (Exception error)
             {
                 result = OpenVpnSession.FailureMessage(error);
+                RecordEvent("Ошибка сеанса · " + RoutingJournal.Error(error));
                 cleanup = retrying ? action : null;
             }
 
+            // A cancelled startup may still own a PowerShell writer. Never
+            // restore NRPT, hand it off, or mask a tunnel cleanup error mid-write.
+            if (!retrying && directionUpdates != null)
+            {
+                try { await directionUpdates.DnsReady; }
+                catch (Exception error) { directionUpdates.Trace("Ошибка политики DNS · " + RoutingJournal.Error(error)); }
+            }
             lock (gate)
             {
-                if (stop != null)
+                bool keep = !disabling && !shuttingDown && guarded;
+                if (cleanup != null || ((!handoff.Owned || keep && resumeAfterStop) &&
+                    (dns == null || !dns.Owned || keep && dns.Ready)))
                 {
-                    stop.Dispose();
-                    stop = null;
+                    FinishOperation(result, cleanup);
+                    return;
                 }
-                retryCleanup = cleanup;
-                phase = cleanup == null ? Off : CleanupRequired;
-                message = result;
-                failed = result != OffMessage;
-                if (phase == Off && disabling) ReleaseGuard();
-                directionStates = Array.Empty<string>();
-                directionUpdates = null;
-                RecordState();
-                if (resumeAfterStop)
-                {
-                    resumeAfterStop = false;
-                    lastResumeIdentity = null;
-                    if (phase == Off)
-                        { Task resumed = ResumeIfWanted(); }
-                }
+                phase = Stopping;
+            }
+            try { await StopResourcesAsync(); }
+            catch (Exception error)
+            {
+                RecordEvent("Ошибка остановки VPN или DNS · " + RoutingJournal.Error(error));
+                result = OpenVpnSession.FailureMessage(error);
+                cleanup = StopResourcesAsync;
+            }
+            lock (gate) FinishOperation(result, cleanup);
+        }
+
+        private void FinishOperation(string result, Func<Task> cleanup)
+        {
+            if (stop != null)
+            {
+                stop.Dispose();
+                stop = null;
+            }
+            retryCleanup = cleanup;
+            if (trafficTimer != null)
+            {
+                trafficTimer.Dispose();
+                trafficTimer = null;
+                tcpStatistics = null;
+                traffic.Pause();
+            }
+            phase = cleanup == null ? Off : CleanupRequired;
+            message = result;
+            failed = result != OffMessage;
+            if (phase == Off && disabling) ReleaseGuard();
+            RecordEvent((phase == Off ? "Очистка завершена" : "Ошибка очистки") + " · защита=" + guarded +
+                " перезапуск=" + resumeAfterStop + " сон=" + suspended + " выключение=" + shuttingDown);
+            directionStates = Array.Empty<string>();
+            directionUpdates = null;
+            RecordState();
+            if (resumeAfterStop)
+            {
+                resumeAfterStop = false;
+                lastResumeIdentity = null;
+                if (phase == Off) ObserveNetwork(false);
             }
         }
 
@@ -1126,6 +1378,9 @@ namespace Commutator
 
         private string DiagnosticState()
         {
+            if (WaitingWithGuard)
+                return "Маршрутизация: " + (suspended ? "сон" : waitingForNetwork ? "ожидание сети" :
+                    failed ? "завершилась с ошибкой" : "ожидание перезапуска") + " · трафик заблокирован";
             var health = DesktopHealth();
             string routing = "Маршрутизация: " + DescribeHealth(health);
             if (phase != Active)
@@ -1272,16 +1527,34 @@ namespace Commutator
         // copied log: one line a direction that is on, its name and what answered.
         private string[] CheckDirectionsDns()
         {
-            string[] ids;
+            RoutingDirection[] directions;
+            SplitRoutingSession session;
+            CancellationToken token;
             lock (gate)
             {
                 if (phase != Active || directionUpdates == null || directionUpdates.Session == null)
                     return new[] { "dns-check", "Проверка DNS: маршрутизация не подключена." };
                 var settings = directionUpdates.Applied ?? directionUpdates.Current;
-                ids = settings.Items.Where(item => item.Enabled).Select(item => item.Id).ToArray();
+                directions = settings.Items.Where(item => item.Enabled).ToArray();
+                session = directionUpdates.Session;
+                token = stop.Token;
             }
-            return new[] { "dns-check" }.Concat(ids.Select(id => "Проверка DNS: " +
-                CheckConnection(id, includeInterfaces: true)[0])).ToArray();
+            // A single pipe request has three seconds, regardless of the number of directions.
+            var report = new string[directions.Length + 1];
+            report[0] = "dns-check";
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                deadline.CancelAfter(SplitDnsProxy.TimeoutMilliseconds + 250);
+                Parallel.For(0, directions.Length, new ParallelOptions { MaxDegreeOfParallelism = 8 }, i =>
+                {
+                    var item = directions[i];
+                    string result = session.CheckConnection(item, deadline.Token, includeInterfaces: true);
+                    if (deadline.IsCancellationRequested && !token.IsCancellationRequested)
+                        result = "Истекло время проверки DNS.";
+                    report[i + 1] = "Проверка DNS: " + item.Name + " · " + result;
+                });
+            }
+            return report;
         }
 
         private string[] CheckServer(string id)
@@ -1360,14 +1633,21 @@ namespace Commutator
 
         private string[] DiagnosticReport()
         {
-            var report = new[] { "diagnostic-report", typeof(RoutingController).Assembly.GetName().Version.ToString(3),
-                DiagnosticState() }.Concat(stateEvents).Concat(dnsDiagnostics.Snapshot());
+            var head = new[] { "diagnostic-report", typeof(RoutingController).Assembly.GetName().Version.ToString(3),
+                DiagnosticState() };
+            var dns = dnsDiagnostics.Snapshot(extended: true).Concat(tcpSummary).ToArray();
             var session = phase == Active ? directionUpdates.Session : null;
-            if (session != null && directionUpdates.Applied == directionUpdates.Current)
-            {
-                report = report.Concat(session.DiagnosticInterfaces(directionUpdates.Current.Items));
-            }
-            return report.ToArray();
+            var interfaces = session != null && directionUpdates.Applied == directionUpdates.Current
+                ? session.DiagnosticInterfaces(directionUpdates.Current.Items) : Array.Empty<string>();
+            // Very long user direction names can dominate a frame. Drop old history before
+            // truncating a line or losing the entire reply to the named pipe's size limit.
+            Func<string[], int> size = fields => fields.Sum(field => System.Text.Encoding.UTF8.GetByteCount(field) + 1);
+            int budget = RoutingPipe.MaxFrame - size(head) - size(dns) - size(interfaces);
+            var events = stateEvents.Snapshot(budget);
+            budget -= size(events);
+            var probes = checks.Snapshot(budget);
+            var history = previousDns.Snapshot(budget - size(probes));
+            return head.Concat(events).Concat(history).Concat(probes).Concat(dns).Concat(interfaces).ToArray();
         }
 
         private string[] Profiles()

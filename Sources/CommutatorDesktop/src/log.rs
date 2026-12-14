@@ -58,6 +58,30 @@ impl Status {
             Phase::Degraded => ("Маршрутизация работает частично", Error),
             Phase::Starting => ("Маршрутизация включается", Info),
             Phase::Stopping => ("Маршрутизация выключается", Info),
+            Phase::Cleanup
+                if log
+                    .summary
+                    .lines()
+                    .any(|line| line.starts_with("Маршрутизация: ожидание сети")) =>
+            {
+                ("Ожидание сети · трафик заблокирован", Warning)
+            }
+            Phase::Cleanup
+                if log.summary.lines().any(|line| {
+                    line.starts_with("Маршрутизация: ожидание перезапуска")
+                        || line.starts_with("Маршрутизация: сон")
+                }) =>
+            {
+                ("Трафик заблокирован", Warning)
+            }
+            Phase::Cleanup
+                if log
+                    .summary
+                    .lines()
+                    .any(|line| line.starts_with("Маршрутизация: завершилась с ошибкой")) =>
+            {
+                ("Ошибка маршрутизации", Error)
+            }
             Phase::Cleanup => ("Требуется восстановление сети", Error),
             Phase::Error => ("Ошибка маршрутизации", Error),
             Phase::Off => ("Маршрутизация выключена", Info),
@@ -327,6 +351,7 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
     let mut groups: Vec<Group> = vec![];
     let mut retries: HashMap<&str, usize> = HashMap::new();
     let mut skipped: HashMap<&str, usize> = HashMap::new();
+    let mut transport_errors: HashMap<&str, Vec<usize>> = HashMap::new();
     for e in entries {
         let interface = e.field("interface=");
         let code = e.field("code=");
@@ -362,6 +387,7 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 "Маршрутизация: включается" => {
                     retries.clear();
                     skipped.clear();
+                    transport_errors.clear();
                     (Info, "Подключение началось".into())
                 }
                 "Маршрутизация: подключена" => {
@@ -381,6 +407,7 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 if let Some(&index) = retries.get(interface) {
                     let group = &mut groups[index];
                     if group.first.field("code=") == code
+                        && group.first.field("ip=") == e.field("ip=")
                         && group.first.field("family=") == e.field("family=")
                         && group.first.date() == e.date()
                         && group.first.field("selectedInterface=") == e.field("selectedInterface=")
@@ -485,17 +512,6 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                     ),
                 )
             }
-            "TcpStats" => (
-                Info,
-                format!(
-                    "{} · TCP · соединений {} · уникальных IP {} · DNS через другой интерфейс {} · DNS неизвестен {}",
-                    source(),
-                    e.field("connections="),
-                    e.field("unique="),
-                    e.field("dnsOther="),
-                    e.field("dnsUnknown=")
-                ),
-            ),
             "TcpPaths" => {
                 let mismatch = ["newMismatch=", "initialMismatch=", "dnsMismatch="]
                     .iter()
@@ -532,8 +548,150 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 }
                 (Error, title)
             }
-            "Busy" => (Warning, "Сервер DNS занят".into()),
-            "UpstreamChanged" => (Warning, "Изменился путь запроса DNS".into()),
+            "Busy" => {
+                let reason = match e.field("queue=") {
+                    "full" => "очередь запросов DNS заполнена",
+                    "timeout" => "истекло время ожидания в очереди DNS",
+                    "clients" => "слишком много одновременных запросов DNS",
+                    _ => "локальная очередь DNS перегружена",
+                };
+                let mut title = format!("{} · {reason}", source());
+                if !e.field("waitMs=").is_empty() {
+                    title.push_str(&format!(
+                        " · ожидание {} мс, занято {}, в очереди {}",
+                        e.field("waitMs="),
+                        e.field("active="),
+                        e.field("queued=")
+                    ));
+                }
+                (Warning, title)
+            }
+            "TcpStats" | "Сеанс" if e.stage == "TcpStats" || e.body.contains(" · TcpStats ") =>
+            {
+                // The same adapter index may now belong to another tunnel.
+                let path = match e.body.split_once(" · TcpStats ") {
+                    Some((session, _)) => format!("{session} · интерфейс {interface}"),
+                    None => source(),
+                };
+                (
+                    Info,
+                    format!(
+                        "{path} · TCP · соединений {}, уникальных IP {}, DNS через другой интерфейс {}, DNS неизвестен {}",
+                        e.field("connections="),
+                        e.field("unique="),
+                        e.field("dnsOther="),
+                        e.field("dnsUnknown=")
+                    ),
+                )
+            }
+            "DnsStats" => {
+                let volume = if e.field("received=").is_empty() {
+                    format!("запросов {}", e.field("queries="))
+                } else {
+                    format!(
+                        "входящих {}, по правилам {}, обменов {}, неудачных {}",
+                        e.field("received="),
+                        e.field("rule="),
+                        e.field("queries="),
+                        e.field("failed=")
+                    )
+                };
+                let mut title = format!(
+                    "{} · DNS · {volume}, среднее время {} мс, повторов {}, тайм-аутов {}, отказов очереди {}",
+                    source(),
+                    e.field("averageMs="),
+                    e.field("retries="),
+                    e.field("timeouts="),
+                    e.field("busy=")
+                );
+                if !e.field("joined=").is_empty() {
+                    title.push_str(&format!(
+                        ", объединено {}, проверок {}",
+                        e.field("joined="),
+                        e.field("probes=")
+                    ));
+                }
+                if !e.field("peakQueued=").is_empty() {
+                    title.push_str(&format!(
+                        " · занято {} (пик {}), в очереди {} (пик {}), ожиданий {}, среднее {} мс, максимум {} мс",
+                        e.field("active="),
+                        e.field("peakActive="),
+                        e.field("queued="),
+                        e.field("peakQueued="),
+                        e.field("waits="),
+                        e.field("averageWaitMs="),
+                        e.field("maxWaitMs=")
+                    ));
+                }
+                (Info, title)
+            }
+            "DnsRecovered" => {
+                if let Some(errors) = transport_errors.remove(interface) {
+                    for index in errors {
+                        groups[index].level = Warning;
+                    }
+                }
+                (Success, format!("{} · связь с DNS восстановлена", source()))
+            }
+            "Socket" | "ResolverIo" => {
+                transport_errors
+                    .entry(interface)
+                    .or_default()
+                    .push(groups.len());
+                let reason = match code {
+                    "10060" => "DNS не ответил вовремя",
+                    "10004" => "запрос DNS прерван",
+                    _ => "сбой связи с DNS",
+                };
+                let mut title = format!("{} · {reason}", source());
+                if !code.is_empty() && code != "0" {
+                    title.push_str(&format!(" ({code})"));
+                }
+                (Error, title)
+            }
+            "AnswerRejected"
+                if !e.stamp.is_empty()
+                    && let Some(previous) = groups.last_mut()
+                    && matches!(
+                        previous.first.stage,
+                        "AnswerBlocked" | "AddressConflict" | "UpstreamChanged"
+                    )
+                    && previous.first.stamp == e.stamp
+                    && previous.first.field("interface=") == interface
+                    && previous.first.index + 1 == e.index
+                    && previous.count == 1
+                    && count == 1 =>
+            {
+                // Older services logged both the routing decision and the same rejection at the socket.
+                previous.ids.push(e.index);
+                continue;
+            }
+            "AnswerBlocked" => {
+                let reason = match e.field("reason=") {
+                    "conflict" => "одному адресу нужны разные маршруты",
+                    "pending" => "маршрут не подтверждён",
+                    "reserved" => "адрес зарезервирован для DNS",
+                    "expired" => "привязка адреса устарела",
+                    "policy" => "путь закрыт правилами",
+                    _ => "",
+                };
+                let mut title = format!("{} · ответ DNS заблокирован", source());
+                if !reason.is_empty() {
+                    title.push_str(" · ");
+                    title.push_str(reason);
+                }
+                if !e.field("ip=").is_empty() {
+                    title.push_str(&format!(" · ip={}", e.field("ip=")));
+                }
+                if !e.field("paths=").is_empty() {
+                    title.push_str(&format!(" · интерфейсы {}", e.field("paths=")));
+                }
+                (Error, title)
+            }
+            "UpstreamChanged" => (
+                Warning,
+                format!("{} · путь DNS изменился во время запроса", source()),
+            ),
             "NoUpstream" => (Warning, "Нет пути к серверу DNS".into()),
             stage if let Some(reason) = diagnostic_failure(stage) => {
                 let mut title = if interface.is_empty() || interface == "0" {
@@ -552,7 +710,21 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
             {
                 (Success, format!("{} VPN подключён", e.stage))
             }
-            _ if e.stage == "ERROR"
+            "Сеанс" if e.body.contains(" · ошибка чтения рукопожатия · ") => {
+                (Warning, e.body.into())
+            }
+            "Сеанс" if e.body.contains(" · чтение рукопожатия восстановлено · ") => {
+                (Success, e.body.into())
+            }
+            "Сеанс"
+                if e.body.contains(" · Проверка DNS · ")
+                    && !e.body.contains(" · есть ответ · ") =>
+            {
+                (Warning, e.body.into())
+            }
+            _ if e.stage == "Ошибка"
+                || e.body.contains(" · Ошибка ")
+                || e.stage == "ERROR"
                 || e.body.starts_with("[router] Ошибка ")
                 || e.body.starts_with("[router] Ошибка:")
                 || e.stage == "Ошибка:"
@@ -577,9 +749,8 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
 
 fn diagnostic_failure(stage: &str) -> Option<&'static str> {
     Some(match stage {
-        "ResolverIo" | "Socket" => "Сбой связи с DNS",
         "InvalidReply" => "Некорректный ответ DNS",
-        "AnswerRejected" | "AnswerBlocked" => "Ответ DNS заблокирован",
+        "AnswerRejected" => "Ответ DNS заблокирован",
         "Windows" => "Ошибка Windows",
         "AddressConflict" | "RouteConflict" => "Конфликт маршрутов",
         "AddRoute" => "Не удалось добавить маршрут",

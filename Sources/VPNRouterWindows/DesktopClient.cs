@@ -35,6 +35,9 @@ namespace Commutator
         private readonly int parentId;
         private readonly Func<string[], string[]> pipe;
         private readonly OverviewChecks overview;
+        // Only this operator's client observes the actual TCP connection.
+        // Never send its check history to other operators through the service.
+        private volatile RoutingJournal siteChecks = new RoutingJournal(24);
         internal Func<string, IPAddress[]> ResolveHost = ResolveSite;
         internal Func<IPAddress, SiteConnection> ConnectSite = Connect;
 
@@ -202,7 +205,11 @@ namespace Commutator
                     if (request.view_log) return new ClientReply { state = Snapshot(), log = Log() };
                     break;
                 case "set_routing":
-                    Send(request.enabled ? "directions.start" : "directions.stop");
+                    lock (pipeGate)
+                    {
+                        Send(request.enabled ? "directions.start" : "directions.stop");
+                        if (request.enabled) siteChecks = new RoutingJournal(24);
+                    }
                     break;
                 // The window's questions: quitting, deleting a direction, edits left behind.
                 case "ask":
@@ -406,7 +413,12 @@ namespace Commutator
         // The window searches and counts them itself, as LogView on the Mac does.
         private LogData Log()
         {
-            var report = Send("directions.diagnostic-report");
+            string[] report, manual;
+            lock (pipeGate)
+            {
+                report = Send("directions.diagnostic-report");
+                manual = siteChecks.Snapshot();
+            }
             if (report.Length < 3 || report[0] != "diagnostic-report")
                 throw new InvalidDataException();
             var interfaces = new Dictionary<string, uint>();
@@ -429,7 +441,7 @@ namespace Commutator
                 dns_unavailable = unavailable.ToArray(),
                 summary = "Коммутатор " + typeof(DesktopClient).Assembly.GetName().Version.ToString(3) + ", служба " + report[1] +
                     "\n" + report[2],
-                lines = lines.ToArray()
+                lines = lines.Concat(manual).ToArray()
             };
         }
 
@@ -451,7 +463,8 @@ namespace Commutator
                 " · сформировано " + DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
             var head = (summary ?? "").Split('\n').Concat(new[] { system }).Concat(checks.Skip(1));
             var report = head.Concat(new[] { "" }).Concat(lines ?? new string[0]).ToArray();
-            var redacted = (Dictionary<string, object>)RoutingCore.Call("redact_log", new { lines = report });
+            var redacted = (Dictionary<string, object>)RoutingCore.Call("redact_log",
+                new { lines = report, keep_diagnostic_ips = true });
             return String.Join(Environment.NewLine, ((object[])redacted["lines"]).Cast<string>());
         }
 
@@ -569,6 +582,8 @@ namespace Commutator
 
         private ClientReply CheckSite(string input)
         {
+            // A check begun before a manual restart belongs to the old journal.
+            var journal = siteChecks;
             string host = (input ?? "").Trim();
             Uri url;
             // Uri.IdnHost rewrites partial and octal IPv4 addresses before the core can reject them.
@@ -592,6 +607,20 @@ namespace Commutator
 
             string ip = tested == null ? "" : tested.ToString();
             var decision = SiteRoute.Parse(Send("directions.site-route", literal == null ? host : "", ip));
+            // The rule and description can contain hostnames. The DNS labels
+            // carry only the configured source and the last observed answer.
+            string target = tested == null ? "адрес не получен" : "ip=" + ip;
+            string tcp = tested == null ? "TCP не проверялся" : connection == null ? "TCP не подключён" :
+                "TCP · " + (connection.Index == 0 ? "интерфейс неизвестен" : "интерфейс " + connection.Index) +
+                " · " + connection.Milliseconds + " мс";
+            string expected = decision.Expected == 0 ? "нет подтверждённого интерфейса по правилам" :
+                "по правилам интерфейс " + decision.Expected;
+            string dns = literal != null ? "DNS не требуется" : decision.Dns + " · последний ответ DNS · " + decision.Query;
+            string detail = decision.Status == SplitRoutingSession.SharedAddressConflict ? " · конфликт маршрутов" :
+                decision.Status == "shared" ? " · общий IP" :
+                connection != null && connection.Index != 0 && decision.Expected != 0 && connection.Index != decision.Expected
+                    ? " · TCP расходится с правилами" : "";
+            journal.Add("Проверка сайта · " + target + " · " + tcp + " · " + expected + " · " + dns + detail);
             var path = new
             {
                 expected = decision.Expected,

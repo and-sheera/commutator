@@ -6,7 +6,7 @@ using System.Threading.Tasks;
 
 namespace Commutator
 {
-    internal sealed class WindowsDnsPolicy
+    internal sealed class WindowsDnsPolicy : IDnsPolicy
     {
         private readonly string catalog;
 
@@ -57,6 +57,9 @@ if ($effective.Count) {
 }
 
 Add-DnsClientNrptRule -Namespace '.' -NameServers $loopback -DisplayName $ownRule
+" + VerifyScript;
+
+        private const string VerifyScript = @"
 # Windows can publish the effective policy after the local rule has been written.
 $applyTime = [Diagnostics.Stopwatch]::StartNew()
 while ($true) {
@@ -99,6 +102,12 @@ if ([IO.File]::Exists($journal)) {
                 throw new OpenVpnSessionException("Windows не применила правило системного DNS Коммутатора.");
             if (result != 0)
                 throw new OpenVpnSessionException("Не удалось настроить системный DNS Коммутатора.");
+        }
+
+        public async Task VerifyAsync()
+        {
+            if (await RunAsync(SessionCommand(VerifyScript)) != 0)
+                throw new OpenVpnSessionException("Windows не подтвердила действующее правило DNS Коммутатора.");
         }
 
         public async Task RestoreAsync()

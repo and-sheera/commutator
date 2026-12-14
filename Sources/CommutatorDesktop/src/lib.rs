@@ -599,7 +599,7 @@ struct LogData {
 }
 
 /// «Последние N» on the log page, as LogView offers them.
-const LOG_SIZES: [usize; 4] = [20, 50, 100, 200];
+const LOG_SIZES: [usize; 5] = [20, 50, 100, 200, usize::MAX];
 
 #[derive(Deserialize)]
 struct ReleaseNotes {
@@ -3177,6 +3177,10 @@ pub fn run(
     check_activation: impl Fn() -> Option<Activation> + 'static,
 ) -> Result<(), slint::PlatformError> {
     let window = DesktopWindow::new()?;
+    if cfg!(windows) {
+        window.set_log_size((LOG_SIZES.len() - 1) as i32);
+        window.set_report_full(true);
+    }
     window.set_mono_font(MONO_FONT.into());
     // «Как читать» names the system's own services the table shows under their names.
     window.set_traffic_services(
@@ -5833,6 +5837,152 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_dns_busy_reports_local_queue() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        with_log(
+            &harness,
+            &[
+                "22:01:51 UTC Busy interface=55 code=0 socketInterface=none count=97".into(),
+                "22:05:01 UTC Busy interface=55 code=0 socketInterface=none queue=full".into(),
+                "22:05:02 UTC Busy interface=55 code=0 socketInterface=none queue=timeout".into(),
+                "22:05:03 UTC Busy interface=55 code=0 socketInterface=none queue=clients".into(),
+            ],
+        );
+        let events = window.get_log_events();
+        assert_eq!(events.row_count(), 4);
+        for reason in [
+            "локальная очередь DNS перегружена ×97",
+            "очередь запросов DNS заполнена",
+            "истекло время ожидания в очереди DNS",
+            "слишком много одновременных запросов DNS",
+        ] {
+            assert!(
+                events.iter().any(|e| e.level == LogLevel::Warning
+                    && e.title == format!("Интерфейс 55 · {reason}"))
+            );
+        }
+    }
+
+    #[test]
+    fn log_tab_handshake_read_and_queue_pressure() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        with_log(
+            &harness,
+            &[
+                "10:00:01 UTC Сеанс 1 · AmneziaWG · интерфейс 71 · ошибка чтения рукопожатия · этап=exit код=7 · повтор проверки".into(),
+                "10:00:02 UTC Сеанс 1 · AmneziaWG · интерфейс 71 · чтение рукопожатия восстановлено · ошибок подряд=1".into(),
+                "10:00:03 UTC Busy interface=71 queue=timeout active=16 queued=4 waitMs=2001".into(),
+                "10:00:04 UTC DnsStats interface=71 queries=45 averageMs=83 retries=0 timeouts=0 busy=1 active=0 peakActive=16 queued=0 peakQueued=15 waits=20 averageWaitMs=65 maxWaitMs=2001".into(),
+            ],
+        );
+        let rows = window.get_log_events().iter().collect::<Vec<_>>();
+        assert_eq!(rows[0].level, LogLevel::Warning);
+        assert_eq!(rows[1].level, LogLevel::Success);
+        assert!(
+            rows[2]
+                .title
+                .contains("ожидание 2001 мс, занято 16, в очереди 4")
+        );
+        assert!(
+            rows[3]
+                .title
+                .contains("занято 0 (пик 16), в очереди 0 (пик 15)")
+        );
+        assert!(
+            rows[3]
+                .title
+                .contains("ожиданий 20, среднее 65 мс, максимум 2001 мс")
+        );
+    }
+
+    #[test]
+    fn log_tab_tcp_counts_are_observations_not_route_errors() {
+        let snapshot = state(
+            true,
+            json!([{"id":"work","name":"Работа","vpn":"work","enabled":true}]),
+        );
+        let harness = Harness::new(snapshot.clone());
+        let window = &harness.window;
+        window.set_page(4);
+        let lines = [
+            "22:01:05 UTC TcpStats interface=3 connections=9 unique=5 dnsOther=4 dnsUnknown=2",
+            "22:01:05 UTC TcpStats interface=71 connections=8 unique=7+ dnsOther=0 dnsUnknown=8",
+            "22:01:06 UTC Сеанс 1 · TcpStats interface=3 connections=1 unique=1 dnsOther=0 dnsUnknown=0",
+        ];
+        harness.reply(
+            "poll",
+            json!({"state":snapshot,"log":{"summary":LOG_SUMMARY,
+                "interfaces":{"work":3},"lines":lines}}),
+        );
+        let events = window.get_log_events().iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 3);
+        assert!(events[2].title.starts_with("Сеанс 1 · интерфейс 3 · TCP"));
+        assert_eq!(events[0].level, LogLevel::Info);
+        assert!(
+            events[0]
+                .title
+                .contains("«Работа» · TCP · соединений 9, уникальных IP 5")
+        );
+        assert!(
+            events[0]
+                .title
+                .contains("DNS через другой интерфейс 4, DNS неизвестен 2")
+        );
+        assert!(
+            events[1]
+                .title
+                .contains("Интерфейс 71 · TCP · соединений 8, уникальных IP 7+")
+        );
+        assert_eq!(events[1].raw, lines[1]);
+    }
+
+    #[test]
+    fn log_tab_dns_timeouts_statistics_and_legacy_pair() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        let lines = [
+            "22:01:00 UTC Socket interface=55 code=10060",
+            "22:01:01 UTC Socket interface=9 code=10060",
+            "22:01:02 UTC DnsRecovered interface=55 code=0",
+            "22:01:03.123 UTC AnswerBlocked interface=9 code=0",
+            "22:01:03.123 UTC AnswerRejected interface=9 code=0 transport=Udp",
+            "22:01:04 UTC AnswerBlocked interface=55 code=0 reason=conflict family=IPv4 ip=203.0.113.42 paths=9,55",
+            "22:01:05 UTC DnsStats interface=55 queries=23 averageMs=87 retries=3 timeouts=2 busy=12 joined=8 probes=2 received=43 rule=15 failed=1",
+        ].map(String::from);
+        with_log(&harness, &lines);
+        let events = window.get_log_events().iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0].level, LogLevel::Warning);
+        assert_eq!(events[1].level, LogLevel::Error);
+        assert_eq!(events[2].level, LogLevel::Success);
+        assert!(events[2].title.contains("связь с DNS восстановлена"));
+        assert_eq!(events[3].raw, lines[3..5].join("\n"));
+        assert!(events[4].title.contains("разные маршруты"));
+        assert!(events[4].title.contains("ip=203.0.113.42"));
+        assert!(events[4].title.contains("9,55"));
+        assert!(events[5].title.contains("объединено 8"));
+        assert!(
+            events[5]
+                .title
+                .contains("входящих 43, по правилам 15, обменов 23")
+        );
+        assert!(events[5].title.contains("87 мс, повторов 3"));
+        field(window, "Поиск по журналу").set_accessible_value("10060");
+        settle();
+        assert!(
+            window
+                .get_log_events()
+                .iter()
+                .all(|e| e.level == LogLevel::Error)
+        );
+    }
+
+    #[test]
     fn log_tab_fakeip_and_tcp_paths() {
         let harness = Harness::new(state(true, json!([])));
         let window = &harness.window;
@@ -6199,6 +6349,24 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .ends_with("[Событие] Направление «Работа» выключено")
+        );
+    }
+
+    #[test]
+    fn log_tab_full_day_includes_earlier_sessions() {
+        let harness = Harness::new(state(false, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        window.set_log_size((LOG_SIZES.len() - 1) as i32);
+        window.set_report_full(true);
+        let lines: Vec<_> = (0..300)
+            .map(|i| format!("05:00:00.{i:03} UTC Сеанс {i} · Проверка DNS · нет ответа"))
+            .collect();
+        with_log(&harness, &lines);
+        assert_eq!(window.get_log_events().row_count(), 300);
+        assert_eq!(
+            window.get_log_events().row_data(0).unwrap().level,
+            LogLevel::Warning
         );
     }
 

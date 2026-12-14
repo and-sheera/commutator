@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -245,6 +246,14 @@ namespace Commutator
         public volatile RoutingDirections Applied;
         public readonly TaskCompletionSource<bool> InitialPolicy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
+        internal RoutingDns Dns;
+        internal TunnelHandoff Handoff = new TunnelHandoff();
+        internal volatile bool KeepTunnels;
+        internal Task DnsReady = Task.FromResult(0);
+        public DateTime? TraceFromUtc;
+        public Action<string> Trace = delegate { };
+        public Func<bool> ConfirmStartup = () => true;
+        public Action<string> Probe = delegate { };
         public volatile IReadOnlyDictionary<string, DirectionHealth> Health =
             new Dictionary<string, DirectionHealth>(StringComparer.Ordinal);
         public volatile bool Degraded;
@@ -266,6 +275,18 @@ namespace Commutator
             }
         }
 
+        internal bool ActivateDns(SplitRoutingSession session, RoutingDirections settings)
+        {
+            lock (sessionGate)
+            {
+                if (Stopping || Session != session || Current != settings) return false;
+                if (!session.DnsPathsReady) throw new OpenVpnSessionException("Маршруты DNS не подтверждены.");
+                int refused = Dns.Attach(session.Forwarder);
+                Trace("Системный DNS · маршруты подтверждены, запросы разрешены · SERVFAIL до готовности=" + refused);
+                return true;
+            }
+        }
+
         public void EndSession(bool stop = false)
         {
             lock (sessionGate)
@@ -274,6 +295,7 @@ namespace Commutator
                 // cancelled generation must never install filters again.
                 if (stop) Stopping = true;
                 if (Session == null) return;
+                if (Dns != null) Dns.Detach();
                 Session.RemoveProtection();
                 currentSession = null;
             }
@@ -294,6 +316,7 @@ namespace Commutator
 
     internal sealed class TunnelPool<T>
     {
+        private const int MaxInitialStarts = 4;
         private readonly EndpointRetries retries;
         private readonly Dictionary<string, T> items = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
         public IReadOnlyDictionary<string, T> Items { get { return items; } }
@@ -303,8 +326,17 @@ namespace Commutator
             this.retries = retries;
         }
 
-        public async Task<bool> ApplyAsync(IEnumerable<string> profiles, Func<string, Task<T>> start, Func<T, Task> stop,
+        public void Adopt(string profile, T tunnel) { items.Add(profile, tunnel); }
+
+        public Task<bool> ApplyAsync(IEnumerable<string> profiles, Func<string, Task<T>> start, Func<T, Task> stop,
             ISet<string> changedProfiles = null, Func<Task> beforeDnsRetry = null)
+        {
+            return ApplyAsync(profiles, (profile, token) => start(profile), stop, changedProfiles, beforeDnsRetry,
+                CancellationToken.None);
+        }
+
+        public async Task<bool> ApplyAsync(IEnumerable<string> profiles, Func<string, CancellationToken, Task<T>> start,
+            Func<T, Task> stop, ISet<string> changedProfiles, Func<Task> beforeDnsRetry, CancellationToken token)
         {
             var desired = new HashSet<string>(profiles, items.Comparer);
             foreach (string profile in items.Keys.Where(profile => !desired.Contains(profile) ||
@@ -315,19 +347,67 @@ namespace Commutator
             }
             while (true)
             {
-                VpnEndpointDnsException failed = null;
-                foreach (string profile in desired)
-                {
-                    if (items.ContainsKey(profile)) continue;
-                    try { items.Add(profile, await start(profile)); }
-                    catch (VpnEndpointDnsException error) { failed = error; }
-                }
+                var failed = await StartMissingAsync(desired.Where(key => !items.ContainsKey(key)).ToArray(),
+                    start, beforeDnsRetry == null ? 1 : MaxInitialStarts, token);
                 if (failed == null) return true;
                 // With no running tunnel the controller can still refresh the
                 // entire network snapshot. Otherwise retry only missing profiles.
                 if (items.Count == 0) throw failed;
                 if (beforeDnsRetry == null || !retries.TryTake()) return false;
                 await beforeDnsRetry();
+            }
+        }
+
+        private async Task<VpnEndpointDnsException> StartMissingAsync(string[] missing,
+            Func<string, CancellationToken, Task<T>> start, int limit, CancellationToken token)
+        {
+            int next = 0;
+            var active = new Dictionary<string, Task<T>>(items.Comparer);
+            var completed = new Dictionary<string, T>(items.Comparer);
+            VpnEndpointDnsException failed = null;
+            using (var batch = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                ExceptionDispatchInfo failure = null;
+                try
+                {
+                    while (next < missing.Length || active.Count != 0)
+                    {
+                        // One producer reserves adapters and endpoints before the first await.
+                        // Only engine waits overlap. Live edits keep their sequential semantics.
+                        while (next < missing.Length && active.Count < limit && !active.Values.Any(task => task.IsCompleted))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            string key = missing[next++];
+                            try { active.Add(key, start(key, batch.Token)); }
+                            catch (VpnEndpointDnsException error) { failed = error; }
+                        }
+                        if (active.Count == 0) continue;
+                        var done = await Task.WhenAny(active.Values);
+                        var profile = active.First(pair => pair.Value == done).Key;
+                        active.Remove(profile);
+                        try { completed.Add(profile, await done); }
+                        catch (VpnEndpointDnsException error) { failed = error; }
+                    }
+                }
+                catch (Exception error)
+                {
+                    failure = ExceptionDispatchInfo.Capture(error);
+                    batch.Cancel();
+                }
+                if (failure != null)
+                {
+                    // No retry or cleanup may race an engine that is still creating its adapter.
+                    try { await Task.WhenAll(active.Values); }
+                    catch { /* Preserve the original failure. All engines are owned by pendingCleanup. */ }
+                }
+                // Keep the original iteration order regardless of which adapter came up first.
+                foreach (string profile in missing)
+                {
+                    T item;
+                    if (completed.TryGetValue(profile, out item)) items.Add(profile, item);
+                }
+                if (failure != null) failure.Throw();
+                return failed;
             }
         }
     }

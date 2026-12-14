@@ -2286,7 +2286,7 @@ export component DesktopWindow inherits Window {
                     spacing: Metrics.control-gap;
                     CheckBox { text: "Прокручивать к новым"; checked <=> root.log-follow; }
                     ComboBox {
-                        model: ["Последние 20", "Последние 50", "Последние 100", "Последние 200"];
+                        model: ["Последние 20", "Последние 50", "Последние 100", "Последние 200", "Все записи"];
                         current-index <=> root.log-size;
                         accessible-label: "Показывать";
                         selected => { root.log-filter-changed(); }
@@ -2298,6 +2298,7 @@ export component DesktopWindow inherits Window {
                         accessible-description: root.report-full ? "Скопировать отчёт с исходными записями" : "Скопировать краткий отчёт";
                         clicked => { root.copy-log(false); }
                     }
+                    if root.on-windows: Hint { text: "Отчёт с IP"; }
                 }
                 // «Скопировано» for a moment, as the Mac button says it.
                 Timer {
@@ -2476,7 +2477,7 @@ export component DesktopWindow inherits Window {
                     if root.sheet == Sheet.report: VerticalLayout {
                         spacing: Metrics.group-gap;
                         HorizontalLayout {
-                            Heading { text: "Текст отчёта"; horizontal-stretch: 1; }
+                            Heading { text: root.on-windows ? "Текст отчёта с IP" : "Текст отчёта"; horizontal-stretch: 1; }
                             CheckBox { text: "Все исходные записи"; checked <=> root.report-full; }
                         }
                         TextEdit {

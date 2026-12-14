@@ -17,7 +17,7 @@ namespace Commutator
         public const string Name = "Commutator.Windows.Routing.v1";
         private const string AccessDenied = "access.denied";
         private const int PipeClosing = unchecked((int)0x800700E8); // HRESULT_FROM_WIN32(ERROR_NO_DATA)
-        private const int MaxFrame = OpenVpnProfile.MaxBytes + 32768;
+        internal const int MaxFrame = OpenVpnProfile.MaxBytes + 32768;
         internal const PipeAccessRights ClientRights = PipeAccessRights.Read | PipeAccessRights.WriteData |
             PipeAccessRights.Synchronize;
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);

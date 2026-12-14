@@ -12,6 +12,7 @@ namespace Commutator
         private readonly Dictionary<string, DateTime> names = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         public bool IsEmpty { get { return names.Count == 0; } }
+        public IEnumerable<string> LiveNames { get { return names.Where(pair => pair.Value != DateTime.MinValue).Select(pair => pair.Key); } }
         public bool HasLiveNames { get { return names.Values.Any(expiry => expiry != DateTime.MinValue); } }
         public bool HasLiveName(string name)
         {
@@ -21,7 +22,7 @@ namespace Commutator
 
         public string[] ConflictSample()
         {
-            return names.Where(pair => pair.Value != DateTime.MinValue).Select(pair => pair.Key).Take(16).ToArray();
+            return LiveNames.Take(16).ToArray();
         }
 
         public bool HasOtherLiveName(string host)
@@ -75,9 +76,8 @@ namespace Commutator
 
         public AddressMatch Resolve(IPAddress address, RoutingPolicy policy)
         {
-            var live = names.Where(entry => entry.Value != DateTime.MinValue).Select(entry => entry.Key);
             var expired = names.Where(entry => entry.Value == DateTime.MinValue).Select(entry => entry.Key);
-            return policy.ForKnownAddress(address, live, expired);
+            return policy.ForKnownAddress(address, LiveNames, expired);
         }
     }
 }

@@ -115,20 +115,22 @@ namespace Commutator
         private ulong VirtualTime { get { return (ulong)(system.Now.Ticks / TimeSpan.TicksPerSecond); } }
 
         internal byte[] VirtualAnswer(DnsSelection selection, DnsServer server, IPAddress real,
-            byte[] query, byte[] answer, CancellationToken stop)
+            byte[] query, byte[] answer, CancellationToken stop, out Func<DnsSelection, bool> confirm)
         {
+            confirm = null;
             lock (gate)
             {
                 if (!CanQuery(selection, server)) return null;
-                var result = PrepareVirtualAnswer(selection, server, real, query, answer, stop);
+                var result = PrepareVirtualAnswer(selection, server, real, query, answer, stop, out confirm);
                 diagnostics.VirtualReply(result != null);
                 return result;
             }
         }
 
         private byte[] PrepareVirtualAnswer(DnsSelection selection, DnsServer server, IPAddress real,
-            byte[] query, byte[] answer, CancellationToken stop)
+            byte[] query, byte[] answer, CancellationToken stop, out Func<DnsSelection, bool> confirm)
         {
+            confirm = null;
             int family = IPPrefix.Host(real).IsIPv6 ? 1 : 0;
             var previous = virtualTables[family];
             if (previous == null || selection.IsEndpoint || selection.IsProbe || !CanQuery(selection, server) ||
@@ -161,13 +163,20 @@ namespace Commutator
                 virtualTables[family] = candidate;
                 candidate = null;
                 previous.Dispose();
-                if (stop.IsCancellationRequested || !CanQuery(selection, server) ||
-                    VirtualPath(selection.Name, real) == 0 ||
-                    (confirmAlias != null && !aliases.All(confirmAlias))) return null;
-                ReplyEvidence evidence;
-                var observations = bindings[real].Observed;
+                var table = virtualTables[family];
+                ulong expires = Convert.ToUInt64(result["expires"]);
+                confirm = waiting =>
+                {
+                    lock (gate)
+                        return !stop.IsCancellationRequested && table == virtualTables[family] && VirtualTime < expires &&
+                            waiting.Name == selection.Name && CanQuery(waiting, server) && VirtualPath(waiting.Name, real) != 0 &&
+                            (confirmAlias == null || aliases.All(confirmAlias));
+                };
+                if (!confirm(selection)) return null;
+                AnswerPath evidence;
+                var observations = bindings[real].Queries;
                 if (observations != null && observations.TryGetValue(selection.Name, out evidence))
-                    evidence.Delivered = true;
+                    evidence.Accepted = true;
                 return reply;
             }
             catch (OpenVpnSessionException) { return null; }

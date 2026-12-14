@@ -36,9 +36,17 @@ namespace Commutator
                 return 0;
             }
 #endif
+            // Standalone reproducer for the proposed blocking DNS startup check.
+            // The diagnostic monitor deliberately does not gate policy activation.
+            if (args.SequenceEqual(new[] { "--check-initial-dns" }))
+            {
+                WaitsForInitialDnsReply();
+                return 0;
+            }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-traffic" }))
             {
                 RecordsBothTcpTables();
+                CountsObservedConnectionsByInterface();
                 SkipsLocalAndDuplicateTraffic();
                 RecordsConnectionsWithTheirRoutes();
                 string trafficCatalog = Path.Combine(Path.GetTempPath(), "commutator-traffic-" + Guid.NewGuid().ToString("N"));
@@ -58,18 +66,32 @@ namespace Commutator
                 ChecksUnrelatedExpiry();
                 ReportsMissingIPv6Gateway(true);
                 ReportsMissingIPv6Gateway(false);
+                ChecksProbeAttribution();
+                CoalescesDnsBurst();
+                SeparatesDnsExchanges();
+                RejectsStaleSharedAnswers();
+                AbsorbsDistinctDnsBurst();
+                WaitsForDnsCapacityWithinDeadline();
+                ChecksAsyncDnsTransport();
                 HandlesDnsBurst();
+                ChecksDnsRetryAndRecovery();
+                ChecksDnsDeadline();
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
                 ChecksWireGuardAddresses();
+                ChecksInitialLaunches();
+                ChecksStartupTimings();
+                ChecksHandshakeReadFailures();
                 PreparesTrustedConnectionBeforeDns();
                 WaitsForInitialTunnels(true);
                 WaitsForInitialTunnels(false);
+                PollsOnlyCurrentResolvers();
                 WaitsForInitialResolverRoute();
                 EndsInitialResolverWait();
                 RejectsWrongInitialResolverRoute();
                 EndsInitialWaitOnFailureOrCancellation();
                 ReportsACheckedSiteToTheWindow();
+                LogsManualSiteChecks();
                 AddsCheckedHostsThroughTheDesktopClient();
                 Console.WriteLine("OK: site diagnostics separate policy, DNS and TCP.");
                 if (args.Length != 0) return 0;
@@ -89,6 +111,15 @@ namespace Commutator
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-handoff" }))
             {
                 RestartsAfterInteractiveOpenVpnOutlivesService();
+                ChecksWakeStability();
+                ChecksTunnelHandoff();
+                ChecksResumeProbe();
+                ChecksSelectiveResume();
+                ChecksDnsLifetime();
+                ChecksInterruptedDnsInstallation();
+                ChecksDnsHandoff();
+                ChecksStartNetwork();
+                ChecksPrivateAdapterStartup();
                 RestoresOnlyOwnedTapDns();
                 RejectsUnconfirmedEndpointRoutes();
                 foreach (WireGuardWake trial in Enum.GetValues(typeof(WireGuardWake)))
@@ -564,6 +595,9 @@ namespace Commutator
             Equal("Проверка DNS: Работа · VPN подключён · DNS VPN отвечает.", report[3]);
             Equal("", report[4]);
             Equal("NoResolvers interface=17 code=0", report[5]);
+            var extended = client.LogReport("Диагностика", new[] { "conflict ip=203.0.113.42 ip=2001:db8::1 peer 198.51.100.8" });
+            if (!extended.Contains(" ip=203.0.113.42 ip=2001:db8::1") || extended.Contains("198.51.100.8"))
+                throw new Exception("Only explicit diagnostic IP fields should be retained.");
             if (report.Any(line => line.Contains("Офис") || line.Contains(".example") || line.Contains("Ссылка") || line.Contains("Подписка")))
                 throw new Exception("The copied log named a VPN.");
 
@@ -623,11 +657,136 @@ namespace Commutator
             }
 
             public bool Exited;
+            public int Disposals;
             public override bool HasExited { get { return Exited; } }
             public override Task<string> ExitMessageAsync() { throw new NotSupportedException(); }
             public override bool IsRestored() { return true; }
             public override Task WaitForExitAsync() { return Task.CompletedTask; }
-            public override void Dispose() { }
+            public override void Dispose() { Disposals++; }
+        }
+
+        private static void ChecksHandshakeReadFailures()
+        {
+            var log = new List<string>();
+            var state = new WireGuardTunnel.HandshakeMonitor();
+            var failed = WireGuardTunnel.HandshakeRead.Failure("exit", 7);
+            var fresh = WireGuardTunnel.HandshakeRead.Parse("private-peer\t910\r\n");
+            var zero = WireGuardTunnel.HandshakeRead.Parse("private-peer\t0\n");
+            if (!state.Observe(failed, 71, log.Add) || state.IsFresh(1000))
+                throw new Exception("Startup without a handshake must stay closed.");
+            state.Observe(fresh, 71, log.Add);
+            if (!state.IsFresh(1000) || !state.Observe(failed, 71, log.Add) ||
+                !state.IsFresh(1001) || state.IsFresh(1090))
+                throw new Exception("A failed read changed the original handshake lifetime.");
+            state.Observe(fresh, 71, log.Add);
+            if (!state.IsFresh(1005) || !log.Any(s => s.Contains("exit") && s.Contains("код=7")) ||
+                !log.Any(s => s.Contains("восстановлено")))
+                throw new Exception("Missing handshake recovery evidence.");
+            state.Observe(failed, 71, log.Add);
+            if (state.Observe(failed, 71, log.Add) || state.IsFresh(1006))
+                throw new Exception("Repeated failures must close the path.");
+            state.Observe(fresh, 71, log.Add);
+            if (state.Observe(zero, 71, log.Add) || state.IsFresh(1007))
+                throw new Exception("A confirmed zero must immediately close the path.");
+            state.Observe(WireGuardTunnel.HandshakeRead.Parse("private-peer\tbad"), 71, log.Add);
+            if (state.IsFresh(1008) || log.Any(s => s.Contains("private-peer")) || !log.Any(s => s.Contains("format")))
+                throw new Exception("Malformed handshake output was accepted or logged.");
+        }
+
+        private static void ChecksInitialLaunches()
+        {
+            Func<Task> retry = () => Task.CompletedTask;
+            Func<string, Task> stop = key => { throw new Exception("Unexpected stop."); };
+            foreach (bool initial in new[] { true, false })
+            {
+                var pool = new TunnelPool<string>(new EndpointRetries());
+                var release = new TaskCompletionSource<bool>();
+                int started = 0;
+                var run = pool.ApplyAsync(new[] { "a", "b", "c", "d", "e", "A" }, async (key, token) =>
+                {
+                    Interlocked.Increment(ref started);
+                    await release.Task;
+                    return key;
+                }, stop, null, initial ? retry : null, CancellationToken.None);
+                if (started != (initial ? 4 : 1) || run.IsCompleted)
+                    throw new Exception("Wrong startup concurrency.");
+                release.SetResult(true);
+                if (!run.GetAwaiter().GetResult() || started != 5 || pool.Items.Count != 5)
+                    throw new Exception("Duplicate or missing tunnel.");
+            }
+
+            foreach (bool cancel in new[] { false, true })
+            using (var source = new CancellationTokenSource())
+            {
+                var pool = new TunnelPool<string>(new EndpointRetries());
+                var drained = new TaskCompletionSource<bool>();
+                var interrupted = new TaskCompletionSource<bool>();
+                var failure = new TaskCompletionSource<string>();
+                var run = pool.ApplyAsync(new[] { "slow", "fails" }, async (key, token) =>
+                {
+                    if (key == "fails") return await failure.Task;
+                    using (token.Register(() => interrupted.TrySetResult(true)))
+                        await drained.Task;
+                    token.ThrowIfCancellationRequested();
+                    return key;
+                }, stop, null, retry, source.Token);
+                if (cancel) { source.Cancel(); failure.SetCanceled(); }
+                else failure.SetException(new VpnEndpointRoutePendingException());
+                if (!interrupted.Task.Wait(3000) || run.IsCompleted)
+                    throw new Exception("Cleanup can race an unfinished adapter.");
+                drained.SetResult(true);
+                try { run.GetAwaiter().GetResult(); throw new Exception("Swallowed startup error."); }
+                catch (VpnEndpointRoutePendingException) { if (cancel) throw; }
+                catch (OperationCanceledException) { if (!cancel) throw; }
+            }
+
+            var delayed = new TaskCompletionSource<string>();
+            var partial = new TunnelPool<string>(new EndpointRetries());
+            int lookup = 0, retries = 0;
+            var pending = partial.ApplyAsync(new[] { "work", "dns" }, (key, token) =>
+            {
+                if (key == "work") return delayed.Task;
+                if (++lookup == 1) return Task.FromException<string>(new VpnEndpointDnsException());
+                return Task.FromResult(key);
+            }, stop, null, () =>
+            {
+                if (!partial.Items.ContainsKey("work")) throw new Exception("Premature DNS retry.");
+                retries++;
+                return Task.CompletedTask;
+            }, CancellationToken.None);
+            delayed.SetResult("running");
+            if (!pending.GetAwaiter().GetResult() || retries != 1 || lookup != 2 || partial.Items.Count != 2)
+                throw new Exception("DNS retry did not retain the successful engine.");
+        }
+
+        private static void ChecksStartupTimings()
+        {
+            var ready = new StartingTunnel(11, 1, "198.51.100.53");
+            var slow = new StartingTunnel(12, 3, "198.51.100.54");
+            var failed = new StartingTunnel(13, 3, "198.51.100.55") { Exited = true };
+            var group = new[] { ready, slow, failed };
+            var log = new List<string>();
+            foreach (var tunnel in group) tunnel.EngineStarted(System.Diagnostics.Stopwatch.StartNew(), log.Add);
+            if (log.Count != 3 || log.Any(line => !line.Contains(" · запуск=")))
+                throw new Exception("Missing engine launch duration.");
+            log.Clear();
+            OpenVpnSession.PrepareTunnelsAsync(group, null, () => true, CancellationToken.None, 0, log.Add)
+                .GetAwaiter().GetResult();
+            if (log.Count != 3 || !log[0].Contains("if=11 · готов") || !log[1].Contains("истекло ожидание") ||
+                !log[2].Contains("отказ") || log.Any(line => line.Contains("198.51.") || !line.EndsWith(" мс")) ||
+                group.Any(tunnel => tunnel.Starting))
+                throw new Exception("Wrong startup log: " + string.Join("|", log));
+            var addresses = new[] { IPAddress.Parse("192.0.2.11"), IPAddress.Parse("2001:db8::11") };
+            ready.ReserveAddresses(addresses, Array.Empty<RoutingTunnel>());
+            foreach (var address in addresses)
+            {
+                try { slow.ReserveAddresses(new[] { address }, new[] { ready }); throw new Exception("Overlapping address."); }
+                catch (OpenVpnSessionException) { }
+            }
+            if (WireGuardTunnel.PollMilliseconds(true, 1) != 500 || WireGuardTunnel.PollMilliseconds(true, 8) != 500 ||
+                WireGuardTunnel.PollMilliseconds(true, 9) != 2000 || WireGuardTunnel.PollMilliseconds(false, 1) != 2000 ||
+                WireGuardTunnel.PollMilliseconds(true, 0) != 2000)
+                throw new Exception("Fast handshake polling must be bounded and limited to startup.");
         }
 
         private static void ChecksWireGuardAddresses()
@@ -764,6 +923,73 @@ namespace Commutator
                         throw new Exception("Unexpected initial VPN status: " + report[2]);
                 }
                 finally { service.BeginShutdown().GetAwaiter().GetResult(); }
+            }
+        }
+
+        private static void PollsOnlyCurrentResolvers()
+        {
+            var calls = new List<uint>();
+            bool offline = false;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                calls.Add(index);
+                if (offline) throw new IOException("private.work.test");
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                var settings = new RoutingDirections("personal", new[] {
+                    new RoutingDirection("personal", "Личный", true, "personal.conf", ""),
+                    new RoutingDirection("shared", "Общий", true, "personal.conf", "work.test")
+                });
+                var tunnel = new DnsUpstream(12) { Connected = true, SupportsIPv6 = true,
+                    AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } };
+                trial.Session.Configure(settings, new Dictionary<string, DnsUpstream> { { "personal.conf", tunnel } });
+                var monitor = new ResolverMonitor();
+                var lines = new List<string>();
+                Action poll = () => monitor.Poll(trial.Session, settings, lines.Add, CancellationToken.None);
+                poll();
+                poll();
+                offline = true;
+                poll();
+                offline = false;
+                poll();
+                Equal("12,12,12,12", string.Join(",", calls));
+                if (lines.Count != 3 || !lines[0].Contains("ip=198.51.100.54") || !lines[1].Contains("нет ответа") ||
+                    !lines[2].Contains("есть ответ") || lines.Any(line => line.Contains(".test")) ||
+                    trial.Network.Routes.Any(route => route.Address.Equals(trial.Site)) ||
+                    !trial.Diagnostics.Snapshot().Any(line => line.Contains("queries=0") && line.Contains("probes=4")))
+                    throw new Exception("Bad probe history: " + string.Join(" | ", lines));
+                try { monitor.Poll(trial.Session, settings, lines.Add, new CancellationToken(true)); }
+                catch (OperationCanceledException) { }
+                Equal("4", calls.Count.ToString());
+                var journal = new RoutingJournal(1);
+                for (int i = 0; i < 100; i++) journal.Add("Проверка " + i);
+                if (Encoding.UTF8.GetByteCount(string.Join("\0", journal.Snapshot())) > 1024 ||
+                    !journal.Snapshot().Last().EndsWith("Проверка 99")) throw new Exception("Journal budget exceeded.");
+            }
+        }
+
+        private static void WaitsForInitialDnsReply()
+        {
+            int calls = 0;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1) throw new IOException();
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                var settings = new RoutingDirections("personal", new[] {
+                    new RoutingDirection("personal", "Личный", true, "personal.conf", "")
+                });
+                var tunnel = new DnsUpstream(12) { Connected = true, SupportsIPv6 = true,
+                    AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } };
+                var paths = new Dictionary<string, DnsUpstream> { { "personal.conf", tunnel } };
+                var startup = trial.Session.ConfigureInitialAsync(settings, paths, () => true, CancellationToken.None, () => { });
+                if (startup.IsCompleted && calls == 0)
+                    throw new Exception("Startup returned before DNS answered: probes=" + calls +
+                        " fallback=" + trial.Network.Policy.Fallback);
+                if (!startup.GetAwaiter().GetResult() || calls != 2)
+                    throw new Exception("Startup did not wait for a usable DNS response.");
             }
         }
 
@@ -934,7 +1160,12 @@ namespace Commutator
                     Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
                     Equal("Starting", desktop()[2]);
                     Equal("Guarded", desktop()[6]);
+                    Func<int> timings = () => service.Dispatch(new[] { "directions.diagnostic-report" })
+                        .Count(line => line.Contains("все направления готовы · от начала включения="));
+                    Equal("0", timings().ToString());
                     report(DirectionHealth.Ready);
+                    report(DirectionHealth.Ready);
+                    Equal("1", timings().ToString());
                     Equal("Connected", desktop()[2]);
                     Equal("Ready", desktop()[6]);
                     service.Dispatch(settings.Fields("directions.apply.v2"));
@@ -1142,10 +1373,391 @@ namespace Commutator
             return forwarder.ResolveAsync(query, tcp, stop).GetAwaiter().GetResult();
         }
 
+        private static void ChecksDnsRetryAndRecovery()
+        {
+            var calls = new List<string>();
+            int timeouts = 2;
+            Action onQuery = null;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                calls.Add(index + (tcp ? " TCP" : " UDP"));
+                progress.Step = tcp ? DnsStep.Connect : DnsStep.Receive;
+                if (onQuery != null) onQuery();
+                if (timeouts-- > 0) throw new System.Net.Sockets.SocketException(10060);
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                var packet = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                Func<int> resolve = () => session.Forwarder.Resolve(packet, false, CancellationToken.None)[3] & 15;
+                int result = resolve();
+                if (result != 0 || string.Join(", ", calls) != "12 UDP, 12 UDP, 12 TCP")
+                    throw new Exception("DNS timeout: code=" + result + " calls=" + string.Join(", ", calls));
+                calls.Clear();
+                timeouts = 3;
+                Equal("2", resolve().ToString());
+                Equal("12 UDP, 12 UDP, 12 TCP", string.Join(", ", calls));
+                Equal("0", resolve().ToString());
+                var log = string.Join(" ", trial.Diagnostics.Snapshot());
+                if (!log.Contains("DnsRecovered interface=12") || !log.Contains("retries=4") ||
+                    !log.Contains("timeouts=5") || log.Contains(".test") || log.Contains("203.0.113"))
+                    throw new Exception("Missing DNS recovery or unsafe counters.");
+                calls.Clear();
+                timeouts = 1;
+                Equal("0", resolve().ToString());
+                Equal("12 UDP, 12 UDP", string.Join(", ", calls));
+                calls.Clear();
+                timeouts = 1;
+                Equal("2", (session.Forwarder.Resolve(packet, true, CancellationToken.None)[3] & 15).ToString());
+                Equal("12 TCP", string.Join(", ", calls));
+                var detailed = trial.Diagnostics.Snapshot(extended: true);
+                if (!detailed.Any(line => line.Contains("transport=Tcp") &&
+                    line.Contains("probe=False qtype=1 input=Udp step=Connect retries=2 timeouts=3")) ||
+                    !detailed.Any(line => line.Contains("input=Tcp step=Connect retries=0 timeouts=1") &&
+                    line.Contains("deadlineExpired=False")) || detailed.Any(line => line.Contains(".test")))
+                    throw new Exception("DNS timeouts lost the original transport or exposed a name.");
+                calls.Clear();
+                timeouts = 1;
+                onQuery = () => trial.Network.RedirectedHost = session.SelectUpstream(RoutingTrial.Personal).Servers[0].Address;
+                Equal("2", resolve().ToString());
+                Equal("12 UDP", string.Join(", ", calls));
+                trial.Network.RedirectedHost = null;
+                using (var cancel = new CancellationTokenSource())
+                {
+                    onQuery = () => { cancel.Cancel(); throw new System.Net.Sockets.SocketException(10004); };
+                    try { session.Forwarder.Resolve(packet, false, cancel.Token); }
+                    catch (OperationCanceledException) { }
+                    if (trial.Diagnostics.Snapshot().Any(line => line.Contains("10004")))
+                        throw new Exception("Shutdown became a resolver failure.");
+                }
+                calls.Clear();
+                timeouts = 1;
+                onQuery = () => trial.Configure(11);
+                Equal("2", resolve().ToString());
+                Equal("12 UDP", string.Join(", ", calls));
+
+                var work = new RoutingDirection("work", "Работа", true, "work.ovpn", "work.test");
+                var tunnel = new DnsUpstream(11) { Connected = true, AdapterDns = new[] {
+                    IPAddress.Parse("198.51.100.53"), IPAddress.Parse("198.51.100.54") } };
+                session.Configure(new RoutingDirections("work", new[] { work }),
+                    new Dictionary<string, DnsUpstream> { { work.Profile, tunnel } });
+                calls.Clear();
+                onQuery = null;
+                timeouts = 3;
+                Equal("0", resolve().ToString());
+                Equal("11 UDP, 11 UDP, 11 TCP, 11 UDP", string.Join(", ", calls));
+                if (!trial.Diagnostics.Snapshot().Any(line => line.Contains("DnsRecovered interface=11")))
+                    throw new Exception("Recovery on the tunnel's second resolver was lost.");
+            }
+        }
+
+        private static void ChecksDnsDeadline()
+        {
+            var calls = new List<string>();
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                calls.Add(index + (tcp ? " TCP" : " UDP"));
+                progress.Step = DnsStep.Receive;
+                if (!stop.WaitHandle.WaitOne(3000)) throw new Exception("DNS attempt had no deadline.");
+                throw new System.Net.Sockets.SocketException(10004);
+            }))
+            {
+                trial.Configure(11);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var result = trial.Session.CheckConnection(new RoutingDirection("personal", "Личный", true,
+                    "personal.ovpn", ""), CancellationToken.None);
+                if (clock.ElapsedMilliseconds > SplitDnsProxy.TimeoutMilliseconds + 750 || !result.Contains("не ответил"))
+                    throw new Exception("Unbounded DNS probe.");
+                Equal("12 UDP, 12 UDP, 12 TCP", string.Join(", ", calls));
+                var events = trial.Diagnostics.Snapshot();
+                if (events.Any(line => line.Contains("10004")) ||
+                    events.Count(line => line.Contains("Socket interface=12 code=10060")) != 1)
+                    throw new Exception("A timed out probe must report a single timeout.");
+                if (!trial.Diagnostics.Snapshot(extended: true).Any(line => line.Contains("probe=True") &&
+                    line.Contains("step=Receive") && line.Contains("deadlineExpired=True") &&
+                    line.Contains("attemptBudgetMs=") && line.Contains("elapsedMs=")))
+                    throw new Exception("Missing DNS receive deadline details.");
+            }
+        }
+
+        private static void ChecksProbeAttribution()
+        {
+            var log = new List<string>();
+            var probe = new ConnectivityTrace(new[] { RoutingTrial.Personal }, log.Add);
+            var ip = IPAddress.Parse("203.0.113.42");
+            var before = DateTime.UtcNow.AddSeconds(-1);
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+                AnswerA(request, ip.ToString())))
+            {
+                trial.Configure(11);
+                trial.Diagnostics.Connectivity = probe;
+                foreach (string name in new[] { "other.test", RoutingTrial.Personal })
+                {
+                    var query = DnsQuestion.AddressQuery(name);
+                    var answer = trial.Session.Forwarder.ResolveAsync(query, false, CancellationToken.None).GetAwaiter().GetResult();
+                    DnsQuestion.Read(query).ValidateResponse(query, answer);
+                }
+            }
+            if (log.Count != 1 || !log[0].Contains("dnsIf=12") || log[0].Contains(RoutingTrial.Personal))
+                throw new Exception("NCSI DNS observation is missing or exposes names");
+            var now = DateTime.UtcNow;
+            Equal("web-address", probe.Match(now, ip, 6, 80));
+            Equal("unverified-http", probe.Match(before, ip, 6, 80));
+            Equal("unverified-http", probe.Match(now.AddMinutes(3), ip, 6, 80));
+            Equal("unverified-dns", probe.Match(now, ip, 17, 53));
+            Equal("сбор событий отключён · 0x80320013", ConnectivityTrace.ReadError(0x80320013));
+            if (probe.Match(now, ip, 17, 80) != null || probe.Match(now, ip, 6, 443) != null)
+                throw new Exception("Unrelated connection reported as an NCSI candidate");
+            LeakProtection.CheckEventLayout();
+            var group = new Guid("9820aa55-4437-4466-94b9-740f372e6d13");
+            var guard = LeakProtection.GuardRules().First(rule => rule.Blocks);
+            Equal("commutator-base", LeakProtection.ClassifyFilter(group, guard.Key, guard.Layer, 0x1001, "Commutator"));
+            Equal("commutator-policy", LeakProtection.ClassifyFilter(group, Guid.Empty, guard.Layer, 0x1001, "Commutator"));
+            Equal("other", LeakProtection.ClassifyFilter(Guid.Empty, guard.Key, guard.Layer, 0x1001, "Commutator"));
+            Equal("unknown", LeakProtection.ClassifyFilter(group, guard.Key, guard.Layer, 0x1002, "Commutator"));
+            Equal("unknown-removed", LeakProtection.UnknownOwner(0x80320003));
+        }
+
+        private static void CoalescesDnsBurst()
+        {
+            int calls = 0;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                Interlocked.Increment(ref calls);
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                var upstream = session.SelectUpstream(RoutingTrial.Personal);
+                var query = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                var requests = Enumerable.Range(0, 93).Select(id =>
+                {
+                    var packet = (byte[])query.Clone();
+                    packet[0] = (byte)id;
+                    packet[1] = (byte)(255 - id);
+                    return packet;
+                }).ToArray();
+                for (int i = 0; i < DnsUpstream.ConcurrentQueries; i++) upstream.Requests.Wait();
+                var replies = requests.Select(packet =>
+                    session.Forwarder.ResolveAsync(packet, false, CancellationToken.None)).ToArray();
+                upstream.Requests.Release(DnsUpstream.ConcurrentQueries);
+                var answers = Task.WhenAll(replies).GetAwaiter().GetResult();
+                int failures = answers.Count(answer => (answer[3] & 15) == 2);
+                if (failures != 0 || calls != 1)
+                    throw new Exception("DNS burst: SERVFAIL=" + failures + " calls=" + calls + " " +
+                        string.Join(" ", trial.Diagnostics.Snapshot()));
+                for (int i = 0; i < answers.Length; i++)
+                    DnsQuestion.Read(requests[i]).ValidateResponse(requests[i], answers[i]);
+                Equal(DnsUpstream.ConcurrentQueries.ToString(), upstream.Requests.CurrentCount.ToString());
+            }
+        }
+
+        private static void SeparatesDnsExchanges()
+        {
+            int calls = 0;
+            Action duringExchange = null;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                calls++;
+                var action = duringExchange;
+                duringExchange = null;
+                if (action != null) action();
+                return AnswerWithAddress(request, request[request.Length - 3] == 28
+                    ? IPAddress.IPv6Loopback : IPAddress.Loopback);
+            }))
+            {
+                trial.Configure(11);
+                var forwarder = trial.Session.Forwarder;
+                var query = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                var otherId = (byte[])query.Clone();
+                otherId[1] ^= 1;
+                var ipv6 = (byte[])query.Clone();
+                ipv6[ipv6.Length - 3] = 28;
+                var flags = (byte[])query.Clone();
+                flags[3] ^= 0x10;
+                Task<byte[]> joined = null;
+                duringExchange = () =>
+                {
+                    joined = forwarder.ResolveAsync(otherId, false, CancellationToken.None);
+                    if (joined.IsCompleted) throw new Exception("Duplicate DNS query did not wait for the reply.");
+                    foreach (var independent in new[] {
+                        forwarder.ResolveAsync(query, true, CancellationToken.None),
+                        forwarder.ResolveAsync(ipv6, false, CancellationToken.None),
+                        forwarder.ResolveAsync(flags, false, CancellationToken.None) })
+                        if (!independent.IsCompleted || (independent.Result[3] & 15) != 0)
+                            throw new Exception("Different DNS requests shared a reply.");
+                };
+                var first = forwarder.Resolve(query, false, CancellationToken.None);
+                DnsQuestion.Read(otherId).ValidateResponse(otherId, joined.Result);
+                DnsQuestion.Read(query).ValidateResponse(query, first);
+                Equal("4", calls.ToString());
+                if (!trial.Diagnostics.Snapshot().Any(line => line.Contains("joined=1") && line.Contains("received=5") &&
+                    line.Contains("fallback=5") && line.Contains("A=4 AAAA=1")))
+                    throw new Exception("The diagnostic log lost the duplicate DNS request.");
+                duringExchange = () =>
+                {
+                    joined = forwarder.ResolveAsync(otherId, false, CancellationToken.None);
+                    throw new IOException();
+                };
+                Equal("2", (forwarder.Resolve(query, false, CancellationToken.None)[3] & 15).ToString());
+                Equal("2", (joined.Result[3] & 15).ToString());
+                DnsQuestion.Read(otherId).ValidateResponse(otherId, joined.Result);
+                // The direct upstream survives Configure, but its policy generation changes.
+                query = DnsQuestion.AddressQuery(RoutingTrial.Direct);
+                otherId = (byte[])query.Clone();
+                otherId[0] ^= 1;
+                duringExchange = () =>
+                {
+                    joined = forwarder.ResolveAsync(otherId, false, CancellationToken.None);
+                    trial.Configure(11);
+                    var fresh = forwarder.ResolveAsync(query, false, CancellationToken.None);
+                    if (!fresh.IsCompleted || (fresh.Result[3] & 15) != 0)
+                        throw new Exception("A new policy reused an old DNS exchange.");
+                };
+                Equal("2", (forwarder.Resolve(query, false, CancellationToken.None)[3] & 15).ToString());
+                Equal("2", (joined.Result[3] & 15).ToString());
+                Equal("7", calls.ToString());
+            }
+        }
+
+        private static void RejectsStaleSharedAnswers()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                trial.Configure(11);
+                var selection = trial.Session.SelectDns(RoutingTrial.Personal);
+                var addresses = new[] { trial.Site };
+                trial.Answer(RoutingTrial.Personal);
+                if (!trial.Session.CanShareAnswer(selection, addresses))
+                    throw new Exception("A current DNS answer was rejected.");
+                Reject(() => trial.Answer(RoutingTrial.Work));
+                if (trial.Session.CanShareAnswer(selection, addresses))
+                    throw new Exception("An address blocked by a later conflict escaped to a DNS waiter.");
+            }
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+                AnswerA(request, "203.0.113.42")))
+            {
+                trial.Configure(11);
+                trial.Answer(RoutingTrial.Work);
+                var query = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                Equal("2", (trial.Session.Forwarder.Resolve(query, false, CancellationToken.None)[3] & 15).ToString());
+                var log = trial.Diagnostics.Snapshot();
+                if (log.Count(line => line.Contains("AnswerBlocked interface=12 code=0 reason=conflict family=IPv4")) != 1 ||
+                    log.Any(line => line.Contains("AnswerRejected")))
+                    throw new Exception("DNS conflict must have one specific cause.");
+                var conflict = trial.Diagnostics.Snapshot(extended: true).Single(line => line.Contains("reason=conflict"));
+                if (!conflict.Contains("ip=203.0.113.42") || !conflict.Contains("paths=11,12") || conflict.Contains(".test"))
+                    throw new Exception("Missing conflicting paths: " + conflict);
+            }
+        }
+
+        private static void AbsorbsDistinctDnsBurst()
+        {
+            int calls = 0;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                Interlocked.Increment(ref calls);
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                var upstream = session.SelectUpstream(RoutingTrial.Personal);
+                for (int i = 0; i < DnsUpstream.ConcurrentQueries; i++) upstream.Requests.Wait();
+                var replies = Enumerable.Range(0, 93).Select(i => session.Forwarder.ResolveAsync(
+                    DnsQuestion.AddressQuery("h" + i + ".test"), false, CancellationToken.None)).ToArray();
+                if (replies.Any(reply => reply.IsCompleted)) throw new Exception("DNS burst did not fit in the queue.");
+                upstream.Requests.Release(DnsUpstream.ConcurrentQueries);
+                var answers = Task.WhenAll(replies).GetAwaiter().GetResult();
+                Equal("93", calls.ToString());
+                Equal("12", trial.Network.Paths[trial.Site]);
+                if (answers.Any(answer => (answer[3] & 15) != 0))
+                    throw new Exception("Short DNS burst rejected.");
+            }
+        }
+
+        private static void WaitsForDnsCapacityWithinDeadline()
+        {
+            int calls = 0;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                if (index != 12 || progress.Budget > 630)
+                    throw new Exception("DNS escaped the original route or shared time budget.");
+                Interlocked.Increment(ref calls);
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                var upstream = session.SelectUpstream(RoutingTrial.Personal);
+                for (int i = 0; i < DnsUpstream.ConcurrentQueries; i++) upstream.Requests.Wait();
+                var replies = Enumerable.Range(0, 15).Select(i => session.Forwarder.ResolveAsync(
+                    DnsQuestion.AddressQuery("burst" + i + ".test"), false, CancellationToken.None)).ToArray();
+                var duplicate = session.Forwarder.ResolveAsync(DnsQuestion.AddressQuery("burst1.test"), false, CancellationToken.None);
+                var pending = trial.Diagnostics.Snapshot().Single(s => s.Contains("DnsStats"));
+                Thread.Sleep(900);
+                upstream.Requests.Release(DnsUpstream.ConcurrentQueries);
+                var answers = Task.WhenAll(replies.Concat(new[] { duplicate })).GetAwaiter().GetResult();
+                Equal("0", answers.Count(r => (r[3] & 15) != 0).ToString());
+                Equal("15", calls.ToString());
+                var stats = trial.Diagnostics.Snapshot().Single(s => s.Contains("DnsStats"));
+                if (!pending.Contains("active=16 ") || !pending.Contains("queued=15 ") ||
+                    !stats.Contains("active=0 ") || !stats.Contains("queued=0 ") ||
+                    !stats.Contains("peakQueued=15 ") || !stats.Contains("waits=15 ") ||
+                    !stats.Contains("joined=1 ") || !stats.Contains("busy=0 ") ||
+                    int.Parse(stats.Split(' ').Single(field => field.StartsWith("maxWaitMs=")).Split('=')[1]) < 750)
+                    throw new Exception("Wrong DNS load statistics: " + stats);
+            }
+        }
+
+        private static void ChecksAsyncDnsTransport()
+        {
+            var frame = new MemoryStream(new byte[] { 0, 3, 10, 11, 12, 0, 4, 13 });
+            Equal("10,11,12", string.Join(",", SplitDnsProxy.ReadFrameAsync(frame, CancellationToken.None).GetAwaiter().GetResult()));
+            try
+            {
+                SplitDnsProxy.ReadFrameAsync(frame, CancellationToken.None).GetAwaiter().GetResult();
+                throw new Exception("Truncated DNS frame accepted.");
+            }
+            catch (EndOfStreamException) { }
+
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int calls = 0;
+            using (var trial = new RoutingTrial(asyncQuery: async (server, index, request, tcp, stop, progress) =>
+            {
+                if (index == 11) return AnswerA(request, "203.0.113.43");
+                Interlocked.Increment(ref calls);
+                await gate.Task.ConfigureAwait(false);
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                trial.Configure(11);
+                var forwarder = trial.Session.Forwarder;
+                Func<string, Task<byte[]>> ask = name => forwarder.ResolveAsync(
+                    DnsQuestion.AddressQuery(name), false, CancellationToken.None);
+                var pending = Enumerable.Range(0, DnsUpstream.ConcurrentQueries).Select(i => ask("p" + i + ".test")).ToArray();
+                var extra = ask("extra.test");
+                var duplicate = ask("extra.test");
+                if (extra.IsCompleted || duplicate.IsCompleted || pending.Any(t => t.IsCompleted))
+                    throw new Exception("Pending DNS sockets must yield to the listener.");
+                Equal("0", (ask(RoutingTrial.Work).GetAwaiter().GetResult()[3] & 15).ToString());
+                gate.SetResult(true);
+                var result = Task.WhenAll(pending.Concat(new[] { extra, duplicate })).GetAwaiter().GetResult();
+                Equal("0", result.Count(r => (r[3] & 15) != 0).ToString());
+                Equal((DnsUpstream.ConcurrentQueries + 1).ToString(), calls.ToString());
+                var stats = trial.Diagnostics.Snapshot().Single(s => s.Contains("DnsStats interface=12 "));
+                if (!stats.Contains("peakActive=16 ") || !stats.Contains("peakQueued=1 ") ||
+                    !stats.Contains("waits=1 ") || !stats.Contains("joined=1 "))
+                    throw new Exception("Async DNS queue statistics: " + stats);
+            }
+        }
+
         private static void HandlesDnsBurst()
         {
             int calls = 0;
-            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop) =>
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
             {
                 Interlocked.Increment(ref calls);
                 return AnswerA(request, index == 12 ? "203.0.113.42" : "203.0.113.43");
@@ -1163,8 +1775,21 @@ namespace Commutator
                 upstream.Requests.Wait();
                 using (var stop = new CancellationTokenSource())
                 {
+                    var duplicates = Enumerable.Range(0, DnsUpstream.ClientCapacity)
+                        .Select(i => session.Forwarder.ResolveAsync(query, false, stop.Token)).ToArray();
+                    var excess = session.Forwarder.ResolveAsync(query, false, stop.Token);
+                    if (!excess.IsCompleted || (excess.Result[3] & 15) != 2)
+                        throw new Exception("DNS duplicates exhausted the listener.");
+                    stop.Cancel();
+                    try { Task.WhenAll(duplicates).GetAwaiter().GetResult(); }
+                    catch (OperationCanceledException) { }
+                    if (!duplicates.All(task => task.IsCanceled)) throw new Exception("Shared DNS waits did not stop.");
+                }
+                using (var stop = new CancellationTokenSource())
+                {
                     var queued = Enumerable.Range(0, DnsUpstream.QueueCapacity)
-                        .Select(i => session.Forwarder.ResolveAsync(query, true, stop.Token)).ToArray();
+                        .Select(i => session.Forwarder.ResolveAsync(DnsQuestion.AddressQuery("h" + i + ".test"),
+                            true, stop.Token)).ToArray();
                     var excess = session.Forwarder.ResolveAsync(query, false, CancellationToken.None);
                     if (!excess.IsCompleted) throw new Exception("DNS queue exceeded its bound.");
                     Equal("2", (excess.Result[3] & 15).ToString());
@@ -1175,21 +1800,31 @@ namespace Commutator
                     catch (OperationCanceledException) { }
                     if (!queued.All(task => task.IsCanceled)) throw new Exception("DNS waits did not stop.");
                 }
-                Equal("2", (session.Forwarder.Resolve(query, false, CancellationToken.None)[3] & 15).ToString());
-                if (!trial.Diagnostics.Snapshot().Any(line => line.Contains("Busy interface=12") && line.Contains("count=2")))
+                var timeout = session.Forwarder.ResolveAsync(query, false, CancellationToken.None);
+                var repeat = session.Forwarder.ResolveAsync(query, false, CancellationToken.None);
+                Equal("2", (timeout.Result[3] & 15).ToString());
+                Equal("2", (repeat.Result[3] & 15).ToString());
+                var busy = trial.Diagnostics.Snapshot().Where(line => line.Contains("Busy interface=12")).ToArray();
+                if (!busy.Any(line => line.Contains("queue=full")) ||
+                    !busy.Any(line => line.Contains("queue=timeout") && line.Contains("count=2")) ||
+                    !busy.Any(line => line.Contains("queue=clients")))
                     throw new Exception("DNS saturation was not reported.");
+                if (!trial.Diagnostics.Snapshot(extended: true).Any(line => line.Contains("queue=timeout") &&
+                    line.Contains("active=16 queued=0 waitMs=")))
+                    throw new Exception("DNS queue timeout without a load snapshot.");
                 waiting = session.Forwarder.ResolveAsync(query, true, CancellationToken.None);
                 trial.Configure(11);
                 upstream.Requests.Release(DnsUpstream.ConcurrentQueries);
                 Equal("2", (waiting.GetAwaiter().GetResult()[3] & 15).ToString());
                 Equal("2", calls.ToString());
+                Equal(DnsUpstream.ClientCapacity.ToString(), upstream.Clients.CurrentCount.ToString());
                 Equal(DnsUpstream.ConcurrentQueries.ToString(), upstream.Requests.CurrentCount.ToString());
             }
         }
 
         private static void ExplainsRejectedNetworkRule()
         {
-            using (var trial = new RoutingTrial(socketQuery: (ip, index, request, tcp, stop) =>
+            using (var trial = new RoutingTrial(socketQuery: (ip, index, request, tcp, stop, progress) =>
                 AnswerA(request, "203.0.113.42")))
             {
                 var session = trial.Session;
@@ -1209,7 +1844,7 @@ namespace Commutator
 
         private static void ExplainsSitePolicyAndDns()
         {
-            using (var trial = new RoutingTrial(socketQuery: (ip, index, request, tcp, stop) =>
+            using (var trial = new RoutingTrial(socketQuery: (ip, index, request, tcp, stop, progress) =>
                 AnswerA(request, "203.0.113.42")))
             {
                 trial.Configure(11);
@@ -1240,6 +1875,54 @@ namespace Commutator
                 if (trial.Diagnostics.Snapshot().Any(line => line.Contains(".test") || line.Contains("203.0.113")))
                     throw new Exception("Site diagnostics escaped into the log.");
             }
+        }
+
+        private static void LogsManualSiteChecks()
+        {
+            int lookups = 0, connections = 0;
+            var client = new DesktopClient(fields =>
+            {
+                switch (fields[0])
+                {
+                    case "subscription.agent": return new[] { "agent", "" };
+                    case "directions.desktop-status": return new[] { "off", "VPN выключен", "Offline", "0" };
+                    case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
+                    case "profiles.list": return new[] { "profiles" };
+                    case "directions.dns-check": return new[] { "dns-check" };
+                    case "directions.start": return new[] { "active" };
+                    case "directions.diagnostic-report": return new[] { "diagnostic-report", "1.1.1", "Маршрутизация: выключена" };
+                    case "directions.site-route":
+                        return new[] { "через «Работа»", "3", "", "Работа", "OpenVPN · secret.test",
+                            "DNS VPN · интерфейс 71", "интерфейс 71" };
+                    default: throw new Exception("Unexpected command: " + fields[0]);
+                }
+            }, uri => null);
+            client.ResolveHost = name => ++lookups == 1 ? new[] { IPAddress.Parse("203.0.113.42") } : Array.Empty<IPAddress>();
+            client.ConnectSite = address => ++connections == 1 ?
+                new DesktopClient.SiteConnection { Index = 3, Adapter = "private-adapter", Milliseconds = 42 } : null;
+            var json = new JavaScriptSerializer();
+            Func<string[]> lines = () =>
+            {
+                var polled = json.Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"poll\",\"view_log\":true}"));
+                return ((System.Collections.ArrayList)((Dictionary<string, object>)polled["log"])["lines"]).Cast<string>().ToArray();
+            };
+            Equal("0", lines().Length.ToString());
+            foreach (string input in new[] { "https://private.secret.test/path?token=hidden", "2001:db8::1", "missing.test" })
+                client.Reply(json.Serialize(new { op = "check_site", text = input }));
+            var log = lines();
+            Equal("3", log.Length.ToString());
+            var copy = client.LogReport("Диагностика", log);
+            if (!log[0].Contains("Проверка сайта") || !copy.Contains("ip=203.0.113.42") ||
+                !log[0].Contains("TCP · интерфейс 3 · 42 мс") || !log[0].Contains("по правилам интерфейс 3") ||
+                !log[0].Contains("DNS VPN · интерфейс 71") || !log[0].Contains("последний ответ DNS · интерфейс 71") ||
+                !log[1].Contains("ip=2001:db8::1") || !log[1].Contains("DNS не требуется") || !log[1].Contains("TCP не подключён") ||
+                !log[2].Contains("адрес не получен") || log[2].Contains("TCP не подключён") ||
+                log.Any(line => line.Contains(".test") || line.Contains("hidden") || line.Contains("private-adapter")))
+                throw new Exception("Wrong site diagnostics: " + copy);
+            Equal("3", lines().Length.ToString());
+            Equal("2|2", lookups + "|" + connections);
+            client.Reply("{\"op\":\"set_routing\",\"enabled\":true}");
+            Equal("0", lines().Length.ToString());
         }
 
         private static void ReportsACheckedSiteToTheWindow()
@@ -1716,7 +2399,8 @@ namespace Commutator
             File.Delete(Path.Combine(catalog, RoutingDirections.FileName));
             Func<RoutingController> make = () =>
             {
-                var service = new RoutingController(catalog, run, bootId: () => boot, networkIdentity: () => network);
+                var service = new RoutingController(catalog, run, bootId: () => boot, networkIdentity: () => network,
+                    scheduleRecovery: FastRecovery);
                 service.RestoreNetwork(user => user == Alice, () => { });
                 return service;
             };
@@ -1810,6 +2494,613 @@ namespace Commutator
             }
         }
 
+        // Keep the actual sequence of samples and shorten the clock in unrelated handoff tests.
+        private static void FastRecovery(int delay, Action check)
+        {
+            Task.Delay(delay == 500 ? 5 : delay).ContinueWith(_ => check(), TaskScheduler.Default);
+        }
+
+        private static void ChecksPrivateAdapterStartup()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-tap-" + Guid.NewGuid().ToString("N"));
+            string engine = Path.Combine(folder, "OpenVPN");
+            string tool = Path.Combine(engine, "tapctl.exe");
+            string marker = Path.Combine(folder, "private-engines");
+            Directory.CreateDirectory(engine);
+            try
+            {
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Commutator TAP", "Commutator TAP 2" };
+                int repairs = 0;
+                Action<CancellationToken> ensure = stop => OpenVpnSession.EnsurePrivateAdaptersAsync(folder, () => names,
+                    () => Task.FromResult(++repairs), stop).GetAwaiter().GetResult();
+                File.WriteAllText(tool, "");
+                File.WriteAllText(marker, "2");
+                ensure(CancellationToken.None);
+                if (repairs != 0) throw new Exception("Healthy TAP adapters triggered PowerShell repair.");
+                names.Remove("Commutator TAP");
+                names.Add("Commutator TAP 3");
+                ensure(CancellationToken.None);
+                Equal("1", repairs.ToString());
+                names.Add("Commutator TAP");
+                ensure(CancellationToken.None);
+                Equal("1", repairs.ToString());
+                File.WriteAllText(marker, "0");
+                ensure(CancellationToken.None);
+                File.WriteAllText(marker, "bad");
+                ensure(CancellationToken.None);
+                File.WriteAllText(marker, "2");
+                File.Delete(tool);
+                ensure(CancellationToken.None);
+                Equal("4", repairs.ToString());
+                try { ensure(new CancellationToken(true)); throw new Exception("Cancelled startup continued."); }
+                catch (OperationCanceledException) { }
+                Equal("4", repairs.ToString());
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static void ChecksStartNetwork()
+        {
+            foreach (string change in new[] { "switch", "reset", "lost" })
+                ChecksInterruptedStart(change);
+            ChecksOfflineStart();
+        }
+
+        private static void ChecksInterruptedStart(string change)
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-start-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            string network = "original";
+            var pending = new Queue<Action>();
+            var opening = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            GuardMode guard = GuardMode.Off;
+            int starts = 0;
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                Interlocked.Increment(ref starts);
+                opening.TrySetResult(true);
+                await release.Task;
+                updates.Applied = updates.Current;
+                status("Ready", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+            }, bootId: () => "boot", networkIdentity: () => network, setGuard: mode => guard = mode,
+                scheduleRecovery: (ms, check) => pending.Enqueue(check));
+            Func<string[]> snapshot = () => service.Dispatch(new[] { "directions.status" });
+            try
+            {
+                var ready = service.StartSavedDirections(Alice);
+                opening.Task.GetAwaiter().GetResult();
+                // The worker may finish before Windows delivers an address notification.
+                bool wifi = false;
+                var events = new WindowsNetworkEvents(service, service.NetworkChanged, () => wifi);
+                events.Receive(WindowsNetworkEvents.Wifi, 4003, DateTime.UtcNow, 5, 4);
+                wifi = true;
+                events.Receive(WindowsNetworkEvents.Wifi, 4003, DateTime.UtcNow.AddMinutes(-1), 5, 4);
+                events.Receive(WindowsNetworkEvents.Wifi, 4003, DateTime.UtcNow, 5, 2);
+                if (ready.IsCompleted) throw new Exception("Stale, unrelated or roaming notification stopped startup.");
+                if (change == "reset") events.Receive(WindowsNetworkEvents.Wifi, 4003, DateTime.UtcNow, 5, 4);
+                else network = change == "lost" ? null : "different";
+                release.TrySetResult(true);
+                if (ready.GetAwaiter().GetResult())
+                    throw new Exception("Stale startup confirmed after physical network change.");
+                WaitUntil(() => snapshot()[0] == "cleanup");
+                if (guard == GuardMode.Off || starts != 1)
+                    throw new Exception("Startup retry bypassed guard or stability checks.");
+                if (network == null)
+                {
+                    pending.Dequeue()();
+                    Equal("1", starts.ToString());
+                    network = "original";
+                    pending.Dequeue()();
+                }
+                pending.Dequeue()();
+                if (snapshot()[0] != "active") throw new Exception("A stable network should need only one confirmation.");
+                WaitUntil(() => snapshot()[1] == "Ready");
+                Equal("2", starts.ToString());
+                events.Dispose();
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                service.Dispatch(new[] { "directions.stop" });
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
+        private sealed class TestDns : IDnsListener, IDnsPolicy
+        {
+            public int Opens, Installs, Checks, Restores, Closes;
+            public bool FailRestore, FailCheck;
+            public Task Installation = Task.FromResult(0);
+            public bool IsRunning { get { return Opens > Closes; } }
+            public IDnsListener Open(RoutingDns dns) { Opens++; return this; }
+            public Task StartAsync() { Installs++; return Installation; }
+            public Task VerifyAsync()
+            {
+                Checks++;
+                if (FailCheck) throw new OpenVpnSessionException("Policy changed");
+                return Task.FromResult(0);
+            }
+            public Task RestoreAsync()
+            {
+                Restores++;
+                if (FailRestore) throw new OpenVpnSessionException("Restore failed");
+                return Task.FromResult(0);
+            }
+            public Task StopAsync() { Closes++; return Task.FromResult(0); }
+        }
+
+        private static void ChecksDnsHandoff()
+        {
+            var system = new TestDns();
+            var dns = new RoutingDns(system, system.Open);
+            dns.PrepareAsync().GetAwaiter().GetResult();
+            var query = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+            var failure = DnsQuestion.Read(query).Failure(query);
+            var delayed = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var invoked = new TaskCompletionSource<bool>();
+            using (var old = new RoutingTrial(asyncQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                invoked.TrySetResult(true);
+                return delayed.Task;
+            }))
+            using (var next = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+                AnswerA(request, "203.0.113.43")))
+            {
+                old.Configure(11);
+                next.Configure(13);
+                Func<RoutingDns.Binding, bool, Task<byte[]>> resolve = (path, tcp) => dns.ResolveAsync(path, query, tcp);
+                foreach (bool tcp in new[] { false, true })
+                    if (!resolve(dns.Current, tcp).Result.SequenceEqual(failure))
+                        throw new Exception("DNS escaped while waiting for routes.");
+                Equal("2", dns.Attach(old.Session.Forwarder).ToString());
+                var previous = dns.Current;
+                var pending = resolve(previous, false);
+                if (!invoked.Task.Wait(2000)) throw new Exception("Missing DNS request.");
+                dns.Detach();
+                delayed.SetResult(AnswerA(query, "203.0.113.42"));
+                if (!pending.Result.SequenceEqual(failure)) throw new Exception("Stale DNS reply after detach.");
+                dns.Drained.GetAwaiter().GetResult();
+                dns.PrepareAsync().GetAwaiter().GetResult();
+                Equal("1", dns.Attach(next.Session.Forwarder).ToString());
+                if (!resolve(previous, true).Result.SequenceEqual(failure) ||
+                    !resolve(null, false).Result.SequenceEqual(failure))
+                    throw new Exception("A queued request crossed DNS sessions.");
+                Equal("203.0.113.43", DnsQuestion.Read(query).IPv4Answers(resolve(dns.Current, true).Result).Single().ToString());
+                dns.Detach();
+                system.FailCheck = true;
+                try { dns.PrepareAsync().GetAwaiter().GetResult(); throw new Exception("Reused unverified policy."); }
+                catch (OpenVpnSessionException) { }
+                try { dns.Attach(next.Session.Forwarder); throw new Exception("Attached after verification failed."); }
+                catch (OpenVpnSessionException) { }
+                dns.StopAsync().GetAwaiter().GetResult();
+            }
+            Equal("1/1/2/1/1", string.Join("/", system.Opens, system.Installs, system.Checks, system.Restores, system.Closes));
+        }
+
+        private static void ChecksInterruptedDnsInstallation()
+        {
+            var folder = Path.Combine(Path.GetTempPath(), "commutator-dns-cancel-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var install = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var system = new TestDns { Installation = install.Task };
+            GuardMode guard = GuardMode.Off;
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                entered.SetResult(true);
+                await Task.Delay(Timeout.Infinite, stop);
+            }, networkIdentity: () => "wifi", setGuard: mode => guard = mode,
+                dns: new RoutingDns(system, system.Open));
+            try
+            {
+                var ready = service.StartSavedDirections(Alice);
+                if (!entered.Task.Wait(3000)) throw new Exception("Tunnel preparation did not overlap DNS installation.");
+                service.Dispatch(new[] { "directions.stop" });
+                var stopped = service.BeginShutdown();
+                if (stopped.IsCompleted || system.Restores != 0 || guard == GuardMode.Off || !system.IsRunning)
+                    throw new Exception("Cancelled installation raced DNS restoration.");
+                install.SetException(new OpenVpnSessionException("Partial DNS install"));
+                if (!stopped.Wait(3000) || ready.Result || guard != GuardMode.Off ||
+                    system.Restores != 1 || system.IsRunning)
+                    throw new Exception("Partial DNS install was not rolled back under the guard.");
+            }
+            finally
+            {
+                install.TrySetResult(true);
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
+        private static void ChecksResumeProbe()
+        {
+            var engine = new StartingTunnel(55, 0, "198.51.100.54");
+            FakeRouting network = null;
+            int calls = 0;
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                if (index != 55 || !network.Paths[server].ControlOnly || network.Paths[server].Index != index ||
+                    network.Guard == GuardMode.Off || network.Route(server.ToString()) != "55 via 0.0.0.0")
+                    throw new Exception("Recovery allowed application traffic or selected another network.");
+                var answer = AnswerA(request, "203.0.113.42");
+                if (++calls == 1) answer[0] ^= 1;
+                if (calls == 3) network.ReusedIndex = 55;
+                return answer;
+            }))
+            {
+                network = trial.Network;
+                Func<bool> confirm = () => OpenVpnSession.ConfirmTunnelAsync(engine, address => { },
+                    token => trial.Session.ProbeTunnelAsync("personal.conf", engine.Upstream, token),
+                    CancellationToken.None, graceMs: 0).GetAwaiter().GetResult();
+                if (confirm() || !confirm() || confirm() || confirm() || calls != 3)
+                    throw new Exception("Old handshake, mismatched DNS answer or recycled adapter was accepted.");
+                network.ReusedIndex = 0;
+                engine.Upstream.AdapterDns = new[] { IPAddress.Parse("192.0.2.53") };
+                if (confirm() || calls != 3 || network.Routes.Count != 0 || network.Paths.Count != 0)
+                    throw new Exception("A probe leaked a route or used the physical resolver.");
+            }
+            using (var cancel = new CancellationTokenSource())
+            using (var trial = new RoutingTrial(socketQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                cancel.Cancel();
+                return AnswerA(request, "203.0.113.42");
+            }))
+            {
+                engine.Upstream.AdapterDns = new[] { IPAddress.Parse("198.51.100.54") };
+                try
+                {
+                    trial.Session.ProbeTunnelAsync("personal.conf", engine.Upstream, cancel.Token).GetAwaiter().GetResult();
+                    throw new Exception("Late reply survived cancellation.");
+                }
+                catch (OperationCanceledException) { }
+                if (trial.Network.Routes.Count != 0 || trial.Network.Paths.Count != 0)
+                    throw new Exception("Cancelled probe left permissions behind.");
+            }
+        }
+
+        private static void ChecksSelectiveResume()
+        {
+            var waiting = new TaskCompletionSource<byte[]>();
+            byte[] query = null;
+            int calls = 0;
+            using (var trial = new RoutingTrial(asyncQuery: (server, index, request, tcp, stop, progress) =>
+            {
+                calls++;
+                if (index == 3)
+                {
+                    query = request;
+                    return waiting.Task;
+                }
+                if (index != 55) throw new Exception("Probed an edited profile.");
+                throw new IOException();
+            }))
+            {
+                var pool = new TunnelPool<RoutingTunnel>(new EndpointRetries());
+                var work = new StartingTunnel(3, 0, "198.51.100.55");
+                var personal = new StartingTunnel(55, 0, "198.51.100.54");
+                var modified = new StartingTunnel(56, 0, "198.51.100.56");
+                pool.Adopt("a", work);
+                pool.Adopt("b", personal);
+                pool.Adopt("c", modified);
+                var desired = new HashSet<string>(pool.Items.Keys);
+                foreach (var engine in pool.Items.Values)
+                {
+                    engine.Fingerprint = "old";
+                    engine.Pinned = engine.Endpoints.Keys.ToArray();
+                    engine.Endpoints.Clear();
+                }
+                var checking = OpenVpnSession.CheckRetainedAsync(pool.Items, desired, key => key == "c" ? "new" : "old",
+                    (engine, ip) => engine.Endpoints.Add(ip, () => { }), trial.Session, s => { }, CancellationToken.None, 0);
+                if (calls != 2 || checking.IsCompleted || modified.Endpoints.Count != 0)
+                    throw new Exception("Serialized recovery or granted transport to a stale profile.");
+                if (trial.Session.ProbeTunnelAsync("other", new DnsUpstream(60) { AdapterDns = work.Upstream.AdapterDns },
+                    CancellationToken.None).Result || trial.Network.Paths[work.Upstream.AdapterDns[0]].Index != 3)
+                    throw new Exception("A concurrent probe took over another tunnel's resolver.");
+                waiting.SetResult(AnswerA(query, "203.0.113.42"));
+                var restart = new HashSet<string>(checking.GetAwaiter().GetResult());
+                if (!restart.SetEquals(new[] { "b", "c" })) throw new Exception("Wrong recovery targets.");
+                pool.ApplyAsync(desired, key => Task.FromResult<RoutingTunnel>(new StartingTunnel(75, 0, "198.51.100.75")),
+                    item => item.StopAsync(s => { }), restart).GetAwaiter().GetResult();
+                if (pool.Items["a"] != work || work.Disposals != 0 || personal.Disposals != 1 || modified.Disposals != 1 ||
+                    trial.Network.Routes.Count != 0 || trial.Network.Paths.Count != 0)
+                    throw new Exception("Recovery disturbed the healthy tunnel or retained probe permissions.");
+            }
+        }
+
+        private static void ChecksTunnelHandoff()
+        {
+            var paused = new TunnelHandoff();
+            var partial = new StartingTunnel(3, 0, "198.51.100.55");
+            partial.Endpoints.Add(IPAddress.Parse("192.0.2.2"), () => { });
+            paused.Save("work", partial, "old", Array.Empty<IPv4Route>(), Array.Empty<IPv4Route>());
+            paused.Take((profile, tunnel) => tunnel.Endpoints.Add(tunnel.Pinned[0], () => { }));
+            paused.Save("work", partial, "old", new[] { new IPv4Route { InterfaceIndex = 3 } }, Array.Empty<IPv4Route>());
+            if (partial.Pinned.Length != 2 || partial.OriginalRoutes.Length != 0)
+                throw new Exception("Interrupted repinning lost an endpoint or accepted a tunnel route as original.");
+            paused.ReadRoutes = () => Array.Empty<IPv4Route>();
+            paused.StopAsync(s => { }).GetAwaiter().GetResult();
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-tunnels-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var pending = new Queue<Action>();
+            var engine = new StartingTunnel(55, 0, "198.51.100.54");
+            string network = "wifi";
+            bool dirty = true;
+            int adopted = 0;
+            GuardMode guard = GuardMode.Off;
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                updates.Handoff.ReadRoutes = () => dirty ? new[] { new IPv4Route { InterfaceIndex = 55 } } : Array.Empty<IPv4Route>();
+                updates.Handoff.Take((profile, tunnel) =>
+                {
+                    if (profile != "personal.conf" || tunnel != engine || engine.Upstream.Connected ||
+                        engine.Endpoints.Count != 0 || engine.Pinned.Length != 1 || engine.Disposals != 0)
+                        throw new Exception("Reused stale permission or discarded a running tunnel.");
+                    engine.Endpoints.Add(engine.Pinned[0], () => { });
+                    adopted++;
+                });
+                engine.Upstream.Connected = true;
+                updates.Applied = updates.Current;
+                status("Ready", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+                if (updates.KeepTunnels && updates.Stopping && guard != GuardMode.Off)
+                    updates.Handoff.Save("personal.conf", engine, "same", Array.Empty<IPv4Route>(), Array.Empty<IPv4Route>());
+            }, networkIdentity: () => network, setGuard: mode => guard = mode,
+                scheduleRecovery: (ms, check) => pending.Enqueue(check));
+            Func<string[]> snapshot = () => service.Dispatch(new[] { "directions.status" });
+            try
+            {
+                if (!service.StartSavedDirections(Alice).Result) throw new Exception("Startup failed.");
+                service.SetSuspended(true);
+                WaitUntil(() => snapshot()[0] == "cleanup");
+                network = "ethernet";
+                service.SetSuspended(false);
+                while (snapshot()[0] != "active") pending.Dequeue()();
+                WaitUntil(() => snapshot()[1] == "Ready");
+                if (adopted != 1) throw new Exception("Wake did not preserve the tunnel.");
+                network = null;
+                service.NetworkChanged();
+                WaitUntil(() => snapshot()[0] == "cleanup");
+                service.Dispatch(new[] { "directions.stop" });
+                WaitUntil(() => snapshot()[0] == "cleanup" && engine.Disposals == 1);
+                if (guard == GuardMode.Off) throw new Exception("Released guard before route cleanup.");
+                dirty = false;
+                service.Dispatch(new[] { "directions.stop" });
+                WaitUntil(() => snapshot()[0] == "off");
+                if (guard != GuardMode.Off || engine.Disposals != 1) throw new Exception("Offline cleanup retried a stopped engine.");
+            }
+            finally
+            {
+                dirty = false;
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
+        private static void ChecksDnsLifetime()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-dns-life-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var system = new TestDns();
+            var dns = new RoutingDns(system, system.Open);
+            string network = "wifi";
+            var pending = new Queue<Action>();
+            GuardMode guard = GuardMode.Off;
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                if (guard == GuardMode.Off || !system.IsRunning || updates.Dns != dns)
+                    throw new Exception("Missing guarded DNS before VPN.");
+                await updates.DnsReady;
+                updates.Applied = updates.Current;
+                status("Ready", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+            }, networkIdentity: () => network, setGuard: mode =>
+            {
+                if (mode == GuardMode.Off && system.IsRunning) throw new Exception("Guard removed before DNS cleanup.");
+                guard = mode;
+            }, scheduleRecovery: (ms, check) => pending.Enqueue(check), dns: dns);
+            Func<string[]> snapshot = () => service.Dispatch(new[] { "directions.status" });
+            try
+            {
+                if (!service.StartSavedDirections(Alice).Result) throw new Exception("Startup failed.");
+                foreach (bool sleep in new[] { true, false })
+                {
+                    if (sleep) service.SetSuspended(true);
+                    else { network = null; service.NetworkChanged(); }
+                    WaitUntil(() => snapshot()[0] == "cleanup");
+                    if (guard == GuardMode.Off || !system.IsRunning || system.Restores != 0)
+                        throw new Exception("DNS released while protected.");
+                    if (sleep) service.SetSuspended(false);
+                    network = "wifi";
+                    while (snapshot()[0] != "active") pending.Dequeue()();
+                    WaitUntil(() => snapshot()[1] == "Ready");
+                }
+                Equal("1/1/2", string.Join("/", system.Opens, system.Installs, system.Checks));
+                network = null;
+                service.NetworkChanged();
+                WaitUntil(() => snapshot()[0] == "cleanup");
+                system.FailRestore = true;
+                service.Dispatch(new[] { "directions.stop" });
+                WaitUntil(() => snapshot()[0] == "cleanup" && system.Restores == 1);
+                if (guard == GuardMode.Off || !system.IsRunning) throw new Exception("Unsafe DNS rollback.");
+                system.FailRestore = false;
+                service.Dispatch(new[] { "directions.stop" });
+                WaitUntil(() => snapshot()[0] == "off");
+                if (guard != GuardMode.Off || system.IsRunning) throw new Exception("DNS leaked after explicit stop.");
+                network = "wifi";
+                if (!service.StartSavedDirections(Alice).Result) throw new Exception("Second startup failed.");
+                service.BeginShutdown().GetAwaiter().GetResult();
+                if (guard == GuardMode.Off || system.IsRunning || system.Closes != 2)
+                    throw new Exception("Service exit released the guard or left the listener running.");
+            }
+            finally
+            {
+                system.FailRestore = false;
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
+        private static void ChecksOfflineStart()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-offline-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            string network = null;
+            int starts = 0;
+            var pending = new Queue<Action>();
+            GuardMode guard = GuardMode.Off;
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                Interlocked.Increment(ref starts);
+                updates.Applied = updates.Current;
+                status("Ready", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+            }, bootId: () => "boot", networkIdentity: () =>
+            {
+                if (guard == GuardMode.Off) throw new Exception("Network read before guard.");
+                return network;
+            }, setGuard: mode => guard = mode, scheduleRecovery: (ms, check) => pending.Enqueue(check));
+            Func<string[]> snapshot = () => service.Dispatch(new[] { "directions.status" });
+            try
+            {
+                service.StartSavedDirections(Alice);
+                if (starts != 0 || guard == GuardMode.Off || snapshot()[0] != "cleanup")
+                    throw new Exception("Unprotected or premature offline start.");
+                network = "wifi";
+                pending.Dequeue()(); // Fallback poll without an address notification.
+                pending.Dequeue()(); // Same network, confirmed.
+                WaitUntil(() => snapshot()[1] == "Ready");
+                network = null;
+                service.NetworkChanged();
+                WaitUntil(() => snapshot()[0] == "cleanup");
+                if (guard == GuardMode.Off) throw new Exception("Protection lost while offline.");
+                network = "wifi";
+                pending.Dequeue()();
+                pending.Dequeue()();
+                if (snapshot()[0] != "active") throw new Exception("Repeated outages added a startup penalty.");
+                WaitUntil(() => snapshot()[1] == "Ready");
+                Equal("2", starts.ToString());
+                network = null;
+                service.NetworkChanged();
+                WaitUntil(() => snapshot()[0] == "cleanup");
+                service.Dispatch(new[] { "directions.stop" });
+                network = "wifi";
+                pending.Dequeue()();
+                if (starts != 2 || guard != GuardMode.Off) throw new Exception("Stale network wait after manual stop.");
+            }
+            finally
+            {
+                service.Dispatch(new[] { "directions.stop" });
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
+        private static void ChecksWakeStability()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-wake-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            string network = "wifi";
+            int starts = 0;
+            var pending = new Queue<Action>();
+            Action tick = () => pending.Dequeue()();
+            GuardMode guard = GuardMode.Off;
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                Interlocked.Increment(ref starts);
+                updates.Applied = updates.Current;
+                status("Ready", Array.Empty<string>());
+                updates.InitialPolicy.TrySetResult(true);
+                try { await Task.Delay(Timeout.Infinite, stop); }
+                catch (OperationCanceledException) { }
+            }, bootId: () => "boot", networkIdentity: () => network, setGuard: mode => guard = mode,
+                scheduleRecovery: (ms, check) => pending.Enqueue(check));
+            Func<string> phase = () => service.Dispatch(new[] { "directions.status" })[0];
+            try
+            {
+                service.StartSavedDirections(Alice).GetAwaiter().GetResult();
+                var events = new WindowsNetworkEvents(service, service.QueueNetworkChange);
+                events.Receive("other", 506, null, null);
+                Equal("active", phase());
+                events.Receive(WindowsNetworkEvents.Power, 506, null, 12);
+                events.Receive(WindowsNetworkEvents.Power, 506, null, 12);
+                WaitUntil(() => phase() == "cleanup");
+                events.Receive(WindowsNetworkEvents.Power, 172, null, 1);
+                events.Receive(WindowsNetworkEvents.Wifi, 8003, null, 0);
+                Equal("0", pending.Count.ToString());
+                events.Receive(WindowsNetworkEvents.Power, 507, null, 1);
+                events.Receive(WindowsNetworkEvents.Wifi, 8001, null, null);
+                for (int i = 0; i < 10; i++) service.QueueNetworkChange();
+                Equal("1", pending.Count.ToString());
+                tick();
+                for (int i = 0; i < 10; i++) service.QueueNetworkChange();
+                Equal("1", pending.Count.ToString());
+                if (phase() == "active" || guard == GuardMode.Off)
+                    throw new Exception("VPN restarted on the first transient gateway after wake.");
+                network = null;
+                tick();
+                Equal("cleanup", phase());
+                if (guard == GuardMode.Off) throw new Exception("Guard released while waiting for Wi-Fi.");
+                network = "wifi";
+                tick(); // No address notification for the restored gateway.
+                network = "other wifi";
+                tick();
+                // Windows reported a disconnect even though no poll caught the missing gateway.
+                events.Receive(WindowsNetworkEvents.Wifi, 8003, null, 13);
+                tick(); // Old confirmation was invalidated.
+                Equal("cleanup", phase());
+                tick(); // First new observation.
+                Equal("cleanup", phase());
+                tick();
+                WaitUntil(() => starts == 2 && phase() == "active");
+                var log = service.Dispatch(new[] { "directions.diagnostic-report" });
+                if (log.Count(line => line.Contains("Переход в сон")) != 1 ||
+                    !log.Any(line => line.Contains("событие=8003")) || !log.Any(line => line.Contains("событие=507")) ||
+                    log.Any(line => line.Contains("other wifi")))
+                    throw new Exception("Wrong sleep history or leaked Wi-Fi name.");
+                // A second sleep during confirmation invalidates the sampled gateway.
+                network = null;
+                events.Receive(WindowsNetworkEvents.Wifi, 4003, null, 5);
+                tick();
+                WaitUntil(() => phase() == "cleanup");
+                network = "wifi";
+                events.Receive(WindowsNetworkEvents.Wifi, 8001, null, null);
+                tick(); // The superseded offline poll must not confirm the gateway.
+                tick(); // First new sample.
+                events.Receive(WindowsNetworkEvents.Power, 506, null, 12);
+                tick();
+                Equal("0", pending.Count.ToString());
+                if (starts != 2 || guard == GuardMode.Off) throw new Exception("Stale resume during second sleep.");
+                events.Receive(WindowsNetworkEvents.Power, 507, null, 1);
+                tick();
+                Equal("cleanup", phase());
+                // Manual stop during confirmation must cancel the delayed callback.
+                service.Dispatch(new[] { "directions.stop" });
+                tick();
+                Equal("off", phase());
+                if (starts != 2 || guard != GuardMode.Off) throw new Exception("A stale timer reversed manual stop.");
+                events.Dispose();
+                events.Receive(WindowsNetworkEvents.Power, 506, null, 12);
+                service.StartSavedDirections(Alice).GetAwaiter().GetResult();
+            }
+            finally
+            {
+                service.Dispatch(new[] { "directions.stop" });
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
+        }
+
         private static void ResumesAfterWakeWithoutTheOldGateway(string catalog)
         {
             var oldGateway = new IPv4Route { InterfaceIndex = 7, NextHop = 0x0100000A, Metric1 = 25 };
@@ -1832,7 +3123,7 @@ namespace Commutator
                 };
                 try { await cleanup(); }
                 catch (OpenVpnSessionException error) { throw new OpenVpnSessionException(error.Message, cleanup); }
-            }, bootId: () => "same boot", networkIdentity: () => network);
+            }, bootId: () => "same boot", networkIdentity: () => network, scheduleRecovery: FastRecovery);
             Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
             try
             {
@@ -1873,7 +3164,7 @@ namespace Commutator
                 updates.InitialPolicy.TrySetResult(true);
                 try { await Task.Delay(Timeout.Infinite, stop); }
                 catch (OperationCanceledException) { }
-            }, bootId: () => "same boot", networkIdentity: () => network);
+            }, bootId: () => "same boot", networkIdentity: () => network, scheduleRecovery: FastRecovery);
             Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
             try
             {
@@ -3071,13 +4362,17 @@ namespace Commutator
             public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
 
             private readonly IPv6Gateway gateway6;
-            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null, IPv6Gateway? gateway6 = null, IPAddress secondaryDns = null,
-                RoutingMemory memory = null)
+            public RoutingTrial(Func<string, object, object> decide = null,
+                Func<IPAddress, uint, byte[], bool, CancellationToken, DnsForwarder.ExchangeProgress, byte[]> socketQuery = null,
+                IPv6Gateway? gateway6 = null, DnsSocketQuery asyncQuery = null, IPAddress secondaryDns = null, RoutingMemory memory = null)
             {
                 this.secondaryDns = secondaryDns;
                 this.gateway6 = gateway6 ?? new IPv6Gateway(IPAddress.Parse("fe80::1"));
                 this.decide = decide;
-                this.socketQuery = socketQuery;
+                this.socketQuery = asyncQuery;
+                if (socketQuery != null)
+                    this.socketQuery = (ip, index, packet, tcp, stop, progress) =>
+                        Task.FromResult(socketQuery(ip, index, packet, tcp, stop, progress));
                 Network.Watched = Site;
                 Start(memory);
                 Directory.CreateDirectory(folder);
@@ -3818,7 +5113,8 @@ namespace Commutator
                 if (attempt != 1) return;
                 try { await cleanup(); }
                 catch (OpenVpnSessionException error) { throw new OpenVpnSessionException(error.Message, cleanup); }
-            }, bootId: () => "boot", networkIdentity: () => "wifi", setGuard: network.SetGuard);
+            }, bootId: () => "boot", networkIdentity: () => "wifi", setGuard: network.SetGuard,
+                scheduleRecovery: FastRecovery);
             Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
             try
             {
@@ -3961,7 +5257,8 @@ namespace Commutator
                     updates.EndSession();
                     session.StopAsync().GetAwaiter().GetResult();
                 }
-            }, bootId: () => "boot", networkIdentity: () => identity, setGuard: network.SetGuard);
+            }, bootId: () => "boot", networkIdentity: () => identity, setGuard: network.SetGuard,
+                scheduleRecovery: FastRecovery);
             try
             {
                 service.StartSavedDirections(Alice).GetAwaiter().GetResult();
@@ -3998,6 +5295,9 @@ namespace Commutator
                 service.NetworkChanged();
                 WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
                 network.ExpectExit(0);
+                var waiting = service.Dispatch(new[] { "directions.diagnostic-report" });
+                if (!waiting[2].Contains("ожидание сети") || !waiting[2].Contains("трафик заблокирован"))
+                    throw new Exception("Guarded wait reported as a cleanup failure: " + waiting[2]);
                 identity = "restored";
                 service.NetworkChanged();
                 WaitUntil(() => starts == (int)HandoffStage.FailedStart && service.Dispatch(new[] { "directions.status" })[0] == "cleanup");
@@ -4024,6 +5324,10 @@ namespace Commutator
                 if (network.History.Single(step => step.Operation == "late DNS").Exit != 0)
                     throw new Exception("Traffic escaped while DNS was unavailable.");
                 network.ExpectExit(17);
+                var awake = service.Dispatch(new[] { "directions.diagnostic-report" });
+                if (!awake.Any(line => line.Contains("Переход в сон")) || !awake.Any(line => line.Contains("Выход из сна")) ||
+                    !awake.Any(line => line.Contains("Очистка завершена")) || awake.Any(line => line.Contains("new wifi")))
+                    throw new Exception("Missing wake diagnostics or exposed raw network identity.");
                 identity = "third wifi";
                 service.NetworkChanged();
                 service.Dispatch(new[] { "directions.stop" });
@@ -4667,7 +5971,7 @@ namespace Commutator
         {
             var calls = new List<string>();
             Action onUdp = () => { };
-            using (var trial = new RoutingTrial(socketQuery: (address, index, request, tcp, stop) =>
+            using (var trial = new RoutingTrial(socketQuery: (address, index, request, tcp, stop, progress) =>
             {
                 calls.Add(index + (tcp ? " TCP" : " UDP"));
                 if (!tcp) onUdp();
@@ -4729,7 +6033,7 @@ namespace Commutator
         private static void RequiresExplicitTunnelDns()
         {
             var requests = new List<string>();
-            using (var trial = new RoutingTrial(socketQuery: (address, index, request, tcp, stop) =>
+            using (var trial = new RoutingTrial(socketQuery: (address, index, request, tcp, stop, progress) =>
             {
                 requests.Add(address + " via " + index);
                 throw new IOException();
@@ -4788,7 +6092,7 @@ namespace Commutator
 
         private static void ChecksSharedResolverIsolation()
         {
-            using (var trial = new RoutingTrial(socketQuery: (address, index, query, tcp, stop) =>
+            using (var trial = new RoutingTrial(socketQuery: (address, index, query, tcp, stop, progress) =>
             {
                 throw new Exception("A SOCKS query must not use a DNS socket.");
             }))
@@ -4855,7 +6159,7 @@ namespace Commutator
             {
                 Action onFirst = null;
                 var calls = new List<string>();
-                using (var trial = new RoutingTrial(secondaryDns: secondary, socketQuery: (ip, index, request, tcp, stop) =>
+                using (var trial = new RoutingTrial(secondaryDns: secondary, socketQuery: (ip, index, request, tcp, stop, progress) =>
                 {
                     calls.Add(index + "/" + ip);
                     if (ip.Equals(secondary)) return AnswerWithAddress(request, safe);
@@ -4981,7 +6285,7 @@ namespace Commutator
                 trial.Advance(12);
                 session.MaintainBindings();
                 Reject(conflict);
-                var details = trial.Diagnostics.Snapshot();
+                var details = trial.Diagnostics.Snapshot(extended: true);
                 if (!details.Any(line => line.Contains("paths=7,12 rules=domain,fallback") &&
                     line.Contains("conflictReplies=2 conflictSeconds=12 sampledTcp=2")) ||
                     details.Any(line => line.Contains(".test")))
@@ -4992,7 +6296,7 @@ namespace Commutator
                 session.MaintainBindings();
                 session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { shared });
                 Reject(conflict);
-                if (!trial.Diagnostics.Snapshot().Last(line => line.Contains("reason=conflict"))
+                if (!trial.Diagnostics.Snapshot(extended: true).Last(line => line.Contains("reason=conflict"))
                     .Contains("conflictReplies=1 conflictSeconds=0"))
                     throw new Exception("Conflict duration survived expiry.");
             }
@@ -5006,7 +6310,7 @@ namespace Commutator
             foreach (var site in new[] { IPAddress.Parse("203.0.113.42"), IPAddress.Parse("2001:db8::42") })
             foreach (string first in paths.Keys)
             foreach (string second in paths.Keys.Where(name => name != first))
-            using (var trial = new RoutingTrial(socketQuery: (server, index, query, tcp, stop) => AnswerWithAddress(query, site)))
+            using (var trial = new RoutingTrial(socketQuery: (server, index, query, tcp, stop, progress) => AnswerWithAddress(query, site)))
             {
                 var network = trial.Network;
                 network.Watched = site;
@@ -5550,6 +6854,19 @@ namespace Commutator
             session.RetryRoutes();
             if (!diagnostics.Snapshot().Any(line => line.EndsWith("ResolverRouteRecovered interface=7 selectedPrefix=32", StringComparison.Ordinal)))
                 throw new Exception("The resolver recovery was not recorded.");
+
+            var host = IPAddress.Parse("203.0.113.43");
+            system.RedirectedHost = host;
+            var pinned = new RoutingDirection("direct", "Напрямую", true, "direct", host + "/32");
+            session.Configure(new RoutingDirections("rest", new[] { pinned, rest }),
+                new[] { new KeyValuePair<string, DnsUpstream>("rest.conf", new DnsUpstream(25) { Connected = true }) });
+            if (!diagnostics.Snapshot(true).Any(line => line.Contains("RouteNotSelected interface=7") &&
+                line.Contains("ip=" + host) && line.Contains("exactRouteCode=0") && line.Contains("boundPrefix=32") &&
+                line.Contains("if=25/prefix=1")) || diagnostics.Snapshot().Any(line => line.Contains(host.ToString())))
+                throw new Exception("Missing extended host route snapshot or address in ordinary diagnostics.");
+            int samples = system.CapturedRouteTables;
+            session.RetryRoutes();
+            Equal(samples.ToString(), system.CapturedRouteTables.ToString());
         }
 
         private static void LogsDirectionSwitchesWhileAnotherVpnStaysConnected(string catalog)
@@ -6170,24 +7487,130 @@ namespace Commutator
             5,0,0,0, 192,168,1,5, 192,1,0,0, 192,0,2,8, 1,187,0,0, 100,0,0,0
         };
 
+        private static readonly byte[] Tcp6Sample = {
+            1,0,0,0,
+            0xfd,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2, 0,0,0,0, 192,2,0,0,
+            0x20,1,0xd,0xb8,0,0,0,0,0,0,0,0,0,0,0,9, 0,0,0,0, 32,251,0,0,
+            3,0,0,0, 45,1,0,0
+        };
+
         private static void RecordsBothTcpTables()
         {
             // MIB_TCPROW_OWNER_PID and MIB_TCP6ROW_OWNER_PID have different field orders.
-            byte[] ipv6 = {
-                1,0,0,0,
-                0xfd,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2, 0,0,0,0, 192,2,0,0,
-                0x20,1,0xd,0xb8,0,0,0,0,0,0,0,0,0,0,0,9, 0,0,0,0, 32,251,0,0,
-                3,0,0,0, 45,1,0,0
-            };
-            var sample = SystemTraffic.Connections(TcpTables(Tcp4Sample, ipv6));
+            var ipv6 = Tcp6Sample;
+            var sample = SystemTraffic.Connections(TcpTables(Tcp4Sample, ipv6)).Rows;
             var monitor = FakeTraffic(new List<string>());
             monitor.Record(sample, Routes(true, 20, 40), DateTime.UtcNow);
             var rows = TrafficRows(monitor.Fields());
             Equal("2", rows.Length.ToString());
             Equal("100|Safari|443|Напрямую (Ethernet)", DescribeTraffic(rows.Single(row => row[7] == "192.0.2.8")));
             Equal("301|Safari|8443|Дом", DescribeTraffic(rows.Single(row => row[7] == "2001:db8::9")));
-            Equal("2001:db8::9", SystemTraffic.Connections(TcpTables(null, ipv6)).Single().Remote.ToString());
-            Equal("192.0.2.8", SystemTraffic.Connections(TcpTables(Tcp4Sample, null)).Single().Remote.ToString());
+            Equal("2001:db8::9", SystemTraffic.Connections(TcpTables(null, ipv6)).Rows.Single().Remote.ToString());
+            Equal("192.0.2.8", SystemTraffic.Connections(TcpTables(Tcp4Sample, null)).Rows.Single().Remote.ToString());
+
+            var routes = Routes(true, 20, 40);
+            routes.DnsInterface = ip => 5;
+            var epoch = monitor.RecordingEpoch;
+            monitor.Pause();
+            monitor.Clear();
+            var snapshot = SystemTraffic.Connections(TcpTables(Tcp4Sample, ipv6));
+            var own = Connection(7, "192.168.1.5", "192.0.2.9", 53);
+            own.Established = true;
+            snapshot.Rows.Add(own);
+            var summary = monitor.Sample(snapshot, routes, DateTime.UtcNow, new TcpStatistics(), epoch);
+            Equal("0", monitor.Count.ToString());
+            if (!summary.Any(line => line.Contains("interface=5 connections=1 unique=1 dnsOther=0 dnsUnknown=0")))
+                throw new Exception("Direct TCP and its DNS used the same adapter.");
+        }
+
+        private static void CountsObservedConnectionsByInterface()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "commutator-counts-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var asked = new List<string>();
+            var network = new FakeRouting { Physical = 5 };
+            var v4 = (byte[])Tcp4Sample.Clone();
+            IPAddress.Parse("10.8.0.2").GetAddressBytes().CopyTo(v4, 8);
+            var parallel = (byte[])v4.Clone();
+            parallel[13]++;
+            var v6 = (byte[])Tcp6Sample.Clone();
+            var sample = new TcpSample();
+            SplitRoutingSession session = null;
+            var service = new RoutingController(folder, async (updates, stop, status) =>
+            {
+                session = new SplitRoutingSession(folder, new IPv4Route { InterfaceIndex = 5 },
+                    new IPv6Gateway(IPAddress.Parse("fe80::1")), new[] { IPAddress.Parse("192.0.2.53") },
+                    updates.Diagnostics, network, socketQuery: (ip, index, request, tcp, cancel, progress) =>
+                        Task.FromResult(AnswerA(request, "192.0.2.8")));
+                updates.BeginSession(session);
+                try
+                {
+                    session.Configure(updates.Current, new Dictionary<string, DnsUpstream> {
+                        { updates.Current.Items[0].Profile, new DnsUpstream(20) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } } },
+                        { updates.Current.Items[1].Profile, new DnsUpstream(40) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } } }
+                    });
+                    updates.Applied = updates.Current;
+                    updates.InitialPolicy.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, stop);
+                }
+                finally { updates.EndSession(); }
+            }, traffic: FakeTraffic(asked), trafficSample: () => sample, bootId: () => "one",
+                networkIdentity: () => "ethernet", setGuard: network.SetGuard);
+            Func<string[]> report = () => service.Dispatch(new[] { "directions.diagnostic-report" });
+            Action<string> expect = fields =>
+            {
+                if (!report().Any(line => line.Contains("TcpStats " + fields)))
+                    throw new Exception("Missing TCP counts: " + fields + " in " +
+                        string.Join("|", report().Where(line => line.Contains("TcpStats"))));
+            };
+            try
+            {
+                foreach (string profile in new[] { "work.ovpn", "other.ovpn" })
+                    File.WriteAllText(Path.Combine(folder, profile), "");
+                service.Dispatch(new[] { "directions.apply.v2", "personal",
+                    "work", "Работа", "1", "work.ovpn", "1", "192.0.2.8/32",
+                    "personal", "Личный", "1", "other.ovpn", "1", "",
+                    "direct", "Напрямую", "1", "direct", "1", RoutingTrial.Direct });
+                if (!service.StartSavedDirections(Alice).GetAwaiter().GetResult()) throw new Exception("Start failed.");
+                Action<string> answer = host => Equal("0", (session.Forwarder.Resolve(DnsQuestion.AddressQuery(host),
+                    false, CancellationToken.None)[3] & 15).ToString());
+                answer("secret.test");
+                var both = SystemTraffic.Connections(TcpTables(v4, v6));
+                both.Rows.AddRange(SystemTraffic.Connections(TcpTables(parallel, v6)).Rows);
+                sample = both;
+                service.SampleTraffic();
+                sample = SystemTraffic.Connections(TcpTables(null, v6));
+                service.SampleTraffic();
+                sample = both;
+                service.SampleTraffic();
+                expect("interface=20 connections=2 unique=1 dnsOther=2 dnsUnknown=0");
+                expect("interface=40 connections=0 unique=0 dnsOther=0 dnsUnknown=0");
+                sample = new TcpSample();
+                service.SampleTraffic();
+                answer("shared.test");
+                v6[52] = 5;
+                sample = SystemTraffic.Connections(TcpTables(v4, v6));
+                sample.Rows.AddRange(SystemTraffic.Connections(TcpTables(null, v6)).Rows);
+                service.SampleTraffic();
+                expect("interface=20 connections=3 unique=1 dnsOther=2 dnsUnknown=1");
+                expect("interface=40 connections=1 unique=1 dnsOther=0 dnsUnknown=1");
+                Equal("traffic|0", string.Join("|", service.Dispatch(new[] { "traffic.status" })));
+                if (asked.Count != 0 || report().Any(line => line.Contains(".test") || line.Contains("192.0.2.8") ||
+                    line.Contains("2001:db8::9") || line.Contains("Safari")))
+                    throw new Exception("Counting TCP must not record traffic or request PTR names.");
+                service.Dispatch(new[] { "directions.stop" });
+                WaitUntil(() => service.Dispatch(new[] { "directions.status" })[0] == "off");
+                sample = new TcpSample();
+                service.StartSavedDirections(Alice).GetAwaiter().GetResult();
+                service.SampleTraffic();
+                expect("interface=20 connections=0 unique=0 dnsOther=0 dnsUnknown=0");
+            }
+            finally
+            {
+                service.Dispatch(new[] { "directions.stop" });
+                service.BeginShutdown().GetAwaiter().GetResult();
+                Directory.Delete(folder, true);
+            }
         }
 
         private static string DescribeTraffic(string[] row)
@@ -6219,7 +7642,7 @@ namespace Commutator
             }
             var asked = new List<string>();
             var monitor = FakeTraffic(asked);
-            var sample = SystemTraffic.Connections(TcpTables(Tcp4Sample, ipv6));
+            var sample = SystemTraffic.Connections(TcpTables(Tcp4Sample, ipv6)).Rows;
             monitor.Record(sample, Routes(true), DateTime.UtcNow);
             Equal("192.0.2.8", String.Join("|", TrafficRows(monitor.Fields()).Select(row => row[7])));
             Equal("192.0.2.8", String.Join("|", asked));
@@ -6295,7 +7718,7 @@ namespace Commutator
         {
             var asked = new List<string>();
             var service = new RoutingController(catalog, (updates, stop, status) => Task.FromResult(0), null,
-                FakeTraffic(asked), () => new[] { Connection(100, "10.8.0.2", "17.253.144.10", 443) });
+                FakeTraffic(asked), () => new TcpSample { Rows = { Connection(100, "10.8.0.2", "17.253.144.10", 443) } });
             try
             {
                 Equal("traffic|0", string.Join("|", service.Dispatch(new[] { "traffic.status" })));

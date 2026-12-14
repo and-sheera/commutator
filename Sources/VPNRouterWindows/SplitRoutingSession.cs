@@ -57,17 +57,18 @@ namespace Commutator
         private static readonly IPAddress[] HalfNetworks6 = { IPAddress.IPv6Any, IPAddress.Parse("8000::") };
         private readonly object gate = new object();
         private readonly IRoutingSystem system;
+        private readonly DnsSocketQuery querySocket;
         private readonly IPv4Route gateway;
         private readonly IPAddress gateway4;
         private readonly IPv6Gateway gateway6;
         private readonly string catalog, routeFile, routeFile6;
-        private readonly WindowsDnsPolicy dnsPolicy;
         private readonly DnsUpstream direct;
         private readonly IPAddress[] networkDns;
         private readonly Dictionary<IPAddress, Binding> bindings = new Dictionary<IPAddress, Binding>();
         private readonly HashSet<IPAddress> pendingPaths = new HashSet<IPAddress>();
         private readonly HashSet<ManagedRoute> routes = new HashSet<ManagedRoute>();
         private readonly HashSet<ManagedRoute> retryRoutes = new HashSet<ManagedRoute>();
+        private readonly HashSet<IPAddress> probing = new HashSet<IPAddress>();
         private List<IPAddress> startingResolvers;
         private bool WaitingForResolvers { get { return startingResolvers != null && startingResolvers.Count != 0; } }
         private Dictionary<string, DnsUpstream> upstreams = new Dictionary<string, DnsUpstream>(StringComparer.OrdinalIgnoreCase);
@@ -79,6 +80,7 @@ namespace Commutator
         private FilterPolicy published = new FilterPolicy(0, 0, Array.Empty<DnsUpstream>(), new Dictionary<IPPrefix, uint>());
         private Dictionary<IPAddress, DnsUpstream> resolvers = new Dictionary<IPAddress, DnsUpstream>();
         private readonly Dictionary<IPAddress, DateTime> resolverRouteSnapshots = new Dictionary<IPAddress, DateTime>();
+        private DateTime lastHostSnapshot;
         private readonly Dictionary<string, IPAddress[]> endpointNames = new Dictionary<string, IPAddress[]>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> connected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Func<string, object, object> policyCall;
@@ -86,10 +88,8 @@ namespace Commutator
         private DateTime nextMaintenance;
         private DateTime? tcpSampleTime;
         private uint fallbackIndex, fallbackIndex6;
-        private bool policyAttempted;
         private volatile bool reportedNoGateway6;
         internal bool ReportedNoGateway6 { get { return reportedNoGateway6; } }
-        private SplitDnsProxy proxy;
         private readonly DnsDiagnostics diagnostics;
         internal readonly DnsForwarder Forwarder;
         private IRoutingFilters protection;
@@ -103,11 +103,17 @@ namespace Commutator
             public int SampledTcp;
 #if FAKEIP
             public bool Restored;
-            public Dictionary<string, ReplyEvidence> Observed;
 #endif
             public readonly DnsAddressBinding Dns;
-            public Dictionary<string, string> Queries;
+            public Dictionary<string, AnswerPath> Queries;
             public Binding(DnsAddressBinding dns = null) { Dns = dns ?? new DnsAddressBinding(); }
+        }
+
+        private sealed class AnswerPath
+        {
+            public uint Index;
+            public bool Accepted;
+            public string Description { get { return Index == 0 ? "через VPN без отдельного сокета DNS" : "интерфейс " + Index; } }
         }
 
         private sealed class Conflict
@@ -154,7 +160,8 @@ namespace Commutator
             this.catalog = catalog;
             this.system = system;
             this.diagnostics = diagnostics;
-            Forwarder = new DnsForwarder(this, diagnostics, socketQuery ?? SplitDnsProxy.QueryServer);
+            querySocket = socketQuery ?? SplitDnsProxy.QueryServerAsync;
+            Forwarder = new DnsForwarder(this, diagnostics, querySocket);
             this.gateway = gateway;
             gateway4 = new IPAddress((long)gateway.NextHop);
             this.gateway6 = gateway6;
@@ -163,7 +170,6 @@ namespace Commutator
             this.networkDns = networkDns;
             routeFile = Path.Combine(catalog, RouteFile);
             routeFile6 = Path.Combine(catalog, RouteFile6);
-            dnsPolicy = new WindowsDnsPolicy(catalog);
             direct = new DnsUpstream(gateway.InterfaceIndex);
         }
 
@@ -185,15 +191,85 @@ namespace Commutator
                 .Distinct().ToArray();
         }
 
-        public bool IsRunning { get { return protection != null && proxy != null && proxy.IsRunning; } }
+        public bool DnsPathsReady { get { lock (gate) return policyReady && protection != null && !retired; } }
         public bool HasNetworkDns { get { return direct.Servers.Length != 0; } }
 
-        public IPAddress[] ResolveEndpoints(string name, CancellationToken stop)
+        public IPAddress[] ResolveEndpoints(string name, CancellationToken stop, RoutingTunnel owner = null)
         {
             var addresses = SplitDnsProxy.ResolveEndpoints(name, direct.Index, networkDns, stop);
+            if (owner != null) owner.Hosts[name.TrimEnd('.')] = addresses;
             lock (gate)
                 endpointNames[name.TrimEnd('.')] = addresses;
             return addresses;
+        }
+
+        internal void RestoreHosts(RoutingTunnel tunnel)
+        {
+            lock (gate)
+                foreach (var pair in tunnel.Hosts) endpointNames[pair.Key] = pair.Value;
+        }
+
+        // A pre-sleep handshake or OpenVPN log entry cannot prove this link
+        // works. Only the service gets a DNS permit, on the original adapter.
+        // No user routes, cached answers or regular forwarder are published.
+        internal async Task<bool> ProbeTunnelAsync(string profile, DnsUpstream path, CancellationToken stop)
+        {
+            var servers = path.HasOwnDns ? path.AdapterDns : ReadFallbackDns(profile);
+            foreach (var server in servers.Where(IsUnicast4))
+            {
+                stop.ThrowIfCancellationRequested();
+                var route = new ManagedRoute { Address = server, Prefix = 32, Index = path.Index,
+                    NextHop = new IPAddress((long)path.NextHop) };
+                lock (gate)
+                {
+                    if (retired || protection == null || configured != null || path.Index == 0 ||
+                        path.Index == direct.Index || !protection.IsCurrentAdapter(path.Index)) return false;
+                    // Two VPNs may share a DNS address. A host route and its
+                    // filters can belong to only one probe at a time.
+                    if (endpoints.ContainsKey(server) || networkDns.Contains(server) || !probing.Add(server)) continue;
+                }
+                try
+                {
+                    lock (gate)
+                    {
+                        if (retired) return false;
+                        if (!EnsureRoute(route) || !system.BestRouteOnInterface(server, path.Index).UsesAdapter(path.Index, 2))
+                            continue;
+                        protection.AllowDestinations(path.Index, new[] { server }, resolver: true, allowTraffic: false);
+                    }
+                    var query = DnsQuestion.AddressQuery("example.org");
+                    using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
+                    {
+                        deadline.CancelAfter(SplitDnsProxy.TimeoutMilliseconds);
+                        try
+                        {
+                            var answer = await querySocket(server, path.Index, query, false, deadline.Token,
+                                new DnsForwarder.ExchangeProgress()).ConfigureAwait(false);
+                            deadline.Token.ThrowIfCancellationRequested();
+                            DnsQuestion.Read(query).ValidateResponse(query, answer);
+                            lock (gate)
+                                return !retired && protection.IsCurrentAdapter(path.Index) &&
+                                    system.BestRouteOnInterface(server, path.Index).UsesAdapter(path.Index, 2);
+                        }
+                        catch (Exception error)
+                        {
+                            stop.ThrowIfCancellationRequested();
+                            if (!(error is IOException || error is InvalidDataException || error is SocketException ||
+                                error is ObjectDisposedException || error is OperationCanceledException)) throw;
+                        }
+                    }
+                }
+                finally
+                {
+                    lock (gate)
+                    {
+                        probing.Remove(server);
+                        if (!retired) protection.ForgetDestinations(new[] { server });
+                        RemoveRoutes(row => row.Equals(route));
+                    }
+                }
+            }
+            return false;
         }
 
         public void ReserveEndpoint(IPAddress endpoint)
@@ -202,7 +278,7 @@ namespace Commutator
             {
                 if (retired) throw new OpenVpnSessionException("Сеанс маршрутизации завершён.");
                 int count;
-                if (IPAddress.IsLoopback(endpoint))
+                if (IPAddress.IsLoopback(endpoint) || probing.Contains(endpoint))
                     throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
 #if FAKEIP
                 if (VirtualAddress(endpoint)) throw new OpenVpnSessionException(RouteNotSelected);
@@ -285,15 +361,6 @@ namespace Commutator
                     }
                 };
             }
-        }
-
-        public async Task StartDnsAsync()
-        {
-            proxy = new SplitDnsProxy(Forwarder);
-            policyAttempted = true;
-            await dnsPolicy.StartAsync();
-            if (!proxy.IsRunning)
-                throw new OpenVpnSessionException("Системный DNS Коммутатора остановился при настройке.");
         }
 
         // Only an administrator can opt a specific profile into a fallback. Never infer
@@ -507,7 +574,7 @@ namespace Commutator
                 return true;
             }
 
-            diagnostics.RecordRoute(DnsFailure.ResolverRouteNotSelected, index, ipv6: false, minimumPrefix: 0, selected: selected);
+            diagnostics.RecordRoute(DnsFailure.ResolverRouteNotSelected, index, address, 0, selected);
             // Capture the first failure and sample a persistent one without reading the whole table on every retry.
             var now = system.Now;
             DateTime last;
@@ -626,6 +693,20 @@ namespace Commutator
             }
         }
 
+        // Snapshot only the resolvers chosen by the active policy. Never probe a
+        // disconnected profile through the physical adapter or bind test answers.
+        internal DnsSelection[] ProbeTargets(RoutingDirections settings)
+        {
+            lock (gate)
+            {
+                if (!policyReady) return Array.Empty<DnsSelection>();
+                return settings.Items.Where(item => item.Enabled).Concat(new[] { policy.Fallback })
+                    .Select(item => policy.DecisionFor(item)).Where(d => d != RoutingDecision.Failed && d.Resolver != null)
+                    .Select(d => Upstream(d.Resolver)).Where(u => u != null).Distinct()
+                    .Select(u => new DnsSelection(u)).ToArray();
+            }
+        }
+
         private static string DnsInterfaces(uint traffic, uint expected, int count, uint? socket)
         {
             return string.Format(CultureInfo.InvariantCulture,
@@ -661,22 +742,18 @@ namespace Commutator
             string connection = decision.Profile != RoutingDirections.Direct ? "VPN подключён" :
                 decision.Reason == RouteReason.Outage ? "VPN недоступен, используется прямой выход" : "Прямой выход";
             string dns = upstream == direct ? "DNS обычной сети" : "DNS VPN";
-            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
-            {
-                deadline.CancelAfter(1200);
-                uint? socketIndex;
-                var result = Forwarder.CheckResolver(selection, deadline.Token, out socketIndex);
-                lock (gate)
-                    if (!policyReady || policy != checkedPolicy) return "Маршрутизация сейчас меняется.";
-                if (stop.IsCancellationRequested || result == DnsForwarder.ProbeResult.Changed)
-                    return "Маршрутизация сейчас меняется.";
-                string interfaces = includeInterfaces ? DnsInterfaces(trafficIndex, upstream.Index,
-                    selection.Servers.Length, socketIndex) : "";
-                if (result == DnsForwarder.ProbeResult.Busy)
-                    return connection + " · " + dns + " обрабатывает другие запросы. Повторите проверку." + interfaces;
-                return connection + " · " + dns + (result == DnsForwarder.ProbeResult.Answered
-                    ? " отвечает." : " не ответил на тестовый запрос.") + interfaces;
-            }
+            uint? socketIndex;
+            var result = Forwarder.CheckResolver(selection, stop, out socketIndex);
+            lock (gate)
+                if (!policyReady || policy != checkedPolicy) return "Маршрутизация сейчас меняется.";
+            if (stop.IsCancellationRequested || result == DnsForwarder.ProbeResult.Changed)
+                return "Маршрутизация сейчас меняется.";
+            string interfaces = includeInterfaces ? DnsInterfaces(trafficIndex, upstream.Index,
+                selection.Servers.Length, socketIndex) : "";
+            if (result == DnsForwarder.ProbeResult.Busy)
+                return connection + " · " + dns + " обрабатывает другие запросы. Повторите проверку." + interfaces;
+            return connection + " · " + dns + (result == DnsForwarder.ProbeResult.Answered
+                ? " отвечает." : " не ответил на тестовый запрос.") + interfaces;
         }
 
         // «Трафик»: the directions each tunnel interface carries, the main interface, and the names
@@ -694,7 +771,34 @@ namespace Commutator
                     if (upstreams.TryGetValue(group.Key, out upstream) && upstream.Index != 0)
                         tunnels[upstream.Index] = String.Join(", ", group.Select(direction => direction.Name));
                 }
-                return new TrafficRoutes { Tunnels = tunnels, Direct = direct.Index, Ready = connected.Count != 0, Name = NameOf };
+                var sampledPolicy = policy;
+                return new TrafficRoutes { Tunnels = tunnels, Direct = direct.Index, Ready = connected.Count != 0,
+#if FAKEIP
+                    ObserveVirtual = (sample, adapters, pid, now) =>
+                    {
+                        lock (gate)
+                            if (policyReady && !retired && policy == sampledPolicy)
+                                SampleVirtualTcp(sample, adapters, pid, now, tunnels);
+                    },
+#endif
+                    Name = NameOf, DnsInterface = address => ObservedDnsInterface(address, sampledPolicy) };
+            }
+        }
+
+        private uint ObservedDnsInterface(IPAddress address, RoutingPolicy sampledPolicy)
+        {
+            lock (gate)
+            {
+                Binding binding;
+                if (!policyReady || policy != sampledPolicy || !bindings.TryGetValue(address, out binding) ||
+                    binding.Queries == null || pendingPaths.Contains(address) || binding.Path == null ||
+                    !binding.Path.Traffic) return 0;
+                // A TCP row carries no hostname. The latest name on a shared IP
+                // may belong to a different application or a different resolver.
+                var names = binding.Dns.LiveNames.Take(2).ToArray();
+                AnswerPath answer;
+                return names.Length == 1 && binding.Queries.TryGetValue(names[0], out answer) && answer.Accepted
+                    ? answer.Index : 0;
             }
         }
 
@@ -775,9 +879,9 @@ namespace Commutator
                         resolver == direct ? "DNS обычной сети" : "DNS VPN";
                     if (selection.ExpectedIndex != 0)
                         reply.Dns += " · интерфейс " + selection.ExpectedIndex;
-                    string query;
+                    AnswerPath query;
                     if (live && binding.Queries != null && binding.Queries.TryGetValue(host, out query))
-                        reply.Query = query;
+                        reply.Query = query.Description;
                 }
                 if (conflict)
                 {
@@ -818,9 +922,54 @@ namespace Commutator
             {
                 if (!policyReady) return new DnsSelection(null, name);
                 if (IsEndpoint(name)) return new DnsSelection(direct, name, true);
-                var decision = policy.DecisionFor(policy.ForName(name));
-                return new DnsSelection(Upstream(decision.Resolver), name, expectedIndex: PathIndex(decision));
+                var direction = policy.ForName(name);
+                var decision = policy.DecisionFor(direction);
+                return new DnsSelection(Upstream(decision.Resolver), name, expectedIndex: PathIndex(decision),
+                    isFallback: direction == policy.Fallback);
             }
+        }
+
+        private bool IsCurrentSelection(DnsSelection selection)
+        {
+            if (policyReady && selection.IsCurrent &&
+                (selection.IsProbe || selection.IsEndpoint == IsEndpoint(selection.Name))) return true;
+            diagnostics.Record(DnsFailure.UpstreamChanged, selection.Upstream.Index);
+            return false;
+        }
+
+        internal bool CanShareAnswer(DnsSelection selection, IPAddress[] addresses)
+        {
+            lock (gate)
+            {
+                if (!IsCurrentSelection(selection)) return false;
+                if (selection.IsEndpoint) return true;
+                // A different name may have blocked the same address while this caller was waiting.
+                foreach (var address in addresses)
+                    if (!IPAddress.IsLoopback(address) && !CanReturnAddress(selection.Name, selection.Upstream, address))
+                        return false;
+                return true;
+            }
+        }
+
+        private bool CanReturnAddress(string name, DnsUpstream upstream, IPAddress address)
+        {
+            Binding binding;
+            if (bindings.TryGetValue(address, out binding) && binding.Dns.HasLiveName(name) &&
+                binding.Path != null && binding.Path.Traffic && !pendingPaths.Contains(address)) return true;
+            var reason = binding == null || !binding.Dns.HasLiveName(name) ? "expired" :
+                pendingPaths.Contains(address) || binding.Path == null ? "pending" :
+                binding.Dns.Resolve(address, policy).Decision == RoutingDecision.Conflict ? "conflict" :
+                binding.Path.Resolver ? "reserved" : "policy";
+            string paths = "";
+            if (reason == "conflict")
+            {
+                var names = binding.Dns.ConflictSample();
+                bool ipv6 = IPPrefix.Host(address).IsIPv6;
+                paths = " namesSampled=" + names.Length + " paths=" + string.Join(",", names.Select(host =>
+                    PathIndex(policy.DecisionFor(policy.ForAddress(address, host), ipv6))).Distinct().OrderBy(i => i));
+            }
+            diagnostics.RecordBlocked(upstream.Index, reason, address, paths);
+            return false;
         }
 
         internal bool CanQuery(DnsSelection selection, DnsServer server)
@@ -828,12 +977,7 @@ namespace Commutator
             lock (gate)
             {
                 var upstream = selection.Upstream;
-                if (!policyReady || !selection.IsCurrent ||
-                    (!selection.IsProbe && selection.IsEndpoint != IsEndpoint(selection.Name)))
-                {
-                    diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
-                    return false;
-                }
+                if (!IsCurrentSelection(selection)) return false;
                 if (server.Index == 0 || server.Index != upstream.Index || !protection.IsCurrentAdapter(server.Index) ||
                     (upstream != direct && (!upstream.Connected || upstream.Index == direct.Index)))
                 {
@@ -900,7 +1044,7 @@ namespace Commutator
                 if (upstream != SelectUpstream(name) || !ReferenceEquals(upstream.Servers, servers))
                 {
                     diagnostics.Record(DnsFailure.UpstreamChanged, upstream.Index);
-                    throw new OpenVpnSessionException("DNS направления недоступен.");
+                    throw new DnsAnswerBlockedException("DNS направления недоступен.");
                 }
 
                 bool endpoint = IsEndpoint(name);
@@ -916,12 +1060,15 @@ namespace Commutator
                     (!endpoint && IPv4LinkLocal.Contains(address))))
                 {
                     diagnostics.Record(DnsFailure.AddressConflict, upstream.Index);
-                    throw new OpenVpnSessionException(RouteNotSelected);
+                    throw new DnsAnswerBlockedException(RouteNotSelected);
                 }
                 if (endpoint)
                     return;
 
                 var now = system.Now;
+                var answer = answeredBy.HasValue ? new AnswerPath {
+                    Index = answeredBy.Value.TunnelQuery == null ? answeredBy.Value.Index : 0
+                } : null;
                 foreach (var address in distinct)
                 {
                     var binding = GetBinding(address);
@@ -929,19 +1076,13 @@ namespace Commutator
                     memory.Sites[address] = binding.Dns;
                     // This evidence belongs to a validated reply, not to the
                     // selected resolver or a socket that failed to bind.
-                    if (answeredBy.HasValue)
+                    if (answer != null)
                     {
-#if FAKEIP
-                        if (binding.Observed == null)
-                            binding.Observed = new Dictionary<string, ReplyEvidence>(StringComparer.OrdinalIgnoreCase);
-                        binding.Observed[name] = new ReplyEvidence {
-                            Resolver = answeredBy.Value.TunnelQuery == null ? answeredBy.Value.Index : 0 };
-#endif
                         if (binding.Queries == null)
-                            binding.Queries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                        binding.Queries[name] = answeredBy.Value.TunnelQuery == null
-                            ? "интерфейс " + answeredBy.Value.Index : "через VPN без отдельного сокета DNS";
+                            binding.Queries = new Dictionary<string, AnswerPath>(StringComparer.OrdinalIgnoreCase);
+                        binding.Queries[name] = answer;
                     }
+                    else if (binding.Queries != null) binding.Queries.Remove(name);
                 }
                 if (distinct.Length != 0)
                 {
@@ -950,18 +1091,10 @@ namespace Commutator
                     CheckConflicts(upstream.Index, distinct, now);
                 }
                 foreach (var address in distinct)
-                {
-                    var path = bindings[address].Path;
-                    if (path == null || !path.Traffic || pendingPaths.Contains(address) || (alternative && path.Index == 0))
-                    {
-                        diagnostics.Record(DnsFailure.AnswerBlocked, upstream.Index);
-                        throw new OpenVpnSessionException(RouteNotSelected);
-                    }
-                }
-#if FAKEIP
-                if (answeredBy.HasValue)
-                    foreach (var address in distinct) bindings[address].Observed[name].Delivered = true;
-#endif
+                    if (!CanReturnAddress(name, upstream, address) ||
+                        (alternative && bindings[address].Path.Index == 0))
+                        throw new DnsAnswerBlockedException(RouteNotSelected);
+                if (answer != null) answer.Accepted = true;
             }
         }
 
@@ -1291,15 +1424,10 @@ namespace Commutator
                 if (!policyReady || now < nextMaintenance)
                     return;
                 nextMaintenance = now.AddSeconds(10);
-#if FAKEIP
-                var tcp = SampleTcp(now);
-#endif
                 if (!bindings.Values.Any(binding => binding.Dns.HasLiveNames))
                     return;
                 // Reuse the maintenance sample. A DNS burst must never trigger a TCP table scan.
-#if !FAKEIP
                 var tcp = system.OpenConnections();
-#endif
                 tcpSampleTime = null;
                 if (tcp == null) return;
                 var open = new HashSet<IPAddress>(tcp);
@@ -1433,8 +1561,22 @@ namespace Commutator
             // Revoke the previous permit first. PublishPaths classifies the final route under the block.
             if (failure == DnsFailure.AnswerRouteNotSelected && DirectIPv6Unreachable(address, index, selected))
                 return false;
-            diagnostics.RecordRoute(failure, index, address.AddressFamily == AddressFamily.InterNetworkV6,
-                minimumPrefix, selected);
+            // A link flap can invalidate hundreds of hosts. Sample one table per
+            // interval, independently of the dedicated resolver diagnostics.
+            RouteTableSnapshot snapshot = null;
+            if (failure == DnsFailure.RouteNotSelected && minimumPrefix == 2 && !resolvers.ContainsKey(address))
+            {
+                var now = system.Now;
+                ManagedRoute expected;
+                if ((now < lastHostSnapshot || now - lastHostSnapshot >= TimeSpan.FromSeconds(5)) &&
+                    TryRoute(address, index, IPPrefix.HostPrefix(address), out expected))
+                {
+                    lastHostSnapshot = now;
+                    snapshot = system.CaptureRouteTable(expected, selected);
+                }
+            }
+            diagnostics.RecordRoute(failure, index, address, minimumPrefix, selected,
+                selected.UsesAdapter(index, minimumPrefix) ? (bool?)false : null, snapshot);
             return false;
         }
 
@@ -1523,23 +1665,13 @@ namespace Commutator
                 throw new OpenVpnSessionException("Не удалось удалить временный маршрут.");
         }
 
-        public async Task StopAsync()
+        public Task StopAsync()
         {
 #if FAKEIP
             lock (gate) DetachVirtualAdapter();
 #endif
-            if (policyAttempted)
-            {
-                await dnsPolicy.RestoreAsync();
-                policyAttempted = false;
-            }
-            if (proxy != null)
-            {
-                var runningProxy = proxy;
-                proxy = null;
-                await runningProxy.StopAsync();
-            }
             RemoveRoutes(route => true);
+            return Task.FromResult(0);
         }
 
         public void RemoveProtection()

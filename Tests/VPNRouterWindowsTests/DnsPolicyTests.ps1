@@ -51,8 +51,9 @@ function Invoke-PolicyTest($Name, $Setup, $Check, [int]$ExitCode = 0) {
     try {
         $policy = $policyType.GetConstructor([type[]]@([string])).Invoke([object[]]@($catalog.PSObject.BaseObject))
         $start = $sessionCommand.Invoke($policy, @($policyType.GetField('StartScript', 'Static,NonPublic').GetRawConstantValue()))
+        $verify = $sessionCommand.Invoke($policy, @($policyType.GetField('VerifyScript', 'Static,NonPublic').GetRawConstantValue()))
         $restore = $sessionCommand.Invoke($policy, @($policyType.GetField('RestoreScript', 'Static,NonPublic').GetRawConstantValue()))
-        $script = $mocks + "`n" + $Setup + "`n" + $Check.Replace('<start>', $start).Replace('<restore>', $restore)
+        $script = $mocks + "`n" + $Setup + "`n" + $Check.Replace('<start>', $start).Replace('<restore>', $restore).Replace('<verify>', $verify)
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
         & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -EncodedCommand $encoded
         if ($LASTEXITCODE -ne $ExitCode) { throw "$Name failed with exit code $LASTEXITCODE (expected $ExitCode)." }
@@ -66,6 +67,24 @@ function Invoke-PolicyTest($Name, $Setup, $Check, [int]$ExitCode = 0) {
         [IO.Directory]::Delete($catalog)
     }
 }
+
+Invoke-PolicyTest 'Resume verifies existing NRPT without replacing the catch-all or losing the original resolver' '' @'
+<start>
+$initial = $own.Name
+$failAdd = $true
+<verify>
+<verify>
+if ($initial -ne $own.Name -or [string]$fixtureRule.NameServers[0] -ne '127.0.0.1') { throw 'NRPT changed on resume' }
+<restore>
+if ($own -or [string]$fixtureRule.NameServers[0] -ne '1.1.1.1') { throw 'Rule was not restored' }
+'@
+
+Invoke-PolicyTest 'Resume rejects a missing catch-all without recreating it' '$fixtureRule = $null' @'
+<start>
+$own = $null
+$failAdd = $true
+<verify>
+'@ 3
 
 Invoke-PolicyTest 'Proton rule goes through the proxy and is restored' '' @'
 <start>

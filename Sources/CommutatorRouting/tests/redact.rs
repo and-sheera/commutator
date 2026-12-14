@@ -15,8 +15,24 @@ fn one(
         hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
         aliases,
         lines: vec![line.to_owned()],
+        keep_diagnostic_ips: false,
     });
     (done.lines.remove(0), done.aliases)
+}
+
+#[test]
+fn diagnostic_fields_preserve_only_requested_ips() {
+    let line = "DNS ip=203.0.113.42 ip=2001:db8::1 peer 198.51.100.8 admin@example.com";
+    let request = |keep_diagnostic_ips| Request {
+        lines: vec![line.to_owned()],
+        keep_diagnostic_ips,
+        ..Default::default()
+    };
+    assert!(!redact(request(false)).lines[0].contains("203.0.113.42"));
+    assert_eq!(
+        redact(request(true)).lines[0],
+        "DNS ip=203.0.113.42 ip=2001:db8::1 peer адрес#1 <скрыто>"
+    );
 }
 
 #[test]

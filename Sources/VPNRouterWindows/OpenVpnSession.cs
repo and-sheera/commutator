@@ -108,10 +108,11 @@ namespace Commutator
         private static readonly uint HalfMask = BitConverter.ToUInt32(new byte[] { 128, 0, 0, 0 }, 0);
 
         internal static async Task<bool> PrepareTunnelsAsync(IEnumerable<RoutingTunnel> tunnels,
-            Action<RoutingTunnel, IPAddress> reserve, Func<bool> isCurrent, CancellationToken stop, int timeoutMs = 30000)
+            Action<RoutingTunnel, IPAddress> reserve, Func<bool> isCurrent, CancellationToken stop, int timeoutMs = 30000,
+            Action<string> trace = null)
         {
-            // The first refresh only starts the handshake query or Xray probe. Keep the
-            // bootstrap guard until we can select the initial routes and DNS together.
+            // Revalidate even engines that started probing while other adapters were pending.
+            // Keep the guard until we can select the initial routes and DNS together.
             var elapsed = Stopwatch.StartNew();
             while (isCurrent())
             {
@@ -124,13 +125,22 @@ namespace Commutator
                     if (tunnel.Endpoints.Count == 0)
                     {
                         if (tunnel.HasExited)
+                        {
+                            tunnel.FinishStartup(trace, "отказ");
                             throw new OpenVpnSessionException(await tunnel.ExitMessageAsync());
+                        }
                         if (elapsed.Elapsed >= TimeSpan.FromSeconds(45))
+                        {
+                            tunnel.FinishStartup(trace, "сервер не выбран");
                             throw new OpenVpnSessionException("OpenVPN не выбрал доступный адрес сервера IPv4.");
+                        }
                         waiting = true;
                     }
                     else if (!tunnel.Upstream.Connected && !tunnel.StartupFailed && elapsed.ElapsedMilliseconds < timeoutMs)
                         waiting = true;
+                    else if (tunnel.Starting)
+                        tunnel.FinishStartup(trace, tunnel.Upstream.Connected ? "готов" :
+                            tunnel.StartupFailed ? "отказ" : "истекло ожидание");
                 }
                 if (!waiting)
                 {
@@ -142,18 +152,101 @@ namespace Commutator
             return false;
         }
 
+        internal static async Task<bool> ConfirmTunnelAsync(RoutingTunnel tunnel, Action<IPAddress> reserve,
+            Func<CancellationToken, Task<bool>> probe, CancellationToken stop, int graceMs = 5000)
+        {
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
+            {
+                if (graceMs > 0) deadline.CancelAfter(graceMs);
+                var token = deadline.Token;
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    tunnel.Refresh(reserve);
+                    while (!tunnel.HasExited)
+                    {
+                        if (tunnel.CanProbe)
+                        {
+                            var path = tunnel.Upstream;
+                            uint gateway = path.NextHop;
+                            var servers = path.AdapterDns.ToArray();
+                            bool answered = await probe(token);
+                            token.ThrowIfCancellationRequested();
+                            tunnel.Refresh(reserve);
+                            if (answered && !tunnel.HasExited && path.Connected &&
+                                path.NextHop == gateway && path.AdapterDns.SequenceEqual(servers)) return true;
+                        }
+                        if (graceMs == 0) break;
+                        await Task.Delay(250, token);
+                        tunnel.Refresh(reserve);
+                    }
+                }
+                catch (OperationCanceledException) { stop.ThrowIfCancellationRequested(); }
+                return false;
+            }
+        }
+
+        internal static async Task<string[]> CheckRetainedAsync(IReadOnlyDictionary<string, RoutingTunnel> tunnels,
+            ISet<string> desired, Func<string, string> fingerprint, Action<RoutingTunnel, IPAddress> reserve,
+            SplitRoutingSession routing, Action<string> trace, CancellationToken stop, int graceMs = 5000)
+        {
+            var restart = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in tunnels)
+            {
+                var tunnel = pair.Value;
+                if (!desired.Contains(pair.Key) || tunnel.HasExited || tunnel.Fingerprint == null ||
+                    fingerprint(pair.Key) != tunnel.Fingerprint)
+                {
+                    restart.Add(pair.Key);
+                    continue;
+                }
+                var wg = tunnel as WireGuardTunnel;
+                if (wg != null) wg.SetTrace(trace);
+                foreach (var address in tunnel.Pinned) reserve(tunnel, address);
+                routing.RestoreHosts(tunnel);
+            }
+            // A silent peer must not consume the recovery window of other VPNs.
+            var results = await Task.WhenAll(tunnels.Where(item => !restart.Contains(item.Key)).Select(async pair =>
+            {
+                var tunnel = pair.Value;
+                bool confirmed = await ConfirmTunnelAsync(tunnel, address => reserve(tunnel, address),
+                    token => routing.ProbeTunnelAsync(pair.Key, tunnel.Upstream, token), stop, graceMs);
+                trace("Восстановление VPN · " + tunnel.GetType().Name + " if=" + tunnel.Index +
+                    (confirmed ? " · ответ DNS подтверждён, туннель сохранён" :
+                    " · связь не подтверждена, перезапуск профиля"));
+                return confirmed ? null : pair.Key;
+            }));
+            restart.UnionWith(results.Where(profile => profile != null));
+            return restart.ToArray();
+        }
+
         public static async Task RunDirectionsAsync(string catalog, VpnProfiles profiles, RoutingUpdates updates, CancellationToken stop,
             Action<string, string[]> showStatus)
         {
             using (var identity = WindowsIdentity.GetCurrent())
                 if (!identity.IsSystem)
                     throw new OpenVpnSessionException("Для настройки DNS и маршрутов нужны права службы Коммутатора.");
+            var elapsed = Stopwatch.StartNew();
+            var stage = Stopwatch.StartNew();
+            Action<string> completed = name =>
+            {
+                updates.Trace("Запуск · " + name + " · этап=" + stage.ElapsedMilliseconds +
+                    " мс всего=" + elapsed.ElapsedMilliseconds + " мс");
+                stage.Restart();
+            };
             bool privateEngines = File.Exists(Path.Combine(catalog, "private-engines"));
             if (privateEngines)
             {
                 Environment.SetEnvironmentVariable("OPENSSL_MODULES", Path.Combine(catalog, "OpenVPN"));
                 if (updates.Current.TunnelProfiles.Any(profile => !VpnProfiles.IsWireGuard(profile) && !VpnProfiles.IsXray(profile)))
-                    await RestorePrivateAdaptersAsync(catalog, stop);
+                {
+                    await EnsurePrivateAdaptersAsync(catalog, Tunnel.AdapterNames, () =>
+                    {
+                        updates.Trace("Восстановление адаптеров TAP");
+                        return RestorePrivateAdaptersAsync(catalog, stop);
+                    }, stop);
+                    completed("подготовка TAP");
+                }
             }
             var baseline = WindowsIPv4.ReadRoutes();
             var gateways = CheckBaseline(baseline);
@@ -163,8 +256,7 @@ namespace Commutator
             var cleanedAdapters = new Dictionary<uint, RoutingTunnel>();
             var wintunNames = Enumerable.Range(1, RoutingDirections.MaxDirections).Select(number => number == 1 ? PersonalAdapter :
                 number == 2 ? WorkAdapter : "Commutator " + number.ToString(CultureInfo.InvariantCulture)).ToArray();
-            var tapNames = Enumerable.Range(1, RoutingDirections.MaxDirections).Select(number => number == 1 ? "Commutator TAP" :
-                "Commutator TAP " + number.ToString(CultureInfo.InvariantCulture)).ToArray();
+            var tapNames = Enumerable.Range(1, RoutingDirections.MaxDirections).Select(TapName).ToArray();
             bool useTap = false;
             string amnezia = WireGuardTunnel.InstalledExecutable(catalog);
             string xray = null;
@@ -180,10 +272,12 @@ namespace Commutator
                 bool udpOnly = tunnel is WireGuardTunnel;
                 string executable = udpOnly ? amnezia : tunnel is XrayTunnel ? xray : openVpn;
                 tunnel.Endpoints.Add(endpoint, routing.ReserveTransport(new TransportPermission(executable, endpoint, udpOnly)));
+                updates.Trace("Сервер VPN · " + tunnel.GetType().Name + " ip=" + endpoint);
             };
-            Func<string, Task<RoutingTunnel>> startTunnel = async profile =>
+            bool configured = false;
+            Func<string, CancellationToken, Task<RoutingTunnel>> launch = async (profile, token) =>
             {
-                stop.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
                 // Taken before the profile is read: a change made meanwhile restarts it once more.
                 startedFingerprints[profile] = profiles.Fingerprint(profile);
                 if (VpnProfiles.IsXray(profile))
@@ -191,26 +285,28 @@ namespace Commutator
                     XrayProfile config;
                     if (!subscriptionProfiles.TryGetValue(profile, out config))
                         config = profiles.ReadXray(profile);
-                    var endpoint = routing.ResolveEndpoints(config.Host, stop).First();
-                    var download = config.DownloadHost == null ? null : routing.ResolveEndpoints(config.DownloadHost, stop).First();
+                    var endpoint = routing.ResolveEndpoints(config.Host, token).First();
+                    var download = config.DownloadHost == null ? null : routing.ResolveEndpoints(config.DownloadHost, token).First();
                     var xrayTunnel = new XrayTunnel(profiles);
                     pendingCleanup.Add(xrayTunnel);
                     reserve(xrayTunnel, endpoint);
                     if (download != null)
                         reserve(xrayTunnel, download);
-                    await xrayTunnel.StartAsync(xray, config, endpoint, download, gateways[0].InterfaceIndex, stop);
-                    cleanedAdapters[xrayTunnel.Index] = xrayTunnel;
+                    await xrayTunnel.StartAsync(xray, config, endpoint, download, gateways[0].InterfaceIndex, token, pendingCleanup);
+                    lock (cleanedAdapters) cleanedAdapters[xrayTunnel.Index] = xrayTunnel;
                     return xrayTunnel;
                 }
                 if (VpnProfiles.IsWireGuard(profile))
                 {
                     var config = profiles.ReadWireGuard(profile);
-                    var endpoint = routing.ResolveEndpoints(config.Host, stop).First();
-                    var wireGuard = new WireGuardTunnel(catalog);
+                    var wireGuard = new WireGuardTunnel(catalog, updates.Trace);
+                    var endpoint = routing.ResolveEndpoints(config.Host, token, wireGuard).First();
+                    wireGuard.ReserveAddresses(config.Addresses, pendingCleanup);
                     pendingCleanup.Add(wireGuard);
                     reserve(wireGuard, endpoint);
-                    await wireGuard.StartAsync(amnezia, config, endpoint, stop);
-                    cleanedAdapters[wireGuard.Index] = wireGuard;
+                    // StartService itself can block before the first adapter poll.
+                    await Task.Run(() => wireGuard.StartAsync(amnezia, config, endpoint, token), token);
+                    lock (cleanedAdapters) cleanedAdapters[wireGuard.Index] = wireGuard;
                     return wireGuard;
                 }
                 var existing = Tunnel.AdapterNames();
@@ -220,8 +316,8 @@ namespace Commutator
                     throw new OpenVpnSessionException("Подготовьте дополнительный свободный адаптер OpenVPN для Коммутатора.");
                 var tunnel = new Tunnel(adapter, useTap);
                 pendingCleanup.Add(tunnel);
-                cleanedAdapters[tunnel.Index] = tunnel;
-                Func<string, IPAddress[]> resolve = host => routing.ResolveEndpoints(host, stop);
+                lock (cleanedAdapters) cleanedAdapters[tunnel.Index] = tunnel;
+                Func<string, IPAddress[]> resolve = host => routing.ResolveEndpoints(host, token, tunnel);
                 Action<IPAddress> reserveEndpoint = endpoint => reserve(tunnel, endpoint);
                 bool trusted = Path.IsPathRooted(profile);
                 IPv4Network[] networks;
@@ -229,22 +325,31 @@ namespace Commutator
                     : profiles.Prepare(profile, tunnel.RuntimeDirectories, resolve, out networks, reserveEndpoint);
                 string workingDirectory = trusted ? Path.GetDirectoryName(profile) : Path.GetDirectoryName(path);
                 string log = profiles.CreateRuntimeLog(tunnel.RuntimeDirectories);
-                await tunnel.StartAsync(path, workingDirectory, log, networks, servicePid, openVpn, stop);
+                await tunnel.StartAsync(path, workingDirectory, log, networks, servicePid, openVpn, token);
                 return tunnel;
+            };
+            Func<string, CancellationToken, Task<RoutingTunnel>> startTunnel = async (profile, token) =>
+            {
+                var timer = Stopwatch.StartNew();
+                try
+                {
+                    var engine = await launch(profile, token);
+                    if (!configured)
+                        engine.EngineStarted(timer, updates.Trace);
+                    return engine;
+                }
+                catch (Exception error)
+                {
+                    string kind = VpnProfiles.IsXray(profile) ? "Xray" :
+                        VpnProfiles.IsWireGuard(profile) ? "AmneziaWG/WireGuard" : "OpenVPN";
+                    updates.Trace("Запуск · " + kind + " · " + error.GetType().Name +
+                        " · запуск=" + timer.ElapsedMilliseconds + " мс");
+                    throw;
+                }
             };
             Func<RoutingTunnel, Task> stopTunnel = async tunnel =>
             {
-                tunnel.SignalStop();
-                await tunnel.WaitForExitAsync();
-                if (tunnel.WasRequested && !tunnel.IsRestored())
-                    throw new OpenVpnSessionException("Не удалось подтвердить восстановление адаптера VPN.");
-                foreach (var endpoint in tunnel.Endpoints.ToArray())
-                {
-                    endpoint.Value();
-                    tunnel.Endpoints.Remove(endpoint.Key);
-                }
-                VpnProfiles.ClearRuntimeDirectories(tunnel.RuntimeDirectories);
-                tunnel.Dispose();
+                await tunnel.StopAsync(updates.Trace);
                 pendingCleanup.Remove(tunnel);
             };
             Func<Task> stopOrphans = async () =>
@@ -261,10 +366,13 @@ namespace Commutator
                 new KeyValuePair<string, DnsUpstream>(pair.Key, pair.Value.Upstream));
 
             ExceptionDispatchInfo failure = null;
-            bool configured = false;
+            var polling = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            Task monitor = null;
             try
             {
                 updates.BeginSession(routing);
+                completed("подготовка маршрутизации и фильтров");
+                updates.Trace("Защита сеанса установлена · запуск туннелей");
                 RoutingDirections applied = null;
                 string applicationError = null;
                 while (!stop.IsCancellationRequested && !updates.Stopping)
@@ -324,10 +432,29 @@ namespace Commutator
                                 }
                                 openVpn = executable;
                             }
+                            if (updates.Handoff.Owned)
+                            {
+                                if (!updates.ConfirmStartup()) break;
+                                // Renew all transport permissions before waiting on any engine.
+                                updates.Handoff.Take((profile, tunnel) =>
+                                {
+                                    // A replacement may get the same TAP index. Its
+                                    // baseline must also predate the first VPN.
+                                    baseline = baseline.Where(row => row.InterfaceIndex != tunnel.Index)
+                                        .Concat(tunnel.OriginalRoutes).ToArray();
+                                    pendingCleanup.Add(tunnel);
+                                    cleanedAdapters[tunnel.Index] = tunnel;
+                                    startedFingerprints[profile] = tunnel.Fingerprint;
+                                    pool.Adopt(profile, tunnel);
+                                });
+                                changedProfiles.UnionWith(await CheckRetainedAsync(pool.Items, desired, profiles.Fingerprint,
+                                    reserve, routing, updates.Trace, stop));
+                                if (!updates.ConfirmStartup()) break;
+                            }
                             if (configured && (changedProfiles.Count != 0 || pool.Items.Keys.Any(profile => !desired.Contains(profile))))
                                 routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key) && !changedProfiles.Contains(pair.Key)));
                             bool complete = await pool.ApplyAsync(desired, startTunnel, stopTunnel, changedProfiles,
-                                configured ? null : beforeDnsRetry);
+                                configured ? null : beforeDnsRetry, stop);
                             if (!configured)
                             {
                                 Func<bool> current = () => settings == updates.Current && !updates.Stopping;
@@ -336,16 +463,32 @@ namespace Commutator
                                     foreach (var tunnel in pool.Items.Values)
                                         tunnel.Refresh(address => reserve(tunnel, address));
                                 };
-                                if (!await PrepareTunnelsAsync(pool.Items.Values, reserve, current, stop) ||
-                                    !await routing.ConfigureInitialAsync(settings, paths(), current, stop, refresh))
+                                completed("запуск процессов VPN");
+                                if (!await PrepareTunnelsAsync(pool.Items.Values, reserve, current, stop, trace: updates.Trace))
                                 {
                                     await stopOrphans();
                                     continue;
                                 }
+                                completed("проверка туннелей");
+                                await updates.DnsReady;
+                                completed("ожидание системного DNS");
+                                if (!updates.ConfirmStartup()) break;
+                                if (!await routing.ConfigureInitialAsync(settings, paths(), current, stop, refresh))
+                                {
+                                    await stopOrphans();
+                                    continue;
+                                }
+                                completed("проверка маршрутов");
 #if FAKEIP
                                 routing.EnsureVirtualAdapter(stop);
+                                completed("подготовка FakeIP");
 #endif
-                                await routing.StartDnsAsync();
+                                if (!updates.ConfirmStartup()) break;
+                                if (!updates.ActivateDns(routing, settings))
+                                {
+                                    await stopOrphans();
+                                    continue;
+                                }
                             }
                             else
                             {
@@ -360,6 +503,7 @@ namespace Commutator
                             if (!configured || stop.IsCancellationRequested)
                                 throw;
                             applicationError = FailureMessage(error);
+                            updates.Trace("Ошибка применения настроек · " + RoutingJournal.Error(error));
                             // A failed new tunnel never grants access via a different direction.
                             var retained = new HashSet<string>(settings.TunnelProfiles, StringComparer.OrdinalIgnoreCase);
                             routing.Configure(settings, paths().Where(pair => retained.Contains(pair.Key)));
@@ -367,11 +511,13 @@ namespace Commutator
                         await stopOrphans();
                         applied = settings;
                         updates.Applied = applied;
+                        if (monitor == null)
+                            monitor = Task.Run(() => new ResolverMonitor().RunAsync(routing, updates, polling.Token));
                         updates.XrayChecks = pool.Items.Where(pair => pair.Value is XrayTunnel)
                             .ToDictionary(pair => pair.Key, pair => (XrayTunnel)pair.Value, StringComparer.OrdinalIgnoreCase);
                     }
 
-                    if (!routing.IsRunning)
+                    if (!routing.DnsPathsReady || !updates.Dns.Ready || updates.Dns.Current == null)
                         throw new OpenVpnSessionException("Системный DNS Коммутатора остановился.");
                     bool changed = false;
                     var states = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -381,8 +527,13 @@ namespace Commutator
                         if (!applied.TunnelProfiles.Contains(pair.Key, StringComparer.OrdinalIgnoreCase))
                             continue;
                         var tunnel = pair.Value;
-                        changed |= tunnel.Refresh(address => reserve(tunnel, address));
+                        bool transition = tunnel.Refresh(address => reserve(tunnel, address));
+                        changed |= transition;
                         var wireGuard = tunnel as WireGuardTunnel;
+                        if (transition)
+                            updates.Trace("Туннель " + tunnel.GetType().Name + " if=" + tunnel.Index +
+                                " подключён=" + tunnel.Upstream.Connected + " завершён=" + tunnel.HasExited +
+                                (wireGuard == null ? "" : wireGuard.HandshakeStatus));
                         if (wireGuard != null) wireGuard.ReportAddressFailure(updates.Diagnostics);
                         states[pair.Key] = tunnel.Upstream.Connected ? "Подключён" : tunnel.HasExited
                             ? await tunnel.ExitMessageAsync() : tunnel.DisconnectedMessage;
@@ -453,10 +604,16 @@ namespace Commutator
             catch (Exception error)
             {
                 if (!(error is OperationCanceledException) || !stop.IsCancellationRequested)
+                {
+                    updates.Trace("Ошибка маршрутизации · " + RoutingJournal.Error(error));
                     failure = ExceptionDispatchInfo.Capture(error);
+                }
             }
+            polling.Cancel();
             try { updates.EndSession(); }
             catch (OpenVpnSessionException error) { failure = ExceptionDispatchInfo.Capture(error); }
+            if (monitor != null) await monitor;
+            polling.Dispose();
             if (failure != null && configured && updates.Session == null && !updates.Stopping && !stop.IsCancellationRequested)
             {
                 updates.InitialPolicy.TrySetResult(false);
@@ -469,16 +626,35 @@ namespace Commutator
                 catch (OperationCanceledException) { }
             }
 
+            // Windows can briefly list a server route without selecting it.
+            // Let the regular guarded endpoint retry reuse the same engines.
+            bool retryPin = !configured && failure != null && failure.SourceException is VpnEndpointRoutePendingException;
+            var preserve = pool.Items.Where(pair => (updates.KeepTunnels && failure == null || retryPin) &&
+                (configured || pair.Value.OriginalRoutes != null) && !(pair.Value is XrayTunnel) &&
+                !pair.Value.HasExited && (pair.Value.Endpoints.Count != 0 || pair.Value.Pinned.Length != 0) &&
+                startedFingerprints[pair.Key] != null)
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
             Func<Task> cleanup = async () =>
             {
+                updates.Trace("Очистка · снятие разрешений · туннелей=" + pendingCleanup.Count);
                 updates.EndSession();
-                foreach (var tunnel in pendingCleanup)
+                var closing = pendingCleanup.Except(preserve.Values).ToArray();
+                foreach (var tunnel in closing)
                     tunnel.SignalStop();
-                foreach (var tunnel in pendingCleanup.ToArray())
+                foreach (var tunnel in closing)
                     await stopTunnel(tunnel);
+                await updates.Dns.Drained;
+                updates.Trace("Очистка · прежние запросы DNS завершены, удаление маршрутов");
                 await routing.StopAsync();
-                VerifyCleanup(baseline, gateways, cleanedAdapters.Values.Where(tunnel => tunnel.WasRequested).ToArray(),
+                updates.Trace("Очистка · проверка таблицы маршрутов и адаптеров");
+                VerifyCleanup(baseline, gateways, cleanedAdapters.Values.Except(preserve.Values).Where(tunnel => tunnel.WasRequested).ToArray(),
                     WindowsIPv4.ReadRoutes());
+                foreach (var pair in preserve)
+                {
+                    updates.Handoff.Save(pair.Key, pair.Value, startedFingerprints[pair.Key], baseline, gateways);
+                    pendingCleanup.Remove(pair.Value);
+                    updates.Trace("Пауза VPN · " + pair.Value.GetType().Name + " if=" + pair.Value.Index);
+                }
             };
             try { await cleanup(); }
             catch (Exception error)
@@ -499,6 +675,31 @@ namespace Commutator
             if (error is TimeoutException)
                 return "Служба OpenVPN не ответила. Проверьте, что она запущена.";
             return "Ошибка Windows при работе с VPN (0x" + error.HResult.ToString("X8") + ").";
+        }
+
+        private static string TapName(int number)
+        {
+            return number == 1 ? "Commutator TAP" : "Commutator TAP " + number.ToString(CultureInfo.InvariantCulture);
+        }
+
+        internal static Task EnsurePrivateAdaptersAsync(string catalog, Func<HashSet<string>> adapterNames,
+            Func<Task> repair, CancellationToken stop)
+        {
+            stop.ThrowIfCancellationRequested();
+            // Mirror Restore-CommutatorTapAdapters' no-op case only. The installer
+            // still owns creation and repair. Tunnel checks identity and DNS on use.
+            int count;
+            string marker = Path.Combine(catalog, "private-engines");
+            if (File.Exists(marker) && File.Exists(Path.Combine(catalog, "OpenVPN", "tapctl.exe")) &&
+                int.TryParse(File.ReadAllText(marker), NumberStyles.Integer, CultureInfo.InvariantCulture, out count) &&
+                count >= 1 && count <= RoutingDirections.MaxDirections)
+            {
+                var existing = adapterNames();
+                if (Enumerable.Range(1, count).Select(TapName).All(existing.Contains))
+                    return Task.FromResult(true);
+            }
+            stop.ThrowIfCancellationRequested();
+            return repair();
         }
 
         private static async Task RestorePrivateAdaptersAsync(string catalog, CancellationToken stop)
@@ -530,7 +731,6 @@ namespace Commutator
             private NamedPipeClientStream pipe;
             private VpnProcess process;
             private OpenVpnTapDns privateTapDns;
-            private CancellationTokenRegistration stopRegistration;
             private OpenVpnRuleReader ruleReader;
             public string AdapterName { get { return adapterName; } }
             private Task<string> Finished { get; set; }
@@ -557,7 +757,8 @@ namespace Commutator
                 Upstream.ServerRules = ruleReader.Rules;
                 string eventName = VpnProfiles.OpenVpnStopEvent(log);
                 exit = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
-                stopRegistration = stop.Register(() => exit.Set());
+                // Session cancellation revokes routing. Only the engine owner
+                // signals exit, after it has decided whether to keep this TAP.
                 if (stop.IsCancellationRequested)
                 {
                     Finished = Task.FromResult<string>(null);
@@ -741,7 +942,6 @@ namespace Commutator
 
             public override void Dispose()
             {
-                stopRegistration.Dispose();
                 if (pipe != null)
                     pipe.Dispose();
                 if (process != null)
@@ -819,8 +1019,8 @@ namespace Commutator
         internal static void VerifyCleanup(IPv4Route[] baseline, IPv4Route[] gateways, RoutingTunnel[] tunnels, IPv4Route[] routes)
         {
             // Windows owns the physical default routes and may replace them while we stop the VPN.
-            bool tunnelRoutesRemain = routes.Any(route => tunnels.Any(tunnel => tunnel.Index == route.InterfaceIndex) &&
-                !baseline.Any(previous => SameRoute(route, previous)));
+            bool tunnelRoutesRemain = routes.Any(route => tunnels.Any(tunnel => tunnel.Index == route.InterfaceIndex &&
+                !(tunnel.OriginalRoutes ?? baseline).Any(previous => SameRoute(route, previous))));
             if (HasTunnelRoutes(routes, gateways) || tunnelRoutesRemain || tunnels.Any(tunnel => !tunnel.IsRestored()))
                 throw new OpenVpnSessionException("Не удалось подтвердить восстановление маршрутов IPv4 и DNS.");
         }

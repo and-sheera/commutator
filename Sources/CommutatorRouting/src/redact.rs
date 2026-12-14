@@ -25,6 +25,9 @@ pub struct Request {
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
     pub lines: Vec<String>,
+    /// Temporary Windows diagnostics: retain only the explicit ip= fields.
+    #[serde(default)]
+    pub keep_diagnostic_ips: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -46,12 +49,17 @@ pub fn redact(request: Request) -> Redacted {
     let lines = request
         .lines
         .iter()
-        .map(|line| redact_line(line, &hosts, &mut aliases))
+        .map(|line| redact_line(line, &hosts, &mut aliases, request.keep_diagnostic_ips))
         .collect();
     Redacted { lines, aliases }
 }
 
-fn redact_line(line: &str, hosts: &[String], aliases: &mut BTreeMap<String, String>) -> String {
+fn redact_line(
+    line: &str,
+    hosts: &[String],
+    aliases: &mut BTreeMap<String, String>,
+    keep_ips: bool,
+) -> String {
     let mut text: Vec<char> = line.chars().collect();
     text = splice(&text, emails(&text), |_| Some(HIDDEN.into()));
     text = splice(&text, fields(&text), |_| Some(HIDDEN.into()));
@@ -64,11 +72,17 @@ fn redact_line(line: &str, hosts: &[String], aliases: &mut BTreeMap<String, Stri
             text = splice(&text, found, |_| Some(alias.clone()));
         }
     }
-    text = splice(&text, ipv6(&text), |token| {
+    let filtered = |text: &[char], mut spans: Vec<(usize, usize)>| {
+        if keep_ips {
+            spans.retain(|&(start, _)| !text[..start].ends_with(&[' ', 'i', 'p', '=']));
+        }
+        spans
+    };
+    text = splice(&text, filtered(&text, ipv6(&text)), |token| {
         let address: Ipv6Addr = token.parse().ok()?;
         (!kept(IpAddr::V6(address))).then(|| alias(aliases, &address.to_string(), "адрес"))
     });
-    text = splice(&text, ipv4(&text), |token| {
+    text = splice(&text, filtered(&text, ipv4(&text)), |token| {
         let address: Ipv4Addr = token.parse().ok()?;
         (!kept(IpAddr::V4(address))).then(|| alias(aliases, &address.to_string(), "адрес"))
     });

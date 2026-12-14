@@ -27,6 +27,7 @@ namespace Commutator
     internal sealed class DnsQuestion
     {
         private readonly int type;
+        public int QueryType { get { return type; } }
         public string Name { get; private set; }
 
         private DnsQuestion(string name, int type)

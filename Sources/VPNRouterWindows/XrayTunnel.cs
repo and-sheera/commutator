@@ -27,7 +27,9 @@ namespace Commutator
         private VpnProcess process;
         public string ProfileFingerprint { get; private set; }
 
-        public XrayTunnel(VpnProfiles profiles) { this.profiles = profiles; }
+        public XrayTunnel(VpnProfiles profiles) { this.profiles = profiles; Protocol = "Xray"; }
+
+        protected override void StartChecking() { Refresh(null); }
 
         // The service tests stand a SOCKS door of their own in for the engine's.
         internal XrayTunnel(int probePort, string user, string password)
@@ -47,7 +49,7 @@ namespace Commutator
         }
 
         public async Task StartAsync(string executable, XrayProfile profile, IPAddress endpoint, IPAddress download,
-            uint networkIndex, CancellationToken stop)
+            uint networkIndex, CancellationToken stop, System.Collections.Generic.IEnumerable<RoutingTunnel> pending)
         {
             stop.ThrowIfCancellationRequested();
             ProfileFingerprint = profile.Fingerprint;
@@ -57,19 +59,30 @@ namespace Commutator
             if (physical == null)
                 throw new OpenVpnSessionException("Не найден адаптер обычной сети для Xray.");
             var occupied = adapters.SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses.Select(entry => entry.Address))
+                .Concat(pending.SelectMany(item => item.ReservedAddresses))
                 .ToArray();
             // Allocate a /30 per tunnel, in the same benchmarking range as the macOS implementation.
             var address = Enumerable.Range(0, 16384).Select(slot => new IPAddress(new byte[]
                 { 198, 18, (byte)(slot / 64), (byte)(slot % 64 * 4 + 1) })).FirstOrDefault(candidate => !occupied.Contains(candidate));
             if (address == null)
                 throw new OpenVpnSessionException("Не удалось выделить адрес туннеля Xray.");
-            var listener = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true };
-            try
+            ReservedAddresses = new[] { address };
+            // The previous Xray may not yet be listening on its assigned loopback port.
+            var reserved = pending.OfType<XrayTunnel>().Select(item => item.probePort).ToArray();
+            for (int attempt = 0; attempt < 16; ++attempt)
             {
-                listener.Start();
-                probePort = ((IPEndPoint)listener.LocalEndpoint).Port;
+                var listener = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true };
+                try
+                {
+                    listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    if (reserved.Contains(port)) continue;
+                    probePort = port;
+                    break;
+                }
+                finally { listener.Stop(); }
             }
-            finally { listener.Stop(); }
+            if (probePort == 0) throw new OpenVpnSessionException("Не удалось выделить локальный порт Xray.");
             string config = Path.Combine(profiles.CreateRuntimeDirectory(RuntimeDirectories), RuntimeConfigFile);
             File.WriteAllText(config, profile.RuntimeConfig(endpoint, name, physical.Name, address, probePort, user, password, download),
                 OpenVpnProfile.Utf8);

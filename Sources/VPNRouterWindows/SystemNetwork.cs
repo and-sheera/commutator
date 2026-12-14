@@ -13,6 +13,7 @@ namespace Commutator
     internal static class SystemNetwork
     {
         private const string ServiceKey = @"SYSTEM\CurrentControlSet\Services\CommutatorRouting";
+        private static readonly IPPrefix LinkLocal = new IPPrefix(System.Net.IPAddress.Parse("169.254.0.0"), 16);
 
         public static RoutingCheckpoint Checkpoint()
         {
@@ -49,35 +50,87 @@ namespace Commutator
             });
         }
 
-        public static string Identity()
+        // WLAN 4003 has no adapter ID. Never attribute a reset to Ethernet or
+        // choose between multiple connected radios. Windows also enumerates
+        // inactive virtual adapters with the same interface type.
+        public static bool HasSingleWifiGateway()
         {
+            string facts;
+            bool singleWifi;
+            return Identity(out facts, false, out singleWifi) != null && singleWifi;
+        }
+
+        public static string Identity(out string facts, bool requireReady = false)
+        {
+            bool singleWifi;
+            return Identity(out facts, requireReady, out singleWifi);
+        }
+
+        private static string Identity(out string facts, bool requireReady, out bool singleWifi)
+        {
+            singleWifi = false;
             try
             {
                 var gateways = WindowsIPv4.ReadRoutes().Where(route => route.Destination == 0 && route.Mask == 0 && route.NextHop != 0)
                     .ToArray();
+                facts = "шлюзов IPv4=" + gateways.Length + " " + string.Join(" ", gateways.Take(8).Select(route =>
+                    "if=" + route.InterfaceIndex + " ip=" + new System.Net.IPAddress((long)route.NextHop) + " metric=" + route.Metric1));
                 if (gateways.Length != 1)
                     return null;
                 var gateway = gateways[0];
-                var adapter = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(candidate =>
+                var adapters = NetworkInterface.GetAllNetworkInterfaces();
+                var adapter = adapters.FirstOrDefault(candidate =>
                     candidate.Supports(NetworkInterfaceComponent.IPv4) &&
                     candidate.GetIPProperties().GetIPv4Properties().Index == gateway.InterfaceIndex);
                 if (adapter == null)
+                {
+                    facts += " · адаптер не найден";
                     return null;
+                }
+                singleWifi = adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 &&
+                    adapter.OperationalStatus == OperationalStatus.Up &&
+                    adapters.Count(item => item.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 &&
+                        item.OperationalStatus == OperationalStatus.Up) == 1;
                 var properties = adapter.GetIPProperties();
                 var addresses = properties.UnicastAddresses.Where(item => item.Address.AddressFamily == AddressFamily.InterNetwork)
-                    .Select(item => item.Address + "/" + item.PrefixLength.ToString(CultureInfo.InvariantCulture));
-                var dns = WindowsIPv4.DnsServers(properties).Select(address => address.ToString());
+                    .Select(item => item.Address + "/" + item.PrefixLength.ToString(CultureInfo.InvariantCulture)).ToArray();
+                var dns = WindowsIPv4.DnsServers(properties).Select(address => address.ToString()).ToArray();
                 // Direct IPv6 leaves through this gateway, so a new one is a new network too.
                 var gateway6 = WindowsIPv4.Gateway6(gateway.InterfaceIndex);
                 // Retry the network snapshot when a failed lookup recovers, even on an IPv4-only network.
                 string path6 = gateway6.Error.HasValue ? "?" : gateway6.Missing ? "-" : gateway6.NextHop.ToString();
+                facts += " · " + adapter.NetworkInterfaceType + " " + adapter.OperationalStatus +
+                    " · адреса " + string.Join(" ", addresses.Take(8).Select(a => "ip=" + a)) +
+                    " · DNS " + string.Join(" ", dns.Take(8).Select(a => "ip=" + a)) +
+                    " · шлюз IPv6 " + (gateway6.Error.HasValue ? "код=" + gateway6.Error : "ip=" + path6);
+                if (requireReady)
+                {
+                    if (adapter.OperationalStatus != OperationalStatus.Up ||
+                        !properties.UnicastAddresses.Any(item => item.Address.AddressFamily == AddressFamily.InterNetwork &&
+                            item.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred &&
+                            !LinkLocal.Contains(item.Address) && !System.Net.IPAddress.IsLoopback(item.Address)))
+                    {
+                        facts += " · нет готового адреса IPv4";
+                        return null;
+                    }
+                    var route = WindowsIPv4.BestRouteOnInterface(new System.Net.IPAddress((long)gateway.NextHop),
+                        gateway.InterfaceIndex);
+                    if (!route.UsesAdapter(gateway.InterfaceIndex))
+                    {
+                        facts += " · путь к шлюзу не подтверждён · код=" + route.Code;
+                        return null;
+                    }
+                }
                 return string.Join(" ", new[] { gateway.InterfaceIndex.ToString(CultureInfo.InvariantCulture),
                     gateway.NextHop.ToString(CultureInfo.InvariantCulture), path6 }
                     .Concat(addresses.OrderBy(item => item, StringComparer.Ordinal))
                     .Concat(dns.OrderBy(item => item, StringComparer.Ordinal)));
             }
-            catch (NetworkInformationException) { return null; }
-            catch (System.ComponentModel.Win32Exception) { return null; }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                facts = "не удалось прочитать параметры сети · " + RoutingJournal.Error(error);
+                return null;
+            }
         }
 
         // This boot, as StoredState.currentBoot on the Mac. A volatile key lives until Windows

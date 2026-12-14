@@ -89,7 +89,7 @@ namespace Commutator
             WindowsIPv4.AddVirtualNetwork(occupied, half, false);
             if (occupied.Count != 3) throw new Exception("Ignored another adapter's split default");
             using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, IPAddress.Parse("203.0.113.42"))))
+                socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, IPAddress.Parse("203.0.113.42"))))
             {
                 trial.Configure(11);
                 var session = trial.Session;
@@ -114,7 +114,7 @@ namespace Commutator
             var real = IPAddress.Parse("203.0.113.42");
             using (var wire = new LoopbackTransport(real, true))
             using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+                socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, real)))
             {
                 trial.Configure(11);
                 var session = trial.Session;
@@ -218,7 +218,7 @@ namespace Commutator
             using (var device = new VirtualWintun(ring))
             using (var wire = new LoopbackTransport(real, true))
             using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+                socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, real)))
             {
                 trial.Configure(11);
                 var session = trial.Session;
@@ -263,8 +263,20 @@ namespace Commutator
                 Equal("44", ReadSegment(reader, ring, b, 16, 1).Last().ToString());
                 CheckStats(trial, "FakeIpStats", "tcp=2", "sentBytes=2", "receivedBytes=2");
                 var local = wire.Local(1);
-                session.ObserveTcp(new[] { Tuple.Create(local, new IPEndPoint(real, 443)) },
-                    new Dictionary<IPAddress, uint> { { local.Address, 7 } }, trial.Network.Clock);
+                var monitor = new TrafficMonitor(null, () => new[] { new TrafficAdapter {
+                    Addresses = new[] { local.Address }, Supports = family => true,
+                    IPv4Index = () => 7, IPv6Index = () => 7 } }, null, 123);
+                var routes = session.TrafficRoutes(Array.Empty<RoutingDirection>());
+                var sample = new TcpSample();
+                sample.Rows.Add(new TrafficConnection { Local = local.Address, LocalPort = local.Port,
+                    Remote = real, Port = 443, Established = true, Pid = 123 });
+                sample.Rows.Add(new TrafficConnection { Local = local.Address, LocalPort = local.Port,
+                    Remote = real, Port = 8443, Established = true, Pid = 123 });
+                var statistics = new TcpStatistics();
+                Equal("0", monitor.Sample(sample, routes, trial.Network.Clock, statistics, null).Length.ToString());
+                monitor.Sample(new TcpSample { IPv4 = false, IPv6 = false }, routes, trial.Network.Clock, statistics, null);
+                monitor.Sample(sample, routes, trial.Network.Clock, statistics, null);
+                CheckStats(trial, "TcpStats", "interface=7", "connections=1");
                 CheckStats(trial, "TcpPaths", "fakeIp=1", "ambiguous=0", "matched=1");
                 ring.Input.Enqueue(Segment(a, 103, first + 1, 16));
                 reader.Poll();
@@ -316,7 +328,7 @@ namespace Commutator
             using (var resume = new ManualResetEventSlim())
             using (var finished = new ManualResetEventSlim())
             using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+                socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, real)))
             {
                 trial.Configure(11);
                 var session = trial.Session;
@@ -368,7 +380,7 @@ namespace Commutator
                 using (var device = new VirtualWintun(ring))
                 using (var wire = new LoopbackTransport(real, false))
                 using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                    socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+                    socketQuery: (server, index, request, tcp, stop, progress) => AnswerWithAddress(request, real)))
                 {
                     trial.Configure(11);
                     var session = trial.Session;

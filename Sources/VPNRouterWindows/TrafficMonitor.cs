@@ -18,7 +18,14 @@ namespace Commutator
     {
         public int Pid;
         public IPAddress Local, Remote;
-        public int Port;
+        public int Port, LocalPort;
+        public bool Established;
+    }
+
+    internal sealed class TcpSample
+    {
+        public readonly List<TrafficConnection> Rows = new List<TrafficConnection>();
+        public bool IPv4 = true, IPv6 = true;
     }
 
     internal sealed class TrafficOwner
@@ -52,7 +59,79 @@ namespace Commutator
         public IReadOnlyDictionary<uint, string> Tunnels = new Dictionary<uint, string>();
         public uint Direct;
         public Func<IPAddress, string> Name = address => null;
+        public Func<IPAddress, uint> DnsInterface = address => 0;
+#if FAKEIP
+        public Action<TcpSample, TrafficAdapter[], int, DateTime> ObserveVirtual;
+#endif
         public bool Ready;
+    }
+
+    // One writer per routing session. Only the formatted totals leave this object.
+    // The five-minute grouping used by the detailed view merges parallel sockets.
+    internal sealed class TcpStatistics
+    {
+        private sealed class Totals
+        {
+            public long Connections, Other, Unknown;
+            public readonly HashSet<IPAddress> Addresses = new HashSet<IPAddress>();
+            public bool Truncated;
+        }
+
+        internal const int AddressLimit = 65536;
+        private int addressCount;
+        private readonly Dictionary<uint, Totals> counts = new Dictionary<uint, Totals>();
+        private HashSet<Tuple<int, IPAddress, int, IPAddress, int>> previous =
+            new HashSet<Tuple<int, IPAddress, int, IPAddress, int>>();
+
+        public string[] Record(TcpSample sample, TrafficAdapter[] adapters, TrafficRoutes routes, int ownPid, DateTime now)
+        {
+            var interfaces = new HashSet<uint>(routes.Tunnels.Keys) { routes.Direct };
+            foreach (uint index in interfaces)
+                if (index != 0 && !counts.ContainsKey(index) && counts.Count < RoutingDirections.MaxDirections + 1)
+                    counts.Add(index, new Totals());
+            var local = new HashSet<IPAddress>(adapters.SelectMany(a => a.Addresses));
+            var faces = new Dictionary<IPAddress, uint>();
+            var current = new HashSet<Tuple<int, IPAddress, int, IPAddress, int>>();
+            // A failed table read is not evidence that the sockets closed.
+            if (!sample.IPv4 || !sample.IPv6)
+                foreach (var key in previous)
+                    if (key.Item2.AddressFamily == AddressFamily.InterNetwork ? !sample.IPv4 : !sample.IPv6)
+                        current.Add(key);
+            foreach (var row in sample.Rows)
+            {
+                if (!row.Established || row.Pid == ownPid || local.Contains(row.Remote)) continue;
+                var key = Tuple.Create(row.Pid, row.Local, row.LocalPort, row.Remote, row.Port);
+                if (previous.Contains(key))
+                {
+                    current.Add(key);
+                    continue;
+                }
+                uint index;
+                if (!faces.TryGetValue(row.Local, out index))
+                {
+                    // Duplicate source addresses on different adapters are ambiguous.
+                    var face = adapters.Count(a => a.Addresses.Contains(row.Local)) == 1
+                        ? SystemTraffic.InterfaceOf(row.Local, adapters) : null;
+                    faces[row.Local] = index = face == null ? 0 : face.Index;
+                }
+                Totals total;
+                if (!interfaces.Contains(index) || !counts.TryGetValue(index, out total) || !current.Add(key)) continue;
+                total.Connections++;
+                if (addressCount < AddressLimit)
+                {
+                    if (total.Addresses.Add(row.Remote)) addressCount++;
+                }
+                else if (!total.Addresses.Contains(row.Remote)) total.Truncated = true;
+                uint dns = routes.DnsInterface(row.Remote);
+                if (dns == 0) total.Unknown++;
+                else if (dns != index) total.Other++;
+            }
+            previous = current;
+            return counts.OrderBy(pair => pair.Key).Select(pair => string.Format(CultureInfo.InvariantCulture,
+                "{0:yyyy-MM-dd HH:mm:ss.fff} UTC TcpStats interface={1} connections={2} unique={3}{4} dnsOther={5} dnsUnknown={6}",
+                now, pair.Key, pair.Value.Connections, pair.Value.Addresses.Count, pair.Value.Truncated ? "+" : "",
+                pair.Value.Other, pair.Value.Unknown)).ToArray();
+        }
     }
 
     internal sealed class TrafficEntry
@@ -89,6 +168,8 @@ namespace Commutator
         // ours then labelled our own connections as another program's tunnel.
         private readonly Dictionary<uint, string> tunnels = new Dictionary<uint, string>();
         private bool firstSample = true;
+        private int recordingEpoch;
+        public int RecordingEpoch { get { lock (gate) return recordingEpoch; } }
 
         public TrafficMonitor(Func<int, TrafficOwner> owners, Func<IEnumerable<TrafficAdapter>> adapters,
             Action<IPAddress, Action<string>> lookupReverse, int ownPid)
@@ -110,7 +191,10 @@ namespace Commutator
         public void Clear()
         {
             lock (gate)
+            {
+                recordingEpoch++;
                 entries.Clear();
+            }
         }
 
         // Recording paused: the next sample is the first again.
@@ -118,6 +202,7 @@ namespace Commutator
         {
             lock (gate)
             {
+                recordingEpoch++;
                 firstSample = true;
                 tunnels.Clear();
             }
@@ -125,8 +210,35 @@ namespace Commutator
 
         public void Record(IEnumerable<TrafficConnection> sample, TrafficRoutes routes, DateTime now)
         {
+            Record(sample, routes, now, adapters().ToArray());
+        }
+
+        internal string[] Sample(TcpSample sample, TrafficRoutes routes, DateTime now,
+            TcpStatistics statistics, int? detailedEpoch)
+        {
+            var snapshot = adapters().ToArray();
+            string[] totals;
+#if FAKEIP
+            if (routes.ObserveVirtual != null)
+            {
+                routes.ObserveVirtual(sample, snapshot, ownPid, now);
+                totals = Array.Empty<string>();
+            }
+            else
+#endif
+                totals = statistics.Record(sample, snapshot, routes, ownPid, now);
+            // Aggregate diagnostics must never trigger owner or reverse DNS lookups.
+            if (detailedEpoch.HasValue) Record(sample.Rows, routes, now, snapshot, detailedEpoch);
+            return totals;
+        }
+
+        private void Record(IEnumerable<TrafficConnection> sample, TrafficRoutes routes, DateTime now,
+            TrafficAdapter[] snapshot, int? detailedEpoch = null)
+        {
             lock (gate)
             {
+                // A slow table read must not undo Clear or resume a paused recording.
+                if (detailedEpoch.HasValue && detailedEpoch.Value != recordingEpoch) return;
                 foreach (var pair in routes.Tunnels)
                     tunnels[pair.Key] = pair.Value;
                 // A fresh tunnel carries connections a sample before the session names it.
@@ -143,7 +255,6 @@ namespace Commutator
                 var owned = new Dictionary<int, TrafficOwner>();
                 var fresh = new List<TrafficEntry>();
                 var faces = new Dictionary<IPAddress, TrafficInterface>();
-                var snapshot = adapters().ToArray();
                 var localAddresses = new HashSet<IPAddress>(snapshot.SelectMany(adapter => adapter.Addresses));
                 foreach (var connection in sample)
                 {
@@ -273,26 +384,26 @@ namespace Commutator
 
         internal delegate uint TcpTable(IntPtr table, ref int size, bool order, int family, int tableClass, uint reserved);
 
-        public static List<TrafficConnection> Connections()
+        public static TcpSample Connections()
         {
             return Connections(GetExtendedTcpTable);
         }
 
-        internal static List<TrafficConnection> Connections(TcpTable read)
+        internal static TcpSample Connections(TcpTable read)
         {
-            var found = new List<TrafficConnection>();
-            ReadConnections(read, AfInet, found);
-            ReadConnections(read, AfInet6, found);
+            var found = new TcpSample();
+            found.IPv4 = ReadConnections(read, AfInet, found.Rows);
+            found.IPv6 = ReadConnections(read, AfInet6, found.Rows);
             return found;
         }
 
-        private static void ReadConnections(TcpTable read, int family, List<TrafficConnection> found)
+        private static bool ReadConnections(TcpTable read, int family, List<TrafficConnection> found)
         {
             // A missing family must not hide connections in the other table.
             const uint insufficientBuffer = 122;
             int size = 0;
             if (read(IntPtr.Zero, ref size, false, family, TcpTableOwnerPidAll, 0) != insufficientBuffer)
-                return;
+                return false;
             bool v6 = family == AfInet6;
             int stride = v6 ? 56 : 24;
             for (int attempt = 0; attempt < 3 && size >= 4; attempt++)
@@ -305,10 +416,10 @@ namespace Commutator
                     if (result == insufficientBuffer)
                         continue;
                     if (result != 0)
-                        return;
+                        return false;
                     int count = Marshal.ReadInt32(table);
-                    if (count > (capacity - 4) / stride)
-                        return;
+                    if (count < 0 || count > (capacity - 4) / stride)
+                        return false;
                     for (int i = 0; i < count; i++)
                     {
                         IntPtr row = table + 4 + i * stride;
@@ -317,13 +428,14 @@ namespace Commutator
                             !connection.Local.Equals(connection.Remote))
                             found.Add(connection);
                     }
-                    return;
+                    return true;
                 }
                 finally
                 {
                     Marshal.FreeHGlobal(table);
                 }
             }
+            return false;
         }
 
         // MIB_TCPROW_OWNER_PID starts with state.
@@ -335,6 +447,8 @@ namespace Commutator
             return new TrafficConnection
             {
                 Local = new IPAddress((uint)Marshal.ReadInt32(row + 4)),
+                LocalPort = Port(row + 8),
+                Established = state == Established,
                 Remote = new IPAddress((uint)Marshal.ReadInt32(row + 12)),
                 Port = Port(row + 16),
                 Pid = Marshal.ReadInt32(row + 20)
@@ -350,6 +464,8 @@ namespace Commutator
             return new TrafficConnection
             {
                 Local = Address6(row),
+                LocalPort = Port(row + 20),
+                Established = state == Established,
                 Remote = Address6(row + 24),
                 Port = Port(row + 44),
                 Pid = Marshal.ReadInt32(row + 52)

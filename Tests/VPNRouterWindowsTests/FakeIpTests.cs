@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net.Sockets;
 using System.Net;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Commutator
 {
@@ -48,7 +49,7 @@ namespace Commutator
             var real6 = IPAddress.Parse("2001:db8::42");
             var real4 = IPAddress.Parse("203.0.113.42");
             using (var trial = new RoutingTrial(memory: checkpoint.Open("boot", "owner", false),
-                socketQuery: (server, index, request, tcp, stop) =>
+                socketQuery: (server, index, request, tcp, stop, progress) =>
                     AnswerWithAddress(request, request[request.Length - 3] == 28 ? real6 : real4)))
             {
                 trial.Configure(11);
@@ -230,7 +231,7 @@ namespace Commutator
                 var real = IPAddress.Parse(ipv6 ? "2001:db8::42" : "203.0.113.42");
                 using (var wire = new LoopbackTransport(real, tcp))
                 using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
-                    socketQuery: (server, index, request, stream, stop) => AnswerWithAddress(request, real)))
+                    socketQuery: (server, index, request, stream, stop, progress) => AnswerWithAddress(request, real)))
                 {
                     trial.Configure(11);
                     var session = trial.Session;
@@ -315,7 +316,7 @@ namespace Commutator
                 var answer = real;
                 var memory = new RoutingMemory(current => { });
                 using (var wire = new LoopbackTransport(real, true))
-                using (var trial = new RoutingTrial(memory: memory, socketQuery: (server, index, request, tcp, stop) =>
+                using (var trial = new RoutingTrial(memory: memory, socketQuery: (server, index, request, tcp, stop, progress) =>
                     AnswerWithAddress(request, answer)))
                 {
                     trial.Configure(11);
@@ -353,8 +354,43 @@ namespace Commutator
             }
         }
 
+        private static void CheckSharedVirtualReply()
+        {
+            var real = IPAddress.Parse("203.0.113.42");
+            var release = new TaskCompletionSource<bool>();
+            int requests = 0;
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(value => { }),
+                asyncQuery: async (server, index, request, tcp, stop, progress) =>
+                {
+                    if (++requests > 1) await release.Task;
+                    return AnswerWithAddress(request, real);
+                }))
+            {
+                trial.Configure(11);
+                trial.Session.AttachVirtualAdapter((address, index) => address.Equals(real));
+                VirtualQuery(trial, RoutingTrial.Direct, false);
+                var first = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                var second = (byte[])first.Clone();
+                second[1] ^= 1;
+                var dns = trial.Session.Forwarder;
+                var a = dns.ResolveAsync(first, false, CancellationToken.None);
+                var b = dns.ResolveAsync(second, false, CancellationToken.None);
+                release.SetResult(true);
+                var answer = a.GetAwaiter().GetResult();
+                var shared = b.GetAwaiter().GetResult();
+                Equal("2", requests.ToString());
+                DnsQuestion.Read(first).ValidateResponse(first, answer);
+                DnsQuestion.Read(second).ValidateResponse(second, shared);
+                var alias = DnsQuestion.Read(first).Answers(answer).Single();
+                if (alias.Equals(real)) throw new Exception("Shared answer exposed the blocked address");
+                Equal(alias.ToString(), DnsQuestion.Read(second).Answers(shared).Single().ToString());
+                Equal("0", trial.Network.Paths[real]);
+            }
+        }
+
         private static void ChecksFakeIp()
         {
+            CheckSharedVirtualReply();
             foreach (bool ipv6 in new[] { false, true })
             foreach (bool reverse in new[] { false, true })
             {
@@ -369,7 +405,7 @@ namespace Commutator
                     saves++;
                     if (!writable) throw new OpenVpnSessionException("Отказ записи");
                 });
-                using (var trial = new RoutingTrial(memory: memory, socketQuery: (server, index, request, tcp, stop) =>
+                using (var trial = new RoutingTrial(memory: memory, socketQuery: (server, index, request, tcp, stop, progress) =>
                     AnswerWithAddress(request, real)))
                 {
                     trial.Configure(11);
@@ -436,7 +472,7 @@ namespace Commutator
             {
                 if (current.Virtual4 != "new") throw new Exception("Premature FakeIP");
             });
-            using (var trial = new RoutingTrial(memory: guarded, secondaryDns: secondary, socketQuery: (server, index, request, tcp, stop) =>
+            using (var trial = new RoutingTrial(memory: guarded, secondaryDns: secondary, socketQuery: (server, index, request, tcp, stop, progress) =>
                 AnswerWithAddress(request, server.Equals(secondary) ? safe : IPAddress.Parse("203.0.113.42"))))
             {
                 trial.Configure(11);
