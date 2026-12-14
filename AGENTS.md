@@ -48,6 +48,8 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 В Windows при конфликте общего IP допускается только другой полный ответ A или AAAA от следующего DNS того же направления. Сохраняйте запрет WFP на общий IP, исходный выбор DNS и срок запроса. При отсутствии безопасной замены возвращайте SERVFAIL. Проверки — `ServiceTests.exe --check-shared-ip`, `--check-dns-isolation` и `log_tab_shared_ip_alternative` в Slint.
 
+Экспериментальный модуль `dns::fakeip` проверяйте с `--features fakeip` и без него в общем ядре. Не выдавайте виртуальные адреса клиентам до проверки адаптера, путей WFP и восстановления привязок. В штатной сборке сохраняйте запрет общего IP.
+
 # Commands
 Для отдельной приёмки macOS на Mac выполните `zsh scripts/build-routing-core-macos.sh swift build` и `make test`. Приложение собирает `make app`, пакет — `make installer`.
 Общее ядро маршрутизации — Rust 1.95+. Запустите `cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore`.

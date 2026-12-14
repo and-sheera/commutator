@@ -8,6 +8,7 @@ publish = false
 [features]
 default = ["ffi"]
 ffi = []
+fakeip = []
 
 # Agreed in local/rust-desktop-shell/issues/04: serde, serde_json, idna, base64 and miniz_oxide.
 [dependencies]
