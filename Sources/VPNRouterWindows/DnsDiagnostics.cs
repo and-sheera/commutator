@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Net;
 using System.Net.NetworkInformation;
 
 namespace Commutator
@@ -11,7 +12,7 @@ namespace Commutator
         NoUpstream, Busy, NoResolvers, ResolverIo, InvalidReply, Socket, UpstreamChanged,
         AnswerRejected, Windows, AddressConflict, RouteConflict, AddRoute, RouteNotSelected,
         ResolverRouteNotSelected, AnswerRouteNotSelected, AnswerBlocked, NoIPv6Gateway, ResolverMismatch, IPv6GatewayLookupFailed,
-        TunnelAddressUnavailable
+        TunnelAddressUnavailable, DnsAlternative
     }
 
     internal enum DnsTransport { Udp, Tcp, Tunnel }
@@ -71,6 +72,12 @@ namespace Commutator
         {
             bool skipped = stage == DnsFailure.NoUpstream || stage == DnsFailure.NoResolvers || stage == DnsFailure.Busy;
             Record(stage, index, code, skipped ? " socketInterface=none" : "");
+        }
+
+        public void RecordConflict(uint index, IPAddress address, string counts, string sample)
+        {
+            Record(DnsFailure.AnswerBlocked, index, 0, " reason=conflict family=" +
+                (IPPrefix.Host(address).IsIPv6 ? "IPv6" : "IPv4") + counts + sample);
         }
 
         public void RecordResolver(DnsFailure stage, uint index, long code, uint resolverIndex,

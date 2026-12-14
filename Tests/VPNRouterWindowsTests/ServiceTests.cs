@@ -120,6 +120,9 @@ namespace Commutator
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-shared-ip" }))
             {
                 ChecksSharedAddressIsolation();
+                ChecksConflictDiagnostics();
+                ChecksConflictAlternatives();
+                ChecksDirectConflictAlternative();
                 ChecksConflictOnResolver();
                 ChecksInvalidAddressOwner();
                 ChecksConflictRecovery();
@@ -2775,7 +2778,7 @@ namespace Commutator
             public DateTime Clock = new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
             public readonly HashSet<ManagedRoute> Routes = new HashSet<ManagedRoute>();
             public readonly Dictionary<IPAddress, FilterPermission> Paths = new Dictionary<IPAddress, FilterPermission>();
-            public readonly HashSet<IPAddress> Open = new HashSet<IPAddress>();
+            public readonly List<IPAddress> Open = new List<IPAddress>();
             public readonly HashSet<IPAddress> UdpPeers = new HashSet<IPAddress>();
             public bool CannotListUdp;
             public uint ReusedIndex;
@@ -2936,7 +2939,7 @@ namespace Commutator
                 Record("remove", result, route.Address);
                 return result;
             }
-            public ICollection<IPAddress> OpenConnections() { return new HashSet<IPAddress>(Open); }
+            public ICollection<IPAddress> OpenConnections() { return Open.ToArray(); }
             public bool AddUdpPeers(ICollection<IPAddress> open)
             {
                 foreach (var address in UdpPeers) open.Add(address);
@@ -3050,6 +3053,7 @@ namespace Commutator
             public const string Work = "private.work.test", Direct = "direct.test", Personal = "outside.test";
             public readonly IPAddress Site = IPAddress.Parse("203.0.113.42");
             private readonly IPAddress networkDns = IPAddress.Parse("192.0.2.53");
+            private readonly IPAddress secondaryDns;
             internal readonly string folder = Path.Combine(Path.GetTempPath(), "commutator-routing-" + Guid.NewGuid().ToString("N"));
             public readonly FakeRouting Network = new FakeRouting { Physical = 7 };
             public SplitRoutingSession Session { get; private set; }
@@ -3059,8 +3063,9 @@ namespace Commutator
             public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
 
             private readonly IPv6Gateway gateway6;
-            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null, IPv6Gateway? gateway6 = null)
+            public RoutingTrial(Func<string, object, object> decide = null, DnsSocketQuery socketQuery = null, IPv6Gateway? gateway6 = null, IPAddress secondaryDns = null)
             {
+                this.secondaryDns = secondaryDns;
                 this.gateway6 = gateway6 ?? new IPv6Gateway(IPAddress.Parse("fe80::1"));
                 this.decide = decide;
                 this.socketQuery = socketQuery;
@@ -3074,7 +3079,8 @@ namespace Commutator
                 Network.SetGuard(GuardMode.UntilReboot);
                 var gateway = new IPv4Route { InterfaceIndex = Network.Physical,
                     NextHop = BitConverter.ToUInt32(IPAddress.Parse("192.0.2.1").GetAddressBytes(), 0) };
-                Session = new SplitRoutingSession(folder, gateway, gateway6, new[] { networkDns },
+                var resolvers = secondaryDns == null ? new[] { networkDns } : new[] { networkDns, secondaryDns };
+                Session = new SplitRoutingSession(folder, gateway, gateway6, resolvers,
                     Diagnostics, Network, decide, socketQuery);
                 Session.InstallProtection();
             }
@@ -4830,6 +4836,157 @@ namespace Commutator
             reply[3] = 0x80;
             reply[7] = 1;
             return reply;
+        }
+
+        private static void ChecksDirectConflictAlternative()
+        {
+            var secondary = IPAddress.Parse("192.0.2.54");
+            var safe = IPAddress.Parse("203.0.113.43");
+            foreach (bool loseRoute in new[] { false, true })
+            {
+                Action onFirst = null;
+                var calls = new List<string>();
+                using (var trial = new RoutingTrial(secondaryDns: secondary, socketQuery: (ip, index, request, tcp, stop) =>
+                {
+                    calls.Add(index + "/" + ip);
+                    if (ip.Equals(secondary)) return AnswerWithAddress(request, safe);
+                    onFirst();
+                    return AnswerA(request, "203.0.113.42");
+                }))
+                {
+                    trial.Configure(11);
+                    trial.Answer(RoutingTrial.Personal);
+                    onFirst = () => { if (loseRoute) trial.Network.RedirectedHost = secondary; };
+                    var query = DnsQuestion.AddressQuery(RoutingTrial.Direct);
+                    var result = trial.Session.Forwarder.Resolve(query, false, CancellationToken.None);
+                    Equal(loseRoute ? "2" : "0", (result[3] & 15).ToString());
+                    Equal(loseRoute ? "7/192.0.2.53" : "7/192.0.2.53,7/192.0.2.54", string.Join(",", calls));
+                    Equal("0", trial.Network.Paths[trial.Site]);
+                    if (!loseRoute) Equal("7", trial.Network.Paths[safe]);
+                }
+            }
+        }
+
+        private static void ChecksConflictAlternatives()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            foreach (string scenario in new[] { "success", "same", "empty", "negative", "invalid", "loopback",
+                "changed", "wrong-route", "mixed", "single", "wrong-family", "reserved" })
+            using (var trial = new RoutingTrial())
+            {
+                var session = trial.Session;
+                var shared = ipv6 ? IPAddress.Parse("2001:db8::42") : trial.Site;
+                var other = IPAddress.Parse(ipv6 ? "2001:db8::43" : "203.0.113.43");
+                var calls = new List<IPAddress>();
+                var primary = IPAddress.Parse("198.51.100.53");
+                var secondary = IPAddress.Parse("198.51.100.54");
+                Func<IPAddress, byte[], CancellationToken, byte[]> answer = (ip, request, stop) =>
+                {
+                    calls.Add(ip);
+                    if (ip.Equals(primary))
+                    {
+                        if (scenario == "reserved") return AnswerWithAddress(request, ipv6 ? IPAddress.IPv6Any : IPAddress.Any);
+                        return AnswerWithAddress(request, shared);
+                    }
+                    Equal("0", trial.Network.Paths[shared]);
+                    var reply = AnswerWithAddress(request, other);
+                    switch (scenario)
+                    {
+                        case "same": return AnswerWithAddress(request, shared);
+                        case "negative":
+                        case "empty":
+                            reply = (byte[])request.Clone();
+                            reply[2] = 0x81;
+                            reply[3] = scenario == "empty" ? (byte)0x80 : (byte)0x83;
+                            break;
+                        case "loopback": return AnswerWithAddress(request, ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback);
+                        case "invalid": reply[0] ^= 1; break;
+                        case "changed": trial.Configure(11); break;
+                        case "wrong-route": trial.Network.RedirectedHost = other; break;
+                        case "mixed":
+                            reply = reply.Concat(AnswerWithAddress(request, shared).Skip(request.Length)).ToArray();
+                            reply[7] = 2;
+                            break;
+                        case "wrong-family":
+                            var opposite = (byte[])request.Clone();
+                            opposite[opposite.Length - 3] = ipv6 ? (byte)1 : (byte)28;
+                            reply = request.Concat(AnswerWithAddress(opposite, ipv6 ? trial.Site : IPAddress.Parse("2001:db8::42"))
+                                .Skip(request.Length)).ToArray();
+                            reply[2] = 0x81;
+                            reply[3] = 0x80;
+                            reply[7] = 1;
+                            break;
+                    }
+                    return reply;
+                };
+                var resolvers = new[] { new DnsServer(primary, 12, answer), new DnsServer(secondary, 12, answer) };
+                var tunnel = new DnsUpstream(12) { Connected = true, SupportsIPv6 = true,
+                    TunnelResolvers = resolvers.Take(scenario == "single" ? 1 : 2).ToArray() };
+                var settings = new RoutingDirections("personal", new[] {
+                    new RoutingDirection("direct", "Напрямую", true, "direct", RoutingTrial.Direct),
+                    new RoutingDirection("personal", "Личный", true, "personal.ovpn", "") });
+                session.Configure(settings, new Dictionary<string, DnsUpstream> { { "personal.ovpn", tunnel } });
+                var direct = session.SelectUpstream(RoutingTrial.Direct);
+                session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { shared });
+                var query = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                if (ipv6) query[query.Length - 3] = 28;
+                var result = session.Forwarder.Resolve(query, false, CancellationToken.None);
+                bool success = scenario == "success";
+                if ((result[3] & 15) != (success ? 0 : 2) ||
+                    !calls.SequenceEqual(new[] { primary, secondary }.Take(scenario == "single" || scenario == "reserved" ? 1 : 2)))
+                    throw new Exception("Unexpected conflict outcome: " + scenario + " ipv6=" + ipv6 + " calls=" + calls.Count);
+                if (scenario != "reserved") Equal("0", trial.Network.Paths[shared]);
+                if (success)
+                {
+                    Equal("12", trial.Network.Paths[other]);
+                    if (!result.SequenceEqual(AnswerWithAddress(query, other)))
+                        throw new Exception("Alternative DNS reply was spliced.");
+                }
+                if (trial.Diagnostics.Snapshot().Any(line => line.Contains("DnsAlternative interface=12")) != success)
+                    throw new Exception("Wrong recovery marker: " + scenario);
+            }
+        }
+
+        private static void ChecksConflictDiagnostics()
+        {
+            foreach (bool ipv6 in new[] { false, true })
+            using (var trial = new RoutingTrial())
+            {
+                trial.Configure(11);
+                var shared = ipv6 ? IPAddress.Parse("2001:db8::42") : trial.Site;
+                var other = IPAddress.Parse(ipv6 ? "2001:db8::43" : "203.0.113.43");
+                var session = trial.Session;
+                var direct = session.SelectUpstream(RoutingTrial.Direct);
+                var personal = session.SelectUpstream(RoutingTrial.Personal);
+                session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { shared });
+                Action conflict = () => session.AcceptAnswers(RoutingTrial.Personal, personal, personal.Servers,
+                    new[] { other, shared, other, shared });
+                Reject(conflict);
+                var log = trial.Diagnostics.Snapshot();
+                if (!log.Any(line => line.Contains("addresses=2 conflicts=1 usable=1")) ||
+                    log.Any(line => line.Contains(".test") || line.Contains(shared.ToString()) || line.Contains(other.ToString())))
+                    throw new Exception("Conflict counters leaked a site or counted duplicate addresses.");
+                trial.Network.Open.Add(shared);
+                trial.Network.Open.Add(shared);
+                trial.Network.UdpPeers.Add(shared);
+                trial.Advance(12);
+                session.MaintainBindings();
+                Reject(conflict);
+                var details = trial.Diagnostics.Snapshot();
+                if (!details.Any(line => line.Contains("paths=7,12 rules=domain,fallback") &&
+                    line.Contains("conflictReplies=2 conflictSeconds=12 sampledTcp=2")) ||
+                    details.Any(line => line.Contains(".test")))
+                    throw new Exception("Incomplete shared IP sample: " + string.Join(" ", details));
+                trial.Network.Open.Clear();
+                trial.Network.UdpPeers.Clear();
+                trial.Advance(61);
+                session.MaintainBindings();
+                session.AcceptAnswers(RoutingTrial.Direct, direct, direct.Servers, new[] { shared });
+                Reject(conflict);
+                if (!trial.Diagnostics.Snapshot().Last(line => line.Contains("reason=conflict"))
+                    .Contains("conflictReplies=1 conflictSeconds=0"))
+                    throw new Exception("Conflict duration survived expiry.");
+            }
         }
 
         private static void ChecksSharedAddressIsolation()

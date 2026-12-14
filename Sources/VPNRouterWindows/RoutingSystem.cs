@@ -232,7 +232,7 @@ namespace Commutator
         bool RouteExists(ManagedRoute route);
         uint AddRoute(ManagedRoute route);
         uint RemoveOwnedRoute(ManagedRoute route);
-        /// Remote addresses of open TCP connections, or null when Windows cannot list them.
+        /// One remote address per open TCP connection, or null when Windows cannot list them.
         ICollection<IPAddress> OpenConnections();
         IRoutingFilters OpenFilters(uint networkIndex);
     }
@@ -273,9 +273,9 @@ namespace Commutator
         {
             try
             {
-                return new HashSet<IPAddress>(IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
+                return IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
                     .Where(connection => connection.State != TcpState.Closed && connection.State != TcpState.TimeWait &&
-                        connection.State != TcpState.DeleteTcb).Select(connection => connection.RemoteEndPoint.Address));
+                        connection.State != TcpState.DeleteTcb).Select(connection => connection.RemoteEndPoint.Address).ToArray();
             }
             catch (NetworkInformationException)
             {

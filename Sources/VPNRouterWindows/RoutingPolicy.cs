@@ -157,6 +157,14 @@ namespace Commutator
             return DirectionAt(core.Select(core.MatchDomain(name)));
         }
 
+        // A shared-address diagnostic may describe the match, but never the matching text.
+        public string RuleKind(IPAddress address, string name)
+        {
+            int domain = core.MatchDomain(name);
+            int match = core.MatchAddress(address, domain);
+            return match < 0 ? "fallback" : match == domain ? "domain" : "network";
+        }
+
         // Explain only the winner chosen by the core. Never look up or print
         // another site's domain to explain a shared address.
         public string DescribeRule(RoutingDirection direction, string host, IPAddress address, bool named)

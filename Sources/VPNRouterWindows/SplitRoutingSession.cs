@@ -84,6 +84,7 @@ namespace Commutator
         private readonly Func<string, object, object> policyCall;
         private bool policyReady;
         private DateTime nextMaintenance;
+        private DateTime? tcpSampleTime;
         private uint fallbackIndex, fallbackIndex6;
         private bool policyAttempted;
         private volatile bool reportedNoGateway6;
@@ -98,9 +99,17 @@ namespace Commutator
         private sealed class Binding
         {
             public AddressPath Path;
+            public Conflict Conflict;
+            public int SampledTcp;
             public readonly DnsAddressBinding Dns;
             public Dictionary<string, string> Queries;
             public Binding(DnsAddressBinding dns = null) { Dns = dns ?? new DnsAddressBinding(); }
+        }
+
+        private sealed class Conflict
+        {
+            public DateTime Since;
+            public long Replies;
         }
 
         private sealed class AddressPath : IEquatable<AddressPath>
@@ -868,7 +877,7 @@ namespace Commutator
         }
 
         internal void AcceptAnswers(string name, DnsUpstream upstream, DnsServer[] servers, IPAddress[] answers,
-            DnsServer? answeredBy = null)
+            DnsServer? answeredBy = null, bool alternative = false)
         {
             lock (gate)
             {
@@ -913,17 +922,54 @@ namespace Commutator
                 {
                     SaveBindings();
                     if (ApplyPaths(false, distinct)) UpdateResolvers();
+                    CheckConflicts(upstream.Index, distinct, now);
                 }
                 foreach (var address in distinct)
                 {
                     var path = bindings[address].Path;
-                    if (path == null || !path.Traffic || pendingPaths.Contains(address))
+                    if (path == null || !path.Traffic || pendingPaths.Contains(address) || (alternative && path.Index == 0))
                     {
                         diagnostics.Record(DnsFailure.AnswerBlocked, upstream.Index);
                         throw new OpenVpnSessionException(RouteNotSelected);
                     }
                 }
             }
+        }
+
+        private void CheckConflicts(uint index, IPAddress[] addresses, DateTime now)
+        {
+            IPAddress first = null;
+            bool retry = true;
+            int conflicts = 0, usable = 0;
+            foreach (var address in addresses)
+            {
+                var binding = bindings[address];
+                if (binding.Conflict != null)
+                {
+                    if (first == null) first = address;
+                    binding.Conflict.Replies++;
+                    conflicts++;
+                    if (binding.Path != AddressPath.Blocked || pendingPaths.Contains(address)) retry = false;
+                }
+                else if (binding.Path != null && binding.Path.Traffic && binding.Path.Index != 0 &&
+                    !pendingPaths.Contains(address)) usable++;
+            }
+            if (first == null) return;
+
+            var shared = bindings[first];
+            var names = shared.Dns.ConflictSample();
+            bool ipv6 = IPPrefix.Host(first).IsIPv6;
+            var paths = names.Select(host => PathIndex(policy.DecisionFor(policy.ForAddress(first, host), ipv6)));
+            var rules = names.Select(host => policy.RuleKind(first, host));
+            bool recent = tcpSampleTime.HasValue && now >= tcpSampleTime.Value && now - tcpSampleTime.Value <= TimeSpan.FromSeconds(10);
+            string counts = " addresses=" + addresses.Length + " conflicts=" + conflicts + " usable=" + usable;
+            string sample = " namesSampled=" + names.Length + " paths=" + string.Join(",", paths.Distinct().OrderBy(i => i)) +
+                " rules=" + string.Join(",", rules.Distinct().OrderBy(kind => kind)) +
+                " conflictReplies=" + shared.Conflict.Replies +
+                " conflictSeconds=" + Math.Max(0, (long)(now - shared.Conflict.Since).TotalSeconds) +
+                " sampledTcp=" + (recent ? shared.SampledTcp.ToString(CultureInfo.InvariantCulture) : "unknown");
+            diagnostics.RecordConflict(index, first, counts, sample);
+            throw new DnsConflictException(RouteNotSelected, retry && usable + conflicts == addresses.Length);
         }
 
         private static readonly IPPrefix IPv4LinkLocal = new IPPrefix(IPAddress.Parse("169.254.0.0"), 16);
@@ -934,6 +980,8 @@ namespace Commutator
             if (endpoints.ContainsKey(address))
                 return new AddressPath(direct.Index, false, false);
             var match = binding.Dns.Resolve(address, policy);
+            if (match.Decision != RoutingDecision.Conflict) binding.Conflict = null;
+            else if (binding.Conflict == null) binding.Conflict = new Conflict { Since = system.Now };
             DnsUpstream resolver;
             if (match.Decision == RoutingDecision.Conflict || match.Decision == RoutingDecision.Failed)
                 return resolvers.TryGetValue(address, out resolver)
@@ -1213,9 +1261,19 @@ namespace Commutator
                 nextMaintenance = now.AddSeconds(10);
                 if (!bindings.Values.Any(binding => binding.Dns.HasLiveNames))
                     return;
-                var open = system.OpenConnections();
-                if (open == null || !protection.AddUdpPeers(open))
-                    return;
+                // Reuse the maintenance sample. A DNS burst must never trigger a TCP table scan.
+                var tcp = system.OpenConnections();
+                tcpSampleTime = null;
+                if (tcp == null) return;
+                var open = new HashSet<IPAddress>(tcp);
+                if (!protection.AddUdpPeers(open)) return;
+                tcpSampleTime = now;
+                foreach (var binding in bindings.Values) binding.SampledTcp = 0;
+                foreach (var remote in tcp)
+                {
+                    Binding binding;
+                    if (bindings.TryGetValue(remote, out binding)) binding.SampledTcp++;
+                }
                 var expired = new List<IPAddress>();
                 bool extended = false;
                 foreach (var pair in bindings.Where(pair => pair.Value.Dns.HasLiveNames))

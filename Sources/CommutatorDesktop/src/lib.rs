@@ -5833,6 +5833,27 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_shared_ip_alternative() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        let lines = [
+            "22:01:00 UTC AnswerBlocked interface=55 code=0 reason=conflict family=IPv4 addresses=3 conflicts=1 usable=2",
+            "22:01:01 UTC DnsAlternative interface=55 code=0",
+        ].map(String::from);
+        with_log(&harness, &lines);
+        let events = window.get_log_events().iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].title.contains("конфликтов 1 из 3, доступно 2"));
+        assert_eq!(events[1].level, LogLevel::Success);
+        assert!(
+            events[1]
+                .title
+                .contains("другой DNS вернул доступный адрес")
+        );
+    }
+
+    #[test]
     fn log_tab_dns_retries_and_recovery() {
         let harness = Harness::new(state(true, json!([])));
         let window = &harness.window;

@@ -464,6 +464,26 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 }
                 (Success, format!("{} · путь к DNS восстановлен", source()))
             }
+            "DnsAlternative" => (
+                Success,
+                format!("{} · другой DNS вернул доступный адрес", source()),
+            ),
+            "AnswerBlocked" if !e.field("conflicts=").is_empty() => {
+                let mut title = format!(
+                    "{} · ответ DNS заблокирован · разные маршруты · конфликтов {} из {}, доступно {}",
+                    source(),
+                    e.field("conflicts="),
+                    e.field("addresses="),
+                    e.field("usable=")
+                );
+                if !e.field("ip=").is_empty() {
+                    title.push_str(&format!(" · ip={}", e.field("ip=")));
+                }
+                if !e.field("paths=").is_empty() {
+                    title.push_str(&format!(" · интерфейсы {}", e.field("paths=")));
+                }
+                (Error, title)
+            }
             "Busy" => (Warning, "Сервер DNS занят".into()),
             "UpstreamChanged" => (Warning, "Изменился путь запроса DNS".into()),
             "NoUpstream" => (Warning, "Нет пути к серверу DNS".into()),

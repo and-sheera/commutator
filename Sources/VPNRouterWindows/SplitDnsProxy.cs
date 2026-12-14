@@ -97,6 +97,12 @@ namespace Commutator
         public bool IsCurrent { get { return Upstream != null && ReferenceEquals(Servers, Upstream.Servers); } }
     }
 
+    internal sealed class DnsConflictException : OpenVpnSessionException
+    {
+        public readonly bool Retry;
+        public DnsConflictException(string message, bool retry) : base(message) { Retry = retry; }
+    }
+
     internal sealed class DnsForwarder
     {
         internal enum ProbeResult { Answered, NoAnswer, Busy, Changed }
@@ -156,6 +162,7 @@ namespace Commutator
             var upstream = selection.Upstream;
             var servers = selection.Servers;
             socketIndex = null;
+            bool alternative = false;
             if (servers.Length == 0)
                 diagnostics.Record(DnsFailure.NoResolvers, upstream.Index);
             for (int attempt = 0; attempt < servers.Length; attempt++)
@@ -188,9 +195,22 @@ namespace Commutator
                         continue;
                     }
                     var addresses = question.Answers(answer);
-                    routing.AcceptAnswers(question.Name, upstream, servers, addresses, server);
+                    if (alternative && !question.IsAddressSet(addresses)) continue;
+                    try
+                    {
+                        routing.AcceptAnswers(question.Name, upstream, servers, addresses, server, alternative);
+                    }
+                    catch (DnsConflictException conflict)
+                    {
+                        // Keep the entire rejected set under the existing policy. Only a fresh,
+                        // complete reply from this selection can satisfy the original question.
+                        if (!conflict.Retry || !question.IsAddressSet(addresses)) return null;
+                        alternative = true;
+                        continue;
+                    }
                     if (addresses.Length != 0)
                         question.CapAnswerTtl(answer, DnsAddressBinding.Lifetime);
+                    if (alternative) diagnostics.Record(DnsFailure.DnsAlternative, upstream.Index);
                     return answer;
                 }
                 catch (IOException error)
@@ -214,6 +234,7 @@ namespace Commutator
                 {
                     diagnostics.RecordResolver(DnsFailure.AnswerRejected, upstream.Index, 0,
                         server.Index, transport, attempt + 1, servers.Length);
+                    return null;
                 }
                 catch (ObjectDisposedException) { }
                 catch (OperationCanceledException) { if (!stop.IsCancellationRequested) throw; }

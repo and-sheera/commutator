@@ -57,6 +57,14 @@ namespace Commutator
                 .Select(record => IPAddress.Parse((string)record["address"])).ToArray();
         }
 
+        // A negative reply or a different family cannot replace a positive answer.
+        internal bool IsAddressSet(IPAddress[] addresses)
+        {
+            return (type == 1 || type == 28) && addresses.Length != 0 &&
+                addresses.All(ip => !IPAddress.IsLoopback(ip) &&
+                    (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) == (type == 1));
+        }
+
         /// VPN servers are reached over IPv4.
         public IPAddress[] IPv4Answers(byte[] answer)
         {

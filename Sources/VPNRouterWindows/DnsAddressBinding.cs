@@ -19,6 +19,11 @@ namespace Commutator
             return names.TryGetValue(name, out expiry) && expiry != DateTime.MinValue;
         }
 
+        public string[] ConflictSample()
+        {
+            return names.Where(pair => pair.Value != DateTime.MinValue).Select(pair => pair.Key).Take(16).ToArray();
+        }
+
         public bool HasOtherLiveName(string host)
         {
             return names.Any(entry => entry.Value != DateTime.MinValue &&
