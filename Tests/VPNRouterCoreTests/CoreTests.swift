@@ -6,6 +6,72 @@ import Testing
 
 private let work = UUID(), direct = UUID(), ai = UUID()
 
+#if SINGBOX_NATIVE
+private func samplePlan() -> NativePlan {
+    let vpn = NativePlan.Lane(domains: ["private.test"], networks: ["10.0.0.0/8"],
+                              interface: "utun3", direct: false, resolver: "10.0.0.2")
+    let direct = NativePlan.Lane(domains: ["direct.test"], networks: [], interface: nil, direct: true, resolver: nil)
+    let down = NativePlan.Lane(domains: ["blocked.test"], networks: [], interface: nil, direct: false, resolver: nil)
+    return NativePlan(physical: "en0", endpoints: ["vpn.private.test"], lanes: [down, vpn, direct], fallback: vpn)
+}
+
+@Test func nativeConfigSeparatesBootstrapFakeIPAndRealLookups() throws {
+    typealias Object = [String: Any]
+    let data = try samplePlan().configuration(tun: "utun80", subnet: "198.19.0", probe: "probe.commutator.test")
+    let config = try #require(JSONSerialization.jsonObject(with: data) as? Object)
+    let dns = try #require(config["dns"] as? Object)
+    let rules = try #require(dns["rules"] as? [Object])
+    #expect(rules[1]["domain"] as? [String] == ["vpn.private.test"])
+    #expect(rules[1]["server"] as? String == "physical")
+    #expect(rules[2]["query_type"] as? [String] == ["AAAA", "HTTPS", "SVCB"])
+    #expect(rules[3]["rcode"] as? String == "SERVFAIL")
+    #expect(rules[4]["server"] as? String == "synthetic")
+    #expect(rules[4]["inbound"] as? String == "system-dns")
+    #expect(rules[5]["server"] as? String == "vpn-1")
+    #expect(rules[5]["inbound"] == nil)
+    let servers = try #require(dns["servers"] as? [Object])
+    #expect(servers[2]["bind_interface"] as? String == "utun3")
+    let route = try #require(config["route"] as? Object)
+    let actions = try #require(route["rules"] as? [Object])
+    #expect(actions[4]["action"] as? String == "reject")
+    #expect(actions[5]["outbound"] as? String == "vpn-1")
+    #expect(actions[6]["outbound"] as? String == "network")
+    #expect(actions.last?["action"] as? String == "reject")
+    if let binary = ProcessInfo.processInfo.environment["COMMUTATOR_CHECK_ENGINE"] {
+        let process = Process()
+        let input = Pipe()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["check", "-c", "stdin"]
+        process.standardInput = input
+        try process.run()
+        try input.fileHandleForWriting.write(contentsOf: data)
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+}
+
+@Test func nativePoolRejectsBothBroaderAndNarrowerRoutes() throws {
+    try samplePlan().validate(["192.168.0.0/16", "10.0.0.2", "fd00::/8", "198.18.0.1/30"])
+    for value in ["198.19.1.1", "198.19.0.0/24", "198.0.0.0/8"] {
+        #expect(throws: RouterErrorInfo.self) { try samplePlan().validate([value]) }
+    }
+}
+
+@Test func nativeFirewallDoesNotMakeADirectNameAnExclusiveRoute() throws {
+    var policy = FirewallPolicyInput(physicalInterface: "en0",
+        lanes: [.init(interface: "utun80", addresses: [NativePlan.reserved])], tunnels: ["utun3"])
+    policy.directPeers = ["192.0.2.1"]
+    let text = try FirewallPolicyRenderer.render(policy)
+    #expect(text.contains("pass out quick on utun3 all no state"))
+    #expect(text.contains("to <direct_peers> user root no state"))
+    #expect(!text.contains("pass out quick on en0 all"))
+    #expect(text.hasSuffix("block drop out quick all\n"))
+    policy.directPeers = ["0.0.0.0/0"]
+    #expect(throws: RouterErrorInfo.self) { try FirewallPolicyRenderer.render(policy) }
+}
+#endif
+
 private func domains(_ values: String...) -> [RoutingRule] { values.map { .init(kind: .domain, value: $0) } }
 private func networks(_ values: String...) -> [RoutingRule] { values.map { .init(kind: .cidr, value: $0) } }
 

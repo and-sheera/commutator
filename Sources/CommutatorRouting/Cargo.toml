@@ -8,7 +8,8 @@ publish = false
 [features]
 default = ["ffi"]
 ffi = []
-fakeip = ["dep:smoltcp"]
+alias-pool = []
+fakeip = ["alias-pool", "dep:smoltcp"]
 
 # Agreed in local/rust-desktop-shell/issues/04: serde, serde_json, idna, base64 and miniz_oxide.
 [dependencies]

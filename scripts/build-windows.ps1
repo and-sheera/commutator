@@ -21,7 +21,9 @@ if ($FakeIpPreview) {
     if ($TestFakeIp -or $Package -or $Test -or $OutputDirectory) { throw 'Для пробной сборки FakeIP нужен отдельный каталог.' }
     $OutputDirectory = Join-Path $projectRoot 'Build\WindowsFakeIpPreview'
     if ($SingBoxPreview) { $OutputDirectory = Join-Path $projectRoot 'Build\WindowsSingBoxNative' }
+    # The native engine owns TCP. Only the original Wintun prototype needs smoltcp.
     $features = @('--features', 'fakeip')
+    if ($SingBoxPreview) { $features = @('--features', 'alias-pool') }
 }
 if ($TestFakeIp) {
     if ($Package -or $Test -or $OutputDirectory) { throw 'Проверка FakeIP выполняется отдельно от штатной сборки.' }
@@ -130,7 +132,6 @@ $arguments = @(
 if ($FakeIpPreview -or $TestFakeIp) {
     $arguments += '/define:FAKEIP'
     $arguments += Join-Path $sources 'VirtualDns.cs'
-    $arguments += Join-Path $sources 'VirtualFlow.cs'
     $arguments += Join-Path $sources 'VirtualFilters.cs'
     if ($SingBoxPreview) {
         $engine = Join-Path $projectRoot 'local\build-tools\sing-box-1.14.9\sing-box-1.14.9-windows-amd64'
@@ -152,6 +153,7 @@ if ($FakeIpPreview -or $TestFakeIp) {
         $arguments += Join-Path $sources 'SingBoxDns.cs'
         $arguments += Join-Path $sources 'SingBoxFilters.cs'
     } else {
+        $arguments += Join-Path $sources 'VirtualFlow.cs'
         $arguments += Join-Path $sources 'VirtualAdapter.cs'
         $arguments += Join-Path $sources 'VirtualTcp.cs'
         $arguments += Join-Path $sources 'VirtualWintun.cs'

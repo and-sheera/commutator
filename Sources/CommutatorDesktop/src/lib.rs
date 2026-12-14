@@ -5866,6 +5866,31 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_startup_details_and_dns_failures() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        with_log(
+            &harness,
+            &[
+                "10:00:00 UTC Сеанс 1 · Запуск · подготовка TAP · этап=19 мс".into(),
+                "10:00:01 UTC Сеанс 2 · Запуск · подготовка FakeIP · этап=97 мс".into(),
+                "10:00:02 UTC Сеанс 2 · Запуск · все направления готовы · от начала включения=301 мс".into(),
+                "10:00:03 UTC Сеанс 2 · Сквозная проверка DNS · нет подтверждения от Windows или sing-box".into(),
+                "10:00:04 UTC DnsStats interface=71 queries=45 averageMs=83 retries=0 timeouts=0 busy=0 lastFailure=2 peakQueued=0 waits=0".into(),
+            ],
+        );
+        let rows = window.get_log_events().iter().collect::<Vec<_>>();
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].title.contains("подготовка TAP"));
+        assert_eq!(rows[1].level, LogLevel::Success);
+        assert!(rows[1].raw.contains("этап=97"));
+        assert_eq!(rows[2].level, LogLevel::Warning);
+        assert!(rows[3].title.contains("SERVFAIL"));
+        assert!(!rows[3].title.contains("пик"));
+    }
+
+    #[test]
     fn log_tab_handshake_read_and_queue_pressure() {
         let harness = Harness::new(state(true, json!([])));
         let window = &harness.window;

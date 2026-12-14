@@ -31,6 +31,7 @@ namespace Commutator
         private sealed class Statistics
         {
             public long Queries, Elapsed, Retries, Timeouts, Busy, Joined, Probes;
+            public string LastFailure = "-";
             public long Received, Rules, Fallback, Endpoints, A, AAAA, Https, FailedExchanges;
             public int PeakActive, PeakQueued;
             public long Waits, WaitTime, MaxWait, MaxRoute, MaxApply;
@@ -49,7 +50,7 @@ namespace Commutator
                     Updated, index, Queries, Queries == 0 ? 0 : Elapsed / Queries, Retries, Timeouts, Busy) +
                     " joined=" + Joined + " probes=" + Probes + " received=" + Received + " rule=" + Rules +
                     " fallback=" + Fallback + " endpoints=" + Endpoints + " A=" + A + " AAAA=" + AAAA +
-                    " HTTPS=" + Https + " other=" + (Received - A - AAAA - Https) + " failed=" + FailedExchanges +
+                    " HTTPS=" + Https + " other=" + (Received - A - AAAA - Https) + " failed=" + FailedExchanges + " lastFailure=" + LastFailure +
                     " active=" + (source == null ? 0 : source.Active) + " peakActive=" + PeakActive +
                     " queued=" + (source == null ? 0 : source.Queued) + " peakQueued=" + PeakQueued +
                     " waits=" + Waits + " averageWaitMs=" + (Waits == 0 ? 0 : WaitTime / Waits) + " maxWaitMs=" + MaxWait +
@@ -123,18 +124,23 @@ namespace Commutator
             lock (failures) Counters(index).Joined++;
         }
 
-        public void RecordExchange(DnsSelection selection, long elapsed, int retries, int timeouts, bool answered, long routeMs, long applyMs)
+        public void RecordExchange(DnsSelection selection, long elapsed, int retries, int timeouts, int responseCode, long routeMs, long applyMs)
         {
             lock (failures)
             {
                 if (!selection.IsCurrent) return;
                 var index = selection.Upstream.Index;
                 var stats = Counters(index);
+                bool answered = responseCode == 0 || responseCode == 3;
                 if (selection.IsProbe) stats.Probes++;
                 else
                 {
                     stats.Queries++;
-                    if (!answered) stats.FailedExchanges++;
+                    if (!answered)
+                    {
+                        stats.FailedExchanges++;
+                        stats.LastFailure = responseCode < 0 ? "no-reply" : responseCode.ToString(CultureInfo.InvariantCulture);
+                    }
                     stats.Elapsed += elapsed;
                     stats.MaxRoute = Math.Max(stats.MaxRoute, routeMs);
                     stats.MaxApply = Math.Max(stats.MaxApply, applyMs);

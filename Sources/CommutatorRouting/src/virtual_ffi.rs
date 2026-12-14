@@ -23,8 +23,10 @@ unsafe extern "C" fn commutator_virtual_udp(frame: *mut u8, len: u32, seal: u32)
     .unwrap_or(0)
 }
 
+#[cfg(feature = "fakeip")]
 use crate::dns::fakeip::tcp::Stream;
 
+#[cfg(feature = "fakeip")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn commutator_tcp_accept(input: *const u8, len: u32, seed: u64) -> *mut Stream {
     if input.is_null() || !(40..=65535).contains(&len) {
@@ -41,6 +43,7 @@ unsafe extern "C" fn commutator_tcp_accept(input: *const u8, len: u32, seed: u64
 
 // SafeHandle pins the stream for the call. The adapter lock serializes all
 // mutations and the caller supplies exactly len writable bytes for this operation.
+#[cfg(feature = "fakeip")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn commutator_tcp_io(
     stream: *mut Stream,
@@ -64,6 +67,7 @@ unsafe extern "C" fn commutator_tcp_io(
     .map_or(-1, |n| n as i32)
 }
 
+#[cfg(feature = "fakeip")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn commutator_tcp_free(stream: *mut Stream) {
     if !stream.is_null() {

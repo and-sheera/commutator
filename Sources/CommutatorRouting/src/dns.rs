@@ -9,7 +9,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use serde::Serialize;
 
 // The shipping resolvers cannot issue virtual addresses until a packet adapter owns them.
-#[cfg(feature = "fakeip")]
+#[cfg(feature = "alias-pool")]
 pub mod fakeip;
 
 const HEADER: usize = 12;

@@ -29,6 +29,11 @@ done
 /usr/bin/install -o root -g wheel -m 0755 "$CONTENTS/Resources/VPNTools/amneziawg-go" "$TARGET_TOOLS/amneziawg-go"
 /usr/bin/install -o root -g wheel -m 0755 "$CONTENTS/Resources/VPNTools/awg" "$TARGET_TOOLS/awg"
 /usr/bin/install -o root -g wheel -m 0755 "$CONTENTS/Resources/VPNTools/xray" "$TARGET_TOOLS/xray"
+if [[ -x "$CONTENTS/Resources/VPNTools/sing-box" ]]; then
+    /usr/bin/install -o root -g wheel -m 0755 "$CONTENTS/Resources/VPNTools/sing-box" "$TARGET_TOOLS/sing-box"
+else
+    /bin/rm -f -- "$TARGET_TOOLS/sing-box"
+fi
 /usr/bin/install -o root -g wheel -m 0644 "$CONTENTS/Resources/com.vpnrouter.daemon.legacy.plist" "$PLIST"
 /bin/launchctl bootstrap system "$PLIST"
 /bin/launchctl enable system/com.vpnrouter.daemon

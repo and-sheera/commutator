@@ -29,6 +29,9 @@ public struct FirewallPolicyInput: Sendable {
     /// What no lane claims leaves on the physical interface instead of being
     /// dropped.
     public var directByDefault: Bool
+    #if SINGBOX_NATIVE
+    public var directPeers: Set<String> = []
+    #endif
 
     public init(
         physicalInterface: String,
@@ -82,6 +85,18 @@ public enum FirewallPolicyRenderer {
         for tunnel in try Set(input.tunnels.map(validatedInterface)).sorted() {
             rules.append("pass out quick on \(tunnel) all no state")
         }
+        #if SINGBOX_NATIVE
+        // Explicit IP rules still win. A direct name may share its peer with
+        // a VPN name, so it must never install an exclusive host route.
+        if !input.directByDefault && !input.directPeers.isEmpty {
+            let peers = try validatedAddresses(Array(input.directPeers))
+            guard peers.allSatisfy({ IPAddress($0)?.family == .v4 }) else {
+                throw RouterErrorInfo(.firewallFailure, "Некорректный адрес прямого выхода FakeIP")
+            }
+            lines.append(table("direct_peers", peers))
+            rules.append("pass out quick on \(physical) inet proto { tcp udp } from any to <direct_peers> user root no state")
+        }
+        #endif
         if input.directByDefault { rules.append("pass out quick on \(physical) all no state") }
         rules.append("block drop out quick all")
         return (lines + rules).joined(separator: "\n") + "\n"

@@ -12,8 +12,22 @@ namespace Commutator
         // Updated only after the host filter transaction commits. A normal
         // destination also has a paths entry but cannot authorize a proxy socket.
         private readonly HashSet<IPAddress> closedHosts = new HashSet<IPAddress>();
-        private static readonly Guid OutboundTransportV6 = new Guid("e1735bde-013f-4655-b351-a49e15762df0");
         private static readonly Guid LocalAddress = new Guid("d9ee00de-c1ef-4617-bfe3-ffd8f5a08957");
+
+        private IPAddress VirtualSocketSource(IPAddress remote, uint index)
+        {
+            if (index == 0 || !SplitRoutingSession.IsUnicast(remote) ||
+                !closedHosts.Contains(remote) || !IsCurrentAdapter(index)) return null;
+            IPAddress local;
+            var route = WindowsIPv4.BestRouteOnInterface(remote, index, out local);
+            return route.UsesAdapter(index) && local != null && local.AddressFamily == remote.AddressFamily &&
+                SplitRoutingSession.IsUnicast(local) && !local.Equals(remote) ? local : null;
+        }
+
+        internal bool VirtualAvailable(IPAddress remote, uint index) { return VirtualSocketSource(remote, index) != null; }
+
+#if !SINGBOX
+        private static readonly Guid OutboundTransportV6 = new Guid("e1735bde-013f-4655-b351-a49e15762df0");
 
         // IPPACKET has no ports. Never install its permit without the transport
         // block and the full tuple in the same transaction. Each reservation owns
@@ -103,23 +117,11 @@ namespace Commutator
 
             internal VirtualConnector(LeakProtection filters) { this.filters = filters; }
 
-            private IPAddress Source(IPAddress remote, uint index)
-            {
-                if (index == 0 || !SplitRoutingSession.IsUnicast(remote) ||
-                    !filters.closedHosts.Contains(remote) || !filters.IsCurrentAdapter(index)) return null;
-                IPAddress local;
-                var route = WindowsIPv4.BestRouteOnInterface(remote, index, out local);
-                return route.UsesAdapter(index) && local != null && local.AddressFamily == remote.AddressFamily &&
-                    SplitRoutingSession.IsUnicast(local) && !local.Equals(remote) ? local : null;
-            }
-
-            public bool Available(IPAddress remote, uint index) { return Source(remote, index) != null; }
-
             public Action Reserve(Socket socket, IPEndPoint remote, bool tcp, uint index)
             {
                 if (remote.Port == 0 || remote.Port == DnsPort || socket.IsBound || !socket.ExclusiveAddressUse ||
                     socket.ProtocolType != (tcp ? ProtocolType.Tcp : ProtocolType.Udp)) return null;
-                var source = Source(remote.Address, index);
+                var source = filters.VirtualSocketSource(remote.Address, index);
                 if (source == null) return null;
                 bool v6 = remote.AddressFamily == AddressFamily.InterNetworkV6;
                 // IP_UNICAST_IF takes network order, IPV6_UNICAST_IF takes host order.
@@ -141,9 +143,10 @@ namespace Commutator
             {
                 return socket.Connected && remote.Equals(socket.RemoteEndPoint) &&
                     socket.ProtocolType == (tcp ? ProtocolType.Tcp : ProtocolType.Udp) &&
-                    ((IPEndPoint)socket.LocalEndPoint).Address.Equals(Source(remote.Address, index));
+                    ((IPEndPoint)socket.LocalEndPoint).Address.Equals(filters.VirtualSocketSource(remote.Address, index));
             }
         }
+#endif
     }
 }
 #endif

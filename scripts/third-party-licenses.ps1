@@ -33,7 +33,10 @@ $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).S
 # building, and path crates are Commutator's own. scripts/build-app.sh reads the tree the same way.
 function Get-LinkedCrates([string]$Manifest, [string]$Triple) {
     $features = @()
-    if ($FakeIpPreview -and $Manifest -eq $manifests[0] -and $Triple -like '*-windows-*') { $features = @('--features', 'fakeip') }
+    if ($FakeIpPreview -and $Manifest -eq $manifests[0] -and $Triple -like '*-windows-*') {
+        $features = @('--features', 'fakeip')
+        if ($SingBoxPreview) { $features = @('--features', 'alias-pool') }
+    }
     $lines = & $cargo tree @features --locked --manifest-path $Manifest --target $Triple -e normal --prefix none --format '{p}'
     if ($LASTEXITCODE -ne 0) { throw "cargo tree не смог прочитать $Manifest." }
     foreach ($line in $lines) {
@@ -67,7 +70,10 @@ if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Запустите сбор 
 $packages = @{}
 foreach ($manifest in $manifests) {
     $features = @()
-    if ($FakeIpPreview -and $manifest -eq $manifests[0]) { $features = @('--features', 'fakeip') }
+    if ($FakeIpPreview -and $manifest -eq $manifests[0]) {
+        $features = @('--features', 'fakeip')
+        if ($SingBoxPreview) { $features = @('--features', 'alias-pool') }
+    }
     $metadata = (& $cargo metadata @features --locked --format-version 1 --manifest-path $manifest) -join "`n" | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "cargo metadata не смог прочитать $manifest." }
     foreach ($package in $metadata.packages) { $packages["$($package.name) $($package.version)"] = $package }

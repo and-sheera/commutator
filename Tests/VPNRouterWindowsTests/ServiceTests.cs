@@ -67,6 +67,7 @@ namespace Commutator
                 ReportsMissingIPv6Gateway(true);
                 ReportsMissingIPv6Gateway(false);
                 ChecksProbeAttribution();
+                ChecksLastDnsFailure();
                 CoalescesDnsBurst();
                 SeparatesDnsExchanges();
                 RejectsStaleSharedAnswers();
@@ -1709,6 +1710,26 @@ namespace Commutator
                     !stats.Contains("joined=1 ") || !stats.Contains("busy=0 ") ||
                     int.Parse(stats.Split(' ').Single(field => field.StartsWith("maxWaitMs=")).Split('=')[1]) < 750)
                     throw new Exception("Wrong DNS load statistics: " + stats);
+            }
+        }
+
+        private static void ChecksLastDnsFailure()
+        {
+            using (var trial = new RoutingTrial())
+            {
+                trial.Configure(11);
+                var upstream = trial.Session.SelectUpstream(RoutingTrial.Personal);
+                var query = new DnsSelection(upstream, "private.example");
+                var stats = trial.Diagnostics;
+                stats.RecordExchange(query, 1, 0, 0, 2, 0, 0);
+                stats.RecordExchange(query, 1, 0, 0, 3, 0, 0);
+                stats.RecordExchange(new DnsSelection(upstream), 1, 0, 0, 5, 0, 0);
+                var row = stats.Snapshot().Single(s => s.Contains("DnsStats"));
+                if (!row.Contains("failed=1 lastFailure=2 ") || row.Contains("private.example"))
+                    throw new Exception("Last client DNS failure was lost or exposed a name.");
+                stats.RecordExchange(query, 1, 0, 1, -1, 0, 0);
+                if (!stats.Snapshot().Any(s => s.Contains("failed=2 lastFailure=no-reply ")))
+                    throw new Exception("Missing DNS reply must differ from an error reply.");
             }
         }
 

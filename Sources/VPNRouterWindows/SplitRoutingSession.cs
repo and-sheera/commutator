@@ -1659,7 +1659,7 @@ namespace Commutator
                 if (tcp == null) return;
                 var open = new HashSet<IPAddress>(tcp);
                 if (!protection.AddUdpPeers(open)) return;
-#if FAKEIP
+#if FAKEIP && !SINGBOX
                 MaintainVirtualFlows(open);
 #endif
                 tcpSampleTime = now;

@@ -10,6 +10,11 @@ COMPONENT="$WORK/component.plist"
 # A fixed ASCII name: GitHub mangles spaces and Cyrillic in release assets, and
 # releases/latest/download/Commutator.pkg stays a valid link across versions.
 OUTPUT="$ROOT/Build/Commutator.pkg"
+if [[ "${1:-}" == --sing-box ]]; then
+    APP="$ROOT/Build/SingBoxNative/Commutator.app"
+    OUTPUT="$ROOT/Build/SingBoxNative/Commutator-SingBox-arm64.pkg"
+    [[ -x "$APP/Contents/Resources/VPNTools/sing-box" ]] || { print -u2 "Нет sing-box"; exit 1; }
+fi
 
 [[ -d "$APP" ]] || { print -u2 "Нет собранного приложения. Сначала выполните: make app"; exit 1; }
 [[ -x "$APP/Contents/Resources/install-system-component.sh" ]] || {
@@ -79,4 +84,4 @@ rm -f -- "$OUTPUT"
     "$OUTPUT"
 
 print "Готово: $OUTPUT ($VERSION)"
-print "Выложить в GitHub Release: make release"
+if [[ "${1:-}" != --sing-box ]]; then print "Выложить в GitHub Release: make release"; fi

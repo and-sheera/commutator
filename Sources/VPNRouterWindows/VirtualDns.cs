@@ -105,8 +105,10 @@ namespace Commutator
             if (reader != null) diagnostics.VirtualState("off");
             virtualWorker = null;
             virtualAdapter = null;
+#if !SINGBOX
             try { CloseVirtualFlows(); }
             finally
+#endif
             {
                 // Preserve pool reservations until the replacement network is checked.
                 for (int i = 0; i < virtualTables.Length; i++)
@@ -358,7 +360,6 @@ namespace Commutator
                 CheckConflicts(item.Selection.Upstream.Index, item.Addresses, now, true);
         }
 
-#endif
         private VirtualTarget VirtualDestination(byte[] packet)
         {
             if (packet.Length == 0 || !policyReady || policy != virtualPolicy) return null;
@@ -389,6 +390,7 @@ namespace Commutator
                 return target != null && confirmSocket(target.Remote, target.Tcp, target.Index) ? target.Index : 0;
             }
         }
+#endif
     }
 }
 #endif

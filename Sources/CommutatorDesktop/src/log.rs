@@ -349,6 +349,9 @@ pub fn selection(
 fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>> {
     use LogLevel::*;
     let mut groups: Vec<Group> = vec![];
+    // Fold timings only when this session actually reached readiness. Failed
+    // starts and filtered excerpts keep their last visible stage.
+    let mut timings: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut retries: HashMap<&str, usize> = HashMap::new();
     let mut skipped: HashMap<&str, usize> = HashMap::new();
     let mut transport_errors: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -367,6 +370,24 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
             )
         };
         let mut ids = vec![e.index];
+        let session = e.body.split_once(" · ").map(|(name, _)| name);
+        if e.stage == "Сеанс"
+            && e.body.contains(" · Запуск · ")
+            && !e.body.contains("Ошибка")
+            && !e.body.contains("Exception")
+            && let Some(key) = session
+        {
+            if e.body.contains(" · все направления готовы · ") {
+                for index in timings.remove(key).unwrap_or_default() {
+                    ids.append(&mut groups[index].ids);
+                }
+            } else if e.field("этап=").parse::<u64>().is_ok()
+                || e.field("запуск=").parse::<u64>().is_ok()
+                || e.body.contains(" · готов · ожидание=")
+            {
+                timings.entry(key).or_default().push(groups.len());
+            }
+        }
         let (level, title) = match e.stage {
             _ if let Some(change) = &e.change => (Info, change.clone()),
             _ if e.stage == "NoIPv6Gateway" || e.new_gateway_warning => {
@@ -648,6 +669,13 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                     e.field("timeouts="),
                     e.field("busy=")
                 );
+                match e.field("lastFailure=") {
+                    "" | "-" => {}
+                    "no-reply" => title.push_str(", последний сбой без ответа"),
+                    "2" => title.push_str(", последний сбой SERVFAIL"),
+                    "5" => title.push_str(", последний сбой REFUSED"),
+                    code => title.push_str(&format!(", последний сбой RCODE {code}")),
+                }
                 if !e.field("joined=").is_empty() {
                     title.push_str(&format!(
                         ", объединено {}, проверок {}",
@@ -655,7 +683,11 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                         e.field("probes=")
                     ));
                 }
-                if !e.field("peakQueued=").is_empty() {
+                if !e.field("peakQueued=").is_empty()
+                    && ["busy=", "waits=", "peakQueued="]
+                        .iter()
+                        .any(|key| e.field(key).parse::<u64>().unwrap_or(0) > 0)
+                {
                     title.push_str(&format!(
                         " · занято {} (пик {}), в очереди {} (пик {}), ожиданий {}, среднее {} мс, максимум {} мс",
                         e.field("active="),
@@ -753,6 +785,21 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 && e.body.contains(",CONNECTED,SUCCESS") =>
             {
                 (Success, format!("{} VPN подключён", e.stage))
+            }
+            "Сеанс"
+                if e.body
+                    .contains(" · Сквозная проверка DNS · нет подтверждения") =>
+            {
+                (Warning, e.body.into())
+            }
+            "Сеанс"
+                if e.body.contains(
+                    " · Сквозная проверка DNS · Windows и sing-box подтвердили ответ",
+                ) || e.body.contains(" · Запуск · все направления готовы · ")
+                    || e.body
+                        .contains(" · ответ DNS подтверждён, туннель сохранён") =>
+            {
+                (Success, e.body.into())
             }
             "Сеанс" if e.body.contains(" · ошибка чтения рукопожатия · ") => {
                 (Warning, e.body.into())

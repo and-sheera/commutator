@@ -91,7 +91,7 @@ fn networks(values: &[String]) -> Result<Vec<Network>, String> {
 
 fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
     Ok(match operation {
-        #[cfg(feature = "fakeip")]
+        #[cfg(feature = "alias-pool")]
         "fakeip_open" | "fakeip_answer" | "fakeip_packet" => {
             dns::fakeip::bridge::call(operation, value).ok_or(MALFORMED)?
         }

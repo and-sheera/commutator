@@ -56,6 +56,11 @@ final class DNSProxy: @unchecked Sendable {
     // the system resolver can only ever reach us here. The /etc/resolver files
     // carry whatever this says, so both paths stay on one number.
     static let port: NWEndpoint.Port = 53
+    #if SINGBOX_NATIVE
+    static let listenerPort = NWEndpoint.Port(rawValue: NativePlan.backend)!
+    #else
+    static let listenerPort = port
+    #endif
     private static let upstreamPort: NWEndpoint.Port = 53
     // Two servers per class at two seconds each keeps the worst case under the
     // five seconds a client typically waits before giving up on us.
@@ -81,7 +86,7 @@ final class DNSProxy: @unchecked Sendable {
     // Binding the wildcard address would expose the resolver to the whole LAN;
     // the PF anchor only filters outbound traffic and would not cover it.
     private static func loopback(_ parameters: NWParameters) -> NWParameters {
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: listenerPort)
         return parameters
     }
 

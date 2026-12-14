@@ -150,6 +150,9 @@ struct PolicyState: Equatable, Sendable {
     /// Every tunnel that is up.
     var tunnels: [String] = []
     var control: Set<String> = []
+    #if SINGBOX_NATIVE
+    var directPeers: Set<String> = []
+    #endif
 }
 
 final class PFController {
@@ -168,14 +171,18 @@ final class PFController {
                 .first { $0.count >= 8 && $0.allSatisfy(\.isHexDigit) }
             guard token != nil else { throw RouterErrorInfo(.firewallFailure, "PF не вернул enable-token") }
         }
-        let configuration = try FirewallPolicyRenderer.render(.init(
+        var input = FirewallPolicyInput(
             physicalInterface: state.snapshot.physicalInterface,
             control: Array(state.control),
             lan: state.snapshot.lanNetworks,
             lanes: state.lanes.map { .init(interface: $0.interface, direct: $0.direct, addresses: Array($0.addresses)) },
             tunnels: state.tunnels,
             directByDefault: state.directByDefault
-        ))
+        )
+        #if SINGBOX_NATIVE
+        input.directPeers = state.directPeers
+        #endif
+        let configuration = try FirewallPolicyRenderer.render(input)
         let path = "/var/run/vpn-router-pf.conf"
         try configuration.write(toFile: path, atomically: true, encoding: .utf8)
         chmod(path, S_IRUSR | S_IWUSR)
@@ -246,6 +253,14 @@ final class RouteController {
                 }
             }
         }
+        #if SINGBOX_NATIVE
+        // Bound sockets also need a scoped route on split VPNs. Never change
+        // the unscoped system default or take ownership of an existing route.
+        for tunnel in state.tunnels {
+            desired.insert(.init(family: .v4, destination: "0.0.0.0/0", gateway: nil,
+                                 interface: tunnel, scope: tunnel))
+        }
+        #endif
         if let interface = state.defaultInterface {
             desired.insert(.init(family: .v4, destination: "0.0.0.0/1", gateway: nil, interface: interface))
             desired.insert(.init(family: .v4, destination: "128.0.0.0/1", gateway: nil, interface: interface))
@@ -264,12 +279,23 @@ final class RouteController {
 
     private func add(_ route: Route) throws {
         var args = ["-n", "add"] + route.familyArguments + ["-net", route.destination]
+        #if SINGBOX_NATIVE
+        if let scope = route.scope { args += ["-ifscope", scope] }
+        #endif
         if let gateway = route.gateway { args.append(gateway) }
         else if let interface = route.interface { args += ["-interface", interface] }
         let result: CommandResult
         do { result = try runner.run("/sbin/route", args) }
         catch { throw RouterErrorInfo(.routingFailure, "Не удалось запустить route: \(error.localizedDescription)") }
         // A stale route left behind by a crashed run is already the state we want.
+        #if SINGBOX_NATIVE
+        if route.scope != nil || route.destination == NativePlan.reserved {
+            guard result.status == 0 && !result.stderr.contains("File exists") else {
+                throw RouterErrorInfo(.routingFailure, "Не удалось закрепить маршрут FakeIP за интерфейсом")
+            }
+            return
+        }
+        #endif
         if result.status == 0 || result.stderr.contains("File exists") { return }
         throw RouterErrorInfo(
             .routingFailure,
@@ -278,7 +304,11 @@ final class RouteController {
     }
 
     private func remove(_ route: Route) {
-        _ = try? runner.run("/sbin/route", ["-n", "delete"] + route.familyArguments + ["-net", route.destination])
+        var args = ["-n", "delete"] + route.familyArguments + ["-net", route.destination]
+        #if SINGBOX_NATIVE
+        if let scope = route.scope { args += ["-ifscope", scope] }
+        #endif
+        _ = try? runner.run("/sbin/route", args)
     }
 }
 
@@ -287,6 +317,9 @@ struct Route: Hashable {
     let destination: String
     let gateway: String?
     let interface: String?
+    #if SINGBOX_NATIVE
+    var scope: String? = nil
+    #endif
 
     var familyArguments: [String] { family == .v6 ? ["-inet6"] : [] }
 

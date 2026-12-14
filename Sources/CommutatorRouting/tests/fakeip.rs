@@ -1,4 +1,4 @@
-#![cfg(feature = "fakeip")]
+#![cfg(feature = "alias-pool")]
 
 use commutator_routing::{
     Path, Policy, RouteRequest, Traffic,

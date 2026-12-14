@@ -10,6 +10,9 @@ public struct RuleSet: Sendable {
     /// Rank is the route's place in the list: the lowest one matching wins,
     /// however much longer another route's match is.
     private let suffixes: Set<String>
+    #if SINGBOX_NATIVE
+    public let domainsByDirection: [UUID: [String]]
+    #endif
     private let networks: [(cidr: CIDR, rank: Int)]
     private let order: [UUID]
     private let core: RoutingCore
@@ -39,6 +42,10 @@ public struct RuleSet: Sendable {
                 networks.append((cidr, rank))
             }
         }
+        #if SINGBOX_NATIVE
+        domainsByDirection = Dictionary(grouping: domains, by: { lists[$0.1].0 })
+            .mapValues { Set($0.map(\.0)).sorted() }
+        #endif
         self.suffixes = Set(domains.map(\.0))
         self.networks = networks
         self.order = lists.map(\.0)

@@ -150,12 +150,14 @@ namespace Commutator
         private Action withdrawPools;
         private Func<IPAddress, bool> confirmAlias;
 
+#if !SINGBOX
         private bool VirtualSource(IPAddress address)
         {
             return IsUnicast(address) && (!VirtualAddress(address) ||
                 virtualPools.Any(pool => pool.HasValue && pool.Value.Address.Equals(address)));
         }
 
+#endif
         // Only the explicit preview service opens a Windows adapter.
         internal VirtualAdapter OpenVirtualWintun(string catalog, CancellationToken stop, Action<string> trace)
         {
@@ -169,10 +171,10 @@ namespace Commutator
                     if (trace != null) trace("Запуск · FakeIP · " + stage + " · этап=" + timer.ElapsedMilliseconds + " мс");
                     timer.Restart();
                 };
-                var connector = new LeakProtection.VirtualConnector(filters);
-                AttachVirtualAdapter(connector.Available);
+                AttachVirtualAdapter(filters.VirtualAvailable);
                 measured("выбор пулов");
 #if !SINGBOX
+                var connector = new LeakProtection.VirtualConnector(filters);
                 VirtualWintun device = null;
 #endif
                 try

@@ -377,7 +377,7 @@ namespace Commutator
             {
                 int code = answer == null ? -1 : answer[3] & 15;
                 diagnostics.RecordExchange(selection, progress.Clock.ElapsedMilliseconds, progress.Retries,
-                    progress.Timeouts, code == 0 || code == 3, progress.RouteMs, progress.ApplyMs);
+                    progress.Timeouts, code, progress.RouteMs, progress.ApplyMs);
             }
             return answer;
         }

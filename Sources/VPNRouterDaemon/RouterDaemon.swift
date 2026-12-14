@@ -13,6 +13,10 @@ actor RouterCoordinator {
     private let routes: RouteController
     private let resolvers = ResolverController()
     private var dnsProxy: DNSProxy?
+    #if SINGBOX_NATIVE
+    private let native = NativeEngine()
+    private var nativeFailed = false
+    #endif
     private var settings = RouterSettings()
     private var ruleSet = try! RuleSet(lists: [])
     /// Every saved VPN, secrets included, and what parsing them gave.
@@ -612,6 +616,10 @@ actor RouterCoordinator {
         let fresh = desired.values.filter { running[$0.id] == nil }
         var resolved: Set<String> = []
         if !fresh.isEmpty {
+            #if SINGBOX_NATIVE
+            // New VPN hosts must be bootstrap exceptions before a lookup.
+            refreshEndpointRuleSet()
+            #endif
             resolved = await Self.resolveEndpoints(fresh.flatMap(\.hosts))
             guard generation == started, policy != nil else { return }
         }
@@ -700,16 +708,24 @@ actor RouterCoordinator {
             guard generation == started else { throw CancellationError() }
             throw RouterErrorInfo(
                 .dnsFailure,
-                "Не удалось занять 127.0.0.1:\(DNSProxy.port.rawValue) под локальный DNS — вероятно, порт занят другим резолвером: \(error.localizedDescription)"
+                "Не удалось занять 127.0.0.1:\(DNSProxy.listenerPort.rawValue) под локальный DNS — вероятно, порт занят другим резолвером: \(error.localizedDescription)"
             )
         }
         guard generation == started else { throw CancellationError() }
+        #if SINGBOX_NATIVE
+        guard let service = systemDNSService() else {
+            throw RouterErrorInfo(.dnsFailure, "Не найден сервис системного DNS для FakeIP")
+        }
+        try applyNative(initial)
+        try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: DNSProxy.port.rawValue, systemDNSService: service)
+        #else
         record("DNS-прокси слушает 127.0.0.1:\(DNSProxy.port.rawValue)")
         try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: DNSProxy.port.rawValue, systemDNSService: systemDNSService())
         record("Резолверы перенастроены: доменных правил — \(ruleSet.domainSuffixes.count)")
         try pf.apply(initial)
         record("PF применён: направлений \(initial.lanes.count), control \(initial.control.count)")
         try routes.reconcile(initial)
+        #endif
         record("Маршруты применены")
         status.protection = .starting
         record("Маршрутизация включена: " + settings.activeDirections.map { "«\($0.name)»" }.joined(separator: ", "))
@@ -730,6 +746,10 @@ actor RouterCoordinator {
         // Hand the system its own resolver back before the proxy stops answering,
         // otherwise it briefly points at a dead 127.0.0.1.
         resolvers.cleanup()
+        #if SINGBOX_NATIVE
+        native.stop()
+        nativeFailed = false
+        #endif
         dnsProxy?.stop(); dnsProxy = nil
         record("Резолверы и DNS-прокси возвращены системе")
         tunnels.stopAll()
@@ -878,9 +898,29 @@ actor RouterCoordinator {
     /// edited.
     private func refreshEndpointRuleSet() {
         do { ruleSet = try ruleSetFor(settings) }
-        catch { record("Домены отклонены: \((error as? RouterErrorInfo)?.code.rawValue ?? "internalError")") }
+        catch {
+            record("Домены отклонены: \((error as? RouterErrorInfo)?.code.rawValue ?? "internalError")")
+            #if SINGBOX_NATIVE
+            if let token = native.token { nativeExited(token) }
+            return
+            #endif
+        }
         guard status.desiredEnabled, policy != nil else { return }
+        #if SINGBOX_NATIVE
+        do {
+            guard let service = systemDNSService() else {
+                throw RouterErrorInfo(.dnsFailure, "Сервис системного DNS недоступен")
+            }
+            try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: DNSProxy.port.rawValue, systemDNSService: service)
+            try rebuildPolicy()
+        } catch {
+            if let token = native.token { nativeExited(token) }
+            status.lastError = .init(.dnsFailure, "Не удалось обновить правила FakeIP")
+            status.protection = .error
+        }
+        #else
         try? resolvers.apply(suffixes: ruleSet.domainSuffixes, port: DNSProxy.port.rawValue, systemDNSService: systemDNSService())
+        #endif
     }
 
     /// The VPN servers' own names must resolve over the network's DNS: their
@@ -980,6 +1020,9 @@ actor RouterCoordinator {
             lanes[direction.id] = lane
         }
         for (network, id) in ruleSet.explicitNetworks { lanes[id]?.addresses.insert(network.description) }
+        #if SINGBOX_NATIVE
+        next.directPeers.removeAll()
+        #endif
         for (address, bindings) in dynamic {
             let matches = bindings.keys.compactMap { ruleSet.classify(domain: $0) }
             if matches.contains(.endpoint) { next.control.insert(address); continue }
@@ -987,7 +1030,13 @@ actor RouterCoordinator {
                 if case .direction(let id) = match { return id }
                 return nil
             }.min { (ruleSet.rank(of: $0) ?? .max) < (ruleSet.rank(of: $1) ?? .max) }
+            #if SINGBOX_NATIVE
+            if let winner, lanes[winner]?.direct == true, IPAddress(address)?.family == .v4 {
+                next.directPeers.insert(address)
+            }
+            #else
             if let winner { lanes[winner]?.addresses.insert(address) }
+            #endif
         }
         next.lanes = active.compactMap { lanes[$0.id] }
         next.tunnels = Set(desiredTunnels().values.compactMap { interface(of: $0) }).sorted()
@@ -1005,6 +1054,97 @@ actor RouterCoordinator {
         return next
     }
 
+    #if SINGBOX_NATIVE
+    private func nativePlan(for state: PolicyState) throws -> NativePlan {
+        let lanes = zip(settings.activeDirections, state.lanes).map { direction, lane in
+            let profile = self.plan(for: direction)
+            let dns: [String] = profile.map { $0.isOpenVPN ? (pushed[$0.id]?.dns ?? []) : $0.dnsServers } ?? []
+            let server = dns.first { IPAddress($0)?.family == .v4 && !$0.hasPrefix("127.") }
+            let networks = lane.addresses.filter { !$0.contains(":") }
+                .map { $0.contains("/") ? $0 : $0 + "/32" }.sorted()
+            return NativePlan.Lane(domains: ruleSet.domainsByDirection[direction.id] ?? [],
+                                   networks: networks, interface: lane.interface,
+                                   direct: lane.direct, resolver: server)
+        }
+        let fallback = settings.activeDefault.flatMap { selected in
+            settings.activeDirections.firstIndex { $0.id == selected.id }.map { lanes[$0] }
+        } ?? NativePlan.Lane(domains: [], networks: [], interface: nil, direct: true, resolver: nil)
+        let plan = NativePlan(physical: state.snapshot.physicalInterface, endpoints: endpointHosts().sorted(),
+                              lanes: lanes, fallback: fallback)
+        try plan.validate(Array(state.control) + state.snapshot.lanNetworks + state.lanes.flatMap { $0.addresses })
+        return plan
+    }
+
+    private func nativeExited(_ token: UUID) {
+        guard token == native.token, var blocked = policy else { return }
+        native.stop()
+        nativeFailed = true
+        blocked.lanes[0].interface = nil
+        containNativeFailure(blocked)
+        status.protection = .error
+        status.lastError = .init(.routingFailure, "sing-box остановился. Перевключите маршрутизацию.")
+        record("Ошибка sing-box · процесс завершился")
+    }
+
+    private func containNativeFailure(_ blocked: PolicyState) {
+        do { try pf.apply(blocked) }
+        catch { record("Ошибка FakeIP · блокировка PF не подтверждена") }
+        do { try routes.reconcile(blocked) }
+        catch { record("Ошибка FakeIP · снятие маршрута не подтверждено") }
+        policy = blocked
+    }
+
+    private func applyNative(_ state: PolicyState) throws {
+        guard !nativeFailed, native.token == nil || native.ready else {
+            throw RouterErrorInfo(.routingFailure, "FakeIP остановлен. Перевключите маршрутизацию.")
+        }
+        var blocked = state
+        blocked.lanes.insert(PolicyLane(addresses: [NativePlan.reserved]), at: 0)
+        var validated = false
+        do {
+            let plan = try nativePlan(for: state)
+            validated = true
+            let replace = !native.matches(plan)
+            if replace {
+                // Invalidate the old TUN route even if Darwin reuses its name.
+                try pf.apply(blocked)
+                try routes.reconcile(blocked)
+                try native.update(plan, runner: runner) { [weak self] id in
+                    Task { await self?.nativeExited(id) }
+                }
+            }
+            var next = blocked
+            next.lanes[0].interface = native.interface
+            if !replace && next == policy { return }
+            try routes.reconcile(next)
+            if replace {
+                let route = try runner.checked("/sbin/route", ["-n", "get", "198.19.0.7"])
+                guard route.stdout.split(separator: "\n").contains(where: {
+                    $0.trimmingCharacters(in: .whitespaces) == "interface: \(native.interface ?? "")"
+                }) else { throw RouterErrorInfo(.routingFailure, "Не подтверждён маршрут FakeIP") }
+            }
+            try pf.apply(next)
+            policy = next
+            if replace {
+                record("FakeIP · sing-box 1.14.9 · TUN и локальный DNS готовы · IPv4")
+                updateProtectionState()
+            }
+        } catch {
+            native.stop()
+            nativeFailed = true
+            if validated {
+                containNativeFailure(blocked)
+            } else if var previous = policy, previous.lanes.first?.addresses == [NativePlan.reserved] {
+                // A conflicting candidate must never add routes, even during rollback.
+                previous.lanes[0].interface = nil
+                containNativeFailure(previous)
+            }
+            status.protection = .error
+            throw error
+        }
+    }
+    #endif
+
     /// `endpoints` are server addresses to let through from now on. They go into
     /// the new policy, not into `policy` beforehand: then the comparison below
     /// saw nothing to change and PF never learnt them, dropping the handshake.
@@ -1014,6 +1154,9 @@ actor RouterCoordinator {
         var base = current
         base.control.formUnion(endpoints)
         let next = computedPolicy(from: base)
+        #if SINGBOX_NATIVE
+        try applyNative(next)
+        #else
         // Every DNS answer reaches this point, in the client's response path, so
         // an unchanged policy must not cost a PF reload and a route reconcile.
         guard next != current else { return }
@@ -1031,6 +1174,7 @@ actor RouterCoordinator {
             try? pf.apply(current)
             throw error
         }
+        #endif
     }
 
     // Which server answers each route. A VPN's resolver only exists behind its
@@ -1040,7 +1184,9 @@ actor RouterCoordinator {
     private func upstreamPlan() -> UpstreamTable.Plan {
         let network = Self.failover(snapshot?.dnsServers ?? [])
         func servers(_ direction: Direction) -> [String] {
+            #if !SINGBOX_NATIVE
             var own: [String] = []
+            #endif
             let traffic: String
             switch direction.path {
             case .direct: traffic = "direct"
@@ -1048,17 +1194,25 @@ actor RouterCoordinator {
             case .vpn:
                 if let plan = plan(for: direction), tunnelStatus[plan.id]?.phase == .connected {
                     traffic = "tunnel"
+                    #if !SINGBOX_NATIVE
                     own = plan.isOpenVPN ? pushed[plan.id]?.dns ?? [] : plan.dnsServers
+                    #endif
                 } else {
                     traffic = RoutingPathState.tunnelDown.traffic(blockWhenDown: direction.blockWhenDown) == .direct ? "direct" : "blocked"
                 }
             }
+            #if SINGBOX_NATIVE
+            // Only direct and bootstrap queries use this backend. The engine
+            // binds the VPN resolver socket to its own tunnel.
+            return traffic == "direct" ? network : []
+            #else
             // On macOS, sites must still resolve when the connected VPN supplies no DNS server.
             switch DNSMessage.upstream(traffic: traffic, ownDNS: !own.isEmpty) {
             case "tunnel": return Self.failover(own)
             case "network": return network
             default: return []
             }
+            #endif
         }
         return .init(
             ruleSet: ruleSet,
@@ -1076,9 +1230,10 @@ actor RouterCoordinator {
     // The system resolver moves to the proxy only when what carries the rest
     // has a resolver of its own to send those names to.
     private func systemDNSService() -> String? {
-        guard let plan = defaultPlan(), plan.isOpenVPN || !plan.dnsServers.isEmpty,
-              let interface = snapshot?.physicalInterface
-        else { return nil }
+        #if !SINGBOX_NATIVE
+        guard let plan = defaultPlan(), plan.isOpenVPN || !plan.dnsServers.isEmpty else { return nil }
+        #endif
+        guard let interface = snapshot?.physicalInterface else { return nil }
         guard let listing = try? runner.run("/usr/sbin/networksetup", ["-listnetworkserviceorder"]).stdout,
               let service = ResolverController.serviceName(forInterface: interface, in: listing)
         else {
@@ -1089,6 +1244,15 @@ actor RouterCoordinator {
     }
 
     private func updateProtectionState() {
+        #if SINGBOX_NATIVE
+        if status.desiredEnabled && (!native.ready || nativeFailed || native.missingResolver) {
+            status.protection = .error
+            if native.missingResolver {
+                status.lastError = .init(.dnsFailure, "Для FakeIP нужен IPv4 DNS-сервер подключённого VPN")
+            }
+            return
+        }
+        #endif
         var tunnels = desiredTunnels().keys.map { tunnelStatus[$0] ?? .init() }
         // A route that is on with no VPN to run is down, not missing.
         for direction in settings.activeDirections where direction.path != .direct && plan(for: direction) == nil {

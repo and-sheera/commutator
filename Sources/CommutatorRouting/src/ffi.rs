@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::slice;
 
-#[cfg(feature = "fakeip")]
+#[cfg(feature = "alias-pool")]
 #[path = "virtual_ffi.rs"]
 mod virtual_ffi;
 

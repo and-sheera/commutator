@@ -7,6 +7,10 @@ $ErrorActionPreference = 'Stop'
 # Use only deterministic code from the built service. Never start the service,
 # inspect profiles, bind listeners or depend on the build machine's network.
 $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Application))
+if ($assembly.GetType('Commutator.SplitRoutingSession+VirtualFlow') -or
+    $assembly.GetType('Commutator.LeakProtection+VirtualConnector')) {
+    throw 'В сборку sing-box попал обработчик соединений прежнего прототипа.'
+}
 $adapter = $assembly.GetType('Commutator.SplitRoutingSession+VirtualAdapter', $true)
 $render = $adapter.GetMethod('RenderConfiguration', [Reflection.BindingFlags]'Static,NonPublic')
 $prefix = $assembly.GetType('Commutator.IPPrefix', $true)
