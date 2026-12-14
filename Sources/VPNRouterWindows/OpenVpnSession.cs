@@ -108,10 +108,11 @@ namespace Commutator
         private static readonly uint HalfMask = BitConverter.ToUInt32(new byte[] { 128, 0, 0, 0 }, 0);
 
         internal static async Task<bool> PrepareTunnelsAsync(IEnumerable<RoutingTunnel> tunnels,
-            Action<RoutingTunnel, IPAddress> reserve, Func<bool> isCurrent, CancellationToken stop, int timeoutMs = 30000)
+            Action<RoutingTunnel, IPAddress> reserve, Func<bool> isCurrent, CancellationToken stop, int timeoutMs = 30000,
+            Action<string> trace = null)
         {
-            // The first refresh only starts the handshake query or Xray probe. Keep the
-            // bootstrap guard until we can select the initial routes and DNS together.
+            // Revalidate even engines that started probing while other adapters were pending.
+            // Keep the guard until we can select the initial routes and DNS together.
             var elapsed = Stopwatch.StartNew();
             while (isCurrent())
             {
@@ -124,13 +125,22 @@ namespace Commutator
                     if (tunnel.Endpoints.Count == 0)
                     {
                         if (tunnel.HasExited)
+                        {
+                            tunnel.FinishStartup(trace, "отказ");
                             throw new OpenVpnSessionException(await tunnel.ExitMessageAsync());
+                        }
                         if (elapsed.Elapsed >= TimeSpan.FromSeconds(45))
+                        {
+                            tunnel.FinishStartup(trace, "сервер не выбран");
                             throw new OpenVpnSessionException("OpenVPN не выбрал доступный адрес сервера IPv4.");
+                        }
                         waiting = true;
                     }
                     else if (!tunnel.Upstream.Connected && !tunnel.StartupFailed && elapsed.ElapsedMilliseconds < timeoutMs)
                         waiting = true;
+                    else if (tunnel.Starting)
+                        tunnel.FinishStartup(trace, tunnel.Upstream.Connected ? "готов" :
+                            tunnel.StartupFailed ? "отказ" : "истекло ожидание");
                 }
                 if (!waiting)
                 {
@@ -181,9 +191,10 @@ namespace Commutator
                 string executable = udpOnly ? amnezia : tunnel is XrayTunnel ? xray : openVpn;
                 tunnel.Endpoints.Add(endpoint, routing.ReserveTransport(new TransportPermission(executable, endpoint, udpOnly)));
             };
-            Func<string, Task<RoutingTunnel>> startTunnel = async profile =>
+            bool configured = false;
+            Func<string, CancellationToken, Task<RoutingTunnel>> launch = async (profile, token) =>
             {
-                stop.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
                 // Taken before the profile is read: a change made meanwhile restarts it once more.
                 startedFingerprints[profile] = profiles.Fingerprint(profile);
                 if (VpnProfiles.IsXray(profile))
@@ -191,26 +202,28 @@ namespace Commutator
                     XrayProfile config;
                     if (!subscriptionProfiles.TryGetValue(profile, out config))
                         config = profiles.ReadXray(profile);
-                    var endpoint = routing.ResolveEndpoints(config.Host, stop).First();
-                    var download = config.DownloadHost == null ? null : routing.ResolveEndpoints(config.DownloadHost, stop).First();
+                    var endpoint = routing.ResolveEndpoints(config.Host, token).First();
+                    var download = config.DownloadHost == null ? null : routing.ResolveEndpoints(config.DownloadHost, token).First();
                     var xrayTunnel = new XrayTunnel(profiles);
                     pendingCleanup.Add(xrayTunnel);
                     reserve(xrayTunnel, endpoint);
                     if (download != null)
                         reserve(xrayTunnel, download);
-                    await xrayTunnel.StartAsync(xray, config, endpoint, download, gateways[0].InterfaceIndex, stop);
-                    cleanedAdapters[xrayTunnel.Index] = xrayTunnel;
+                    await xrayTunnel.StartAsync(xray, config, endpoint, download, gateways[0].InterfaceIndex, token, pendingCleanup);
+                    lock (cleanedAdapters) cleanedAdapters[xrayTunnel.Index] = xrayTunnel;
                     return xrayTunnel;
                 }
                 if (VpnProfiles.IsWireGuard(profile))
                 {
                     var config = profiles.ReadWireGuard(profile);
-                    var endpoint = routing.ResolveEndpoints(config.Host, stop).First();
                     var wireGuard = new WireGuardTunnel(catalog);
+                    var endpoint = routing.ResolveEndpoints(config.Host, token).First();
+                    wireGuard.ReserveAddresses(config.Addresses, pendingCleanup);
                     pendingCleanup.Add(wireGuard);
                     reserve(wireGuard, endpoint);
-                    await wireGuard.StartAsync(amnezia, config, endpoint, stop);
-                    cleanedAdapters[wireGuard.Index] = wireGuard;
+                    // StartService itself can block before the first adapter poll.
+                    await Task.Run(() => wireGuard.StartAsync(amnezia, config, endpoint, token), token);
+                    lock (cleanedAdapters) cleanedAdapters[wireGuard.Index] = wireGuard;
                     return wireGuard;
                 }
                 var existing = Tunnel.AdapterNames();
@@ -220,8 +233,8 @@ namespace Commutator
                     throw new OpenVpnSessionException("Подготовьте дополнительный свободный адаптер OpenVPN для Коммутатора.");
                 var tunnel = new Tunnel(adapter, useTap);
                 pendingCleanup.Add(tunnel);
-                cleanedAdapters[tunnel.Index] = tunnel;
-                Func<string, IPAddress[]> resolve = host => routing.ResolveEndpoints(host, stop);
+                lock (cleanedAdapters) cleanedAdapters[tunnel.Index] = tunnel;
+                Func<string, IPAddress[]> resolve = host => routing.ResolveEndpoints(host, token);
                 Action<IPAddress> reserveEndpoint = endpoint => reserve(tunnel, endpoint);
                 bool trusted = Path.IsPathRooted(profile);
                 IPv4Network[] networks;
@@ -229,8 +242,27 @@ namespace Commutator
                     : profiles.Prepare(profile, tunnel.RuntimeDirectories, resolve, out networks, reserveEndpoint);
                 string workingDirectory = trusted ? Path.GetDirectoryName(profile) : Path.GetDirectoryName(path);
                 string log = profiles.CreateRuntimeLog(tunnel.RuntimeDirectories);
-                await tunnel.StartAsync(path, workingDirectory, log, networks, servicePid, openVpn, stop);
+                await tunnel.StartAsync(path, workingDirectory, log, networks, servicePid, openVpn, token);
                 return tunnel;
+            };
+            Func<string, CancellationToken, Task<RoutingTunnel>> startTunnel = async (profile, token) =>
+            {
+                var timer = Stopwatch.StartNew();
+                try
+                {
+                    var engine = await launch(profile, token);
+                    if (!configured)
+                        engine.EngineStarted(timer, updates.Trace);
+                    return engine;
+                }
+                catch (Exception error)
+                {
+                    string kind = VpnProfiles.IsXray(profile) ? "Xray" :
+                        VpnProfiles.IsWireGuard(profile) ? "AmneziaWG/WireGuard" : "OpenVPN";
+                    updates.Trace("Запуск · " + kind + " · " + error.GetType().Name +
+                        " · запуск=" + timer.ElapsedMilliseconds + " мс");
+                    throw;
+                }
             };
             Func<RoutingTunnel, Task> stopTunnel = async tunnel =>
             {
@@ -261,7 +293,6 @@ namespace Commutator
                 new KeyValuePair<string, DnsUpstream>(pair.Key, pair.Value.Upstream));
 
             ExceptionDispatchInfo failure = null;
-            bool configured = false;
             try
             {
                 updates.BeginSession(routing);
@@ -327,7 +358,7 @@ namespace Commutator
                             if (configured && (changedProfiles.Count != 0 || pool.Items.Keys.Any(profile => !desired.Contains(profile))))
                                 routing.Configure(settings, paths().Where(pair => desired.Contains(pair.Key) && !changedProfiles.Contains(pair.Key)));
                             bool complete = await pool.ApplyAsync(desired, startTunnel, stopTunnel, changedProfiles,
-                                configured ? null : beforeDnsRetry);
+                                configured ? null : beforeDnsRetry, stop);
                             if (!configured)
                             {
                                 Func<bool> current = () => settings == updates.Current && !updates.Stopping;
@@ -336,13 +367,15 @@ namespace Commutator
                                     foreach (var tunnel in pool.Items.Values)
                                         tunnel.Refresh(address => reserve(tunnel, address));
                                 };
-                                if (!await PrepareTunnelsAsync(pool.Items.Values, reserve, current, stop) ||
+                                if (!await PrepareTunnelsAsync(pool.Items.Values, reserve, current, stop, trace: updates.Trace) ||
                                     !await routing.ConfigureInitialAsync(settings, paths(), current, stop, refresh))
                                 {
                                     await stopOrphans();
                                     continue;
                                 }
+                                var dnsTimer = Stopwatch.StartNew();
                                 await routing.StartDnsAsync();
+                                updates.Trace("Запуск · ожидание системного DNS · этап=" + dnsTimer.ElapsedMilliseconds + " мс");
                             }
                             else
                             {

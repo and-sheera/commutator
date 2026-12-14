@@ -22,6 +22,7 @@ namespace Commutator
         private readonly string name = "cmwg-" + Guid.NewGuid().ToString("N").Substring(0, 10);
         private readonly string directory;
         private readonly Stopwatch pollInterval = new Stopwatch();
+        private int emptyStartupReads;
         private string adapterId, cli;
         private IPAddress[] addresses;
         private DuplicateAddressDetectionState addressState;
@@ -58,8 +59,11 @@ namespace Commutator
             directory = Path.Combine(catalog, name);
         }
 
+        protected override void StartChecking() { Refresh(null); }
+
         public async Task StartAsync(string executable, WireGuardProfile config, IPAddress endpoint, CancellationToken stop)
         {
+            Protocol = config.Protocol;
             if (NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.GetIPProperties().UnicastAddresses
                 .Any(entry => config.Addresses.Contains(entry.Address))))
                 throw new OpenVpnSessionException("Адрес VPN уже назначен адаптеру Windows. Укажите другой профиль.");
@@ -159,14 +163,21 @@ namespace Commutator
             return Task.FromResult("Туннель AmneziaWG завершился. Проверьте профиль и перезапустите направление.");
         }
 
+        internal static int PollMilliseconds(bool starting, int emptyReads)
+        {
+            // Limit the extra CLI processes when a peer never replies.
+            return starting && emptyReads > 0 && emptyReads <= 8 ? 500 : 2000;
+        }
+
         public override bool Refresh(Action<IPAddress> reserve)
         {
             if (handshake != null && handshake.IsCompleted)
             {
                 lastHandshake = handshake.GetAwaiter().GetResult();
+                emptyStartupReads = Starting && lastHandshake == 0 ? emptyStartupReads + 1 : 0;
                 handshake = null;
             }
-            if (handshake == null && (!pollInterval.IsRunning || pollInterval.ElapsedMilliseconds >= 2000))
+            if (handshake == null && (!pollInterval.IsRunning || pollInterval.ElapsedMilliseconds >= PollMilliseconds(Starting, emptyStartupReads)))
             {
                 exited = !IsRunning();
                 if (!exited)

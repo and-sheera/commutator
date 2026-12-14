@@ -454,6 +454,7 @@ namespace Commutator
         private Task<bool> StartDirections(RoutingDirections settings, SecurityIdentifier user, string identity = null)
         {
             RequireOff();
+            var startup = System.Diagnostics.Stopwatch.StartNew();
             // While waiting for a network, the old intent and guard are still in force.
             if (guarded && owner != user)
                 throw new OpenVpnSessionException("Сначала выключите VPN, включённый другим оператором.");
@@ -497,6 +498,7 @@ namespace Commutator
             RecordState();
             stop = new CancellationTokenSource();
             var updates = directionUpdates;
+            updates.Trace = text => { lock (gate) RecordEvent(text); };
             var token = stop.Token;
             operation = Task.Run(async () =>
             {
@@ -514,6 +516,12 @@ namespace Commutator
                         reportedSettings = updates.Applied;
                         serverRules = updates.ServerRules;
                         RecordState(previous);
+                        if (startup.IsRunning && DesktopHealth() == RoutingHealth.Connected)
+                        {
+                            startup.Stop();
+                            updates.Trace("Запуск · все направления готовы · от начала включения=" +
+                                startup.ElapsedMilliseconds + " мс");
+                        }
                     }
                 }));
                 updates.InitialPolicy.TrySetResult(false);

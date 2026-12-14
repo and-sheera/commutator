@@ -54,6 +54,8 @@ namespace Commutator
                 ExplainsSitePolicyAndDns();
                 RequiresConfirmedDirections();
                 ChecksWireGuardAddresses();
+                ChecksInitialLaunches();
+                ChecksStartupTimings();
                 PreparesTrustedConnectionBeforeDns();
                 WaitsForInitialTunnels(true);
                 WaitsForInitialTunnels(false);
@@ -622,6 +624,102 @@ namespace Commutator
             public override void Dispose() { }
         }
 
+        private static void ChecksInitialLaunches()
+        {
+            Func<Task> retry = () => Task.CompletedTask;
+            Func<string, Task> stop = key => { throw new Exception("Unexpected stop."); };
+            foreach (bool initial in new[] { true, false })
+            {
+                var pool = new TunnelPool<string>(new EndpointRetries());
+                var release = new TaskCompletionSource<bool>();
+                int started = 0;
+                var run = pool.ApplyAsync(new[] { "a", "b", "c", "d", "e", "A" }, async (key, token) =>
+                {
+                    Interlocked.Increment(ref started);
+                    await release.Task;
+                    return key;
+                }, stop, null, initial ? retry : null, CancellationToken.None);
+                if (started != (initial ? 4 : 1) || run.IsCompleted)
+                    throw new Exception("Wrong startup concurrency.");
+                release.SetResult(true);
+                if (!run.GetAwaiter().GetResult() || started != 5 || pool.Items.Count != 5)
+                    throw new Exception("Duplicate or missing tunnel.");
+            }
+
+            foreach (bool cancel in new[] { false, true })
+            using (var source = new CancellationTokenSource())
+            {
+                var pool = new TunnelPool<string>(new EndpointRetries());
+                var drained = new TaskCompletionSource<bool>();
+                var interrupted = new TaskCompletionSource<bool>();
+                var failure = new TaskCompletionSource<string>();
+                var run = pool.ApplyAsync(new[] { "slow", "fails" }, async (key, token) =>
+                {
+                    if (key == "fails") return await failure.Task;
+                    using (token.Register(() => interrupted.TrySetResult(true)))
+                        await drained.Task;
+                    token.ThrowIfCancellationRequested();
+                    return key;
+                }, stop, null, retry, source.Token);
+                if (cancel) { source.Cancel(); failure.SetCanceled(); }
+                else failure.SetException(new VpnEndpointRoutePendingException());
+                if (!interrupted.Task.Wait(3000) || run.IsCompleted)
+                    throw new Exception("Cleanup can race an unfinished adapter.");
+                drained.SetResult(true);
+                try { run.GetAwaiter().GetResult(); throw new Exception("Swallowed startup error."); }
+                catch (VpnEndpointRoutePendingException) { if (cancel) throw; }
+                catch (OperationCanceledException) { if (!cancel) throw; }
+            }
+
+            var delayed = new TaskCompletionSource<string>();
+            var partial = new TunnelPool<string>(new EndpointRetries());
+            int lookup = 0, retries = 0;
+            var pending = partial.ApplyAsync(new[] { "work", "dns" }, (key, token) =>
+            {
+                if (key == "work") return delayed.Task;
+                if (++lookup == 1) return Task.FromException<string>(new VpnEndpointDnsException());
+                return Task.FromResult(key);
+            }, stop, null, () =>
+            {
+                if (!partial.Items.ContainsKey("work")) throw new Exception("Premature DNS retry.");
+                retries++;
+                return Task.CompletedTask;
+            }, CancellationToken.None);
+            delayed.SetResult("running");
+            if (!pending.GetAwaiter().GetResult() || retries != 1 || lookup != 2 || partial.Items.Count != 2)
+                throw new Exception("DNS retry did not retain the successful engine.");
+        }
+
+        private static void ChecksStartupTimings()
+        {
+            var ready = new StartingTunnel(11, 1, "198.51.100.53");
+            var slow = new StartingTunnel(12, 3, "198.51.100.54");
+            var failed = new StartingTunnel(13, 3, "198.51.100.55") { Exited = true };
+            var group = new[] { ready, slow, failed };
+            var log = new List<string>();
+            foreach (var tunnel in group) tunnel.EngineStarted(System.Diagnostics.Stopwatch.StartNew(), log.Add);
+            if (log.Count != 3 || log.Any(line => !line.Contains(" · запуск=")))
+                throw new Exception("Missing engine launch duration.");
+            log.Clear();
+            OpenVpnSession.PrepareTunnelsAsync(group, null, () => true, CancellationToken.None, 0, log.Add)
+                .GetAwaiter().GetResult();
+            if (log.Count != 3 || !log[0].Contains("if=11 · готов") || !log[1].Contains("истекло ожидание") ||
+                !log[2].Contains("отказ") || log.Any(line => line.Contains("198.51.") || !line.EndsWith(" мс")) ||
+                group.Any(tunnel => tunnel.Starting))
+                throw new Exception("Wrong startup log: " + string.Join("|", log));
+            var addresses = new[] { IPAddress.Parse("192.0.2.11"), IPAddress.Parse("2001:db8::11") };
+            ready.ReserveAddresses(addresses, Array.Empty<RoutingTunnel>());
+            foreach (var address in addresses)
+            {
+                try { slow.ReserveAddresses(new[] { address }, new[] { ready }); throw new Exception("Overlapping address."); }
+                catch (OpenVpnSessionException) { }
+            }
+            if (WireGuardTunnel.PollMilliseconds(true, 1) != 500 || WireGuardTunnel.PollMilliseconds(true, 8) != 500 ||
+                WireGuardTunnel.PollMilliseconds(true, 9) != 2000 || WireGuardTunnel.PollMilliseconds(false, 1) != 2000 ||
+                WireGuardTunnel.PollMilliseconds(true, 0) != 2000)
+                throw new Exception("Fast handshake polling must be bounded and limited to startup.");
+        }
+
         private static void ChecksWireGuardAddresses()
         {
             var v4 = IPAddress.Parse("192.0.2.7");
@@ -926,7 +1024,12 @@ namespace Commutator
                     Func<string[]> desktop = () => service.Dispatch(new[] { "directions.desktop-status" });
                     Equal("Starting", desktop()[2]);
                     Equal("Guarded", desktop()[6]);
+                    Func<int> timings = () => service.Dispatch(new[] { "directions.diagnostic-report" })
+                        .Count(line => line.Contains("все направления готовы · от начала включения="));
+                    Equal("0", timings().ToString());
                     report(DirectionHealth.Ready);
+                    report(DirectionHealth.Ready);
+                    Equal("1", timings().ToString());
                     Equal("Connected", desktop()[2]);
                     Equal("Ready", desktop()[6]);
                     service.Dispatch(settings.Fields("directions.apply.v2"));
