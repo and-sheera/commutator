@@ -88,7 +88,7 @@ namespace Commutator
             return value;
         }
 
-#if FAKEIP_TEST
+#if FAKEIP
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         [DefaultDllImportSearchPaths(Search)]
         private static extern uint commutator_virtual_udp([In, Out] byte[] frame, uint length, uint seal);

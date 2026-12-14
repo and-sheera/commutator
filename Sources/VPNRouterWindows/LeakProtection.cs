@@ -368,7 +368,7 @@ namespace Commutator
             policy.AddRange(next);
             foreach (var pair in blocked)
                 paths[pair.Key] = pair.Value;
-#if FAKEIP_TEST
+#if FAKEIP
             closedHosts.UnionWith(blocked.Keys);
 #endif
         }
@@ -390,7 +390,7 @@ namespace Commutator
             });
             foreach (var address in removed)
                 paths.Remove(address);
-#if FAKEIP_TEST
+#if FAKEIP
             closedHosts.ExceptWith(removed);
 #endif
         }
@@ -414,7 +414,7 @@ namespace Commutator
             });
             foreach (var pair in next)
                 paths[pair.Key] = pair.Value;
-#if FAKEIP_TEST
+#if FAKEIP
             if (index == 0) closedHosts.UnionWith(next.Keys);
             else closedHosts.ExceptWith(next.Keys);
 #endif

@@ -1,0 +1,80 @@
+#if FAKEIP
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Commutator
+{
+    internal sealed partial class SplitRoutingSession
+    {
+        private Task virtualWorker;
+        private bool virtualFault;
+
+        // Start after the final policy for this generation is ready, before DNS
+        // is exposed. Intermediate policies during tunnel replacement stay closed.
+        internal void EnsureVirtualAdapter(CancellationToken stop) { StartVirtualReader(stop, null); }
+
+        internal Task StartVirtualReader(CancellationToken stop, Func<VirtualAdapter> open)
+        {
+            lock (gate)
+            {
+                stop.ThrowIfCancellationRequested();
+                if (retired || !policyReady || protection == null || virtualFault)
+                    throw new OpenVpnSessionException("Виртуальный адаптер FakeIP остановлен.");
+                if (virtualAdapter != null)
+                {
+                    if (virtualWorker == null || virtualWorker.IsCompleted)
+                        throw new InvalidOperationException();
+                    return virtualWorker;
+                }
+
+                try
+                {
+                    var reader = open == null ? OpenVirtualWintun(catalog, stop) : open();
+                    if (reader == null || reader != virtualAdapter) throw new InvalidOperationException();
+                    stop.ThrowIfCancellationRequested();
+                    virtualWorker = Task.Run(() => DriveAdapter(reader, stop));
+                    diagnostics.VirtualState("ready");
+                    return virtualWorker;
+                }
+                catch (Exception)
+                {
+                    DetachVirtualAdapter();
+                    diagnostics.VirtualState("failed");
+                    stop.ThrowIfCancellationRequested();
+                    throw new OpenVpnSessionException("Не удалось подготовить виртуальный адаптер FakeIP.");
+                }
+            }
+        }
+
+        private async Task DriveAdapter(VirtualAdapter reader, CancellationToken stop)
+        {
+            try
+            {
+                while (!stop.IsCancellationRequested && reader.Poll())
+                    await Task.Delay(10, stop).ConfigureAwait(false);
+            }
+            catch (TaskCanceledException) { }
+            catch (Exception)
+            {
+                // Poll revokes the generation on a device error. The VPN loop
+                // observes the fault before considering another adapter.
+                lock (gate)
+                    if (virtualAdapter == reader) virtualFault = true;
+            }
+            finally
+            {
+                lock (gate)
+                {
+                    if (virtualAdapter == reader)
+                    {
+                        try { DetachVirtualAdapter(); }
+                        catch (Exception) { virtualFault = true; }
+                    }
+                    if (virtualFault) diagnostics.VirtualState("failed");
+                }
+            }
+        }
+    }
+}
+#endif

@@ -17,7 +17,7 @@ namespace Commutator
 
     internal enum DnsTransport { Udp, Tcp, Tunnel }
 
-    internal sealed class DnsDiagnostics
+    internal sealed partial class DnsDiagnostics
     {
         private const int Capacity = 32;
         private const int ResolverRouteCapacity = 8;
@@ -161,7 +161,11 @@ namespace Commutator
         public string[] Snapshot()
         {
             lock (failures)
-                return failures.Concat(resolverRoutes).Select(entry => entry.ToString()).ToArray();
+                return failures.Concat(resolverRoutes).Select(entry => entry.ToString())
+#if FAKEIP
+                    .Concat(VirtualSnapshot())
+#endif
+                    .ToArray();
         }
     }
 }

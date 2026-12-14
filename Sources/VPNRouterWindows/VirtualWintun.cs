@@ -1,4 +1,4 @@
-#if FAKEIP_TEST
+#if FAKEIP
 using System;
 using System.ComponentModel;
 using System.IO;

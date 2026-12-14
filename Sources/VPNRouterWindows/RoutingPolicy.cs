@@ -165,6 +165,21 @@ namespace Commutator
             return match < 0 ? "fallback" : match == domain ? "domain" : "network";
         }
 
+#if FAKEIP
+        internal string ObservedRule(IPAddress address, string name)
+        {
+            int domain = name == null ? -1 : core.MatchDomain(name);
+            int match = core.MatchAddress(address, domain);
+            if (match < 0) return "fallback";
+            if (match == domain) return "domain";
+            int rank = core.Select(match);
+            if (rank < 0 || rank >= active.Length) return "fallback";
+            if (user[rank].Networks.Select(IPPrefix.From).Concat(user[rank].Networks6).Any(net => net.Contains(address)))
+                return "network";
+            return "openvpn";
+        }
+#endif
+
         // Explain only the winner chosen by the core. Never look up or print
         // another site's domain to explain a shared address.
         public string DescribeRule(RoutingDirection direction, string host, IPAddress address, bool named)

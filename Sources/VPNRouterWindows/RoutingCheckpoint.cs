@@ -26,7 +26,7 @@ namespace Commutator
             try
             {
                 var data = resume ? read() : null;
-#if FAKEIP_TEST
+#if FAKEIP
                 if (resume && data == null) throw new InvalidDataException();
 #endif
                 if (data != null)
@@ -34,7 +34,7 @@ namespace Commutator
                     using (var stream = new MemoryStream(ProtectedData.Unprotect(data, scope, DataProtectionScope.CurrentUser)))
                     using (var reader = new BinaryReader(stream))
                     {
-#if FAKEIP_TEST
+#if FAKEIP
                         if (reader.ReadInt32() != -1) throw new InvalidDataException();
                         memory.Virtual4 = reader.ReadString();
                         memory.Virtual6 = reader.ReadString();
@@ -64,7 +64,7 @@ namespace Commutator
                 using (var stream = new MemoryStream())
                 using (var writer = new BinaryWriter(stream))
                 {
-#if FAKEIP_TEST
+#if FAKEIP
                     // A production reader must reject the experimental snapshot as a whole.
                     writer.Write(-1);
                     writer.Write(memory.Virtual4);

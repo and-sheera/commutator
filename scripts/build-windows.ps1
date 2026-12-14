@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$Test,
     [switch]$TestFakeIp,
+    [switch]$FakeIpPreview,
     [switch]$Package,
     [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
     [string]$Target = 'x86_64-pc-windows-msvc',
@@ -11,6 +12,11 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $features = @()
+if ($FakeIpPreview) {
+    if ($TestFakeIp -or $Package -or $Test -or $OutputDirectory) { throw 'Для пробной сборки FakeIP нужен отдельный каталог.' }
+    $OutputDirectory = Join-Path $projectRoot 'Build\WindowsFakeIpPreview'
+    $features = @('--features', 'fakeip')
+}
 if ($TestFakeIp) {
     if ($Package -or $Test -or $OutputDirectory) { throw 'Проверка FakeIP выполняется отдельно от штатной сборки.' }
     $OutputDirectory = Join-Path $projectRoot 'Build\WindowsFakeIp'
@@ -26,7 +32,7 @@ if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
 $null = New-Item -ItemType Directory -Force -Path $outputDirectory
 $routingManifest = Join-Path $projectRoot 'Sources\CommutatorRouting\Cargo.toml'
 $routingBuild = Join-Path $projectRoot 'Build\RoutingCore'
-if ($TestFakeIp) { $routingBuild = Join-Path $projectRoot 'Build\RoutingCoreFakeIp' }
+if ($TestFakeIp -or $FakeIpPreview) { $routingBuild = Join-Path $projectRoot 'Build\RoutingCoreFakeIp' }
 $routingLibrary = Join-Path $outputDirectory 'commutator_routing.dll'
 $cargo = Get-Command cargo -CommandType Application
 $linkOptions = @()
@@ -110,6 +116,18 @@ $arguments = @(
     (Join-Path $sources 'RoutingPipe.cs')
     (Join-Path $sources 'RoutingService.cs')
 )
+if ($FakeIpPreview -or $TestFakeIp) {
+    $arguments += '/define:FAKEIP'
+    $arguments += Join-Path $sources 'VirtualDns.cs'
+    $arguments += Join-Path $sources 'VirtualFlow.cs'
+    $arguments += Join-Path $sources 'VirtualAdapter.cs'
+    $arguments += Join-Path $sources 'VirtualTcp.cs'
+    $arguments += Join-Path $sources 'VirtualFilters.cs'
+    $arguments += Join-Path $sources 'VirtualWintun.cs'
+    $arguments += Join-Path $sources 'VirtualLink.cs'
+    $arguments += Join-Path $sources 'VirtualRuntime.cs'
+    $arguments += Join-Path $sources 'VirtualDiagnostics.cs'
+}
 if (-not $TestFakeIp) {
     & $compiler @arguments
     if ($LASTEXITCODE -ne 0) {
@@ -125,15 +143,9 @@ if ($Test -or $TestFakeIp) {
     $testArguments = @($arguments | Where-Object { $_ -notlike '/out:*' -and $_ -ne '/target:winexe' })
     if ($TestFakeIp) {
         $testArguments += '/define:FAKEIP_TEST'
-        $testArguments += Join-Path $sources 'VirtualDns.cs'
-        $testArguments += Join-Path $sources 'VirtualFlow.cs'
-        $testArguments += Join-Path $sources 'VirtualAdapter.cs'
-        $testArguments += Join-Path $sources 'VirtualTcp.cs'
-        $testArguments += Join-Path $sources 'VirtualFilters.cs'
-        $testArguments += Join-Path $sources 'VirtualWintun.cs'
-        $testArguments += Join-Path $sources 'VirtualLink.cs'
         $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\FakeIpTests.cs'
         $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\VirtualDeviceTests.cs'
+        $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\VirtualRuntimeTests.cs'
     }
     $policyCases = Join-Path $projectRoot 'Sources\CommutatorRouting\tests\policy.json'
     & $compiler /target:exe /main:Commutator.ServiceTests "/out:$testOutput" "/resource:$policyCases,policy.json" @testArguments $testSource
@@ -141,6 +153,7 @@ if ($Test -or $TestFakeIp) {
     if ($TestFakeIp) {
         & $testOutput --check-fakeip
         if ($LASTEXITCODE -ne 0) { throw 'Проверки FakeIP завершились ошибкой.' }
+        & (Join-Path $PSScriptRoot 'check-fakeip-windows.ps1') -SelfTest
         return
     }
     & $testOutput

@@ -5833,6 +5833,27 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_fakeip_and_tcp_paths() {
+        let harness = Harness::new(state(true, json!([])));
+        let window = &harness.window;
+        window.set_page(4);
+        let lines = [
+            "22:01:00 UTC TcpStats interface=3 connections=234 unique=10 dnsOther=204 dnsUnknown=30",
+            "22:01:01 UTC FakeIpStats generation=2 state=ready issued=15 refused=0 tcp=3 udp=2",
+            "22:01:02 UTC TcpPaths interface=3 generation=2 otherNetwork=4 otherUnexplained=0 missing=4 ambiguous=0 fakeIp=0 initialMismatch=0 newMismatch=1 dnsMismatch=0",
+            "22:01:03 UTC FakeIpStats generation=3 state=failed issued=0 refused=0 tcp=0 udp=0",
+        ].map(String::from);
+        with_log(&harness, &lines);
+        let events = window.get_log_events().iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 4);
+        assert!(events[0].title.contains("DNS неизвестен 30"));
+        assert!(events[1].title.contains("выдано ответов 15"));
+        assert_eq!(events[2].level, LogLevel::Warning);
+        assert!(events[2].title.contains("правилом сети 4"));
+        assert_eq!(events[3].level, LogLevel::Error);
+    }
+
+    #[test]
     fn log_tab_shared_ip_alternative() {
         let harness = Harness::new(state(true, json!([])));
         let window = &harness.window;

@@ -6,12 +6,17 @@ crate a build target links, so a build fails rather than ship a crate without it
 #>
 param(
     [switch]$Check,
+    [switch]$FakeIpPreview,
     [string]$Target = 'x86_64-pc-windows-msvc'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $output = Join-Path $root 'THIRD_PARTY_LICENSES.txt'
+if ($FakeIpPreview) {
+    $output = Join-Path $root 'Build/WindowsFakeIpPreview/THIRD_PARTY_LICENSES.txt'
+    if (-not $Check) { $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $output)) }
+}
 $extraTexts = Join-Path $root 'Config/ThirdPartyLicenses'
 $manifests = @('Sources/CommutatorRouting/Cargo.toml', 'Sources/CommutatorDesktop/Cargo.toml') |
     ForEach-Object { Join-Path $root $_ }
@@ -25,7 +30,9 @@ $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).S
 # What a target links: its normal dependencies. Proc macros and build dependencies run only while
 # building, and path crates are Commutator's own. scripts/build-app.sh reads the tree the same way.
 function Get-LinkedCrates([string]$Manifest, [string]$Triple) {
-    $lines = & $cargo tree --locked --manifest-path $Manifest --target $Triple -e normal --prefix none --format '{p}'
+    $features = @()
+    if ($FakeIpPreview -and $Manifest -eq $manifests[0] -and $Triple -like '*-windows-*') { $features = @('--features', 'fakeip') }
+    $lines = & $cargo tree @features --locked --manifest-path $Manifest --target $Triple -e normal --prefix none --format '{p}'
     if ($LASTEXITCODE -ne 0) { throw "cargo tree не смог прочитать $Manifest." }
     foreach ($line in $lines) {
         $parts = -split $line
@@ -57,7 +64,9 @@ if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Запустите сбор 
 
 $packages = @{}
 foreach ($manifest in $manifests) {
-    $metadata = (& $cargo metadata --locked --format-version 1 --manifest-path $manifest) -join "`n" | ConvertFrom-Json
+    $features = @()
+    if ($FakeIpPreview -and $manifest -eq $manifests[0]) { $features = @('--features', 'fakeip') }
+    $metadata = (& $cargo metadata @features --locked --format-version 1 --manifest-path $manifest) -join "`n" | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "cargo metadata не смог прочитать $manifest." }
     foreach ($package in $metadata.packages) { $packages["$($package.name) $($package.version)"] = $package }
 }

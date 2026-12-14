@@ -117,7 +117,7 @@ namespace Commutator
             return SelectRoute(address, index, out ignored);
         }
 
-#if FAKEIP_TEST
+#if FAKEIP
         internal static RouteSelection BestRouteOnInterface(IPAddress address, uint index, out IPAddress local)
         {
             SocketAddress source;
@@ -215,7 +215,7 @@ namespace Commutator
             return route;
         }
 
-#if FAKEIP_TEST
+#if FAKEIP
         // AF_UNSPEC includes on-link routes and host rows for both families.
         // A failed read is not an empty set of occupied networks.
         internal static IPPrefix[] VirtualNetworks(ISet<ManagedRoute> owned)

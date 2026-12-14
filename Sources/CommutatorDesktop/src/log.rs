@@ -468,6 +468,54 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 Success,
                 format!("{} · другой DNS вернул доступный адрес", source()),
             ),
+            "FakeIpStats" => {
+                let (level, state) = match e.field("state=") {
+                    "ready" => (Info, "работает"),
+                    "failed" => (Error, "ошибка адаптера"),
+                    _ => (Info, "отключён"),
+                };
+                (
+                    level,
+                    format!(
+                        "FakeIP · {state} · выдано ответов {} · отказов {} · TCP {} · UDP {}",
+                        e.field("issued="),
+                        e.field("refused="),
+                        e.field("tcp="),
+                        e.field("udp=")
+                    ),
+                )
+            }
+            "TcpStats" => (
+                Info,
+                format!(
+                    "{} · TCP · соединений {} · уникальных IP {} · DNS через другой интерфейс {} · DNS неизвестен {}",
+                    source(),
+                    e.field("connections="),
+                    e.field("unique="),
+                    e.field("dnsOther="),
+                    e.field("dnsUnknown=")
+                ),
+            ),
+            "TcpPaths" => {
+                let mismatch = ["newMismatch=", "initialMismatch=", "dnsMismatch="]
+                    .iter()
+                    .any(|key| e.field(key).parse::<u64>().is_ok_and(|n| n > 0));
+                (
+                    if mismatch { Warning } else { Info },
+                    format!(
+                        "{} · другой DNS объяснён правилом сети {} · без объяснения {} · нет привязки {} · несколько имён {} · FakeIP {} · расхождения TCP при старте {} и позже {} · расхождения DNS {}",
+                        source(),
+                        e.field("otherNetwork="),
+                        e.field("otherUnexplained="),
+                        e.field("missing="),
+                        e.field("ambiguous="),
+                        e.field("fakeIp="),
+                        e.field("initialMismatch="),
+                        e.field("newMismatch="),
+                        e.field("dnsMismatch=")
+                    ),
+                )
+            }
             "AnswerBlocked" if !e.field("conflicts=").is_empty() => {
                 let mut title = format!(
                     "{} · ответ DNS заблокирован · разные маршруты · конфликтов {} из {}, доступно {}",

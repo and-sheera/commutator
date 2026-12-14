@@ -261,6 +261,11 @@ namespace Commutator
                 Equal("33", reply.Last().ToString());
                 Equal("103", TcpNumber(reply, h + 8).ToString());
                 Equal("44", ReadSegment(reader, ring, b, 16, 1).Last().ToString());
+                CheckStats(trial, "FakeIpStats", "tcp=2", "sentBytes=2", "receivedBytes=2");
+                var local = wire.Local(1);
+                session.ObserveTcp(new[] { Tuple.Create(local, new IPEndPoint(real, 443)) },
+                    new Dictionary<IPAddress, uint> { { local.Address, 7 } }, trial.Network.Clock);
+                CheckStats(trial, "TcpPaths", "fakeIp=1", "ambiguous=0", "matched=1");
                 ring.Input.Enqueue(Segment(a, 103, first + 1, 16));
                 reader.Poll();
                 wire.Finish(0);

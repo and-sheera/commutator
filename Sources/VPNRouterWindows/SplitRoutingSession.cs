@@ -101,6 +101,10 @@ namespace Commutator
             public AddressPath Path;
             public Conflict Conflict;
             public int SampledTcp;
+#if FAKEIP
+            public bool Restored;
+            public Dictionary<string, ReplyEvidence> Observed;
+#endif
             public readonly DnsAddressBinding Dns;
             public Dictionary<string, string> Queries;
             public Binding(DnsAddressBinding dns = null) { Dns = dns ?? new DnsAddressBinding(); }
@@ -200,7 +204,7 @@ namespace Commutator
                 int count;
                 if (IPAddress.IsLoopback(endpoint))
                     throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
-#if FAKEIP_TEST
+#if FAKEIP
                 if (VirtualAddress(endpoint)) throw new OpenVpnSessionException(RouteNotSelected);
                 CloseVirtualFlows(endpoint);
 #endif
@@ -248,7 +252,11 @@ namespace Commutator
             // the names and deadlines. The new policy must select fresh paths.
             memory = previous ?? new RoutingMemory();
             foreach (var pair in memory.Sites)
-                bindings.Add(pair.Key, new Binding(pair.Value));
+                bindings.Add(pair.Key, new Binding(pair.Value)
+#if FAKEIP
+                    { Restored = true }
+#endif
+                );
             using (var current = Process.GetCurrentProcess())
             {
                 protection = system.OpenFilters(gateway.InterfaceIndex);
@@ -364,8 +372,9 @@ namespace Commutator
         {
             lock (gate)
             {
-#if FAKEIP_TEST
+#if FAKEIP
                 DetachVirtualAdapter();
+                BeginTcpGeneration();
 #endif
                 policyReady = false;
                 foreach (var binding in bindings.Values) binding.Queries = null;
@@ -900,7 +909,7 @@ namespace Commutator
                 var distinct = answers.Where(address => endpoint
                     ? address.AddressFamily == AddressFamily.InterNetwork
                     : address.IsIPv4MappedToIPv6 || !IPAddress.IsLoopback(address)).Distinct().ToArray();
-#if FAKEIP_TEST
+#if FAKEIP
                 if (distinct.Any(VirtualAddress)) throw new OpenVpnSessionException(RouteNotSelected);
 #endif
                 if (distinct.Any(address => !IsUnicast(address) || endpoints.ContainsKey(address) != endpoint ||
@@ -922,6 +931,12 @@ namespace Commutator
                     // selected resolver or a socket that failed to bind.
                     if (answeredBy.HasValue)
                     {
+#if FAKEIP
+                        if (binding.Observed == null)
+                            binding.Observed = new Dictionary<string, ReplyEvidence>(StringComparer.OrdinalIgnoreCase);
+                        binding.Observed[name] = new ReplyEvidence {
+                            Resolver = answeredBy.Value.TunnelQuery == null ? answeredBy.Value.Index : 0 };
+#endif
                         if (binding.Queries == null)
                             binding.Queries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         binding.Queries[name] = answeredBy.Value.TunnelQuery == null
@@ -943,6 +958,10 @@ namespace Commutator
                         throw new OpenVpnSessionException(RouteNotSelected);
                     }
                 }
+#if FAKEIP
+                if (answeredBy.HasValue)
+                    foreach (var address in distinct) bindings[address].Observed[name].Delivered = true;
+#endif
             }
         }
 
@@ -1035,7 +1054,7 @@ namespace Commutator
             }
             if (!reconfigure && changes.Count == 0)
                 return false;
-#if FAKEIP_TEST
+#if FAKEIP
             foreach (var address in changes.Keys) CloseVirtualFlows(address);
 #endif
             pendingPaths.UnionWith(changes.Keys);
@@ -1272,15 +1291,20 @@ namespace Commutator
                 if (!policyReady || now < nextMaintenance)
                     return;
                 nextMaintenance = now.AddSeconds(10);
+#if FAKEIP
+                var tcp = SampleTcp(now);
+#endif
                 if (!bindings.Values.Any(binding => binding.Dns.HasLiveNames))
                     return;
                 // Reuse the maintenance sample. A DNS burst must never trigger a TCP table scan.
+#if !FAKEIP
                 var tcp = system.OpenConnections();
+#endif
                 tcpSampleTime = null;
                 if (tcp == null) return;
                 var open = new HashSet<IPAddress>(tcp);
                 if (!protection.AddUdpPeers(open)) return;
-#if FAKEIP_TEST
+#if FAKEIP
                 MaintainVirtualFlows(open);
 #endif
                 tcpSampleTime = now;
@@ -1501,7 +1525,7 @@ namespace Commutator
 
         public async Task StopAsync()
         {
-#if FAKEIP_TEST
+#if FAKEIP
             lock (gate) DetachVirtualAdapter();
 #endif
             if (policyAttempted)
@@ -1524,7 +1548,7 @@ namespace Commutator
             {
                 // Invalidate in-flight DNS before releasing the lock, even if
                 // closing WFP fails and cleanup has to retry.
-#if FAKEIP_TEST
+#if FAKEIP
                 DetachVirtualAdapter();
 #endif
                 retired = true;

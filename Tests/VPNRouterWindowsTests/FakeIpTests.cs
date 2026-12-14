@@ -185,6 +185,8 @@ namespace Commutator
                     throw new Exception("Request crossed virtual flows");
             }
 
+            public IPEndPoint Local(int id) { return (IPEndPoint)clients[id].LocalEndPoint; }
+
             public void ExpectEnd(int id)
             {
                 Equal("0", peers[id].Receive(new byte[8]).ToString());
@@ -423,6 +425,10 @@ namespace Commutator
             ChecksVirtualHandoff();
             ChecksVirtualSockets();
             ChecksVirtualDevice();
+            ChecksAdapterRuntime();
+            ChecksSharedReplies();
+            ChecksTcpReasons();
+            ChecksAdapterBurst();
             ChecksVirtualPools();
             var secondary = IPAddress.Parse("192.0.2.54");
             var safe = IPAddress.Parse("203.0.113.43");

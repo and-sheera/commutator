@@ -1,0 +1,196 @@
+#if FAKEIP_TEST
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Threading;
+using Adapter = Commutator.SplitRoutingSession.VirtualAdapter;
+
+namespace Commutator
+{
+    internal static partial class ServiceTests
+    {
+        private static void CheckStats(RoutingTrial trial, string stage, params string[] fields)
+        {
+            var entries = trial.Diagnostics.Snapshot().Where(line => line.Contains(" UTC " + stage + " ")).ToArray();
+            if (!entries.Any(entry => fields.All(field => entry.Split(' ').Contains(field))))
+                throw new Exception("Missing " + stage + " " + String.Join(" ", fields) + " in " + String.Join(" | ", entries));
+            if (entries.Any(entry => entry.Contains(".test") || entry.Contains("203.0.113.") ||
+                entry.Contains("192.0.2.") || entry.Contains(".ovpn")))
+                throw new Exception("Private fields in traffic diagnostics");
+        }
+
+        private static void ChecksAdapterRuntime()
+        {
+            byte[] saved = null;
+            var checkpoint = new RoutingCheckpoint(() => saved, value => saved = value);
+            var real = IPAddress.Parse("203.0.113.42");
+            var client = IPAddress.Parse("192.0.2.1");
+            using (var wire = new LoopbackTransport(real, false))
+            using (var cancellation = new CancellationTokenSource())
+            using (var trial = new RoutingTrial(memory: checkpoint.Open("boot", "owner", false),
+                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+            {
+                var ring = new TestRing();
+                Func<Adapter> factory = () =>
+                {
+                    trial.Session.AttachVirtualAdapter((address, index) => address.Equals(real));
+                    return new Adapter(trial.Session, new VirtualWintun(ring), wire, client);
+                };
+                trial.Configure(11);
+                var token = cancellation.Token;
+                var first = trial.Session.StartVirtualReader(token, factory);
+                if (first != trial.Session.StartVirtualReader(token, () => { throw new Exception("Duplicate worker"); }))
+                    throw new Exception("Worker was not reused");
+                CheckStats(trial, "FakeIpStats", "state=ready");
+                VirtualQuery(trial, RoutingTrial.Direct, false);
+                var alias = VirtualQuery(trial, RoutingTrial.Personal, false);
+                var packet = VirtualDatagram(alias, false);
+                trial.Configure(11);
+                if (!first.Wait(3000) || ring.Stops != 1) throw new Exception("Policy did not retire the worker");
+                Equal("0", trial.Session.VirtualPacket(packet, (ep, tcp, idx) => true).ToString());
+                trial.Advance(10);
+                trial.Restart(checkpoint.Open("boot", "owner", true));
+                trial.Configure(11);
+                ring = new TestRing();
+                ring.Input.Enqueue(Datagram(new IPEndPoint(client, 49152), new IPEndPoint(alias, 443), 42));
+                var resumed = trial.Session.StartVirtualReader(token, factory);
+                if (!SpinWait.SpinUntil(() => trial.Diagnostics.Snapshot().Any(s => s.Contains(" udp=1")), 3000))
+                    throw new Exception("Cached alias failed before the next DNS request");
+                wire.CheckRequest(0, 12, 42);
+                cancellation.Cancel();
+                if (!resumed.Wait(3000) || ring.Stops != 1 || wire.Reserved != 0)
+                    throw new Exception("Cancellation left a worker or socket alive");
+                CheckStats(trial, "FakeIpStats", "state=off");
+                ring = new TestRing();
+                ring.Input.Enqueue(new byte[65536]);
+                var failed = trial.Session.StartVirtualReader(CancellationToken.None, factory);
+                if (!failed.Wait(3000) || ring.Stops != 1) throw new Exception("Device failure ignored");
+                CheckStats(trial, "FakeIpStats", "state=failed");
+                Equal("0", trial.Session.VirtualPacket(packet, (ep, tcp, idx) => true).ToString());
+                try
+                {
+                    trial.Session.StartVirtualReader(CancellationToken.None, factory);
+                    throw new Exception("A failed worker silently restarted");
+                }
+                catch (OpenVpnSessionException) { }
+            }
+        }
+
+        private static void ChecksSharedReplies()
+        {
+            var a = IPAddress.Parse("203.0.113.42");
+            var b = IPAddress.Parse("203.0.113.43");
+            var answer = a;
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
+                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, answer)))
+            {
+                trial.Configure(11);
+                trial.Session.AttachVirtualAdapter((ip, index) => true);
+                // Reproduce the two shared destinations and the three names in
+                // the report using reserved addresses and unrelated test names.
+                Equal(a.ToString(), VirtualQuery(trial, RoutingTrial.Direct, false).ToString());
+                var first = VirtualQuery(trial, RoutingTrial.Personal, false);
+                Equal(first.ToString(), VirtualQuery(trial, RoutingTrial.Personal, false).ToString());
+                answer = b;
+                Equal(b.ToString(), VirtualQuery(trial, "b.direct.test", false).ToString());
+                var second = VirtualQuery(trial, "b.test", false);
+                var third = VirtualQuery(trial, "c.test", false);
+                var direct = VirtualQuery(trial, "b.direct.test", false);
+                if (new[] { first, second, third, direct }.Distinct().Count() != 4)
+                    throw new Exception("Three names shared a virtual address");
+                for (int i = 0; i < 2; i++) VirtualQuery(trial, "b.test", false);
+                trial.Advance(189);
+                trial.Session.MaintainBindings();
+                Equal(b.ToString(), VirtualQuery(trial, "b.test", false).ToString());
+                for (int i = 0; i < 8; i++)
+                {
+                    trial.Advance(5);
+                    var mapped = VirtualQuery(trial, i % 2 == 0 ? "b.direct.test" : "b.test", false);
+                    if (mapped.Equals(b) || mapped.Equals(second) || mapped.Equals(direct))
+                        throw new Exception("Old shared destination reused");
+                }
+                Equal("0", trial.Network.Paths[b]);
+                CheckStats(trial, "FakeIpStats", "issued=15", "refused=0");
+            }
+        }
+
+        private static void ChecksTcpReasons()
+        {
+            foreach (bool pushed in new[] { false, true })
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
+                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, IPAddress.Parse("203.0.113.42"))))
+            {
+                var work = new DnsUpstream(3) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.53") } };
+                string network = "203.0.113.42/31";
+                if (pushed) work.ServerRules = DirectionRules.Parse(network);
+                var settings = new RoutingDirections("personal", new[] {
+                    new RoutingDirection("work", "Работа", true, "work.ovpn", pushed ? "" : network),
+                    new RoutingDirection("personal", "Личный", true, "personal.ovpn", "")
+                });
+                var paths = new Dictionary<string, DnsUpstream> {
+                    { "work.ovpn", work },
+                    { "personal.ovpn", new DnsUpstream(71) { Connected = true, AdapterDns = new[] { IPAddress.Parse("198.51.100.54") } } }
+                };
+                trial.Session.Configure(settings, paths);
+                var local = IPAddress.Parse("192.0.2.2");
+                var other = IPAddress.Parse("203.0.113.43");
+                var index = new Dictionary<IPAddress, uint> { { local, 3 } };
+                VirtualQuery(trial, RoutingTrial.Personal, false);
+                int known = pushed ? 204 : 4;
+                int count = pushed ? 234 : 8;
+                var rows = Enumerable.Range(0, count).Select(i => Tuple.Create(new IPEndPoint(local, 49000 + i),
+                    new IPEndPoint(i < known ? trial.Site : other, 443))).ToArray();
+                var session = trial.Session;
+                session.ObserveTcp(rows, index, trial.Network.Clock);
+                session.ObserveTcp(rows, index, trial.Network.Clock);
+                CheckStats(trial, "TcpStats", "interface=3", "connections=" + count, "dnsOther=" + known,
+                    "dnsUnknown=" + (count - known));
+                CheckStats(trial, "TcpPaths", (pushed ? "openvpn=" : "network=") + count, "otherNetwork=" + known,
+                    "missing=" + (count - known), "dnsMismatch=0", "matched=" + count);
+                VirtualQuery(trial, "another.test", false);
+                var next = Tuple.Create(new IPEndPoint(local, 50000), new IPEndPoint(trial.Site, 443));
+                session.ObserveTcp(new[] { next }, index, trial.Network.Clock);
+                CheckStats(trial, "TcpPaths", "ambiguous=1", "uncertain=1");
+                trial.Session.Configure(settings, paths);
+                index[local] = 71;
+                session.ObserveTcp(rows.Skip(known), index, trial.Network.Clock);
+                session.ObserveTcp(rows.Skip(known + 1), index, trial.Network.Clock);
+                session.ObserveTcp(rows.Skip(known), index, trial.Network.Clock);
+                CheckStats(trial, "TcpPaths", "generation=2", "interface=71", "initialMismatch=" + (count - known),
+                    "newMismatch=1", "otherNetwork=0");
+            }
+        }
+
+        private static void ChecksAdapterBurst()
+        {
+            var real = IPAddress.Parse("203.0.113.42");
+            var client = IPAddress.Parse("192.0.2.1");
+            var ring = new TestRing();
+            using (var wire = new LoopbackTransport(real, false))
+            using (var trial = new RoutingTrial(memory: new RoutingMemory(current => { }),
+                socketQuery: (server, index, request, tcp, stop) => AnswerWithAddress(request, real)))
+            {
+                trial.Configure(11);
+                var session = trial.Session;
+                session.AttachVirtualAdapter((ip, index) => ip.Equals(real));
+                var reader = new Adapter(session, new VirtualWintun(ring), wire, client);
+                VirtualQuery(trial, RoutingTrial.Direct, false);
+                var alias = new IPEndPoint(VirtualQuery(trial, RoutingTrial.Personal, false), 443);
+                for (int i = 0; i < 1025; i++)
+                    ring.Input.Enqueue(Datagram(new IPEndPoint(client, 49000 + i), alias, 42));
+                reader.Poll();
+                Equal("32", ring.Releases.ToString());
+                while (ring.Input.Count != 0)
+                    if (!reader.Poll()) throw new Exception("Reader stopped under load");
+                Equal("1024", wire.Reserved.ToString());
+                Equal("1025", ring.Releases.ToString());
+                trial.Advance(120);
+                reader.Poll();
+                Equal("0", wire.Reserved.ToString());
+                Equal("0", trial.Network.Paths[real]);
+            }
+        }
+    }
+}
+#endif

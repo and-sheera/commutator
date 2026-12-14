@@ -1,4 +1,4 @@
-#if FAKEIP_TEST
+#if FAKEIP
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -112,7 +112,17 @@ namespace Commutator
                 }
                 catch (SocketException) { return null; }
                 catch (ObjectDisposedException) { return null; }
-                finally { if (!ready) flow.Dispose(); }
+                finally
+                {
+                    if (!ready)
+                    {
+                        lock (owner.gate)
+                        {
+                            if (reader != null && owner.virtualAdapter == reader) owner.diagnostics.VirtualConnectFailed();
+                            flow.Dispose();
+                        }
+                    }
+                }
             }
 
             private bool Connect(byte[] packet)
@@ -135,8 +145,18 @@ namespace Commutator
                         return false;
                     socket.Blocking = false;
                     opening = false;
-                    return Valid();
+                    if (!Valid()) return false;
+                    owner.diagnostics.VirtualOpened(target.Tcp);
+                    return true;
                 }
+            }
+
+            internal string Site { get { return target.Name; } }
+
+            internal bool MatchesTcp(IPEndPoint local, IPEndPoint remote)
+            {
+                return !closed && !opening && target.Tcp && target.Remote.Equals(remote) &&
+                    local.Equals(socket.LocalEndPoint);
             }
 
             internal bool ForAddress(IPAddress address) { return target.Remote.Address.Equals(address); }
@@ -172,6 +192,7 @@ namespace Commutator
                         return Closed;
                     }
                     lastExchange = owner.system.Now;
+                    owner.diagnostics.VirtualTraffic(sent, 0);
                     return sent;
                 }
             }
@@ -205,6 +226,7 @@ namespace Commutator
                     from = Copy(target.Destination);
                     to = Copy(target.Client);
                     lastExchange = owner.system.Now;
+                    owner.diagnostics.VirtualTraffic(0, count);
                     return count;
                 }
             }

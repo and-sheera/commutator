@@ -1,4 +1,4 @@
-#if FAKEIP_TEST
+#if FAKEIP
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -74,6 +74,8 @@ namespace Commutator
             confirmVirtual = null;
             confirmAlias = null;
             var reader = virtualAdapter;
+            if (reader != null) diagnostics.VirtualState("off");
+            virtualWorker = null;
             virtualAdapter = null;
             try { CloseVirtualFlows(); }
             finally
@@ -117,45 +119,59 @@ namespace Commutator
         {
             lock (gate)
             {
-                int family = IPPrefix.Host(real).IsIPv6 ? 1 : 0;
-                var previous = virtualTables[family];
-                if (previous == null || selection.IsEndpoint || selection.IsProbe || !CanQuery(selection, server) ||
-                    VirtualPath(selection.Name, real) == 0) return null;
-                Dictionary<string, object> result;
-                var candidate = RoutingCore.VirtualTable.Candidate(previous, new {
-                    now = VirtualTime, name = selection.Name, real = real.ToString(),
-                    query = Convert.ToBase64String(query), message = Convert.ToBase64String(answer)
-                }, out result);
-                if (candidate == null) return null;
-                try
-                {
-                    var reply = Convert.FromBase64String((string)result["answer"]);
-                    var aliases = DnsQuestion.Read(query).Answers(reply).ToArray();
-                    if (aliases.Length == 0 || (confirmAlias != null && !aliases.All(confirmAlias))) return null;
-                    var snapshot = (string)result["snapshot"];
-                    string old = family == 1 ? memory.Virtual6 : memory.Virtual4;
-                    if (family == 1) memory.Virtual6 = snapshot;
-                    else memory.Virtual4 = snapshot;
-                    bool saved = false;
-                    try { memory.Save(); saved = true; }
-                    finally
-                    {
-                        if (!saved)
-                        {
-                            if (family == 1) memory.Virtual6 = old;
-                            else memory.Virtual4 = old;
-                        }
-                    }
-                    virtualTables[family] = candidate;
-                    candidate = null;
-                    previous.Dispose();
-                    return !stop.IsCancellationRequested && CanQuery(selection, server) &&
-                        VirtualPath(selection.Name, real) != 0 &&
-                        (confirmAlias == null || aliases.All(confirmAlias)) ? reply : null;
-                }
-                catch (OpenVpnSessionException) { return null; }
-                finally { if (candidate != null) candidate.Dispose(); }
+                if (!CanQuery(selection, server)) return null;
+                var result = PrepareVirtualAnswer(selection, server, real, query, answer, stop);
+                diagnostics.VirtualReply(result != null);
+                return result;
             }
+        }
+
+        private byte[] PrepareVirtualAnswer(DnsSelection selection, DnsServer server, IPAddress real,
+            byte[] query, byte[] answer, CancellationToken stop)
+        {
+            int family = IPPrefix.Host(real).IsIPv6 ? 1 : 0;
+            var previous = virtualTables[family];
+            if (previous == null || selection.IsEndpoint || selection.IsProbe || !CanQuery(selection, server) ||
+                VirtualPath(selection.Name, real) == 0) return null;
+            Dictionary<string, object> result;
+            var candidate = RoutingCore.VirtualTable.Candidate(previous, new {
+                now = VirtualTime, name = selection.Name, real = real.ToString(),
+                query = Convert.ToBase64String(query), message = Convert.ToBase64String(answer)
+            }, out result);
+            if (candidate == null) return null;
+            try
+            {
+                var reply = Convert.FromBase64String((string)result["answer"]);
+                var aliases = DnsQuestion.Read(query).Answers(reply).ToArray();
+                if (aliases.Length == 0 || (confirmAlias != null && !aliases.All(confirmAlias))) return null;
+                var snapshot = (string)result["snapshot"];
+                string old = family == 1 ? memory.Virtual6 : memory.Virtual4;
+                if (family == 1) memory.Virtual6 = snapshot;
+                else memory.Virtual4 = snapshot;
+                bool saved = false;
+                try { memory.Save(); saved = true; }
+                finally
+                {
+                    if (!saved)
+                    {
+                        if (family == 1) memory.Virtual6 = old;
+                        else memory.Virtual4 = old;
+                    }
+                }
+                virtualTables[family] = candidate;
+                candidate = null;
+                previous.Dispose();
+                if (stop.IsCancellationRequested || !CanQuery(selection, server) ||
+                    VirtualPath(selection.Name, real) == 0 ||
+                    (confirmAlias != null && !aliases.All(confirmAlias))) return null;
+                ReplyEvidence evidence;
+                var observations = bindings[real].Observed;
+                if (observations != null && observations.TryGetValue(selection.Name, out evidence))
+                    evidence.Delivered = true;
+                return reply;
+            }
+            catch (OpenVpnSessionException) { return null; }
+            finally { if (candidate != null) candidate.Dispose(); }
         }
 
         private VirtualTarget VirtualDestination(byte[] packet)

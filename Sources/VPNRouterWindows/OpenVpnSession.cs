@@ -342,6 +342,9 @@ namespace Commutator
                                     await stopOrphans();
                                     continue;
                                 }
+#if FAKEIP
+                                routing.EnsureVirtualAdapter(stop);
+#endif
                                 await routing.StartDnsAsync();
                             }
                             else
@@ -391,6 +394,9 @@ namespace Commutator
                     }
                     else
                         routing.RetryRoutes();
+#if FAKEIP
+                    routing.EnsureVirtualAdapter(stop);
+#endif
                     routing.MaintainBindings();
                     var reportedRules = updates.ServerRules.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
                     foreach (var pair in pool.Items)

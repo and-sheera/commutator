@@ -1,4 +1,4 @@
-#if FAKEIP_TEST
+#if FAKEIP
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -120,8 +120,7 @@ namespace Commutator
                 virtualPools.Any(pool => pool.HasValue && pool.Value.Address.Equals(address)));
         }
 
-        // Stand-only entry point. The stand drives Poll on a single reader.
-        // Never start from the normal service or in the in-memory test suite.
+        // Only the explicit preview service opens a Windows adapter.
         internal VirtualAdapter OpenVirtualWintun(string catalog, CancellationToken stop)
         {
             lock (gate)

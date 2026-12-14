@@ -6,6 +6,7 @@
     [Parameter(Mandatory)][string]$InnoCompiler,
     [switch]$Test,
     [switch]$AcceptanceFixtures,
+    [switch]$FakeIpPreview,
     [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
     [string]$DesktopTarget = 'x86_64-pc-windows-msvc'
 )
@@ -39,13 +40,22 @@ foreach ($key in 'OpenVPN', 'AmneziaWG', 'Xray', 'TAP') {
     $inputs[$key] = $file
 }
 
-$application = & (Join-Path $PSScriptRoot 'build-windows.ps1') -Target $DesktopTarget
+if ($FakeIpPreview -and $AcceptanceFixtures) { throw 'Проверочные пакеты отката собираются отдельно от FakeIP.' }
+$application = & (Join-Path $PSScriptRoot 'build-windows.ps1') -Target $DesktopTarget -FakeIpPreview:$FakeIpPreview
 $desktop = & (Join-Path $PSScriptRoot 'build-desktop-windows.ps1') -Target $DesktopTarget
 # The package ships the license text of every Rust crate the core and the window link.
-& (Join-Path $PSScriptRoot 'third-party-licenses.ps1') -Check -Target $DesktopTarget
+$licenses = Join-Path $PSScriptRoot 'third-party-licenses.ps1'
 $build = Split-Path -Parent $application
+$licenseFile = Join-Path $project 'THIRD_PARTY_LICENSES.txt'
+if ($FakeIpPreview) {
+    & pwsh -NoProfile -File $licenses -FakeIpPreview | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать лицензии пробной версии.' }
+    $licenseFile = Join-Path $build 'THIRD_PARTY_LICENSES.txt'
+}
+& $licenses -Check -Target $DesktopTarget -FakeIpPreview:$FakeIpPreview
 $packageName = 'Commutator-Setup-x64.exe'
 $output = Join-Path $build $packageName
+if ($FakeIpPreview) { $output = Join-Path $build 'Commutator-FakeIP-Setup-x64.exe' }
 $stage = Join-Path $build ('installer-input-' + [guid]::NewGuid().ToString('N'))
 $payloadDirectory = Join-Path $stage 'payload'
 $openVpn = Join-Path $stage 'OpenVPN'
@@ -79,7 +89,7 @@ $files = @{
     'AppInfo.plist' = Join-Path $project 'Config\AppInfo.plist'
     'LICENSE' = Join-Path $project 'LICENSE'
     'THIRD_PARTY_NOTICES.md' = Join-Path $project 'THIRD_PARTY_NOTICES.md'
-    'THIRD_PARTY_LICENSES.txt' = Join-Path $project 'THIRD_PARTY_LICENSES.txt'
+    'THIRD_PARTY_LICENSES.txt' = $licenseFile
     'LICENSE-Slint.md' = Join-Path $project 'Sources\CommutatorDesktop\LICENSE-Slint.md'
 }
 try {
@@ -141,7 +151,7 @@ try {
             -InnoDefines $branding.InnoDefines | Out-Host
     }
     Copy-Item -LiteralPath $package -Destination $output -Force
-    Copy-Item -LiteralPath "$package.sha256" -Destination "$output.sha256" -Force
+    Set-Content -LiteralPath "$output.sha256" -Encoding ASCII -Value "$hash  $(Split-Path -Leaf $output)"
 }
 finally {
     if (Test-Path -LiteralPath $stage) {
