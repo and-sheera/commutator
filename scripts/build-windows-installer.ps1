@@ -67,7 +67,7 @@ if ($SingBoxPreview) {
 $packageName = 'Commutator-Setup-x64.exe'
 $output = Join-Path $build $packageName
 if ($FakeIpPreview) { $output = Join-Path $build 'Commutator-FakeIP-Setup-x64.exe' }
-if ($SingBoxPreview) { $output = Join-Path $build 'Commutator-SingBox-Setup-x64.exe' }
+if ($SingBoxPreview) { $output = Join-Path $build 'Commutator-SingBox-Native-Setup-x64.exe' }
 $stage = Join-Path $build ('installer-input-' + [guid]::NewGuid().ToString('N'))
 $payloadDirectory = Join-Path $stage 'payload'
 $openVpn = Join-Path $stage 'OpenVPN'

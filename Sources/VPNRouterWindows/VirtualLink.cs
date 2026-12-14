@@ -181,11 +181,11 @@ namespace Commutator
                     if (pools.Length == 0) throw new InvalidOperationException();
                     stop.ThrowIfCancellationRequested();
 #if SINGBOX
-                    var reader = new VirtualAdapter(this, connector);
+                    var reader = new VirtualAdapter(this, filters);
                     virtualAdapter = reader;
                     uint index = reader.Start(catalog, pools, stop);
                     ulong luid = filters.VirtualLuid(index);
-                    measured("sing-box 1.14.9 · gVisor");
+                    measured("sing-box 1.14.9 · DNS, FakeIP, gVisor");
 #else
                     ulong luid;
                     device = VirtualWintun.Create(catalog, out luid);
@@ -221,6 +221,7 @@ namespace Commutator
                     };
                     stop.ThrowIfCancellationRequested();
 #if SINGBOX
+                    reader.RestoreAliases(stop);
                     return reader;
 #else
                     return new VirtualAdapter(this, device, connector, pools.Select(p => p.Address).ToArray());

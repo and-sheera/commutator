@@ -173,6 +173,10 @@ namespace Commutator
             if ((query[2] & 0x80) != 0)
                 throw new InvalidDataException();
             var selection = routing.SelectDns(question.Name);
+#if SINGBOX
+            if (!selection.IsEndpoint && (question.QueryType == 1 || question.QueryType == 28))
+                return await routing.NativeDnsAnswer(selection, question, query, stop).ConfigureAwait(false);
+#endif
             diagnostics.Received(selection, question.QueryType);
             var upstream = selection.Upstream;
             if (upstream == null)
@@ -194,6 +198,26 @@ namespace Commutator
             }
             finally { upstream.Clients.Release(); }
         }
+
+#if SINGBOX
+        // Only reachable from the engine's private resolver sockets. A mismatch
+        // between the generated DNS rule and the core must never try another VPN.
+        internal async Task<byte[]> ResolveEngineAsync(uint expected, byte[] query, CancellationToken stop)
+        {
+            var question = DnsQuestion.Read(query);
+            var selection = routing.SelectDns(question.Name);
+            var upstream = selection.Upstream;
+            if ((query[2] & 0x80) != 0 || (question.QueryType != 1 && question.QueryType != 28) ||
+                selection.IsEndpoint || expected == 0 || upstream == null || upstream.Index != expected ||
+                selection.Servers.Length == 0 || !upstream.Clients.Wait(0)) return question.Failure(query);
+            try
+            {
+                diagnostics.Received(selection, question.QueryType);
+                return await ResolveSharedAsync(selection, question, query, false, stop).ConfigureAwait(false);
+            }
+            finally { upstream.Clients.Release(); }
+        }
+#endif
 
         private async Task<byte[]> ResolveSharedAsync(DnsSelection selection, DnsQuestion question,
             byte[] query, bool overTcp, CancellationToken stop)
@@ -462,6 +486,9 @@ namespace Commutator
                     progress.ConfirmVirtual = null;
 #endif
                     var addresses = progress.Addresses = question.Answers(answer);
+#if SINGBOX
+                    if (addresses.Length != 0 && !question.IsAddressSet(addresses)) return null;
+#endif
                     progress.Step = DnsStep.Apply;
                     if (alternative && !question.IsAddressSet(addresses)) continue;
                     try

@@ -142,6 +142,20 @@ namespace Commutator
             }
         }
 
+#if SINGBOX
+        // Export the same ordered lanes, including pushed OpenVPN rules. Never
+        // reconstruct priority from the flattened Windows routing table.
+        internal IEnumerable<RoutingDirection> EngineLanes { get { return active; } }
+
+        internal DirectionRules EngineRules(RoutingDirection direction)
+        {
+            int rank = Array.IndexOf(active, direction);
+            return new DirectionRules(user[rank].Domains.Concat(server[rank].Domains),
+                user[rank].Networks.Concat(server[rank].Networks),
+                user[rank].Networks6.Concat(server[rank].Networks6));
+        }
+#endif
+
         // A missing decision is never an implicit direct exit.
         internal static object TryDecision(Func<string, object, object> call, string operation, object input)
         {

@@ -282,7 +282,11 @@ namespace Commutator
                     throw new OpenVpnSessionException("Не удалось закрепить сервер VPN за обычной сетью.");
 #if FAKEIP
                 if (VirtualAddress(endpoint)) throw new OpenVpnSessionException(RouteNotSelected);
+#if SINGBOX
+                if (virtualAdapter != null) virtualAdapter.RevokeChanged(new[] { endpoint });
+#else
                 CloseVirtualFlows(endpoint);
+#endif
 #endif
                 endpoints.TryGetValue(endpoint, out count);
                 if (count == 0)
@@ -807,6 +811,10 @@ namespace Commutator
             lock (gate)
             {
                 Binding binding;
+#if SINGBOX
+                if (virtualAdapter != null && VirtualAddress(address)) return virtualAdapter.AliasName(address);
+                if (bindings.TryGetValue(address, out binding) && binding.Dns.ConflictSample().Length > 1) return null;
+#endif
                 return bindings.TryGetValue(address, out binding) ? binding.Dns.Latest : null;
             }
         }
@@ -832,16 +840,27 @@ namespace Commutator
                 bool alias = address != null && VirtualAddress(address);
                 if (alias)
                 {
+#if SINGBOX
+                    if (virtualAdapter == null || !virtualAdapter.OwnsAlias(address, host) ||
+                        confirmAlias == null || !confirmAlias(address))
+                        return new SiteRoute { Status = "fakeip" }.Fields("путь FakeIP не подтверждён");
+                    address = virtualAdapter.LastReal(host, address.AddressFamily);
+#else
                     var table = virtualTables[IPPrefix.Host(address).IsIPv6 ? 1 : 0];
                     var target = table == null ? null : table.LookupAlias(address, VirtualTime);
                     if (target == null || !String.Equals(host, (string)target["name"], StringComparison.OrdinalIgnoreCase) ||
                         (confirmAlias != null && !confirmAlias(address)) ||
                         !IPAddress.TryParse((string)target["real"], out address) || VirtualPath(host, address) == 0)
                         return new SiteRoute { Status = "fakeip" }.Fields("путь FakeIP не подтверждён");
+#endif
                 }
 #endif
                 Binding binding = null;
-                if (address == null)
+                if (address == null
+#if SINGBOX
+                    && !alias
+#endif
+                    )
                 {
                     // SERVFAIL leaves the client without the IP. Keep the rejected
                     // address here so a higher network rule still wins over a name.
@@ -1378,7 +1397,11 @@ namespace Commutator
             if (!reconfigure && changes.Count == 0)
                 return false;
 #if FAKEIP
+#if SINGBOX
+            if (virtualAdapter != null) virtualAdapter.RevokeChanged(changes.Keys);
+#else
             foreach (var address in changes.Keys) CloseVirtualFlows(address);
+#endif
 #endif
             pendingPaths.UnionWith(changes.Keys);
             try
@@ -1662,6 +1685,9 @@ namespace Commutator
                     if (pair.Value.Dns.Maintain(now, inUse)) expired.Add(pair.Key);
                     extended |= inUse;
                 }
+#if SINGBOX
+                if (virtualAdapter != null) virtualAdapter.RevokeExpired();
+#endif
                 if (extended || expired.Count != 0) SaveBindings();
                 // Expiry can uncover a static host route that a learned address previously overrode.
                 if (expired.Count != 0)

@@ -147,7 +147,9 @@ if ($FakeIpPreview -or $TestFakeIp) {
         }
         $arguments += '/define:SINGBOX'
         $arguments += Join-Path $sources 'SingBoxAdapter.cs'
-        $arguments += Join-Path $sources 'SingBoxRelay.cs'
+        $arguments += Join-Path $sources 'SingBoxConfig.cs'
+        $arguments += Join-Path $sources 'SingBoxDns.cs'
+        $arguments += Join-Path $sources 'SingBoxFilters.cs'
     } else {
         $arguments += Join-Path $sources 'VirtualAdapter.cs'
         $arguments += Join-Path $sources 'VirtualTcp.cs'

@@ -13,6 +13,7 @@ namespace Commutator
         private const int ExtendedLimitInformation = 9;
         private readonly SafeFileHandle job, process;
         private readonly uint group;
+        internal int ProcessId { get { return (int)group; } }
 
         private VpnProcess(SafeFileHandle job, SafeFileHandle process, uint group)
         {

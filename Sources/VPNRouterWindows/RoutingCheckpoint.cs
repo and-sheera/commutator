@@ -35,7 +35,11 @@ namespace Commutator
                     using (var reader = new BinaryReader(stream))
                     {
 #if FAKEIP
+#if SINGBOX
+                        if (reader.ReadInt32() != -2) throw new InvalidDataException();
+#else
                         if (reader.ReadInt32() != -1) throw new InvalidDataException();
+#endif
                         memory.Virtual4 = reader.ReadString();
                         memory.Virtual6 = reader.ReadString();
 #endif
@@ -66,7 +70,11 @@ namespace Commutator
                 {
 #if FAKEIP
                     // A production reader must reject the experimental snapshot as a whole.
+#if SINGBOX
+                    writer.Write(-2);
+#else
                     writer.Write(-1);
+#endif
                     writer.Write(memory.Virtual4);
                     writer.Write(memory.Virtual6);
 #endif

@@ -518,7 +518,16 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 );
                 #[cfg(windows)]
                 if e.field("engine=") == "sing-box-1.14.9" {
-                    title.push_str(" · sing-box 1.14.9");
+                    if e.field("nativeDns=") == "1" {
+                        title = format!(
+                            "FakeIP · {state} · sing-box 1.14.9 · встроенный DNS · выдано ответов {} · отказов {} · замечено TCP {} · UDP не измеряется",
+                            e.field("issued="),
+                            e.field("refused="),
+                            e.field("tcp=")
+                        );
+                    } else {
+                        title.push_str(" · sing-box 1.14.9");
+                    }
                 }
                 let mut pressure = false;
                 for (key, label) in [
@@ -529,6 +538,12 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 ] {
                     if let Ok(n @ 1..) = e.field(key).parse::<u64>() {
                         pressure = true;
+                        #[cfg(windows)]
+                        let label = if key == "connectFailed=" && e.field("nativeDns=") == "1" {
+                            "отказов проверки пути"
+                        } else {
+                            label
+                        };
                         title.push_str(&format!(" · {label} {n}"));
                     }
                 }

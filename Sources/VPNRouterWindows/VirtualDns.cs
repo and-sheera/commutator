@@ -11,6 +11,7 @@ namespace Commutator
     {
         private RoutingPolicy virtualPolicy;
         private object virtualEpoch;
+#if !SINGBOX
         private static readonly IPPrefix[] LocalDestinations = {
             new IPPrefix(IPAddress.Parse("10.0.0.0"), 8),
             new IPPrefix(IPAddress.Parse("172.16.0.0"), 12),
@@ -19,12 +20,17 @@ namespace Commutator
             new IPPrefix(IPAddress.Parse("fc00::"), 7)
         };
 
-        // Local and infrastructure addresses keep the ordinary routing checks.
+#endif
+        // Infrastructure addresses keep the ordinary routing checks.
         // Application DNS cannot authorize a resolver or an endpoint as a relay.
         private bool NeedsVirtualAddress(IPAddress address)
         {
             return !endpoints.ContainsKey(address) && !resolvers.ContainsKey(address) &&
+#if SINGBOX
+                !networkDns.Contains(address);
+#else
                 !networkDns.Contains(address) && !LocalDestinations.Any(prefix => prefix.Contains(address));
+#endif
         }
         private Func<IPAddress, uint, bool> confirmVirtual;
         private readonly RoutingCore.VirtualTable[] virtualTables = new RoutingCore.VirtualTable[2];
@@ -66,6 +72,10 @@ namespace Commutator
 
         private void OpenVirtualTable(int family, string[] pools, string[] occupied, string snapshot)
         {
+#if SINGBOX
+            // The core only checks pool collisions. sing-box owns all leases.
+            snapshot = "new";
+#endif
             Dictionary<string, object> info;
             var table = RoutingCore.VirtualTable.Candidate(null, new { pools, occupied, snapshot }, out info);
             if (table == null)
@@ -162,7 +172,11 @@ namespace Commutator
                 binding.Path != AddressPath.Blocked || !binding.Dns.HasLiveName(name)) return 0;
             var ipv6 = IPPrefix.Host(real).IsIPv6;
             var decision = policy.DecisionFor(policy.ForAddress(real, name), ipv6);
-            if (decision.Reason != RouteReason.Normal) { reason = decision.Reason.ToString(); return 0; }
+            if (decision.Reason != RouteReason.Normal
+#if SINGBOX
+                && !(decision.Reason == RouteReason.Outage && decision.Profile == RoutingDirections.Direct)
+#endif
+                ) { reason = decision.Reason.ToString(); return 0; }
             uint index = PathIndex(decision);
             reason = "interface";
             if (index == 0 || !protection.IsCurrentAdapter(index)) return 0;
@@ -173,6 +187,7 @@ namespace Commutator
 
         private ulong VirtualTime { get { return (ulong)(system.Now.Ticks / TimeSpan.TicksPerSecond); } }
 
+#if !SINGBOX
         // Stage both families against immutable handles. Only the last snapshot
         // per family is persisted, together with the real claims in this batch.
         private void CommitVirtualBatch(IList<PendingAnswer> items, HashSet<IPAddress> affected,
@@ -343,6 +358,7 @@ namespace Commutator
                 CheckConflicts(item.Selection.Upstream.Index, item.Addresses, now, true);
         }
 
+#endif
         private VirtualTarget VirtualDestination(byte[] packet)
         {
             if (packet.Length == 0 || !policyReady || policy != virtualPolicy) return null;

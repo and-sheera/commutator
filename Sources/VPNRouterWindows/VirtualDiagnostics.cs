@@ -64,7 +64,7 @@ namespace Commutator
                 "{0:yyyy-MM-dd HH:mm:ss.fff} UTC FakeIpStats generation={1} state={2} issued={3} refused={4} tcp={5} udp={6} " +
                 "connectFailed={7} sentBytes={8} receivedBytes={9} lastRefusalFamily={10} lastRefusal={11} " +
 #if SINGBOX
-                "tcpLimited={12} udpLimited={13} udpRingDrops={14} engine=sing-box-1.14.9",
+                "tcpLimited={12} udpLimited={13} udpRingDrops={14} engine=sing-box-1.14.9 nativeDns=1",
 #else
                 "tcpLimited={12} udpLimited={13} udpRingDrops={14}",
 #endif
@@ -110,6 +110,10 @@ namespace Commutator
         private readonly Dictionary<uint, TcpTotals> tcpTotals = new Dictionary<uint, TcpTotals>();
         private HashSet<Tuple<IPEndPoint, IPEndPoint>> previousTcp;
         private int uniqueTcpCount;
+#if SINGBOX
+        private readonly HashSet<Tuple<IPEndPoint, IPEndPoint>> engineTcp =
+            new HashSet<Tuple<IPEndPoint, IPEndPoint>>();
+#endif
 
         private void BeginTcpGeneration()
         {
@@ -134,12 +138,21 @@ namespace Commutator
                     ? face.Index : 0;
             }
             var rows = new List<Tuple<IPEndPoint, IPEndPoint>>();
+#if SINGBOX
+            engineTcp.Clear();
+#endif
             foreach (var row in sample.Rows)
             {
                 if (!row.Established || indices.ContainsKey(row.Remote)) continue;
                 var local = new IPEndPoint(row.Local, row.LocalPort);
                 var remote = new IPEndPoint(row.Remote, row.Port);
+#if SINGBOX
+                if (virtualAdapter != null && row.Pid == virtualAdapter.ProcessId)
+                    engineTcp.Add(Tuple.Create(local, remote));
+                if (row.Pid != pid)
+#else
                 if (row.Pid != pid || virtualFlows.Any(f => f.MatchesTcp(local, remote)))
+#endif
                     rows.Add(Tuple.Create(local, remote));
             }
             ObserveTcp(rows, indices, now, sample.IPv4, sample.IPv6);
@@ -184,11 +197,23 @@ namespace Commutator
             if (initial) total.Initial++;
             Binding binding;
             bindings.TryGetValue(remote.Address, out binding);
+#if SINGBOX
+            bool engine = engineTcp.Contains(Tuple.Create(local, remote));
+            var names = binding == null ? new string[0] : binding.Dns.ConflictSample();
+            string name = names.Length == 1 ? names[0] : null;
+            bool ambiguous = names.Length > 1;
+            if (engine)
+            {
+                total.Virtual++;
+                diagnostics.VirtualOpened(true);
+            }
+#else
             var flow = virtualFlows.FirstOrDefault(f => f.MatchesTcp(local, remote));
             var names = binding == null ? new string[0] : binding.Dns.ConflictSample();
             string name = flow != null ? flow.Site : names.Length == 1 ? names[0] : null;
             bool ambiguous = flow == null && names.Length > 1;
             if (flow != null) total.Virtual++;
+#endif
 
             string rule = policy.ObservedRule(remote.Address, name);
             bool network = rule == "network" || rule == "openvpn";

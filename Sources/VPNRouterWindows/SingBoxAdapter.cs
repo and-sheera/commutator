@@ -8,11 +8,9 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
-using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Web.Script.Serialization;
 
 namespace Commutator
 {
@@ -21,53 +19,25 @@ namespace Commutator
         private VirtualAdapter virtualAdapter;
 
         // Only the synthetic prefixes enter this TUN. The engine is never given
-        // VPN credentials, a default route or a direct Internet outbound.
+        // VPN credentials or a system default route. WFP checks each real exit.
         internal sealed partial class VirtualAdapter
         {
             private readonly SplitRoutingSession owner;
-            private readonly IVirtualConnector connector;
-            private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+            private readonly LeakProtection filters;
             private readonly HashSet<TcpClient> peers = new HashSet<TcpClient>();
-            private readonly string user = Secret(), password = Secret();
+            private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
+            private readonly DnsForwarder forwarder;
+            private Action withdrawEngine;
             private readonly string name = "cmip-" + Guid.NewGuid().ToString("N").Substring(0, 12);
             private string directory;
             private VpnProcess process;
-            private Task accepting;
             private volatile bool stopping, failed;
 
-            internal VirtualAdapter(SplitRoutingSession owner, IVirtualConnector connector)
+            internal VirtualAdapter(SplitRoutingSession owner, LeakProtection filters)
             {
                 this.owner = owner;
-                this.connector = connector;
-            }
-
-            private static string Secret()
-            {
-                var bytes = new byte[24];
-                using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
-                return Convert.ToBase64String(bytes);
-            }
-
-            private string Configuration(IPPrefix[] pools)
-            {
-                var tun = new
-                {
-                    type = "tun", tag = "aliases", interface_name = name,
-                    address = pools.Select(p => p.Address + (p.IsIPv6 ? "/128" : "/32")).ToArray(),
-                    mtu = 1500, auto_route = false, dns_mode = "disabled", stack = "gvisor"
-                };
-                var relay = new
-                {
-                    type = "socks", tag = "service", server = "127.0.0.1",
-                    server_port = ((IPEndPoint)listener.LocalEndpoint).Port, version = "5",
-                    username = user, password = password,
-                    udp_over_tcp = new { enabled = true, version = 2 }
-                };
-                return new JavaScriptSerializer().Serialize(new
-                {
-                    log = new { disabled = true }, inbounds = new[] { tun },
-                    outbounds = new[] { relay }, route = new { final = "service" }
-                });
+                this.filters = filters;
+                forwarder = new DnsForwarder(owner, owner.diagnostics, owner.querySocket);
             }
 
             private void Extract(string file)
@@ -86,13 +56,15 @@ namespace Commutator
                 Extract("sing-box.exe");
                 Extract("libcronet.dll");
                 stop.ThrowIfCancellationRequested();
-                listener.ExclusiveAddressUse = true;
-                listener.Start(256);
-                accepting = AcceptPeers();
+                string executable = Path.Combine(directory, "sing-box.exe");
+                string config = Configuration(pools);
+                withdrawEngine = filters.ProtectNativeEngine(executable, dnsPort,
+                    resolvers.Values.Select(l => ((IPEndPoint)l.LocalEndpoint).Port).ToArray());
+                foreach (var pair in resolvers) AcceptQueries(pair.Key, pair.Value);
                 using (var stream = new FileStream(Path.Combine(directory, "sing-box.json"),
                     FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(stream, new UTF8Encoding(false))) writer.Write(Configuration(pools));
-                process = VpnProcess.Start(Path.Combine(directory, "sing-box.exe"), "run -c sing-box.json", directory);
+                using (var writer = new StreamWriter(stream, new UTF8Encoding(false))) writer.Write(config);
+                process = VpnProcess.Start(executable, "run -c sing-box.json", directory);
 
                 var timer = Stopwatch.StartNew();
                 while (timer.Elapsed < TimeSpan.FromSeconds(15))
@@ -111,7 +83,7 @@ namespace Commutator
                             {
                                 int index = pools.Select(p => p.IsIPv6 ? properties.GetIPv6Properties().Index :
                                     properties.GetIPv4Properties().Index).Distinct().Single();
-                                if (index > 0) return (uint)index;
+                                if (index > 0 && DnsReady()) return (uint)index;
                             }
                         }
                     }
@@ -121,11 +93,13 @@ namespace Commutator
                 throw new TimeoutException();
             }
 
+            internal int ProcessId { get { return process.ProcessId; } }
+
             internal bool MoreWork { get { return false; } }
 
             internal bool Alive
             {
-                get { return !stopping && !failed && !accepting.IsCompleted && !process.WaitForExit(0); }
+                get { return !stopping && !failed && !process.WaitForExit(0); }
             }
 
             internal bool Poll()
@@ -138,12 +112,13 @@ namespace Commutator
                 }
             }
 
-            // Called under the session lock. Never join a relay that might be
-            // waiting for that lock to check or relinquish its WFP reservation.
+            // Shutdown holds the routing lock. Never join pending DNS workers
+            // that may still have to acquire the same lock.
             internal void Stop()
             {
                 stopping = true;
-                listener.Stop();
+                lifetime.Cancel();
+                foreach (var listener in resolvers.Values) listener.Stop();
                 lock (peers) foreach (var peer in peers.ToArray()) peer.Close();
                 try
                 {
@@ -157,7 +132,14 @@ namespace Commutator
                 finally
                 {
                     if (process != null) process.Dispose();
-                    if (directory != null) VpnProfiles.ClearRuntimeDirectories(new[] { directory });
+                    try
+                    {
+                        if (withdrawEngine != null) withdrawEngine();
+                    }
+                    finally
+                    {
+                        if (directory != null) VpnProfiles.ClearRuntimeDirectories(new[] { directory });
+                    }
                 }
             }
         }
