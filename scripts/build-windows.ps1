@@ -20,7 +20,7 @@ if ($SingBoxPreview) {
 if ($FakeIpPreview) {
     if ($TestFakeIp -or $Package -or $Test -or $OutputDirectory) { throw 'Для пробной сборки FakeIP нужен отдельный каталог.' }
     $OutputDirectory = Join-Path $projectRoot 'Build\WindowsFakeIpPreview'
-    if ($SingBoxPreview) { $OutputDirectory = Join-Path $projectRoot 'Build\WindowsSingBoxPreview' }
+    if ($SingBoxPreview) { $OutputDirectory = Join-Path $projectRoot 'Build\WindowsSingBoxNative' }
     $features = @('--features', 'fakeip')
 }
 if ($TestFakeIp) {
@@ -163,6 +163,9 @@ if (-not $TestFakeIp) {
     & $compiler @arguments
     if ($LASTEXITCODE -ne 0) {
         throw "Сборка Commutator завершилась с кодом $LASTEXITCODE."
+    }
+    if ($SingBoxPreview) {
+        & (Join-Path $PSScriptRoot 'check-sing-box-config.ps1') -Application $output -Engine (Join-Path $engine 'sing-box.exe') | Out-Host
     }
     Write-Output $output
 }

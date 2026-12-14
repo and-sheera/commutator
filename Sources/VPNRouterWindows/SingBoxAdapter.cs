@@ -47,8 +47,22 @@ namespace Commutator
                     FileAccess.Write, FileShare.None)) input.CopyTo(output);
             }
 
+            internal string StartupStage { get; set; }
+
+            internal string StartupError(Exception error)
+            {
+                string detail = RoutingJournal.Error(error);
+                try
+                {
+                    if (process != null && process.WaitForExit(0)) detail += " exit=" + process.ExitCode;
+                }
+                catch (System.ComponentModel.Win32Exception) { }
+                return "Ошибка запуска sing-box · " + StartupStage + " · " + detail;
+            }
+
             internal uint Start(string catalog, IPPrefix[] pools, CancellationToken stop)
             {
+                StartupStage = "подготовка файлов";
                 if ((File.GetAttributes(catalog) & FileAttributes.ReparsePoint) != 0) throw new IOException();
                 directory = Path.Combine(catalog, "run-" + Guid.NewGuid().ToString("N"));
                 if ((Directory.CreateDirectory(directory).Attributes & FileAttributes.ReparsePoint) != 0)
@@ -57,15 +71,20 @@ namespace Commutator
                 Extract("libcronet.dll");
                 stop.ThrowIfCancellationRequested();
                 string executable = Path.Combine(directory, "sing-box.exe");
+                StartupStage = "подготовка конфигурации";
                 string config = Configuration(pools);
+                StartupStage = "защита портов DNS в WFP";
                 withdrawEngine = filters.ProtectNativeEngine(executable, dnsPort,
                     resolvers.Values.Select(l => ((IPEndPoint)l.LocalEndpoint).Port).ToArray());
                 foreach (var pair in resolvers) AcceptQueries(pair.Key, pair.Value);
+                StartupStage = "запись конфигурации";
                 using (var stream = new FileStream(Path.Combine(directory, "sing-box.json"),
                     FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 using (var writer = new StreamWriter(stream, new UTF8Encoding(false))) writer.Write(config);
+                StartupStage = "запуск процесса";
                 process = VpnProcess.Start(executable, "run -c sing-box.json", directory);
 
+                StartupStage = "ожидание адаптера TUN";
                 var timer = Stopwatch.StartNew();
                 while (timer.Elapsed < TimeSpan.FromSeconds(15))
                 {
@@ -83,6 +102,7 @@ namespace Commutator
                             {
                                 int index = pools.Select(p => p.IsIPv6 ? properties.GetIPv6Properties().Index :
                                     properties.GetIPv4Properties().Index).Distinct().Single();
+                                StartupStage = "ожидание локального DNS";
                                 if (index > 0 && DnsReady()) return (uint)index;
                             }
                         }

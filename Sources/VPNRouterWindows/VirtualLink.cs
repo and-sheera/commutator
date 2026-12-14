@@ -184,6 +184,7 @@ namespace Commutator
                     var reader = new VirtualAdapter(this, filters);
                     virtualAdapter = reader;
                     uint index = reader.Start(catalog, pools, stop);
+                    reader.StartupStage = "привязка адаптера к WFP";
                     ulong luid = filters.VirtualLuid(index);
                     measured("sing-box 1.14.9 · DNS, FakeIP, gVisor");
 #else
@@ -195,6 +196,7 @@ namespace Commutator
                     withdrawPools = filters.ProtectPools(pools, luid, index);
                     measured("защита WFP");
 #if SINGBOX
+                    reader.StartupStage = "маршруты виртуальных адресов";
                     // The TUN owner has already assigned the host addresses.
                     foreach (var pool in pools)
                     {
@@ -221,17 +223,25 @@ namespace Commutator
                     };
                     stop.ThrowIfCancellationRequested();
 #if SINGBOX
+                    reader.StartupStage = "восстановление виртуальных адресов";
                     reader.RestoreAliases(stop);
                     return reader;
 #else
                     return new VirtualAdapter(this, device, connector, pools.Select(p => p.Address).ToArray());
 #endif
                 }
+#if SINGBOX
+                catch (Exception error)
+                {
+                    try
+                    {
+                        if (trace != null && virtualAdapter != null && !stop.IsCancellationRequested)
+                            trace(virtualAdapter.StartupError(error));
+                    }
+                    finally { DetachVirtualAdapter(); }
+#else
                 catch
                 {
-#if SINGBOX
-                    DetachVirtualAdapter();
-#else
                     try { DetachVirtualAdapter(); }
                     finally { if (device != null) device.Dispose(); }
 #endif

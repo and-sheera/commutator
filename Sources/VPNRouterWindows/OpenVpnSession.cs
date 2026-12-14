@@ -546,7 +546,7 @@ namespace Commutator
                     else
                         routing.RetryRoutes();
 #if FAKEIP
-                    routing.EnsureVirtualAdapter(stop);
+                    routing.EnsureVirtualAdapter(stop, updates.Trace);
 #endif
                     routing.MaintainBindings();
                     var reportedRules = updates.ServerRules.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);

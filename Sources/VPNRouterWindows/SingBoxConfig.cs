@@ -83,6 +83,27 @@ namespace Commutator
 
             private string ConfigurationWithPort(IPPrefix[] pools)
             {
+                var dnsRules = new List<object>();
+                var routes = new List<object>();
+                foreach (var lane in owner.policy.EngineLanes)
+                {
+                    var match = owner.policy.EngineRules(lane);
+                    if (match.Domains.Length != 0)
+                        dnsRules.Add(new { domain_suffix = match.Domains, action = "route", server = ResolverTag(lane) });
+                    foreach (var pool in pools) AddRoute(routes, pool, lane, match);
+                }
+                foreach (var pool in pools) AddRoute(routes, pool, owner.policy.Fallback, null);
+                var finalDns = ResolverTag(owner.policy.Fallback);
+                var ports = resolvers.ToDictionary(pair => pair.Key, pair => ((IPEndPoint)pair.Value.LocalEndpoint).Port);
+                return RenderConfiguration(name, dnsPort, pools, ports, exits, finalDns, dnsRules, routes);
+            }
+
+            // Keep the wire document independent of live listeners, adapters and
+            // VPN profiles so the packager can validate it with the pinned engine.
+            private static string RenderConfiguration(string name, int dnsPort, IPPrefix[] pools,
+                Dictionary<uint, int> ports, Dictionary<uint, string> exits, string finalDns,
+                List<object> laneDns, List<object> laneRoutes)
+            {
                 var tun = new
                 {
                     type = "tun", tag = "aliases", interface_name = name,
@@ -106,20 +127,13 @@ namespace Commutator
                     routes.Add(new { inbound = "aliases", source_ip_cidr = new[] { pool.ToString() },
                         action = "resolve", strategy = pool.IsIPv6 ? "ipv6_only" : "ipv4_only" });
                 }
-                foreach (var lane in owner.policy.EngineLanes)
-                {
-                    var match = owner.policy.EngineRules(lane);
-                    if (match.Domains.Length != 0)
-                        dnsRules.Add(new { domain_suffix = match.Domains, action = "route", server = ResolverTag(lane) });
-                    foreach (var pool in pools) AddRoute(routes, pool, lane, match);
-                }
-                foreach (var pool in pools) AddRoute(routes, pool, owner.policy.Fallback, null);
+                dnsRules.AddRange(laneDns);
+                routes.AddRange(laneRoutes);
                 routes.Add(new { inbound = "aliases", action = "reject" });
-                var finalDns = ResolverTag(owner.policy.Fallback);
                 var servers = new List<object>();
-                foreach (var pair in resolvers)
+                foreach (var pair in ports)
                     servers.Add(new { type = "tcp", tag = "resolver-" + pair.Key, server = "127.0.0.1",
-                        server_port = ((IPEndPoint)pair.Value.LocalEndpoint).Port });
+                        server_port = pair.Value });
                 servers.Add(fake);
                 var outputs = exits.Select(pair => new { type = "direct", tag = "exit-" + pair.Key,
                     bind_interface = pair.Value }).ToArray();
@@ -128,7 +142,10 @@ namespace Commutator
                 {
                     log = new { disabled = true },
                     dns = new { servers, rules = dnsRules, final = finalDns, cache_capacity = 4096, timeout = "4s" },
-                    inbounds = new object[] { front, tun }, outbounds = outputs, route = new { rules = routes }
+                    inbounds = new object[] { front, tun }, outbounds = outputs,
+                    // 1.14 requires an explicit resolver for dialers. Only the
+                    // checked loopback backend may resolve, never the FakeIP server.
+                    route = new { default_domain_resolver = finalDns, rules = routes }
                 });
             }
         }

@@ -16,7 +16,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $output = Join-Path $root 'THIRD_PARTY_LICENSES.txt'
 if ($FakeIpPreview) {
     $output = Join-Path $root 'Build/WindowsFakeIpPreview/THIRD_PARTY_LICENSES.txt'
-    if ($SingBoxPreview) { $output = Join-Path $root 'Build/WindowsSingBoxPreview/THIRD_PARTY_LICENSES.txt' }
+    if ($SingBoxPreview) { $output = Join-Path $root 'Build/WindowsSingBoxNative/THIRD_PARTY_LICENSES.txt' }
     if (-not $Check) { $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $output)) }
 }
 $extraTexts = Join-Path $root 'Config/ThirdPartyLicenses'
