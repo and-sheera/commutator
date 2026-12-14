@@ -129,7 +129,12 @@ namespace Commutator
                 {
                     var settings = updates.Applied;
                     if (settings != null && settings == updates.Current && !updates.Stopping)
+                    {
                         Poll(routing, settings, updates.Probe, stop);
+#if SINGBOX
+                        await routing.CheckSystemDns(updates.Probe, stop).ConfigureAwait(false);
+#endif
+                    }
                 }
                 catch (Exception error)
                 {

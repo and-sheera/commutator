@@ -172,6 +172,13 @@ namespace Commutator
             var question = DnsQuestion.Read(query);
             if ((query[2] & 0x80) != 0)
                 throw new InvalidDataException();
+#if SINGBOX
+            if (question.Name.EndsWith(".commutator.test", StringComparison.Ordinal))
+            {
+                var probe = routing.SystemProbe(question, query, stop);
+                if (probe != null) return await probe.ConfigureAwait(false);
+            }
+#endif
             var selection = routing.SelectDns(question.Name);
 #if SINGBOX
             if (!selection.IsEndpoint && (question.QueryType == 1 || question.QueryType == 28))

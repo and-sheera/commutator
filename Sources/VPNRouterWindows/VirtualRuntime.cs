@@ -71,10 +71,16 @@ namespace Commutator
             catch (TaskCanceledException) { }
             catch (Exception)
             {
-                // Poll revokes the generation on a device error. The VPN loop
-                // observes the fault before considering another adapter.
+                // An old worker must never revoke or restart its successor.
                 lock (gate)
-                    if (virtualAdapter == reader) virtualFault = true;
+                {
+                    if (virtualAdapter != reader) return;
+#if SINGBOX
+                    NativeWorkerFailed(reader, stop);
+#else
+                    virtualFault = true;
+#endif
+                }
             }
             finally
             {

@@ -480,7 +480,15 @@ namespace Commutator
                                 }
                                 completed("проверка маршрутов");
 #if FAKEIP
+#if SINGBOX
+                                if (!routing.EnsureNative(stop, updates.Trace))
+                                {
+                                    await Task.Delay(250, stop);
+                                    continue;
+                                }
+#else
                                 routing.EnsureVirtualAdapter(stop, updates.Trace);
+#endif
                                 completed("подготовка FakeIP");
 #endif
                                 if (!updates.ConfirmStartup()) break;
@@ -545,7 +553,18 @@ namespace Commutator
                     }
                     else
                         routing.RetryRoutes();
-#if FAKEIP
+#if SINGBOX
+                    if (!routing.EnsureNative(stop, updates.Trace))
+                    {
+                        var activeLanes = applied.Items.Where(item => item.Enabled).ToArray();
+                        updates.Degraded = true;
+                        updates.Health = activeLanes.ToDictionary(item => item.Id, item => DirectionHealth.Pending);
+                        showStatus("Восстановление sing-box. Защита действует.",
+                            activeLanes.SelectMany(item => new[] { item.Id, "Восстановление маршрутизации" }).ToArray());
+                        await Task.Delay(250, stop);
+                        continue;
+                    }
+#elif FAKEIP
                     routing.EnsureVirtualAdapter(stop, updates.Trace);
 #endif
                     routing.MaintainBindings();

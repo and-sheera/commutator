@@ -91,8 +91,86 @@ namespace Commutator
                 CheckConflicts(item.Selection.Upstream.Index, addresses, now, true);
         }
 
+        // Only a random name from this process generation is intercepted.
+        // The check never creates a lease or grants access to a real address.
+        internal Task<byte[]> SystemProbe(DnsQuestion question, byte[] query, CancellationToken stop)
+        {
+            lock (gate)
+            {
+                var reader = virtualAdapter;
+                if (reader == null || !reader.IsProbe(question.Name)) return null;
+                if (question.QueryType != 1) return Task.FromResult(question.NoData(query));
+                return reader.ProbeReply(question, query, stop);
+            }
+        }
+
+        internal async Task CheckSystemDns(Action<string> trace, CancellationToken stop)
+        {
+            VirtualAdapter reader;
+            lock (gate) reader = virtualAdapter;
+            if (reader == null) return;
+            bool verified;
+            try { verified = await reader.ProbeWindows(stop).ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                if (stop.IsCancellationRequested) return;
+                lock (gate)
+                    if (reader == virtualAdapter)
+                        trace("Ошибка сквозной проверки DNS · " + RoutingJournal.Error(error));
+                return;
+            }
+            lock (gate)
+                if (reader == virtualAdapter && !stop.IsCancellationRequested)
+                    trace(verified ? "Сквозная проверка DNS · Windows и sing-box подтвердили ответ" :
+                        "Сквозная проверка DNS · нет подтверждения от Windows или sing-box");
+        }
+
         internal sealed partial class VirtualAdapter
         {
+            private int answeredProbes;
+            internal bool IsProbe(string host) { return host == ProbeHost(name); }
+
+            internal async Task<byte[]> ProbeReply(DnsQuestion question, byte[] query, CancellationToken stop)
+            {
+                try
+                {
+                    var reply = await Exchange(query, stop).ConfigureAwait(false);
+                    if (ReadAlias(question, query, reply).Equals(IPAddress.Parse(ProbeAddress)))
+                    {
+                        Interlocked.Increment(ref answeredProbes);
+                        return reply;
+                    }
+                }
+                catch (Exception) { stop.ThrowIfCancellationRequested(); }
+                return question.Failure(query);
+            }
+
+            internal async Task<bool> ProbeWindows(CancellationToken stop)
+            {
+                int before = Volatile.Read(ref answeredProbes);
+                var lookup = Dns.GetHostAddressesAsync(ProbeHost(name) + ".");
+                if (await Task.WhenAny(lookup, Task.Delay(2500, stop)).ConfigureAwait(false) != lookup)
+                {
+                    // GetHostAddressesAsync has no cancellation token on .NET Framework.
+                    // Observe a late exception without retaining this session.
+                    ObserveLateLookup(lookup);
+                    return false;
+                }
+                var answer = await lookup.ConfigureAwait(false);
+                return ValidProbe(answer, before, Volatile.Read(ref answeredProbes));
+            }
+
+            private static async void ObserveLateLookup(Task<IPAddress[]> lookup)
+            {
+                try { await lookup.ConfigureAwait(false); }
+                catch (Exception) { }
+            }
+
+            private static bool ValidProbe(IPAddress[] addresses, int before, int after)
+            {
+                return before != after && addresses.Length == 1 && addresses[0].Equals(IPAddress.Parse(ProbeAddress));
+            }
+
             private readonly Dictionary<IPAddress,string> aliases = new Dictionary<IPAddress,string>();
             private readonly HashSet<string>[] names = { new HashSet<string>(), new HashSet<string>() };
             private readonly SemaphoreSlim assignment = new SemaphoreSlim(1, 1);

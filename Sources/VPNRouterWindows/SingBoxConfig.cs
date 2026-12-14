@@ -98,6 +98,9 @@ namespace Commutator
                 return RenderConfiguration(name, dnsPort, pools, ports, exits, finalDns, dnsRules, routes);
             }
 
+            private const string ProbeAddress = "192.0.2.17";
+            private static string ProbeHost(string adapter) { return adapter + ".commutator.test"; }
+
             // Keep the wire document independent of live listeners, adapters and
             // VPN profiles so the packager can validate it with the pinned engine.
             private static string RenderConfiguration(string name, int dnsPort, IPPrefix[] pools,
@@ -113,7 +116,10 @@ namespace Commutator
                 var front = new { type = "direct", tag = "system-dns", listen = "127.0.0.1",
                     listen_port = dnsPort, network = "tcp", override_address = "127.0.0.1", override_port = 53 };
                 var fake = new Dictionary<string, object> { { "type", "fakeip" }, { "tag", "synthetic" } };
+                string probe = ProbeHost(name);
                 var dnsRules = new List<object> {
+                    new { inbound = "system-dns", domain = new[] { probe }, query_type = new[] { "A" },
+                        action = "predefined", rcode = "NOERROR", answer = new[] { probe + ". 0 IN A " + ProbeAddress } },
                     new { inbound = "system-dns", query_type = new[] { "A", "AAAA" },
                         action = "route", server = "synthetic" }
                 };

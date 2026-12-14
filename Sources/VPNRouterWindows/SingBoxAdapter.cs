@@ -47,6 +47,9 @@ namespace Commutator
                     FileAccess.Write, FileShare.None)) input.CopyTo(output);
             }
 
+            internal long ImageMs { get; private set; }
+            internal long ProcessMs { get; private set; }
+            internal long ReadyMs { get; private set; }
             internal string StartupStage { get; set; }
 
             internal string StartupError(Exception error)
@@ -62,6 +65,7 @@ namespace Commutator
 
             internal uint Start(string catalog, IPPrefix[] pools, CancellationToken stop)
             {
+                var elapsed = Stopwatch.StartNew();
                 StartupStage = "подготовка файлов";
                 if ((File.GetAttributes(catalog) & FileAttributes.ReparsePoint) != 0) throw new IOException();
                 directory = Path.Combine(catalog, "run-" + Guid.NewGuid().ToString("N"));
@@ -69,6 +73,7 @@ namespace Commutator
                     throw new IOException();
                 Extract("sing-box.exe");
                 Extract("libcronet.dll");
+                ImageMs = elapsed.ElapsedMilliseconds;
                 stop.ThrowIfCancellationRequested();
                 string executable = Path.Combine(directory, "sing-box.exe");
                 StartupStage = "подготовка конфигурации";
@@ -83,6 +88,7 @@ namespace Commutator
                 using (var writer = new StreamWriter(stream, new UTF8Encoding(false))) writer.Write(config);
                 StartupStage = "запуск процесса";
                 process = VpnProcess.Start(executable, "run -c sing-box.json", directory);
+                ProcessMs = elapsed.ElapsedMilliseconds - ImageMs;
 
                 StartupStage = "ожидание адаптера TUN";
                 var timer = Stopwatch.StartNew();
@@ -103,7 +109,11 @@ namespace Commutator
                                 int index = pools.Select(p => p.IsIPv6 ? properties.GetIPv6Properties().Index :
                                     properties.GetIPv4Properties().Index).Distinct().Single();
                                 StartupStage = "ожидание локального DNS";
-                                if (index > 0 && DnsReady()) return (uint)index;
+                                if (index > 0 && DnsReady())
+                                {
+                                    ReadyMs = timer.ElapsedMilliseconds;
+                                    return (uint)index;
+                                }
                             }
                         }
                     }

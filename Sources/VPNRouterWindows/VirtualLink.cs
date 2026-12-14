@@ -186,7 +186,9 @@ namespace Commutator
                     uint index = reader.Start(catalog, pools, stop);
                     reader.StartupStage = "привязка адаптера к WFP";
                     ulong luid = filters.VirtualLuid(index);
-                    measured("sing-box 1.14.9 · DNS, FakeIP, gVisor");
+                    measured("sing-box 1.14.9 · DNS, FakeIP, gVisor · файлы=" + reader.ImageMs +
+                        " мс · конфигурация, WFP и процесс=" + reader.ProcessMs +
+                        " мс · TUN и DNS=" + reader.ReadyMs + " мс");
 #else
                     ulong luid;
                     device = VirtualWintun.Create(catalog, out luid);
@@ -225,6 +227,7 @@ namespace Commutator
 #if SINGBOX
                     reader.StartupStage = "восстановление виртуальных адресов";
                     reader.RestoreAliases(stop);
+                    measured("восстановление адресов");
                     return reader;
 #else
                     return new VirtualAdapter(this, device, connector, pools.Select(p => p.Address).ToArray());
