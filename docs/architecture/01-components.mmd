@@ -1,0 +1,21 @@
+flowchart TB
+  ui["Общие страницы Slint<br/>VPN · Маршруты · Обзор · Диагностика"]
+  ui <-->|Команды и состояние| pc["Windows · клиент и трей"]
+  ui <-->|Команды и состояние| mc["Mac · клиент XPC<br/>AppKit и панель SwiftUI"]
+  pc <-->|Именованный канал| svc["Служба Windows<br/>Проверка прав оператора"]
+  mc <-->|XPC| daemon["Демон macOS<br/>Системные права root"]
+  svc --> w["WFP · политика DNS NRPT<br/>Маршруты и адаптеры"]
+  daemon --> m["PF · локальный DNS<br/>Маршруты и utun"]
+  svc --> plan["Rust · формирует план Mihomo"]
+  daemon --> plan
+  vpn["OpenVPN · параметры PUSH<br/>Домены, сети и DNS"] --> plan
+  plan --> process["Mihomo · обработка трафика<br/>DNS, TUN и выбор выхода"]
+  svc -.->|Группы VPN| control["Открыть или закрыть<br/>отдельную группу VPN"]
+  control -.-> process
+  daemon -.-> todo["Mac · тест<br/>Проверить отзыв доступа"]
+  class ui,svc,daemon,plan,process main
+  class w,m,control guard
+  class todo target
+  classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305
+  classDef target fill:#fff6e2,stroke:#ac7122,stroke-dasharray:5 4,color:#70420a

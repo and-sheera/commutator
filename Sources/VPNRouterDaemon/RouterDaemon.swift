@@ -13,6 +13,25 @@ actor RouterCoordinator {
     private let routes: RouteController
     private let resolvers = ResolverController()
     private var dnsProxy: DNSProxy?
+    #if MIHOMO_UNIFIED
+    private var mihomo: Process?
+    private var session: MihomoSession?
+    private var wakeTime: Date?
+    private var sleeping = false
+    private var tapEvents: Task<Void, Never>?
+    private var control: MihomoControl?
+    private var disconnectedTaps = Set<String>()
+    private var tapPins = [String: String]()
+    private var restartTapAt = [String: Date]()
+    private var tapSupervisor: TunnelSupervisor?
+    private var tapDevices = [String: String]()
+    private var tapFailedThisSession = false
+    private var filterHistory = MihomoHistory()
+    #endif
+    #if SINGBOX_NATIVE
+    private let native = NativeEngine()
+    private var nativeFailed = false
+    #endif
     private var settings = RouterSettings()
     private var ruleSet = try! RuleSet(lists: [])
     /// Every saved VPN, secrets included, and what parsing them gave.
@@ -77,17 +96,26 @@ actor RouterCoordinator {
         // enable reference cannot be released without its token, but PF holding
         // only the system ruleset is harmless.
         resolvers.cleanup()
+        #if !MIHOMO_UNIFIED
         pf.cleanup()
+        #endif
         // The profiles live here so the app never reads them out of Keychain —
         // on an ad-hoc build every such read is a login-keychain password prompt.
         let stored = StoredState.load()
+        #if MIHOMO_UNIFIED
+        settings = stored.settings.fixedOrder()
+        #else
         settings = stored.settings
+        #endif
         // A new boot, not a daemon restart: unless the app opens at login to show
         // it, VPN waits for the user's «Включить» rather than come up unseen.
         let boot = StoredState.currentBoot
         let newBoot = stored.bootTime.map { $0 != boot } ?? false
         let enabled = stored.enabled && !(newBoot && !stored.settings.launchAtLogin)
         enabledByUser = enabled
+        #if MIHOMO_UNIFIED
+        if !enabled { pf.cleanup() }
+        #endif
         connections = stored.connections
         if stored.bootTime != boot || stored.migrated {
             if stored.enabled, !enabled {
@@ -170,7 +198,13 @@ actor RouterCoordinator {
                 try deleteConnection(id)
                 return try response(reported())
             case .getDiagnostics:
-                return try response(Diagnostics(status: reported(), physicalInterface: snapshot?.physicalInterface))
+                var diagnostics = Diagnostics(status: reported(), physicalInterface: snapshot?.physicalInterface)
+                #if MIHOMO_UNIFIED
+                if let live = session, let flows = try? live.control.flows() {
+                    diagnostics.monitor = session?.monitor.sample(flows, names: live.laneNames, order: live.order)
+                }
+                #endif
+                return try response(diagnostics)
             case .getProfile:
                 let asked: ProfileRequest = try decodePayload(request)
                 // Keys ride inline in a profile. Where unsigned clients are let in,
@@ -197,8 +231,13 @@ actor RouterCoordinator {
                 try await updateXray(update)
                 return try response(reported())
             case .installUpdate:
-                let package: String = try decodePayload(request)
-                try installUpdate(package)
+                if let package: ConfirmedUpdate = try? decodePayload(request) {
+                    try installUpdate(package.path, confirmed: package)
+                } else {
+                    // SwiftUI and older signed clients send just the path.
+                    let path: String = try decodePayload(request)
+                    try installUpdate(path)
+                }
                 return try response(reported())
             case .uninstall:
                 let app: String = try decodePayload(request)
@@ -217,6 +256,9 @@ actor RouterCoordinator {
     }
 
     func networkChanged() async {
+        #if MIHOMO_UNIFIED
+        guard !sleeping else { return }
+        #endif
         // The first path update arrives right after launch: a fine moment to
         // start the subscription schedule, which needs no app either.
         if subscriptionUpdates == nil { startSubscriptionUpdates() }
@@ -231,7 +273,17 @@ actor RouterCoordinator {
         // Bringing up our own tunnels changes the path too, so an unchanged
         // snapshot means we are hearing our own startup and must not restart.
         let current = try? NetworkSnapshot.capture(using: runner)
+        #if MIHOMO_UNIFIED
+        guard !sleeping else { return }
+        if let live = session, current?.ipv4Gateway == nil {
+            if !live.paused { pauseMihomo(generation) }
+            return
+        }
+        #endif
         if let current, current.routingIdentity == snapshot?.routingIdentity {
+            #if MIHOMO_UNIFIED
+            if session?.paused == true { resumeMihomo(generation) }
+            #endif
             record("Сеть та же (\(current.physicalInterface)): перезапуск не нужен")
             return
         }
@@ -281,7 +333,13 @@ actor RouterCoordinator {
         } catch is CancellationError {
             // Superseded by a stop or a newer start, which owns the runtime now.
         } catch {
+            #if MIHOMO_UNIFIED
+            // A failed automatic reconnect must not drop an existing guard.
+            await stopRuntime(preserveDesiredState: enabledByUser)
+            if enabledByUser { status.protection = .error }
+            #else
             await stopRuntime(preserveDesiredState: false)
+            #endif
             record("Откат: рантайм не запустился — \((error as? RouterErrorInfo)?.message ?? error.localizedDescription)")
             throw error
         }
@@ -374,7 +432,7 @@ actor RouterCoordinator {
         }
         if update.refresh, let source = state.subscriptionURL {
             let fetched = try await fetchSubscription(source, userAgent: userAgent(state))
-            state.apply(fetched, keeping: state.server)
+            state.apply(fetched, keeping: state.server, picked: picks(id))
         }
         guard !state.servers.isEmpty else { throw RouterErrorInfo(.invalidConfiguration, "Нет серверов Xray") }
         // Re-read after the fetch: the list may have changed while it ran.
@@ -388,6 +446,11 @@ actor RouterCoordinator {
         }
         try store(updated)
         await reconcileIfRunning()
+    }
+
+    /// The servers routes picked on this connection: a refresh keeps them.
+    private func picks(_ connection: UUID) -> [ServerChoice] {
+        settings.directions.filter { $0.connection == connection }.compactMap(\.server)
     }
 
     /// Checked every ten minutes and fetched once the subscription's own interval
@@ -421,7 +484,7 @@ actor RouterCoordinator {
                 guard let index = connections.firstIndex(where: { $0.id == candidate.id }),
                       var current = connections[index].xray, current.subscriptionURL == source
                 else { continue }
-                current.apply(fetched, keeping: current.server)
+                current.apply(fetched, keeping: current.server, picked: picks(candidate.id))
                 var updated = connections
                 updated[index].xray = current
                 try store(updated)
@@ -430,7 +493,7 @@ actor RouterCoordinator {
                 record("Подписка Xray не обновилась: \((error as? RouterErrorInfo)?.message ?? error.localizedDescription)")
             }
         }
-        // A server that left the list moves its routes to the subscription's first.
+        // A picked server that left the list stays, unavailable, with its last config.
         if changed { await reconcileIfRunning() }
     }
 
@@ -439,8 +502,11 @@ actor RouterCoordinator {
     private func update(_ newSettings: RouterSettings) async throws {
         // Checked before anything is kept: a rule that cannot be read must not
         // reach the disk.
-        _ = try ruleSetFor(newSettings)
         var newSettings = newSettings
+        #if MIHOMO_UNIFIED
+        newSettings = newSettings.fixedOrder()
+        #endif
+        _ = try ruleSetFor(newSettings)
         newSettings.subscriptionUserAgent = try newSettings.subscriptionUserAgent.flatMap(XrayProfileParser.userAgent)
         var next = storedState()
         next.settings = newSettings
@@ -580,6 +646,14 @@ actor RouterCoordinator {
     /// Everything else keeps its connections; a rule change only moves routes.
     private func reconcileIfRunning() async {
         guard status.desiredEnabled else { return }
+        #if MIHOMO_UNIFIED
+        await stopRuntime(preserveDesiredState: true)
+        do { try await startRuntimeOrRollBack() }
+        catch {
+            status.lastError = error as? RouterErrorInfo ?? .init(.routingFailure, "Ошибка применения Mihomo")
+            status.protection = .error
+        }
+        #else
         // Mid-start, or not up at all: only a fresh start gets everything right.
         guard !startingRuntime, policy != nil else {
             await stopRuntime(preserveDesiredState: true)
@@ -602,6 +676,10 @@ actor RouterCoordinator {
         let fresh = desired.values.filter { running[$0.id] == nil }
         var resolved: Set<String> = []
         if !fresh.isEmpty {
+            #if SINGBOX_NATIVE
+            // New VPN hosts must be bootstrap exceptions before a lookup.
+            refreshEndpointRuleSet()
+            #endif
             resolved = await Self.resolveEndpoints(fresh.flatMap(\.hosts))
             guard generation == started, policy != nil else { return }
         }
@@ -609,6 +687,7 @@ actor RouterCoordinator {
         updateProtectionState()
         applyPolicyOrRecordError(addingControl: resolved)
         do { try await startTunnels(fresh, generation: started) } catch {}
+        #endif
     }
 
     private func forget(_ id: String) {
@@ -667,6 +746,9 @@ actor RouterCoordinator {
         }
         for plan in desired.values { tunnelStatus[plan.id] = .init(phase: .connecting) }
         ruleSet = try ruleSetFor(settings)
+        #if MIHOMO_UNIFIED
+        try await startMihomo(captured, started: started)
+        #else
         var base = PolicyState(snapshot: captured)
         base.control.formUnion(captured.dnsServers)
         // Every subscription server's bare address too: the app pings them all
@@ -681,7 +763,9 @@ actor RouterCoordinator {
         upstreams.update(upstreamPlan())
         let proxy = DNSProxy(
             upstreams: upstreams,
-            didReceiveResponse: { [weak self] data, domain in await self?.receivedDNS(data, domain: domain) }
+            didReceiveResponse: { [weak self] data, domain in
+                await self?.receivedDNS(data, domain: domain, started: started) ?? false
+            }
         )
         // Held before it binds, so a teardown that runs while it does stops it too.
         dnsProxy = proxy
@@ -690,22 +774,31 @@ actor RouterCoordinator {
             guard generation == started else { throw CancellationError() }
             throw RouterErrorInfo(
                 .dnsFailure,
-                "Не удалось занять 127.0.0.1:\(DNSProxy.port.rawValue) под локальный DNS — вероятно, порт занят другим резолвером: \(error.localizedDescription)"
+                "Не удалось занять 127.0.0.1:\(DNSProxy.listenerPort.rawValue) под локальный DNS — вероятно, порт занят другим резолвером: \(error.localizedDescription)"
             )
         }
         guard generation == started else { throw CancellationError() }
+        #if SINGBOX_NATIVE
+        guard let service = systemDNSService() else {
+            throw RouterErrorInfo(.dnsFailure, "Не найден сервис системного DNS для FakeIP")
+        }
+        try applyNative(initial)
+        try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: DNSProxy.port.rawValue, systemDNSService: service)
+        #else
         record("DNS-прокси слушает 127.0.0.1:\(DNSProxy.port.rawValue)")
         try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: DNSProxy.port.rawValue, systemDNSService: systemDNSService())
         record("Резолверы перенастроены: доменных правил — \(ruleSet.domainSuffixes.count)")
         try pf.apply(initial)
         record("PF применён: направлений \(initial.lanes.count), control \(initial.control.count)")
         try routes.reconcile(initial)
+        #endif
         record("Маршруты применены")
         status.protection = .starting
         record("Маршрутизация включена: " + settings.activeDirections.map { "«\($0.name)»" }.joined(separator: ", "))
         try await startTunnels(Array(desired.values), generation: started)
         guard generation == started else { throw CancellationError() }
         startMaintenance()
+        #endif
     }
 
     private func stopRuntime(preserveDesiredState: Bool) async {
@@ -717,15 +810,33 @@ actor RouterCoordinator {
         // after a network change waits the sixty seconds the old one had reached.
         retryAttempt.removeAll()
         maintenance?.cancel(); maintenance = nil
+        #if MIHOMO_UNIFIED
+        if let network = snapshot {
+            try? pf.applyMihomo(physical: network.physicalInterface, dns: [])
+        }
+        stopMihomo()
+        #endif
         // Hand the system its own resolver back before the proxy stops answering,
         // otherwise it briefly points at a dead 127.0.0.1.
         resolvers.cleanup()
+        #if SINGBOX_NATIVE
+        native.stop()
+        nativeFailed = false
+        #endif
         dnsProxy?.stop(); dnsProxy = nil
         record("Резолверы и DNS-прокси возвращены системе")
         tunnels.stopAll()
         routes.cleanup()
+        #if MIHOMO_UNIFIED
+        if !preserveDesiredState { pf.cleanup() }
+        #else
         pf.cleanup()
+        #endif
+        #if MIHOMO_UNIFIED
+        record(preserveDesiredState ? "Mihomo остановлен для переподключения" : "Маршрутизация выключена")
+        #else
         record("Маршруты сняты, PF-анкер очищен")
+        #endif
         policy = nil
         dynamic.removeAll()
         running.removeAll()
@@ -868,9 +979,29 @@ actor RouterCoordinator {
     /// edited.
     private func refreshEndpointRuleSet() {
         do { ruleSet = try ruleSetFor(settings) }
-        catch { record("Домены отклонены: \((error as? RouterErrorInfo)?.code.rawValue ?? "internalError")") }
+        catch {
+            record("Домены отклонены: \((error as? RouterErrorInfo)?.code.rawValue ?? "internalError")")
+            #if SINGBOX_NATIVE
+            if let token = native.token { nativeExited(token) }
+            return
+            #endif
+        }
         guard status.desiredEnabled, policy != nil else { return }
+        #if SINGBOX_NATIVE
+        do {
+            guard let service = systemDNSService() else {
+                throw RouterErrorInfo(.dnsFailure, "Сервис системного DNS недоступен")
+            }
+            try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: DNSProxy.port.rawValue, systemDNSService: service)
+            try rebuildPolicy()
+        } catch {
+            if let token = native.token { nativeExited(token) }
+            status.lastError = .init(.dnsFailure, "Не удалось обновить правила FakeIP")
+            status.protection = .error
+        }
+        #else
         try? resolvers.apply(suffixes: ruleSet.domainSuffixes, port: DNSProxy.port.rawValue, systemDNSService: systemDNSService())
+        #endif
     }
 
     /// The VPN servers' own names must resolve over the network's DNS: their
@@ -895,17 +1026,44 @@ actor RouterCoordinator {
             .filter { seen.insert($0).inserted }
     }
 
-    private func receivedDNS(_ data: Data, domain: String) async {
-        guard let message = try? DNSMessage.parse(data) else { return }
+    private func receivedDNS(_ data: Data, domain: String, started: Int) -> Bool {
+        guard generation == started, let message = try? DNSMessage.parse(data) else { return false }
         // ponytail: dropped wholesale at the cap; an LRU if names go missing mid-browse.
         if recentNames.count > 5000 { recentNames.removeAll() }
         for record in message.addresses { recentNames[record.address] = domain }
+        #if SINGBOX_NATIVE
+        guard native.ready, !nativeFailed, let current = policy,
+              !upstreams.servers(for: domain).isEmpty else { return false }
+        let endpoint = ruleSet.classify(domain: domain) == .endpoint
+        let reserved = CIDR(NativePlan.reserved)!
+        let peers = Set(message.addresses.map(\.address))
+        for value in peers {
+            guard let ip = IPAddress(value), ip.family == .v4, !reserved.contains(ip),
+                  ip.bytes.first != 0, ip.bytes.first != 169 || ip.bytes[1] != 254,
+                  ip.bytes[0] < 224, endpoint || !current.control.contains(value) else { return false }
+        }
+        let learned = peers.filter { !$0.hasPrefix("127.") }
+        guard !learned.isEmpty else { return true }
+        let expiry = Date().addingTimeInterval(Self.bindingLifetime)
+        for value in learned { dynamic[value, default: [:]][domain] = expiry }
+        do {
+            try rebuildPolicy()
+            guard let applied = policy, native.ready else { return false }
+            for value in learned {
+                let expected = endpoint ? applied.snapshot.physicalInterface : applied.peerInterfaces[value]
+                guard let expected, try routeMatches(value, expected) else { return false }
+            }
+            return true
+        } catch { return false }
+        #else
         // Now that every system query passes through here, only names that need a
         // table entry are worth tracking; the rest already ride the default route.
-        guard ruleSet.classify(domain: domain) != nil else { return }
+        guard ruleSet.classify(domain: domain) != nil else { return true }
         let expiry = Date().addingTimeInterval(Self.bindingLifetime)
         for record in message.addresses { dynamic[record.address, default: [:]][domain] = expiry }
         applyPolicyOrRecordError()
+        return true
+        #endif
     }
 
     private func applyPolicyOrRecordError(addingControl endpoints: Set<String> = []) {
@@ -949,9 +1107,12 @@ actor RouterCoordinator {
             var lane = PolicyLane()
             let plan = plan(for: direction)
             lane.interface = direction.path == .direct ? nil : interface(of: plan)
-            // Waiting for its VPN, a route may go direct if it allows that; one
-            // with no VPN at all (.unset, or a profile gone) never does.
-            lane.direct = direction.path == .direct || (plan != nil && lane.interface == nil && !direction.blockWhenDown)
+            // A legacy opt-out must not open a direct path during recovery.
+            let path: RoutingPathState
+            if direction.path == .direct { path = .direct }
+            else if lane.interface != nil { path = .tunnelUp }
+            else { path = plan == nil ? .unavailable : .tunnelDown }
+            lane.direct = path.traffic(blockWhenDown: true) == .direct
             if let plan {
                 if plan.isOpenVPN {
                     lane.addresses.formUnion(plan.staticRoutes + (pushed[plan.id]?.routes ?? []))
@@ -966,22 +1127,53 @@ actor RouterCoordinator {
             lanes[direction.id] = lane
         }
         for (network, id) in ruleSet.explicitNetworks { lanes[id]?.addresses.insert(network.description) }
+        #if SINGBOX_NATIVE
+        next.peerInterfaces.removeAll()
+        next.blockedPeers.removeAll()
+        next.lanes = active.compactMap { lanes[$0.id] }
+        #endif
         for (address, bindings) in dynamic {
             let matches = bindings.keys.compactMap { ruleSet.classify(domain: $0) }
             if matches.contains(.endpoint) { next.control.insert(address); continue }
+            #if SINGBOX_NATIVE
+            guard let ip = IPAddress(address), ip.family == .v4, !next.control.contains(address) else { continue }
+            var paths = Set<String>()
+            for host in bindings.keys {
+                let rank: Int
+                if case .direction(let id)? = ruleSet.classify(domain: host) {
+                    guard lanes[id]?.direct == true, let position = ruleSet.rank(of: id) else {
+                        paths.removeAll()
+                        break
+                    }
+                    rank = position
+                } else {
+                    guard ruleSet.isLocalDefault(host) || (settings.activeDefault.map({ lanes[$0.id]?.direct == true }) ?? true)
+                    else { paths.removeAll(); break }
+                    rank = active.count
+                }
+                guard let path = next.peerPath(ip, rank: rank) else { paths.removeAll(); break }
+                paths.insert(path)
+            }
+            if paths.count == 1 { next.peerInterfaces[address] = paths.first }
+            else { next.blockedPeers.insert(address) }
+            #else
             let winner = matches.compactMap { match -> UUID? in
                 if case .direction(let id) = match { return id }
                 return nil
             }.min { (ruleSet.rank(of: $0) ?? .max) < (ruleSet.rank(of: $1) ?? .max) }
             if let winner { lanes[winner]?.addresses.insert(address) }
+            #endif
         }
+        #if !SINGBOX_NATIVE
         next.lanes = active.compactMap { lanes[$0.id] }
+        #endif
         next.tunnels = Set(desiredTunnels().values.compactMap { interface(of: $0) }).sorted()
         if let chosen = settings.activeDefault, chosen.path != .direct {
             let plan = plan(for: chosen)
             next.defaultInterface = interface(of: plan)
             next.defaultSupportsIPv6 = plan?.supportsIPv6 ?? false
-            next.directByDefault = next.defaultInterface == nil && !chosen.blockWhenDown
+            let path: RoutingPathState = next.defaultInterface == nil ? .tunnelDown : .tunnelUp
+            next.directByDefault = path.traffic(blockWhenDown: true) == .direct
         } else {
             next.defaultInterface = nil
             next.defaultSupportsIPv6 = false
@@ -989,6 +1181,120 @@ actor RouterCoordinator {
         }
         return next
     }
+
+    #if SINGBOX_NATIVE
+    private func nativePlan(for state: PolicyState) throws -> NativePlan {
+        let lanes = zip(settings.activeDirections, state.lanes).map { direction, lane in
+            let profile = self.plan(for: direction)
+            let dns: [String] = profile.map { $0.isOpenVPN ? (pushed[$0.id]?.dns ?? []) : $0.dnsServers } ?? []
+            let server = dns.first { IPAddress($0)?.family == .v4 && !$0.hasPrefix("127.") }
+            let networks = lane.addresses.filter { !$0.contains(":") }
+                .map { $0.contains("/") ? $0 : $0 + "/32" }.sorted()
+            return NativePlan.Lane(domains: ruleSet.domainsByDirection[direction.id] ?? [],
+                                   networks: networks, interface: lane.interface,
+                                   direct: lane.direct, resolver: server)
+        }
+        let fallback = settings.activeDefault.flatMap { selected in
+            settings.activeDirections.firstIndex { $0.id == selected.id }.map { lanes[$0] }
+        } ?? NativePlan.Lane(domains: [], networks: [], interface: nil, direct: true, resolver: nil)
+        let plan = NativePlan(physical: state.snapshot.physicalInterface, endpoints: endpointHosts().sorted(),
+                              lanes: lanes, fallback: fallback)
+        try plan.validate(Array(state.control) + state.snapshot.lanNetworks + state.lanes.flatMap { $0.addresses })
+        return plan
+    }
+
+    private func nativeExited(_ token: UUID) {
+        guard token == native.token, var blocked = policy else { return }
+        native.stop()
+        nativeFailed = true
+        blocked.lanes[0].interface = nil
+        blocked.closePeers()
+        containNativeFailure(blocked)
+        status.protection = .error
+        status.lastError = .init(.routingFailure, "sing-box остановился. Перевключите маршрутизацию.")
+        record("Ошибка sing-box · процесс завершился")
+    }
+
+    private func containNativeFailure(_ blocked: PolicyState) {
+        do { try pf.apply(blocked) }
+        catch { record("Ошибка FakeIP · блокировка PF не подтверждена") }
+        do { try routes.reconcile(blocked) }
+        catch { record("Ошибка FakeIP · снятие маршрута не подтверждено") }
+        policy = blocked
+    }
+
+    private func routeMatches(_ address: String, _ interface: String) throws -> Bool {
+        let route = try runner.checked("/sbin/route", ["-n", "get", address])
+        return route.stdout.split(separator: "\n").contains {
+            $0.trimmingCharacters(in: .whitespaces) == "interface: \(interface)"
+        }
+    }
+
+    private func applyNative(_ state: PolicyState) throws {
+        guard !nativeFailed, native.token == nil || native.ready else {
+            throw RouterErrorInfo(.routingFailure, "FakeIP остановлен. Перевключите маршрутизацию.")
+        }
+        var blocked = state
+        blocked.lanes.insert(PolicyLane(addresses: [NativePlan.reserved]), at: 0)
+        blocked.closePeers()
+        if let policy { blocked.blockedPeers.formUnion(policy.peerInterfaces.keys) }
+        var validated = false
+        do {
+            let plan = try nativePlan(for: state)
+            validated = true
+            let replace = !native.matches(plan)
+            if replace {
+                // Invalidate the old TUN route even if Darwin reuses its name.
+                try pf.apply(blocked)
+                try routes.reconcile(blocked)
+                try native.update(plan, runner: runner) { [weak self] id in
+                    Task { await self?.nativeExited(id) }
+                }
+            }
+            var next = blocked
+            next.lanes[0].interface = native.interface
+            next.peerInterfaces = state.peerInterfaces
+            next.blockedPeers = state.blockedPeers
+            if !replace && next == policy { return }
+            if !replace, var transition = policy {
+                let changed = Set(next.peerInterfaces.keys).union(transition.peerInterfaces.keys)
+                    .filter { next.peerInterfaces[$0] != transition.peerInterfaces[$0] }
+                transition.blockedPeers.formUnion(changed)
+                transition.blockedPeers.formUnion(next.blockedPeers)
+                try pf.apply(transition)
+            }
+            try routes.reconcile(next)
+            for (peer, path) in next.peerInterfaces where replace || policy?.peerInterfaces[peer] != path {
+                guard try routeMatches(peer, path) else {
+                    throw RouterErrorInfo(.routingFailure, "Не подтверждён маршрут прямого ответа DNS")
+                }
+            }
+            if replace {
+                guard let tun = native.interface, try routeMatches("198.19.0.7", tun)
+                else { throw RouterErrorInfo(.routingFailure, "Не подтверждён маршрут FakeIP") }
+            }
+            try pf.apply(next)
+            policy = next
+            if replace {
+                record("FakeIP · sing-box 1.14.9 · TUN и локальный DNS готовы · IPv4")
+                updateProtectionState()
+            }
+        } catch {
+            native.stop()
+            nativeFailed = true
+            if validated {
+                containNativeFailure(blocked)
+            } else if var previous = policy, previous.lanes.first?.addresses == [NativePlan.reserved] {
+                // A conflicting candidate must never add routes, even during rollback.
+                previous.lanes[0].interface = nil
+                previous.closePeers()
+                containNativeFailure(previous)
+            }
+            status.protection = .error
+            throw error
+        }
+    }
+    #endif
 
     /// `endpoints` are server addresses to let through from now on. They go into
     /// the new policy, not into `policy` beforehand: then the comparison below
@@ -999,6 +1305,9 @@ actor RouterCoordinator {
         var base = current
         base.control.formUnion(endpoints)
         let next = computedPolicy(from: base)
+        #if SINGBOX_NATIVE
+        try applyNative(next)
+        #else
         // Every DNS answer reaches this point, in the client's response path, so
         // an unchanged policy must not cost a PF reload and a route reconcile.
         guard next != current else { return }
@@ -1016,6 +1325,7 @@ actor RouterCoordinator {
             try? pf.apply(current)
             throw error
         }
+        #endif
     }
 
     // Which server answers each route. A VPN's resolver only exists behind its
@@ -1025,16 +1335,35 @@ actor RouterCoordinator {
     private func upstreamPlan() -> UpstreamTable.Plan {
         let network = Self.failover(snapshot?.dnsServers ?? [])
         func servers(_ direction: Direction) -> [String] {
+            #if !SINGBOX_NATIVE
+            var own: [String] = []
+            #endif
+            let traffic: String
             switch direction.path {
-            case .direct: return network
-            case .unset: return []
+            case .direct: traffic = "direct"
+            case .unset: traffic = "blocked"
             case .vpn:
-                let plan = plan(for: direction)
-                guard let plan, tunnelStatus[plan.id]?.phase == .connected else { return direction.blockWhenDown ? [] : network }
-                let own = plan.isOpenVPN ? pushed[plan.id]?.dns ?? [] : plan.dnsServers
-                // No resolver of its own: the network's, or the route would not work at all.
-                return own.isEmpty ? network : Self.failover(own)
+                if let plan = plan(for: direction), tunnelStatus[plan.id]?.phase == .connected {
+                    traffic = "tunnel"
+                    #if !SINGBOX_NATIVE
+                    own = plan.isOpenVPN ? pushed[plan.id]?.dns ?? [] : plan.dnsServers
+                    #endif
+                } else {
+                    traffic = "blocked"
+                }
             }
+            #if SINGBOX_NATIVE
+            // Only direct and bootstrap queries use this backend. The engine
+            // binds the VPN resolver socket to its own tunnel.
+            return traffic == "direct" ? network : []
+            #else
+            // On macOS, sites must still resolve when the connected VPN supplies no DNS server.
+            switch DNSMessage.upstream(traffic: traffic, ownDNS: !own.isEmpty) {
+            case "tunnel": return Self.failover(own)
+            case "network": return network
+            default: return []
+            }
+            #endif
         }
         return .init(
             ruleSet: ruleSet,
@@ -1052,9 +1381,10 @@ actor RouterCoordinator {
     // The system resolver moves to the proxy only when what carries the rest
     // has a resolver of its own to send those names to.
     private func systemDNSService() -> String? {
-        guard let plan = defaultPlan(), plan.isOpenVPN || !plan.dnsServers.isEmpty,
-              let interface = snapshot?.physicalInterface
-        else { return nil }
+        #if !SINGBOX_NATIVE && !MIHOMO_UNIFIED
+        guard let plan = defaultPlan(), plan.isOpenVPN || !plan.dnsServers.isEmpty else { return nil }
+        #endif
+        guard let interface = snapshot?.physicalInterface else { return nil }
         guard let listing = try? runner.run("/usr/sbin/networksetup", ["-listnetworkserviceorder"]).stdout,
               let service = ResolverController.serviceName(forInterface: interface, in: listing)
         else {
@@ -1065,6 +1395,18 @@ actor RouterCoordinator {
     }
 
     private func updateProtectionState() {
+        #if MIHOMO_UNIFIED
+        if session?.paused == true { status.protection = .degraded; return }
+        #endif
+        #if SINGBOX_NATIVE
+        if status.desiredEnabled && (!native.ready || nativeFailed || native.missingResolver) {
+            status.protection = .error
+            if native.missingResolver {
+                status.lastError = .init(.dnsFailure, "Для FakeIP нужен IPv4 DNS-сервер подключённого VPN")
+            }
+            return
+        }
+        #endif
         var tunnels = desiredTunnels().keys.map { tunnelStatus[$0] ?? .init() }
         // A route that is on with no VPN to run is down, not missing.
         for direction in settings.activeDirections where direction.path != .direct && plan(for: direction) == nil {
@@ -1105,7 +1447,12 @@ actor RouterCoordinator {
     /// Counts only — the addresses behind them are the user's traffic.
     private func recordState() {
         guard let policy else { return }
-        let routes = zip(settings.activeDirections, policy.lanes).map { direction, lane in
+        #if SINGBOX_NATIVE
+        let visible = policy.lanes.dropFirst()
+        #else
+        let visible = policy.lanes
+        #endif
+        let routes = zip(settings.activeDirections, visible).map { direction, lane in
             let phase = plan(for: direction).flatMap { tunnelStatus[$0.id]?.phase.rawValue } ?? (direction.path == .direct ? "напрямую" : "—")
             return "«\(direction.name)» \(phase) \(lane.interface ?? "") \(lane.addresses.count)"
         }
@@ -1160,6 +1507,18 @@ actor RouterCoordinator {
             }
             result.tunnels[direction.id] = tunnel
         }
+        #if MIHOMO_UNIFIED
+        switch status.protection {
+        case .protected: result.mihomoResult = session != nil && mihomo?.isRunning == true ? "active" : "unknown"
+        case .degraded: result.mihomoResult = session?.paused == true ? "blocked" : "partial"
+        case .off: result.mihomoResult = "off"
+        case .starting: result.mihomoResult = "waiting"
+        case .error: result.mihomoResult = "unknown"
+        }
+        result.recoveringAfterSleep = status.protection == .degraded &&
+            wakeTime.map { Date().timeIntervalSince($0) < 30 } == true &&
+            !tunnelStatus.values.contains { $0.phase == .error }
+        #endif
         result.connections = connections.compactMap(summary)
         return result
     }
@@ -1277,7 +1636,7 @@ actor RouterCoordinator {
     /// never run, every root step comes from the verified bundle. They run as a
     /// launchd job of their own: installing boots this daemon out, and a child
     /// of it would go down with it.
-    private func installUpdate(_ package: String) throws {
+    private func installUpdate(_ package: String, confirmed: ConfirmedUpdate? = nil) throws {
         guard ProcessInfo.processInfo.environment["VPNROUTER_ALLOW_UNSIGNED"] != "1",
               let requirement = ListenerDelegate.clientRequirement()
         else { throw RouterErrorInfo(.permissionDenied, "Эту сборку Коммутатора можно обновить только вручную, из pkg") }
@@ -1297,6 +1656,12 @@ actor RouterCoordinator {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let copy = work.appendingPathComponent("Commutator.pkg").path
         try FileManager.default.copyItem(atPath: package, toPath: copy)
+        if let confirmed {
+            guard (try FileManager.default.attributesOfItem(atPath: copy)[.type] as? FileAttributeType) == .typeRegular,
+                  confirmed.matches(try Data(contentsOf: URL(fileURLWithPath: copy))) else {
+                throw RouterErrorInfo(.invalidConfiguration, "Пакет обновления изменился. Скачайте его заново.")
+            }
+        }
         let expanded = work.appendingPathComponent("expanded").path
         try runner.checked("/usr/sbin/pkgutil", ["--expand-full", copy, expanded])
         // Our bundle has no links. One in the payload could point the check at
@@ -1372,6 +1737,599 @@ actor RouterCoordinator {
         TunnelLog.shared.write("router", message)
     }
 }
+
+
+#if MIHOMO_UNIFIED
+extension RouterCoordinator {
+    private func mihomoPin(_ host: String, dns: [String]) throws -> String {
+        if IPAddress(host)?.family == .v4 { return host }
+        if let normalized = RuleSet.normalizeDomain(host) {
+            for resolver in dns {
+                let answer = try runner.run("/usr/bin/dig", ["@\(resolver)", "+tries=1", "+time=2", "+short", normalized, "A"])
+                if let ip = answer.stdout.split(separator: "\n").map(String.init).first(where: { IPAddress($0)?.family == .v4 }) {
+                    return ip
+                }
+            }
+        }
+        throw RouterErrorInfo(.dnsFailure, "Не подтверждён IPv4 сервера VPN")
+    }
+
+    private enum TapEvent: Sendable {
+        case state(String, TunnelStatus)
+        case traffic(String, UInt64, UInt64)
+        case push(String, PushedOptions)
+        case failure(String, Bool)
+    }
+
+    private func tapEvent(_ event: TapEvent, started: Int) {
+        guard generation == started, tapSupervisor != nil, !tapFailedThisSession else { return }
+        do {
+            switch event {
+            case let .traffic(id, incoming, outgoing):
+                guard let network = snapshot, session != nil, !sleeping, !disconnectedTaps.contains(id),
+                      let plan = running[id] else { return }
+                let peers = Set(plan.hosts.compactMap { tapPins[$0] })
+                var route = peers.isEmpty ? "нет данных" : "физический"
+                for ip in peers {
+                    guard let reply = try? runner.checked("/sbin/route", ["-n", "get", ip]),
+                          let line = reply.stdout.split(separator: "\n").first(where: {
+                              $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:")
+                          }) else { route = "нет данных"; break }
+                    let selected = line.trimmingCharacters(in: .whitespaces)
+                    if selected != "interface: \(network.physicalInterface)" {
+                        route = selected == "interface: \(session?.device ?? "")" ? "TUN Mihomo" : "другой"
+                        break
+                    }
+                }
+                session?.transport[id, default: .init()].sample(incoming, outgoing, route: route)
+            case let .state(id, value):
+                switch value.phase {
+                case .connected:
+                    guard let name = value.interfaceName else { return }
+                    if let old = tapDevices[id], old != name {
+                        try closeTap(id, failed: true)
+                        return
+                    }
+                    tapDevices[id] = name
+                    disconnectedTaps.remove(id)
+                    try reopenTap(id)
+                case .connecting: break
+                default: try closeTap(id, failed: value.phase == .error)
+                }
+            case let .push(id, value):
+                if let original = session?.initialPush[id] {
+                    record(MihomoSession.dnsChange(original.dns, value.dns))
+                    if !MihomoSession.samePolicy(original, value) {
+                        try updateWorkPush(id, original, value)
+                    }
+                }
+                pushed[id] = value
+                record("OpenVPN · получено DNS \(value.dns.count), сетей \(value.routes.count), доменов \(value.domains.count)")
+                try reopenTap(id)
+            case let .failure(id, recoverable):
+                try closeTap(id, failed: true)
+                if recoverable && session != nil && tapSupervisor?.hasExited(id) == true {
+                    restartTapAt[id] = Date().addingTimeInterval(5)
+                }
+            }
+        } catch {
+            tapFailedThisSession = true
+            mihomoExited(started)
+        }
+    }
+
+    private func updateWorkPush(_ id: String, _ old: PushedOptions, _ next: PushedOptions) throws {
+        let failure = RouterErrorInfo(.routingFailure, "Изменились параметры OpenVPN")
+        guard old.dns == next.dns, let network = snapshot, let service = systemDNSService(),
+              let work = settings.activeDirections.first, work.id == LegacyIDs.work,
+              let plan = plan(for: work), plan.id == id, let device = tapDevices[id],
+              var live = session, live.gates[device] == "lane-0", let before = live.workRules else { throw failure }
+        // Keep the transport alive. While two providers are replaced, no application
+        // may reach a fallback under a mixture of the old and new policies.
+        try pf.applyMihomo(physical: network.physicalInterface, dns: [], endpoints: live.endpoints)
+        filterHistory.add("замена правил OpenVPN")
+        try live.control.select("lane-0", open: false)
+        live.scheduledDNS.removeAll()
+        live.closed.insert(device)
+        pushed[id] = next
+        ruleSet = try ruleSetFor(settings)
+        let fallback = settings.activeDefault?.id == work.id
+        var lane = try mihomoLane(work, dns: live.dns, fallback: fallback)
+        if fallback {
+            lane.domains = next.domains
+            lane.networks = (plan.staticRoutes + next.routes).filter { !$0.contains(":") }
+        }
+        let after = try MihomoWorkRules(lane)
+        try live.control.replaceWorkRules(before, with: after)
+        if before.domains != after.domains {
+            try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
+        }
+        live.workRules = after
+        live.initialPush[id] = next
+        if !live.paused { try verifyCapture(live) }
+        try publishMihomo(live)
+        session = live
+        record("OpenVPN · правила обновлены без перезапуска Mihomo")
+    }
+
+    private func closeTap(_ id: String, failed: Bool, routeOnly: Bool = false) throws {
+        if !routeOnly {
+            disconnectedTaps.insert(id)
+            pushed[id] = nil
+        }
+        guard var live = session, let device = tapDevices[id], let lane = live.gates[device] else {
+            if failed && session == nil { tapFailedThisSession = true }
+            return
+        }
+        if let history = live.transport.removeValue(forKey: id) {
+            record("OpenVPN · 90 с до обрыва · байт приём/отправка и маршрут · \(history.describe())")
+            record("OpenVPN · PF за 90 с · \(filterHistory.describe())")
+        }
+        live.scheduledDNS[lane] = nil
+        session = live
+        if live.closed.insert(device).inserted {
+            // Withdraw packet access first. Keep the VPN transport and all other routes.
+            try publishMihomo(live)
+            try live.control.select(lane, open: false)
+            try live.control.closeFlows([lane])
+            session = live
+            if let network = snapshot {
+                try routes.bindMihomo(Set(live.allowedDNS.keys), endpoints: live.endpoints, network: network)
+            }
+            record("OpenVPN · направление закрыто")
+        }
+        tunnelStatus[id] = .init(phase: failed ? .error : .reconnecting)
+        updateProtectionState()
+    }
+
+    private func reopenTap(_ id: String) throws {
+        guard var live = session, !live.paused, !disconnectedTaps.contains(id),
+              let device = tapDevices[id], live.closed.contains(device),
+              let lane = live.gates[device], let received = pushed[id], let old = live.initialPush[id],
+              MihomoSession.samePolicy(old, received), let network = snapshot,
+              tapSupervisor?.hasExited(id) == false else { return }
+        do {
+            try routes.bindMihomo(Set(live.allowedDNS.keys).union([device]), endpoints: live.endpoints, network: network)
+        } catch { return }
+        guard tapReady(device) else { return }
+        if live.retryDNS[lane] == nil { try live.control.select(lane, open: true) }
+        live.closed.remove(device)
+        try publishMihomo(live)
+        session = live
+        guard live.retryDNS[lane] == nil else { return }
+        tunnelStatus[id] = .init(phase: .connected, interfaceName: device)
+        updateProtectionState()
+        record("OpenVPN · направление открыто")
+    }
+
+    private func tapLinkUp(_ device: String) -> Bool {
+        guard let link = try? runner.checked("/sbin/ifconfig", [device]) else { return false }
+        return link.stdout.contains("inet ") && link.stdout.contains("UP")
+    }
+
+    private func tapReady(_ device: String) -> Bool {
+        guard tapLinkUp(device),
+              let route = try? runner.checked("/sbin/route", ["-n", "get", "-ifscope", device, "default"]) else { return false }
+        return route.stdout.split(separator: "\n").contains {
+            $0.trimmingCharacters(in: .whitespaces) == "interface: \(device)"
+        }
+    }
+
+    private func startMihomoTaps(_ network: NetworkSnapshot, dns: [String], started: Int) async throws -> [String] {
+        let plans = desiredTunnels().values.filter(\.isOpenVPN)
+        guard !plans.isEmpty else { return [] }
+        let failure = RouterErrorInfo(.tunnelFailure, "Не подтверждены интерфейс и правила OpenVPN")
+        let before = Set(try runner.checked("/sbin/ifconfig", ["-l"]).stdout.split(whereSeparator: \.isWhitespace).map(String.init))
+        var pins = [String: String]()
+        for host in Set(plans.flatMap(\.hosts)) { pins[host] = try mihomoPin(host, dns: dns) }
+        tapPins = pins
+        let endpoints = Array(Set(pins.values))
+        try pf.applyMihomo(physical: network.physicalInterface, dns: dns, endpoints: endpoints)
+        // Each supervisor captures the generation that created it. Late events
+        // from the previous process cannot publish a stale PUSH or interface.
+        // A single consumer keeps RECONNECTING, PUSH and CONNECTED in arrival order.
+        let (events, sink) = AsyncStream<TapEvent>.makeStream()
+        tapEvents = Task { [weak self] in
+            for await event in events {
+                guard !Task.isCancelled else { return }
+                await self?.tapEvent(event, started: started)
+            }
+        }
+        let supervisor = TunnelSupervisor(runner: runner, callbacks: .init(
+            status: { id, value in sink.yield(.state(id, value)) },
+            pushedOptions: { id, value in sink.yield(.push(id, value)) },
+            failed: { id, error in sink.yield(.failure(id, error.recoverable)) },
+            note: { _ in },
+            traffic: { id, received, sent in sink.yield(.traffic(id, received, sent)) }
+        ))
+        tapSupervisor = supervisor
+        tapFailedThisSession = false
+        for plan in plans {
+            guard case .openVPN(_, let credentials) = plan.engine,
+                  let profile = openProfiles[plan.connection] else { throw failure }
+            let configuration = try profile.pinnedConfiguration(pins, preferring: connection(plan.connection)?.preferredRemote)
+            try supervisor.startOpenVPN(id: plan.id, title: plan.title, configuration: configuration, credentials: credentials)
+        }
+        for _ in 0..<225 {
+            guard generation == started else { throw CancellationError() }
+            guard !tapFailedThisSession else { throw failure }
+            if plans.allSatisfy({ tapDevices[$0.id] != nil && pushed[$0.id] != nil && !disconnectedTaps.contains($0.id) }) {
+                let devices = Set(tapDevices.values)
+                guard devices.count == plans.count, devices.isDisjoint(with: before) else { throw failure }
+                for name in devices {
+                    guard name.range(of: "^utun[0-9]+$", options: .regularExpression) != nil,
+                          try runner.checked("/sbin/ifconfig", [name]).stdout.contains("inet ") else { throw failure }
+                }
+                ruleSet = try ruleSetFor(settings)
+                return endpoints
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw failure
+    }
+
+    private func mihomoLane(_ direction: Direction?, dns: [String], fallback: Bool = false) throws -> MihomoLane {
+        guard let direction else { return MihomoLane(domains: [], networks: [], dns: dns) }
+        let domains: [String] = fallback ? [] : (ruleSet.domainsByDirection[direction.id] ?? [])
+        let networks: [String] = fallback ? [] : ruleSet.explicitNetworks.filter { $0.1 == direction.id && $0.0.address.family == .v4 }
+            .map { "\($0.0.address)/\($0.0.prefixLength)" }
+        var lane = MihomoLane(domains: domains, networks: networks, dns: dns)
+        if direction.path == .direct { return lane }
+        let invalid = RouterErrorInfo(.invalidConfiguration, "Проверьте профиль и DNS направления «\(direction.name)»")
+        guard let plan = plan(for: direction), let stored = connection(plan.connection) else { throw invalid }
+        lane.dns = plan.dnsServers.filter { IPAddress($0)?.family == .v4 }
+        let host: String
+        switch plan.engine {
+        case .openVPN:
+            guard let device = tapDevices[plan.id], let received = pushed[plan.id],
+                  let profile = openProfiles[stored.id] else { throw invalid }
+            lane.dns = received.dns.filter { IPAddress($0)?.family == .v4 }
+            if lane.dns.isEmpty { lane.dns = profile.staticDNS }
+            if !fallback {
+                lane.networks += (plan.staticRoutes + received.routes).filter { !$0.contains(":") }
+            }
+            if lane.dns.isEmpty {
+                guard !fallback else { throw invalid }
+                lane.kind = "blocked"
+            } else {
+                lane.kind = "openvpn_adapter"
+                lane.adapter = device
+            }
+            return lane
+        case .amneziaWG(let profile):
+            guard let saved = stored.amneziaWG else { throw invalid }
+            host = profile.endpointHost
+            lane.kind = "wireguard"
+            lane.source = saved.configuration
+        case .xray(let server):
+            host = server.host
+            lane.kind = "xray"
+            lane.source = "{\"outbounds\":\(server.outbounds)}"
+        }
+        lane.pin = try mihomoPin(host, dns: dns)
+        return lane
+    }
+
+    private func startMihomo(_ network: NetworkSnapshot, started: Int) async throws {
+        let failure = RouterErrorInfo(.routingFailure, "Не подтверждены TUN и DNS Mihomo")
+        let dns = network.dnsServers.filter { IPAddress($0)?.family == .v4 }
+        guard let service = systemDNSService() else { throw failure }
+        try pf.applyMihomo(physical: network.physicalInterface, dns: dns)
+        let tapEndpoints = try await startMihomoTaps(network, dns: dns, started: started)
+        guard generation == started else { throw CancellationError() }
+        let fallback = settings.activeDefault
+        var lanes = [MihomoLane]()
+        var labels = [String]()
+        var owners = [String?]()
+        func append(_ lane: MihomoLane, _ direction: Direction?, label: String) {
+            lanes.append(lane)
+            labels.append(direction?.name ?? label)
+            owners.append(direction.flatMap { self.plan(for: $0)?.id })
+        }
+        for direction in settings.activeDirections {
+            if direction.id == fallback?.id {
+                // Pause only the user's list. Server rules keep their original rank.
+                guard let plan = plan(for: direction), plan.isOpenVPN,
+                      let received = pushed[plan.id] else { continue }
+                var server = try mihomoLane(direction, dns: dns, fallback: true)
+                server.domains = received.domains
+                server.networks = (plan.staticRoutes + received.routes).filter { !$0.contains(":") }
+                if direction.id == LegacyIDs.work || !server.domains.isEmpty || !server.networks.isEmpty {
+                    append(server, direction, label: "")
+                }
+            } else {
+                append(try mihomoLane(direction, dns: dns), direction, label: "")
+            }
+        }
+        var local = MihomoLane(domains: try EngineLane.localDomains(), networks: [], dns: dns)
+        local.kind = "local"
+        append(local, nil, label: "Локальные имена")
+        append(try mihomoLane(fallback, dns: dns, fallback: true), fallback, label: "Напрямую")
+        let devices = try runner.checked("/sbin/ifconfig", ["-l"]).stdout.split(whereSeparator: \.isWhitespace)
+        let bootID = try runner.checked("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])
+        guard let device = (80...99).map({ "utun\($0)" }).first(where: { !devices.contains(Substring($0)) }),
+              let boot = UUID(uuidString: bootID.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw failure }
+        let file = URL(fileURLWithPath: "/var/db/com.vpnrouter/mihomo-pool.json")
+        let probe = UUID().uuidString.lowercased() + ".commutator.test"
+        let slot = try NativePoolCursor.reserve(boot: boot, file: file, limit: 8)
+        let useProviders = settings.activeDirections.first?.id == LegacyIDs.work &&
+            lanes.first?.kind == "openvpn_adapter" && owners[0] == settings.activeDirections.first.flatMap { self.plan(for: $0)?.id }
+        let workRules = useProviders ? try MihomoWorkRules(lanes[0]) : nil
+        let plan = try MihomoPlan.compile(lanes, physical: network.physicalInterface, device: device,
+                                          generation: slot, probe: probe, liveRoutes: useProviders)
+        guard !plan.checks.isEmpty else { throw failure }
+        let endpoints = plan.servers + tapEndpoints
+        var vpnDNS = [String: [String]]()
+        for lane in lanes where lane.kind == "openvpn_adapter" { vpnDNS[lane.adapter] = lane.dns }
+        try routes.bindMihomo(Set(vpnDNS.keys), endpoints: endpoints, network: network)
+        try pf.applyMihomo(physical: network.physicalInterface, dns: [], endpoints: endpoints, vpnDNS: vpnDNS)
+        let gates = try plan.gates(for: lanes)
+        var names = [String: String]()
+        var tunnelByLane = [String: String]()
+        var order = [String]()
+        for (index, exit) in plan.exits.enumerated() {
+            guard let exit, exit != "REJECT", names[exit] == nil else { continue }
+            names[exit] = labels[index]
+            names["guard-" + exit] = labels[index]
+            tunnelByLane[exit] = owners[index]
+            if !order.contains(labels[index]) { order.append(labels[index]) }
+        }
+        let api = try MihomoControl.create(runner: runner)
+        control = api
+        if let workRules { try api.writeWorkRules(workRules) }
+        let launchPush = pushed
+        let process = try runner.launchNative(api.configuration(plan), warning: { [weak self] text in
+            guard let (lane, reason, timeout) = MihomoSession.warning(text) else { return }
+            Task { await self?.dialWarning(started, lane: lane, reason: reason, timeout: timeout) }
+        }) { [weak self] in
+            Task { await self?.mihomoExited(started) }
+        }
+        mihomo = process
+        let address = String(plan.pool.prefix { $0 != "/" })
+        for _ in 0..<40 {
+            guard generation == started else { throw CancellationError() }
+            guard process.isRunning, !tapFailedThisSession else { throw failure }
+            let check = try runner.run("/sbin/ifconfig", [device])
+            if check.status == 0 && check.stdout.contains("inet \(address) ") {
+                let local = try runner.run("/usr/bin/dig", ["@127.0.0.1", "+short", "+tries=1", "+time=1", probe, "A"])
+                if local.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "192.0.2.17" {
+                    guard !sleeping, disconnectedTaps.isEmpty, gates.keys.allSatisfy({ tapReady($0) }) else { throw failure }
+                    guard launchPush.allSatisfy({ id, original in
+                        pushed[id].map { MihomoSession.samePolicy(original, $0) } == true
+                    }) else { throw failure }
+                    if let workRules { try api.verifyWorkRules(workRules) }
+                    for lane in plan.checks { try api.select(lane, open: true) }
+                    let firstAlias = address.split(separator: ".").dropLast().joined(separator: ".") + ".4"
+                    let selected = try runner.checked("/sbin/route", ["-n", "get", firstAlias])
+                    guard process.isRunning, selected.stdout.split(separator: "\n").contains(where: {
+                        $0.trimmingCharacters(in: .whitespaces) == "interface: \(device)"
+                    }) else { throw failure }
+                    try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
+                    let live = MihomoSession(control: api, device: device, address: address, endpoints: endpoints,
+                                             dns: plan.direct || plan.local ? dns : [], direct: plan.direct,
+                                             vpnDNS: vpnDNS, gates: gates, checks: plan.checks, initialPush: pushed,
+                                             workRules: workRules, laneNames: names, order: order, tunnelByLane: tunnelByLane, probe: probe)
+                    try publishMihomo(live)
+                    session = live
+                    running = desiredTunnels()
+                    for id in running.keys {
+                        if let tap = tapDevices[id], vpnDNS[tap] == nil {
+                            tunnelStatus[id] = .init(phase: .error, message: "OpenVPN без DNS, трафик заблокирован")
+                        } else {
+                            tunnelStatus[id] = .init(phase: .connected, interfaceName: tapDevices[id] ?? device)
+                        }
+                    }
+                    updateProtectionState()
+                    maintenance = Task { [weak self] in
+                        while !Task.isCancelled {
+                            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                            await self?.watchMihomo(started)
+                        }
+                    }
+                    return
+                }
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw failure
+    }
+
+    private func dialWarning(_ started: Int, lane: String, reason: String, timeout: Bool) {
+        guard generation == started, let live = session, !live.paused, let name = live.laneNames[lane] else { return }
+        session?.monitor.failed(name: name, reason: reason)
+        if timeout && live.retryDNS[lane] == nil { checkDNS(started, lane: lane) }
+    }
+
+    // Only a real client DNS timeout starts a private, lane-bound check.
+    // No remote readiness probes on launch, network return or ordinary wake.
+    private func checkDNS(_ started: Int, lane: String) {
+        guard let live = session, !live.paused, live.checks.contains(lane),
+              let id = live.tunnelByLane[lane], !disconnectedTaps.contains(id),
+              live.scheduledDNS[lane] == nil else { return }
+        let name = UUID().uuidString.lowercased() + "." + lane + "." + live.probe
+        let token = UUID()
+        session?.scheduledDNS[lane] = token
+        Task.detached { [weak self, runner] in
+            let answer = try? runner.run("/usr/bin/dig", ["@127.0.0.1", "+tries=1", "+time=2", name, "TXT"])
+            let ok = answer.map { $0.status == 0 && ($0.stdout.contains("status: NOERROR") || $0.stdout.contains("status: NXDOMAIN")) } ?? false
+            await self?.checkedDNS(started, lane: lane, id: id, token: token, ok: ok)
+        }
+    }
+
+    private func checkedDNS(_ started: Int, lane: String, id: String, token: UUID, ok: Bool) {
+        guard generation == started, let live = session, !live.paused,
+              live.scheduledDNS[lane] == token, !disconnectedTaps.contains(id) else { return }
+        session?.scheduledDNS[lane] = nil
+        do {
+            if ok {
+                guard live.retryDNS[lane] != nil else { return }
+                if let tap = tapDevices[id], live.closed.contains(tap) || !tapReady(tap) { return }
+                try live.control.select(lane, open: true)
+                session?.retryDNS[lane] = nil
+                tunnelStatus[id] = .init(phase: .connected, interfaceName: tapDevices[id] ?? live.device)
+                record("Mihomo · DNS направления восстановлен")
+            } else {
+                session?.retryDNS[lane] = Date().addingTimeInterval(5)
+                guard live.retryDNS[lane] == nil else { return }
+                try live.control.select(lane, open: false)
+                try live.control.closeFlows([lane])
+                tunnelStatus[id] = .init(phase: .error, message: "DNS недоступен, направление заблокировано")
+                record("Mihomo · сбой DNS, направление закрыто")
+            }
+            updateProtectionState()
+        } catch { mihomoExited(started) }
+    }
+
+    private func publishMihomo(_ live: MihomoSession) throws {
+        guard let network = snapshot else { throw RouterErrorInfo(.routingFailure, "Сеть недоступна") }
+        try pf.applyMihomo(physical: network.physicalInterface, dns: live.paused ? [] : live.dns,
+                           endpoints: live.endpoints, tun: live.paused ? nil : live.device,
+                           direct: live.direct, vpnDNS: live.paused ? [:] : live.allowedDNS)
+        filterHistory.add(live.paused ? "доступ закрыт" : "открыто интерфейсов OpenVPN: " + String(live.allowedDNS.count))
+    }
+
+    func powerChanged(sleeping: Bool) async {
+        self.sleeping = sleeping
+        if sleeping {
+            pauseMihomo(generation)
+        } else {
+            wakeTime = Date()
+            await networkChanged()
+        }
+    }
+
+    private func pauseMihomo(_ started: Int) {
+        guard var live = session, !live.paused else { return }
+        do {
+            live.paused = true
+            live.scheduledDNS.removeAll()
+            try publishMihomo(live)
+            for lane in live.checks { try live.control.select(lane, open: false) }
+            try live.control.closeAllFlows()
+            session = live
+            status.protection = .degraded
+            wakeTime = Date()
+            record(sleeping ? "Сон · трафик заблокирован PF" : "Восстановление соединения · проверка сети под защитой PF")
+        } catch { mihomoExited(started) }
+    }
+
+    private func resumeMihomo(_ started: Int) {
+        guard var live = session, !sleeping, live.paused else { return }
+        for (id, device) in tapDevices where live.gates[device] != nil && !live.closed.contains(device) {
+            if disconnectedTaps.contains(id) || !tapReady(device) { return }
+        }
+        do {
+            try verifyCapture(live)
+            let unavailable = live.unavailable
+            for lane in live.checks where !unavailable.contains(lane) {
+                try live.control.select(lane, open: true)
+            }
+            live.paused = false
+            try publishMihomo(live)
+            session = live
+            updateProtectionState()
+        } catch { mihomoExited(started) }
+    }
+
+    private func verifyCapture(_ live: MihomoSession) throws {
+        let link = try runner.checked("/sbin/ifconfig", [live.device])
+        let selected = try runner.checked("/sbin/route", ["-n", "get", live.address.split(separator: ".").dropLast().joined(separator: ".") + ".4"])
+        guard mihomo?.isRunning == true, link.stdout.contains("inet \(live.address) "),
+              selected.stdout.split(separator: "\n").contains(where: {
+                  $0.trimmingCharacters(in: .whitespaces) == "interface: \(live.device)"
+              }) else { throw RouterErrorInfo(.routingFailure, "Не подтверждён TUN Mihomo") }
+    }
+
+    private func watchMihomo(_ started: Int) async {
+        guard generation == started, !sleeping, let live = session else { return }
+        let gap = Date().timeIntervalSince(live.lastTick)
+        session?.lastTick = Date()
+        if gap > 8 { pauseMihomo(started) }
+        guard let current = try? NetworkSnapshot.capture(using: runner), current.ipv4Gateway != nil else {
+            pauseMihomo(started)
+            return
+        }
+        guard current.routingIdentity == snapshot?.routingIdentity else {
+            pauseMihomo(started)
+            await networkChanged()
+            return
+        }
+        do {
+            try verifyCapture(live)
+            for (id, device) in tapDevices where live.gates[device] != nil {
+                if !live.closed.contains(device) && !tapReady(device) {
+                    // A missing scoped route alone produces no new OpenVPN PUSH.
+                    try closeTap(id, failed: false, routeOnly: tapLinkUp(device))
+                }
+            }
+            resumeMihomo(started)
+            guard var active = session, !active.paused else { return }
+            if Date().timeIntervalSince(active.lastControl) > 15 {
+                for lane in active.checks {
+                    try active.control.verify(lane, open: !active.unavailable.contains(lane))
+                }
+                active.lastControl = Date()
+                session = active
+            }
+            for (id, due) in restartTapAt where due <= Date() {
+                restartTapAt[id] = nil
+                guard let supervisor = tapSupervisor, supervisor.hasExited(id),
+                      let plan = running[id], case .openVPN(_, let credentials) = plan.engine,
+                      let profile = openProfiles[plan.connection] else { continue }
+                do {
+                    let config = try profile.pinnedConfiguration(tapPins, preferring: connection(plan.connection)?.preferredRemote)
+                    try supervisor.startOpenVPN(id: id, title: plan.title, configuration: config, credentials: credentials)
+                    tunnelStatus[id] = .init(phase: .reconnecting)
+                    record("OpenVPN · повторный запуск после завершения процесса")
+                } catch { tunnelStatus[id] = .init(phase: .error) }
+            }
+            for id in tapDevices.keys { try reopenTap(id) }
+            for (lane, due) in live.retryDNS where due <= Date() { checkDNS(started, lane: lane) }
+        } catch { mihomoExited(started) }
+    }
+
+    private func mihomoExited(_ started: Int) {
+        guard generation == started, let network = snapshot, mihomo != nil else { return }
+        try? pf.applyMihomo(physical: network.physicalInterface, dns: [])
+        stopMihomo()
+        maintenance?.cancel()
+        for id in running.keys { tunnelStatus[id] = .init(phase: .error) }
+        status.protection = .error
+        status.lastError = .init(.tunnelFailure, "Связь с Mihomo потеряна. Переподключите VPN.")
+    }
+
+    private func stopMihomo() {
+        filterHistory = MihomoHistory()
+        tapEvents?.cancel()
+        tapEvents = nil
+        session = nil
+        disconnectedTaps.removeAll()
+        tapPins.removeAll()
+        restartTapAt.removeAll()
+        wakeTime = nil
+        defer {
+            if let control {
+                control.clearWorkRules()
+                try? FileManager.default.removeItem(atPath: control.socket)
+            }
+            control = nil
+            let previous = tapSupervisor
+            tapSupervisor = nil
+            previous?.stopAll()
+            tapDevices.removeAll()
+            tapFailedThisSession = false
+        }
+        guard let child = mihomo else { return }
+        mihomo = nil
+        if child.isRunning {
+            child.terminate()
+            for _ in 0..<50 where child.isRunning { usleep(20_000) }
+            if child.isRunning { _ = kill(child.processIdentifier, SIGKILL) }
+        }
+        child.waitUntilExit()
+    }
+}
+#endif
 
 /// What one tunnel runs: a VPN, and for a subscription one of its servers.
 struct TunnelPlan {
@@ -1578,10 +2536,22 @@ struct XrayState: Codable {
         return "Подписка" + (title.map { " «\($0)»" } ?? URL(string: subscriptionURL)?.host.map { " · \($0)" } ?? "")
     }
 
-    /// A refreshed list keeps the chosen server if it is still in it.
-    mutating func apply(_ fetched: XraySubscription, keeping current: XrayServer?) {
-        servers = fetched.servers
-        selected = current.flatMap { current in servers.firstIndex { $0.name == current.name && $0.host == current.host } } ?? 0
+    /// A refreshed list keeps the chosen server if it is still in it, and a server a route
+    /// picked that has left stays, unavailable, with its last config, as on Windows.
+    mutating func apply(_ fetched: XraySubscription, keeping current: XrayServer?, picked: [ServerChoice] = []) {
+        let previous = servers
+        let assigned = previous.indices.filter { index in
+            let old = previous[index]
+            return picked.contains { $0.matches(name: old.name, host: old.host, port: old.port, protocolName: old.protocolName) }
+        }
+        let refreshed = (try? XrayProfileParser.refresh(previous: previous, current: fetched.servers, assigned: assigned))
+            ?? (matches: fetched.servers.map { _ -> Int? in nil }, retained: [])
+        servers = fetched.servers + refreshed.retained.map { index in
+            var kept = previous[index]
+            kept.unavailable = true
+            return kept
+        }
+        selected = current.flatMap { previous.firstIndex(of: $0) }.flatMap { refreshed.matches.firstIndex(of: $0) } ?? 0
         title = fetched.title
         usedBytes = fetched.usedBytes
         totalBytes = fetched.totalBytes
@@ -1596,7 +2566,7 @@ struct XrayState: Codable {
     var summary: XraySummary? {
         guard !servers.isEmpty else { return nil }
         return .init(
-            servers: servers.map { .init(name: $0.name, protocolName: $0.protocolName, host: $0.host, port: $0.port) },
+            servers: servers.map { .init(name: $0.name, protocolName: $0.protocolName, host: $0.host, port: $0.port, unavailable: $0.unavailable) },
             selected: selected, title: title, fromSubscription: subscriptionURL != nil,
             updatedAt: updatedAt, usedBytes: usedBytes, totalBytes: totalBytes, expiresAt: expiresAt, userAgent: userAgent,
             announce: announce, supportURL: supportURL, webPageURL: webPageURL

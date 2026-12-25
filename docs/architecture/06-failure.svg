@@ -1,0 +1,365 @@
+<svg id="cm6" width="1089" xmlns="http://www.w3.org/2000/svg" class="flowchart" viewBox="0 0 1089 1514" role="graphics-document document" aria-roledescription="flowchart-v2" height="1514" aria-label="Что остаётся доступным при сбое">
+<title>Что остаётся доступным при сбое</title>
+<desc>Показан уже работающий сеанс. Если несколько направлений используют один VPN, они закрываются вместе. Обрыв может обнаружиться с задержкой.</desc>
+<rect width="100%" height="100%" fill="#fff"/>
+<g font-family="Arial, sans-serif">
+<text x="26" y="30" fill="#466790" font-size="14" font-weight="bold">КОММУТАТОР　/　06　　Windows  /  отказ и повторная проверка</text>
+<text x="25" y="66" fill="#172f4a" font-size="27" font-weight="bold">Что остаётся доступным при сбое</text>
+<path d="M25 81H1064" stroke="#ccd9ea"/>
+<text x="25" y="1497" fill="#435e79" font-size="14">Поведение Windows · проверить на macOS</text>
+</g>
+<g transform="translate(22.25 94)">
+<style>#cm6{font-family:Arial,sans-serif;font-size:16px;fill:#183047;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#cm6 .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#cm6 .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#cm6 .error-icon{fill:hsl(30, 50%, 100%);}#cm6 .error-text{fill:#000000;stroke:#000000;}#cm6 .edge-thickness-normal{stroke-width:1px;}#cm6 .edge-thickness-thick{stroke-width:3.5px;}#cm6 .edge-pattern-solid{stroke-dasharray:0;}#cm6 .edge-thickness-invisible{stroke-width:0;fill:none;}#cm6 .edge-pattern-dashed{stroke-dasharray:3;}#cm6 .edge-pattern-dotted{stroke-dasharray:2;}#cm6 .marker{fill:#506681;stroke:#506681;}#cm6 .marker.cross{stroke:#506681;}#cm6 svg{font-family:Arial,sans-serif;font-size:16px;}#cm6 p{margin:0;}#cm6 .label{font-family:Arial,sans-serif;color:#183047;}#cm6 .cluster-label text{fill:#000000;}#cm6 .cluster-label span{color:#000000;}#cm6 .cluster-label span p{background-color:transparent;}#cm6 .label text,#cm6 span{fill:#183047;color:#183047;}#cm6 .node rect,#cm6 .node circle,#cm6 .node ellipse,#cm6 .node polygon,#cm6 .node path{fill:#f6f9fc;stroke:#8193aa;stroke-width:1px;}#cm6 .rough-node .label text,#cm6 .node .label text,#cm6 .image-shape .label,#cm6 .icon-shape .label{text-anchor:middle;}#cm6 .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#cm6 .rough-node .label,#cm6 .node .label,#cm6 .image-shape .label,#cm6 .icon-shape .label{text-align:center;}#cm6 .node.clickable{cursor:pointer;}#cm6 .root .anchor path{fill:#506681!important;stroke-width:0;stroke:#506681;}#cm6 .arrowheadPath{fill:#0b0b0b;}#cm6 .edgePath .path{stroke:#506681;stroke-width:2.0px;}#cm6 .flowchart-link{stroke:#506681;fill:none;}#cm6 .edgeLabel{background-color:#ffffff;text-align:center;}#cm6 .edgeLabel p{background-color:#ffffff;}#cm6 .edgeLabel rect{opacity:0.5;background-color:#ffffff;fill:#ffffff;}#cm6 .labelBkg{background-color:rgba(255, 255, 255, 0.5);}#cm6 .cluster rect{fill:hsl(30, 50%, 100%);stroke:hsl(30, 10%, 90%);stroke-width:1px;}#cm6 .cluster text{fill:#000000;}#cm6 .cluster span{color:#000000;}#cm6 div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:Arial,sans-serif;font-size:12px;background:hsl(30, 50%, 100%);border:1px solid hsl(30, 10%, 90%);border-radius:2px;pointer-events:none;z-index:100;}#cm6 .flowchartTitleText{text-anchor:middle;font-size:18px;fill:#183047;}#cm6 rect.text{fill:none;stroke-width:0;}#cm6 .icon-shape,#cm6 .image-shape{background-color:#ffffff;text-align:center;}#cm6 .icon-shape p,#cm6 .image-shape p{background-color:#ffffff;padding:2px;}#cm6 .icon-shape rect,#cm6 .image-shape rect{opacity:0.5;background-color:#ffffff;fill:#ffffff;}#cm6 .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#cm6 .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#cm6 :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}#cm6 .main rect{fill:#e9f1fb!important;stroke:#365a87!important;color:#132e50!important;}#cm6 .main polygon{fill:#e9f1fb!important;stroke:#365a87!important;color:#132e50!important;}#cm6 .main ellipse{fill:#e9f1fb!important;stroke:#365a87!important;color:#132e50!important;}#cm6 .main circle{fill:#e9f1fb!important;stroke:#365a87!important;color:#132e50!important;}#cm6 .main path{fill:#e9f1fb!important;stroke:#365a87!important;color:#132e50!important;}#cm6 .main tspan{fill:#132e50!important;}#cm6 .directPath rect{fill:#dcf7ee!important;stroke:#178065!important;color:#0a513f!important;}#cm6 .directPath polygon{fill:#dcf7ee!important;stroke:#178065!important;color:#0a513f!important;}#cm6 .directPath ellipse{fill:#dcf7ee!important;stroke:#178065!important;color:#0a513f!important;}#cm6 .directPath circle{fill:#dcf7ee!important;stroke:#178065!important;color:#0a513f!important;}#cm6 .directPath path{fill:#dcf7ee!important;stroke:#178065!important;color:#0a513f!important;}#cm6 .directPath tspan{fill:#0a513f!important;}#cm6 .guard rect{fill:#fff3d9!important;stroke:#b37b24!important;color:#724305!important;}#cm6 .guard polygon{fill:#fff3d9!important;stroke:#b37b24!important;color:#724305!important;}#cm6 .guard ellipse{fill:#fff3d9!important;stroke:#b37b24!important;color:#724305!important;}#cm6 .guard circle{fill:#fff3d9!important;stroke:#b37b24!important;color:#724305!important;}#cm6 .guard path{fill:#fff3d9!important;stroke:#b37b24!important;color:#724305!important;}#cm6 .guard tspan{fill:#724305!important;}#cm6 .stopPath rect{fill:#ffebea!important;stroke:#c94748!important;color:#882525!important;}#cm6 .stopPath polygon{fill:#ffebea!important;stroke:#c94748!important;color:#882525!important;}#cm6 .stopPath ellipse{fill:#ffebea!important;stroke:#c94748!important;color:#882525!important;}#cm6 .stopPath circle{fill:#ffebea!important;stroke:#c94748!important;color:#882525!important;}#cm6 .stopPath path{fill:#ffebea!important;stroke:#c94748!important;color:#882525!important;}#cm6 .stopPath tspan{fill:#882525!important;}</style>
+<g>
+<marker id="cm6_flowchart-v2-pointEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto">
+<path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"/>
+</marker>
+<marker id="cm6_flowchart-v2-pointStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="4.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto">
+<path d="M 0 5 L 10 10 L 10 0 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"/>
+</marker>
+<marker id="cm6_flowchart-v2-circleEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="11" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto">
+<circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"/>
+</marker>
+<marker id="cm6_flowchart-v2-circleStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="-1" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto">
+<circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"/>
+</marker>
+<marker id="cm6_flowchart-v2-crossEnd" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="12" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto">
+<path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"/>
+</marker>
+<marker id="cm6_flowchart-v2-crossStart" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="-1" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto">
+<path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"/>
+</marker>
+<g class="root">
+<g class="clusters"/>
+<g class="edgePaths">
+<path d="M264,52L264,56C264,60,264,68,264,75.333C264,82.667,264,89.333,264,92.667L264,96" id="L_event_type_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_event_type_0" data-points="W3sieCI6MjY0LCJ5Ijo1Mn0seyJ4IjoyNjQsInkiOjc2fSx7IngiOjI2NCwieSI6MTAwfV0=" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M222.082,214.082L205.485,228.368C188.888,242.655,155.694,271.227,139.097,292.147C122.5,313.067,122.5,326.333,122.5,332.967L122.5,339.6" id="L_type_all_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_type_all_0" data-points="W3sieCI6MjIyLjA4MjAzNTU3OTI1OTksInkiOjIxNC4wODIwMzU1NzkyNTk5fSx7IngiOjEyMi41LCJ5IjoyOTkuNzk5OTk5MjM3MDYwNTV9LHsieCI6MTIyLjUsInkiOjM0My41OTk5OTg0NzQxMjExfV0=" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M264,256L264,263.3C264,270.6,264,285.2,264,304.933C264,324.667,264,349.533,264,371.1C264,392.667,264,410.933,264,437.95C264,464.967,264,500.733,264,538.333C264,575.933,264,615.367,264,646.05C264,676.733,264,698.667,264,718.767C264,738.867,264,757.133,264,787.817C264,818.5,264,861.6,264,906.533C264,951.467,264,998.233,264,1026.783C264,1055.333,264,1065.667,264,1070.833L264,1076" id="L_type_tap_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_type_tap_0" data-points="W3sieCI6MjY0LCJ5IjoyNTZ9LHsieCI6MjY0LCJ5IjoyOTkuNzk5OTk5MjM3MDYwNTV9LHsieCI6MjY0LCJ5IjozNzQuMzk5OTk3NzExMTgxNjR9LHsieCI6MjY0LCJ5Ijo0MjkuMTk5OTk2OTQ4MjQyMn0seyJ4IjoyNjQsInkiOjUzNi41fSx7IngiOjI2NCwieSI6NjU0LjgwMDAwMzA1MTc1Nzh9LHsieCI6MjY0LCJ5Ijo3MjAuNjAwMDAyMjg4ODE4NH0seyJ4IjoyNjQsInkiOjc3NS40MDAwMDE1MjU4Nzg5fSx7IngiOjI2NCwieSI6OTA0LjcwMDAwNDU3NzYzNjd9LHsieCI6MjY0LCJ5IjoxMDQ1LjAwMDAwNzYyOTM5NDV9LHsieCI6MjY0LCJ5IjoxMDgwLjAwMDAwNzYyOTM5NDV9XQ==" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M325.614,194.386L391.679,211.955C457.743,229.524,589.871,264.662,655.936,288.864C722,313.067,722,326.333,722,332.967L722,339.6" id="L_type_probe_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_type_probe_0" data-points="W3sieCI6MzI1LjYxNDM0OTg1Njg2MSwieSI6MTk0LjM4NTY1MDE0MzEzODk3fSx7IngiOjcyMiwieSI6Mjk5Ljc5OTk5OTIzNzA2MDU1fSx7IngiOjcyMiwieSI6MzQzLjU5OTk5ODQ3NDEyMTF9XQ==" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M722,405.2L722,409.2C722,413.2,722,421.2,722,428.533C722,435.867,722,442.533,722,445.867L722,449.2" id="L_probe_late_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_probe_late_0" data-points="W3sieCI6NzIyLCJ5Ijo0MDUuMTk5OTk2OTQ4MjQyMn0seyJ4Ijo3MjIsInkiOjQyOS4xOTk5OTY5NDgyNDIyfSx7IngiOjcyMS45OTk5OTk5OTk5OTk5LCJ5Ijo0NTMuMTk5OTk2OTQ4MjQyMTN9XQ==" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M758.274,583.526L767.436,595.405C776.599,607.284,794.925,631.042,804.087,648.088C813.25,665.133,813.25,675.467,813.25,680.633L813.25,685.8" id="L_late_second_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_late_second_0" data-points="W3sieCI6NzU4LjI3MzU2MzE5NjI1MjksInkiOjU4My41MjY0Mzk4NTU1MDV9LHsieCI6ODEzLjI1LCJ5Ijo2NTQuODAwMDAzMDUxNzU3OH0seyJ4Ijo4MTMuMjUsInkiOjY4OS44MDAwMDMwNTE3NTc4fV0=" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M663.676,561.476L627.355,577.03C591.034,592.584,518.392,623.692,482.071,650.213C445.75,676.733,445.75,698.667,445.75,718.767C445.75,738.867,445.75,757.133,479.233,781.939C512.717,806.744,579.683,838.088,613.166,853.76L646.65,869.432" id="L_late_valid_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_late_valid_0" data-points="W3sieCI6NjYzLjY3NjI3NTA4NTM5MywieSI6NTYxLjQ3NjI3ODEzNzE1MDh9LHsieCI6NDQ1Ljc1LCJ5Ijo2NTQuODAwMDAzMDUxNzU3OH0seyJ4Ijo0NDUuNzUsInkiOjcyMC42MDAwMDIyODg4MTg0fSx7IngiOjQ0NS43NSwieSI6Nzc1LjQwMDAwMTUyNTg3ODl9LHsieCI6NjUwLjI3MjQwNjMwMjE3NTEsInkiOjg3MS4xMjc1OTUyMjM3MDM3fV0=" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M813.25,751.4L813.25,755.4C813.25,759.4,813.25,767.4,805.687,782.116C798.124,796.833,782.999,818.266,775.436,828.982L767.873,839.699" id="L_second_valid_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_second_valid_0" data-points="W3sieCI6ODEzLjI1LCJ5Ijo3NTEuNDAwMDAxNTI1ODc4OX0seyJ4Ijo4MTMuMjUsInkiOjc3NS40MDAwMDE1MjU4Nzg5fSx7IngiOjc2NS41NjY2NTIyMTI3MzE5LCJ5Ijo4NDIuOTY2NjUzNzM4NjEwOH1d" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M665.17,953.17L647.225,968.475C629.28,983.78,593.39,1014.39,575.445,1034.862C557.5,1055.333,557.5,1065.667,557.5,1070.833L557.5,1076" id="L_valid_fail_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_valid_fail_0" data-points="W3sieCI6NjY1LjE2OTc4MjM4NjU0MTYsInkiOjk1My4xNjk3OTAwMTU5MzYxfSx7IngiOjU1Ny41LCJ5IjoxMDQ1LjAwMDAwNzYyOTM5NDV9LHsieCI6NTU3LjUsInkiOjEwODAuMDAwMDA3NjI5Mzk0NX1d" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M264,1141.6L264,1145.6C264,1149.6,264,1157.6,274.087,1165.367C284.174,1173.134,304.349,1180.667,314.436,1184.434L324.523,1188.201" id="L_tap_close_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_tap_close_0" data-points="W3sieCI6MjY0LCJ5IjoxMTQxLjYwMDAwNjEwMzUxNTZ9LHsieCI6MjY0LCJ5IjoxMTY1LjYwMDAwNjEwMzUxNTZ9LHsieCI6MzI4LjI3MDA3Mzg4NzQ4NDk1LCJ5IjoxMTg5LjYwMDAwNjEwMzUxNTZ9XQ==" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M557.5,1141.6L557.5,1145.6C557.5,1149.6,557.5,1157.6,547.413,1165.367C537.326,1173.134,517.151,1180.667,507.064,1184.434L496.977,1188.201" id="L_fail_close_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_fail_close_0" data-points="W3sieCI6NTU3LjUsInkiOjExNDEuNjAwMDA2MTAzNTE1Nn0seyJ4Ijo1NTcuNSwieSI6MTE2NS42MDAwMDYxMDM1MTU2fSx7IngiOjQ5My4yMjk5MjYxMTI1MTUwNSwieSI6MTE4OS42MDAwMDYxMDM1MTU2fV0=" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M410.75,1251.2L410.75,1255.2C410.75,1259.2,410.75,1267.2,410.75,1274.533C410.75,1281.867,410.75,1288.533,410.75,1291.867L410.75,1295.2" id="L_close_other_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_close_other_0" data-points="W3sieCI6NDEwLjc1LCJ5IjoxMjUxLjIwMDAwNDU3NzYzNjd9LHsieCI6NDEwLjc1LCJ5IjoxMjc1LjIwMDAwNDU3NzYzNjd9LHsieCI6NDEwLjc1LCJ5IjoxMjk5LjIwMDAwNDU3NzYzNjd9XQ==" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+<path d="M778.83,953.17L796.775,968.475C814.72,983.78,850.61,1014.39,868.555,1034.862C886.5,1055.333,886.5,1065.667,886.5,1070.833L886.5,1076" id="L_valid_keep_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_valid_keep_0" data-points="W3sieCI6Nzc4LjgzMDIxNzYxMzQ1ODMsInkiOjk1My4xNjk3OTAwMTU5MzYxfSx7IngiOjg4Ni41LCJ5IjoxMDQ1LjAwMDAwNzYyOTM5NDV9LHsieCI6ODg2LjUsInkiOjEwODAuMDAwMDA3NjI5Mzk0NX1d" marker-end="url(#cm6_flowchart-v2-pointEnd)"/>
+</g>
+<g class="edgeLabels">
+<g>
+<rect class="background" style="stroke: none"/>
+</g>
+<g>
+<rect class="background" style="stroke: none"/>
+</g>
+<g>
+<rect class="background" style="stroke: none"/>
+</g>
+<g>
+<rect class="background" style="stroke: none"/>
+</g>
+<g>
+<rect class="background" style="stroke: none"/>
+</g>
+<g>
+<rect class="background" style="stroke: none"/>
+</g>
+<g class="edgeLabel">
+<g class="label" data-id="L_event_type_0" transform="translate(0, 0)">
+<text y="-10.1"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"/>
+</text>
+</g>
+</g>
+<g class="edgeLabel" transform="translate(122.5, 299.79999923706055)">
+<g class="label" data-id="L_type_all_0" transform="translate(-85.5, -19.799999237060547)">
+<g>
+<rect class="background" style="" x="-2" y="-1" width="171" height="39.599998474121094"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Отказ</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> службы,</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> TUN</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> или</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Mihomo</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="edgeLabel" transform="translate(264, 654.8000030517578)">
+<g class="label" data-id="L_type_tap_0" transform="translate(-50, -11)">
+<g>
+<rect class="background" style="" x="-2" y="-1" width="100" height="22"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Потерян</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> TAP</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="edgeLabel" transform="translate(722, 299.79999923706055)">
+<g class="label" data-id="L_type_probe_0" transform="translate(-94, -11)">
+<g>
+<rect class="background" style="" x="-2" y="-1" width="188" height="22"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Ошибка</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> клиентского</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> DNS</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="edgeLabel">
+<g class="label" data-id="L_probe_late_0" transform="translate(0, 0)">
+<text y="-10.1"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"/>
+</text>
+</g>
+</g>
+<g class="edgeLabel" transform="translate(813.25, 654.8000030517578)">
+<g class="label" data-id="L_late_second_0" transform="translate(-12, -11)">
+<g>
+<rect class="background" style="" x="-2" y="-1" width="24" height="22"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Да</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="edgeLabel" transform="translate(445.75, 720.6000022888184)">
+<g class="label" data-id="L_late_valid_0" transform="translate(-15, -11)">
+<g>
+<rect class="background" style="" x="-2" y="-1" width="30" height="22"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Нет</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="edgeLabel">
+<g class="label" data-id="L_second_valid_0" transform="translate(0, 0)">
+<text y="-10.1"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"/>
+</text>
+</g>
+</g>
+<g class="edgeLabel" transform="translate(557.5, 1045.0000076293945)">
+<g class="label" data-id="L_valid_fail_0" transform="translate(-15, -11)">
+<g>
+<rect class="background" style="" x="-2" y="-1" width="30" height="22"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Нет</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="edgeLabel">
+<g class="label" data-id="L_tap_close_0" transform="translate(0, 0)">
+<text y="-10.1"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"/>
+</text>
+</g>
+</g>
+<g class="edgeLabel">
+<g class="label" data-id="L_fail_close_0" transform="translate(0, 0)">
+<text y="-10.1"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"/>
+</text>
+</g>
+</g>
+<g class="edgeLabel">
+<g class="label" data-id="L_close_other_0" transform="translate(0, 0)">
+<text y="-10.1"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"/>
+</text>
+</g>
+</g>
+<g class="edgeLabel" transform="translate(886.5, 1045.0000076293945)">
+<g class="label" data-id="L_valid_keep_0" transform="translate(-12, -11)">
+<g>
+<rect class="background" style="" x="-2" y="-1" width="24" height="22"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Да</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+</g>
+<g class="nodes">
+<g class="node default main" id="flowchart-event-0" transform="translate(264, 30)">
+<rect class="basic label-container" style="fill:#e9f1fb !important;stroke:#365a87 !important" x="-159.5" y="-22" width="319" height="44"/>
+<g class="label" style="color:#132e50 !important" transform="translate(0, -9)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#132e50 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Работающий</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> сеанс</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> обнаружен</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> сбой</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default" id="flowchart-type-1" transform="translate(264, 178)">
+<polygon points="78,0 156,-78 78,-156 0,-78" class="label-container" transform="translate(-77.5, 78)"/>
+<g class="label" style="" transform="translate(0, -9)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Что</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> случилось?</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default stopPath" id="flowchart-all-3" transform="translate(122.5, 374.39999771118164)">
+<rect class="basic label-container" style="fill:#ffebea !important;stroke:#c94748 !important" x="-114.5" y="-30.799999237060547" width="229" height="61.599998474121094"/>
+<g class="label" style="color:#882525 !important" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#882525 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Общая</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> блокировка</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> WFP</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Закрыты</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> все</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> три</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> пути</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default guard" id="flowchart-tap-5" transform="translate(264, 1110.800006866455)">
+<rect class="basic label-container" style="fill:#fff3d9 !important;stroke:#b37b24 !important" x="-114.5" y="-30.799999237060547" width="229" height="61.599998474121094"/>
+<g class="label" style="color:#724305 !important" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#724305 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Снять</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> разрешение</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> WFP</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">для</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> этого</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> OpenVPN</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default main" id="flowchart-probe-7" transform="translate(722, 374.39999771118164)">
+<rect class="basic label-container" style="fill:#e9f1fb !important;stroke:#365a87 !important" x="-149" y="-30.799999237060547" width="298" height="61.599998474121094"/>
+<g class="label" style="color:#132e50 !important" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#132e50 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Проверить</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> DNS</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> затронутого</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> VPN</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">TXT</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> через</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> тот</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> же</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> выход</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default" id="flowchart-late-9" transform="translate(722, 536.5)">
+<polygon points="83.29999923706055,0 166.5999984741211,-83.29999923706055 83.29999923706055,-166.5999984741211 0,-83.29999923706055" class="label-container" transform="translate(-82.79999923706055, 83.29999923706055)"/>
+<g class="label" style="" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Нет</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ответа</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">через</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 750</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> мс?</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default guard" id="flowchart-second-11" transform="translate(813.25, 720.6000022888184)">
+<rect class="basic label-container" style="fill:#fff3d9 !important;stroke:#b37b24 !important" x="-140.5" y="-30.799999237060547" width="281" height="61.599998474121094"/>
+<g class="label" style="color:#724305 !important" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#724305 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Второе</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> имя</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> TXT</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Общий</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> срок</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> обеих</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> попыток</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 2</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> с</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default" id="flowchart-valid-13" transform="translate(722, 904.7000045776367)">
+<polygon points="105.29999923706055,0 210.5999984741211,-105.29999923706055 105.29999923706055,-210.5999984741211 0,-105.29999923706055" class="label-container" transform="translate(-104.79999923706055, 105.29999923706055)"/>
+<g class="label" style="" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Получен</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> корректный</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">ответ?</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default stopPath" id="flowchart-fail-17" transform="translate(557.5, 1110.800006866455)">
+<rect class="basic label-container" style="fill:#ffebea !important;stroke:#c94748 !important" x="-145" y="-30.799999237060547" width="290" height="61.599998474121094"/>
+<g class="label" style="color:#882525 !important" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#882525 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Закрыть</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> путь</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> этого</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> VPN</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Повтор</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> при</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> готовности</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> через</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 5</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> с</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default stopPath" id="flowchart-close-19" transform="translate(410.75, 1220.4000053405762)">
+<rect class="basic label-container" style="fill:#ffebea !important;stroke:#c94748 !important" x="-140.5" y="-30.799999237060547" width="281" height="61.599998474121094"/>
+<g class="label" style="color:#882525 !important" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#882525 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Группа</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> VPN</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> →</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> REJECT</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Закрыть</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> его</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> потоки</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> TCP</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> и</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> UDP</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default directPath" id="flowchart-other-23" transform="translate(410.75, 1330.0000038146973)">
+<rect class="basic label-container" style="fill:#dcf7ee !important;stroke:#178065 !important" x="-165" y="-30.799999237060547" width="330" height="61.599998474121094"/>
+<g class="label" style="color:#0a513f !important" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#0a513f !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Другие</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> исправные</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> выходы</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> работают</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Правила</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> закрытого</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> VPN</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> сохраняются</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+<g class="node default directPath" id="flowchart-keep-25" transform="translate(886.5, 1110.800006866455)">
+<rect class="basic label-container" style="fill:#dcf7ee !important;stroke:#178065 !important" x="-150" y="-30.799999237060547" width="300" height="61.599998474121094"/>
+<g class="label" style="color:#0a513f !important" transform="translate(0, -17.799999237060547)">
+<rect/>
+<g>
+<rect class="background" style="stroke: none"/>
+<text y="-10.1" style="fill:#0a513f !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Сохранить</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> или</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> вернуть</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> доступ</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em">
+<tspan font-style="normal" class="text-inner-tspan" font-weight="normal">после</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> проверки</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> актуальности</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> пути</tspan>
+</tspan>
+</text>
+</g>
+</g>
+</g>
+</g>
+</g>
+</g>
+</g>
+</svg>

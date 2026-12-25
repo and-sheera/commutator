@@ -150,6 +150,31 @@ struct PolicyState: Equatable, Sendable {
     /// Every tunnel that is up.
     var tunnels: [String] = []
     var control: Set<String> = []
+    #if SINGBOX_NATIVE
+    var peerInterfaces: [String: String] = [:]
+    var directPeers: Set<String> {
+        Set(peerInterfaces.compactMap { $0.value == snapshot.physicalInterface ? $0.key : nil })
+    }
+
+    mutating func closePeers() {
+        blockedPeers.formUnion(peerInterfaces.keys)
+        peerInterfaces.removeAll()
+    }
+    var blockedPeers: Set<String> = []
+
+    // Compare each name with the network rules independently. The earlier
+    // direction owns the address, even for networks pushed by OpenVPN.
+    func peerPath(_ address: IPAddress, rank: Int) -> String? {
+        for lane in lanes.prefix(rank) {
+            if lane.addresses.contains(where: { value in
+                IPAddress(value) == address || CIDR(value)?.contains(address) == true
+            }) {
+                return lane.direct ? snapshot.physicalInterface : lane.interface
+            }
+        }
+        return snapshot.physicalInterface
+    }
+    #endif
 }
 
 final class PFController {
@@ -161,21 +186,90 @@ final class PFController {
 
     init(runner: CommandRunner) { self.runner = runner }
 
-    func apply(_ state: PolicyState) throws {
+    #if MIHOMO_UNIFIED
+    // PF identifies a local socket by uid, not by executable. Keep this
+    // experimental until isolation of unrelated root processes is verified.
+    func applyMihomo(physical: String, dns: [String], endpoints: [String] = [],
+                     tun: String? = nil, direct: Bool = false, vpnDNS: [String: [String]] = [:]) throws {
+        let rules = try Self.mihomoRules(physical: physical, dns: dns, endpoints: endpoints, tun: tun,
+                                         direct: direct, vpnDNS: vpnDNS)
+        try enable()
+        try load(rules)
+    }
+
+    static func mihomoRules(physical: String, dns: [String], endpoints: [String] = [],
+                            tun: String? = nil, direct: Bool = false, vpnDNS: [String: [String]] = [:]) throws -> String {
+        guard physical != tun, !physical.hasPrefix("utun"),
+              physical.range(of: "^[a-zA-Z]+[0-9]+$", options: .regularExpression) != nil,
+              (dns + endpoints).allSatisfy({ IPAddress($0)?.family == .v4 }),
+              vpnDNS.allSatisfy({ item in
+                  item.key != physical && item.key != tun &&
+                  item.key.range(of: "^utun[0-9]+$", options: .regularExpression) != nil &&
+                  item.value.allSatisfy { IPAddress($0)?.family == .v4 }
+              }),
+              tun.map({ $0.range(of: "^utun[0-9]+$", options: .regularExpression) != nil }) ?? true else {
+            throw RouterErrorInfo(.firewallFailure, "Некорректный интерфейс или адрес Mihomo")
+        }
+        var lines = ["pass quick on lo0 all",
+                     "pass out quick on \(physical) inet proto udp from any port 68 to any port 67"]
+        for ip in Set(endpoints) {
+            lines.append("pass out quick on \(physical) inet proto { tcp udp } from any to \(ip) user root no state")
+        }
+        for ip in Set(dns) {
+            lines.append("pass out quick on \(physical) inet proto { tcp udp } from any to \(ip) port 53 user root no state")
+        }
+        for (device, servers) in vpnDNS {
+            for server in servers {
+                lines.append("pass out quick on \(device) inet proto { tcp udp } from any to \(server) port 53 user root no state")
+            }
+        }
+        lines.append("block drop out quick proto { tcp udp } from any to any port 53")
+        if let tun {
+            for (device, servers) in vpnDNS where !servers.isEmpty {
+                lines.append("pass out quick on \(device) inet proto { tcp udp } all user root no state")
+            }
+            lines.append("pass out quick on \(tun) inet proto { tcp udp } all no state")
+            if direct {
+                lines.append("block drop out quick on \(physical) inet to 198.18.0.0/15")
+                lines.append("pass out quick on \(physical) inet proto { tcp udp } all user root no state")
+            }
+        }
+        lines.append("block drop out quick all")
+        return lines.joined(separator: "\n") + "\n"
+    }
+    #endif
+
+    private func enable() throws {
         if token == nil {
             let enabled = try runner.checked("/sbin/pfctl", ["-E"])
             token = (enabled.stdout + " " + enabled.stderr).components(separatedBy: .whitespacesAndNewlines)
                 .first { $0.count >= 8 && $0.allSatisfy(\.isHexDigit) }
             guard token != nil else { throw RouterErrorInfo(.firewallFailure, "PF не вернул enable-token") }
         }
-        let configuration = try FirewallPolicyRenderer.render(.init(
+    }
+
+    func apply(_ state: PolicyState) throws {
+        try enable()
+        var input = FirewallPolicyInput(
             physicalInterface: state.snapshot.physicalInterface,
             control: Array(state.control),
             lan: state.snapshot.lanNetworks,
             lanes: state.lanes.map { .init(interface: $0.interface, direct: $0.direct, addresses: Array($0.addresses)) },
             tunnels: state.tunnels,
             directByDefault: state.directByDefault
-        ))
+        )
+        #if SINGBOX_NATIVE
+        input.networkDNS = state.snapshot.dnsServers
+        input.directPeers = state.directPeers
+        input.blockedPeers = state.blockedPeers
+        for (peer, path) in state.peerInterfaces where path != state.snapshot.physicalInterface {
+            input.tunnelPeers[path, default: []].insert(peer)
+        }
+        #endif
+        try load(FirewallPolicyRenderer.render(input))
+    }
+
+    private func load(_ configuration: String) throws {
         let path = "/var/run/vpn-router-pf.conf"
         try configuration.write(toFile: path, atomically: true, encoding: .utf8)
         chmod(path, S_IRUSR | S_IWUSR)
@@ -200,8 +294,23 @@ final class RouteController {
 
     init(runner: CommandRunner) { self.runner = runner }
 
+    #if MIHOMO_UNIFIED
+    func bindMihomo(_ devices: Set<String>, endpoints: [String], network: NetworkSnapshot) throws {
+        var desired = Set(endpoints.compactMap { Route.physical($0, snapshot: network) })
+        for device in devices {
+            guard device.range(of: "^utun[0-9]+$", options: .regularExpression) != nil,
+                  device != network.physicalInterface else { throw RouterErrorInfo(.routingFailure, "Не подтверждён интерфейс OpenVPN") }
+            desired.insert(.init(family: .v4, destination: "0.0.0.0/0", gateway: nil, interface: device, scope: device))
+        }
+        try replaceRoutes(desired)
+    }
+    #endif
+
     func reconcile(_ state: PolicyState) throws {
-        let desired = Self.routes(for: state)
+        try replaceRoutes(Self.routes(for: state))
+    }
+
+    private func replaceRoutes(_ desired: Set<Route>) throws {
         let original = installed
         var added: [Route] = []
         do {
@@ -227,20 +336,24 @@ final class RouteController {
     // interval tree if thousands of live addresses ever make this slow.
     static func routes(for state: PolicyState) -> Set<Route> {
         var desired = Set<Route>()
-        var claimed: [CIDR] = []
+        let claimed = RoutingNetworkClaims()
         func network(_ value: String) -> CIDR? {
             CIDR(value) ?? IPAddress(value).map { CIDR(address: $0, prefixLength: $0.family == .v4 ? 32 : 128) }
         }
         for address in state.control.sorted() {
             if let route = Route.physical(address, snapshot: state.snapshot) { desired.insert(route) }
-            if let cidr = network(address) { claimed.append(cidr) }
+            if let cidr = network(address) { claimed.claim(cidr) }
         }
+        #if SINGBOX_NATIVE
+        // Only peers which beat the static rules can claim a host route here.
+        for address in state.directPeers.sorted() {
+            if let route = Route.physical(address, snapshot: state.snapshot) { desired.insert(route) }
+            if let cidr = network(address) { claimed.claim(cidr) }
+        }
+        #endif
         for lane in state.lanes {
             for address in lane.addresses.sorted() {
-                guard let cidr = network(address),
-                      !claimed.contains(where: { $0.prefixLength <= cidr.prefixLength && $0.contains(cidr.address) })
-                else { continue }
-                claimed.append(cidr)
+                guard let cidr = network(address), claimed.claim(cidr) else { continue }
                 // A lane down and blocking gets no route: PF drops it wherever it goes.
                 if let interface = lane.interface {
                     if let route = Route.tunnel(address, interface: interface) { desired.insert(route) }
@@ -249,6 +362,14 @@ final class RouteController {
                 }
             }
         }
+        #if SINGBOX_NATIVE
+        // Bound sockets also need a scoped route on split VPNs. Never change
+        // the unscoped system default or take ownership of an existing route.
+        for tunnel in state.tunnels {
+            desired.insert(.init(family: .v4, destination: "0.0.0.0/0", gateway: nil,
+                                 interface: tunnel, scope: tunnel))
+        }
+        #endif
         if let interface = state.defaultInterface {
             desired.insert(.init(family: .v4, destination: "0.0.0.0/1", gateway: nil, interface: interface))
             desired.insert(.init(family: .v4, destination: "128.0.0.0/1", gateway: nil, interface: interface))
@@ -267,12 +388,27 @@ final class RouteController {
 
     private func add(_ route: Route) throws {
         var args = ["-n", "add"] + route.familyArguments + ["-net", route.destination]
+        #if SINGBOX_NATIVE || MIHOMO_UNIFIED
+        if let scope = route.scope { args += ["-ifscope", scope] }
+        #endif
         if let gateway = route.gateway { args.append(gateway) }
         else if let interface = route.interface { args += ["-interface", interface] }
         let result: CommandResult
         do { result = try runner.run("/sbin/route", args) }
         catch { throw RouterErrorInfo(.routingFailure, "Не удалось запустить route: \(error.localizedDescription)") }
         // A stale route left behind by a crashed run is already the state we want.
+        #if MIHOMO_UNIFIED
+        if result.status != 0 || result.stderr.contains("File exists") {
+            throw RouterErrorInfo(.routingFailure, "Не удалось закрепить маршрут за OpenVPN")
+        }
+        #elseif SINGBOX_NATIVE
+        if route.scope != nil || route.destination == NativePlan.reserved {
+            guard result.status == 0 && !result.stderr.contains("File exists") else {
+                throw RouterErrorInfo(.routingFailure, "Не удалось закрепить маршрут FakeIP за интерфейсом")
+            }
+            return
+        }
+        #endif
         if result.status == 0 || result.stderr.contains("File exists") { return }
         throw RouterErrorInfo(
             .routingFailure,
@@ -281,7 +417,11 @@ final class RouteController {
     }
 
     private func remove(_ route: Route) {
-        _ = try? runner.run("/sbin/route", ["-n", "delete"] + route.familyArguments + ["-net", route.destination])
+        var args = ["-n", "delete"] + route.familyArguments + ["-net", route.destination]
+        #if SINGBOX_NATIVE || MIHOMO_UNIFIED
+        if let scope = route.scope { args += ["-ifscope", scope] }
+        #endif
+        _ = try? runner.run("/sbin/route", args)
     }
 }
 
@@ -290,6 +430,9 @@ struct Route: Hashable {
     let destination: String
     let gateway: String?
     let interface: String?
+    #if SINGBOX_NATIVE || MIHOMO_UNIFIED
+    var scope: String? = nil
+    #endif
 
     var familyArguments: [String] { family == .v6 ? ["-inet6"] : [] }
 

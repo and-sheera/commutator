@@ -6,6 +6,333 @@ import Testing
 
 private let work = UUID(), direct = UUID(), ai = UUID()
 
+#if MIHOMO_UNIFIED
+@Test func mihomoRejectsOversizedMultipartPushWithoutCountingDuplicates() throws {
+    var push = PushedOptions()
+    let domains = (0..<500).map { "dhcp-option DOMAIN d\($0).test" }.joined(separator: ",")
+    let first = try OpenVPNProfileParser.appendPush("PUSH_REPLY,\(domains),push-continuation 2", to: &push)
+    #expect(!first)
+    _ = try OpenVPNProfileParser.appendPush("PUSH_REPLY,dhcp-option DOMAIN d0.test,push-continuation 2", to: &push)
+    #expect(push.domains.count == 500)
+    #expect(throws: RouterErrorInfo.self) {
+        _ = try OpenVPNProfileParser.appendPush("PUSH_REPLY,dhcp-option DOMAIN extra.test,push-continuation 1", to: &push)
+    }
+}
+
+@Test func mihomoAcceptsOnlyCompletedOpenVPNPushOnUtun() throws {
+    let profile = try OpenVPNProfileParser.parse("client\ndev tun\nremote gateway.test 1194 udp\n")
+    let config = try profile.pinnedConfiguration(["gateway.test": "192.0.2.2"], preferring: nil)
+    #expect(config.contains("remote 192.0.2.2 1194 udp"))
+    var push = PushedOptions()
+    let first = try OpenVPNProfileParser.appendPush("PUSH_REPLY,dhcp-option DNS 10.77.0.1,push-continuation 2", to: &push)
+    #expect(!first)
+    let last = try OpenVPNProfileParser.appendPush("PUSH_REPLY,dhcp-option DOMAIN work.test,route 10.77.0.0 255.255.0.0,push-continuation 1", to: &push)
+    #expect(last)
+    var lane = MihomoLane(domains: push.domains, networks: push.routes, dns: push.dns)
+    lane.kind = "openvpn_adapter"
+    lane.adapter = "utun4"
+    let plan = try MihomoPlan.compile([lane, lane], physical: "en0", device: "utun80", generation: 1, probe: "fixture.commutator.test")
+    #expect(!plan.direct && plan.servers.isEmpty && plan.checks == ["lane-0"])
+    let gates = try plan.gates(for: [lane, lane])
+    #expect(gates == ["utun4": "lane-0"])
+    #expect(plan.config.contains("utun4") && plan.config.contains("10.77.0.1:53#guard-lane-0"))
+    #expect(plan.config.contains("DOMAIN-SUFFIX,work.test,guard-lane-0") && plan.config.contains("IP-CIDR,10.77.0.0/16,guard-lane-0"))
+}
+
+@Test func macFixedRoutesKeepTheirAssignments() {
+    let source = RouterSettings()
+    let expected = [LegacyIDs.work, LegacyIDs.direct, LegacyIDs.personal]
+    for first in source.directions {
+        for second in source.directions where second.id != first.id {
+            var draft = source
+            draft.directions = [first, second] + source.directions.filter { $0.id != first.id && $0.id != second.id }
+            let fixed = draft.fixedOrder()
+            #expect(fixed.directions.map(\.id) == expected)
+            #expect(fixed.directions[1].path == .direct)
+            #expect(fixed.defaultDirection == LegacyIDs.personal)
+            #expect(fixed == fixed.fixedOrder())
+        }
+    }
+}
+
+@Test func macGatesRejectWrongAcknowledgementAndCloseOnlyOwnFlows() throws {
+    let control = MihomoControl(runner: .init { program, args in
+        #expect(program == "/usr/bin/curl")
+        #expect(args.contains("--unix-socket") && args.contains("/fixture.sock"))
+        var output = ""
+        if args.contains("http://localhost/connections") {
+            output = #"{"connections":[{"id":"00000000-0000-4000-8000-000000000001","chains":["guard-lane-0"],"download":50,"upload":0},{"id":"00000000-0000-4000-8000-000000000002","chains":["lane-3"],"download":25,"upload":0}]}"#
+        } else if args.contains("DELETE") {
+            #expect(args.contains("http://localhost/connections/00000000-0000-4000-8000-000000000001"))
+        } else if args.contains("GET") {
+            output = #"{"now":"REJECT"}"#
+        }
+        return .init(status: 0, stdout: output, stderr: "")
+    }, socket: "/fixture.sock")
+    try control.select("lane-0", open: false)
+    #expect(throws: RouterErrorInfo.self) { try control.select("lane-0", open: true) }
+    #expect(throws: RouterErrorInfo.self) { try control.select("DIRECT", open: true) }
+    try control.closeFlows(["lane-0"])
+    let flows = try control.flows()
+    var counters = MihomoCounters()
+    let sample = counters.sample(flows, names: ["guard-lane-0":"Работа", "lane-3":"Личный"], order: ["Работа", "Личный"])
+    #expect(sample.sample.lanes.map(\.active) == [1, 1])
+    #expect(sample.sample.unknown == 0)
+}
+
+@Test func macPacketRulesKeepTheOtherExitsWhenWorkCloses() throws {
+    let both = try PFController.mihomoRules(physical: "en0", dns: [], tun: "utun80", direct: true,
+                                            vpnDNS: ["utun4": ["10.77.0.1"]])
+    #expect(both.contains("on utun4 inet"))
+    let partial = try PFController.mihomoRules(physical: "en0", dns: [], tun: "utun80", direct: true)
+    #expect(!partial.contains("utun4"))
+    #expect(partial.contains("on utun80 inet") && partial.contains("on en0 inet proto { tcp udp } all user root no state"))
+    #expect(partial.contains("block drop out quick proto { tcp udp } from any to any port 53"))
+    let sleep = try PFController.mihomoRules(physical: "en0", dns: [], endpoints: ["192.0.2.1"])
+    #expect(!sleep.contains("utun") && !sleep.contains("all user root"))
+    #expect(sleep.hasSuffix("block drop out quick all\n"))
+    #expect(throws: RouterErrorInfo.self) {
+        try PFController.mihomoRules(physical: "en0", dns: [], tun: "utun4", vpnDNS: ["utun4": ["10.77.0.1"]])
+    }
+}
+
+@Test func macReconnectAndDNSWarnings() {
+    let old = PushedOptions(routes: ["10.1.0.0/16"], dns: ["10.1.0.1"], domains: ["a.test", "b.test"])
+    var new = old
+    new.domains.reverse()
+    new.receivedAt = Date()
+    #expect(MihomoSession.samePolicy(old, new))
+    new.dns = []
+    #expect(!MihomoSession.samePolicy(old, new))
+    let dns = MihomoSession.warning("[TCP] dial guard-lane-0 test --> example.test:443 error: dns resolve failed: i/o timeout")
+    #expect(dns?.0 == "lane-0" && dns?.2 == true)
+    let timeout = MihomoSession.warning("[UDP] dial lane-3 test --> example.test:443 error: i/o timeout")
+    #expect(timeout?.2 == false)
+    #expect(MihomoSession.warning("no lane")?.0 == nil)
+}
+
+@Test func macWorkProvidersKeepPriorityAndRequireAcknowledgement() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var tap = MihomoLane(domains: ["work.test"], networks: ["10.77.0.0/16"], dns: ["10.77.0.1"])
+    tap.kind = "openvpn_adapter"
+    tap.adapter = "utun4"
+    let old = try MihomoWorkRules(tap)
+    tap.domains = ["new.test"]
+    let next = try MihomoWorkRules(tap)
+    #expect(next.matches("a.new.test"))
+    #expect(!next.matches("anew.test"))
+    let socket = dir.appendingPathComponent("api.sock").path
+    let api = MihomoControl(runner: .init { _, args in
+        #expect(args.contains("--unix-socket") && args.contains(socket))
+        var output = ""
+        if args.contains("http://localhost/providers/rules") {
+            output = #"{"providers":{"work-domains":{"ruleCount":1},"work-routes":{"ruleCount":1}}}"#
+        } else if args.contains("http://localhost/connections") {
+            output = #"{"connections":[{"id":"00000000-0000-4000-8000-000000000001","chains":[],"download":0,"upload":0,"metadata":{"host":"work.test"}},{"id":"00000000-0000-4000-8000-000000000002","chains":[],"download":0,"upload":0,"metadata":{"host":"other.test"}}]}"#
+        } else if args.contains("DELETE") {
+            #expect(args.contains("http://localhost/connections/00000000-0000-4000-8000-000000000001"))
+        } else {
+            #expect(args.contains("PUT"))
+        }
+        return .init(status: 0, stdout: output, stderr: "")
+    }, socket: socket)
+    let rest = MihomoLane(domains: [], networks: [], dns: ["192.0.2.53"])
+    let plan = try MihomoPlan.compile([tap, rest], physical: "en0", device: "utun80",
+                                      generation: 1, probe: "fixture.commutator.test", liveRoutes: true)
+    let text = String(decoding: try api.configuration(plan), as: UTF8.self)
+    #expect(text.contains(#""external-controller-unix""#))
+    #expect(text.contains(#""rule-set:work-domains""#))
+    try api.replaceWorkRules(old, with: next)
+    let saved = try String(contentsOf: dir.appendingPathComponent("work-domains.txt"), encoding: .utf8)
+    #expect(saved.contains("+.new.test"))
+    tap.networks = []
+    let mismatch = try MihomoWorkRules(tap)
+    #expect(throws: RouterErrorInfo.self) { try api.verifyWorkRules(mismatch) }
+}
+
+@Test func macOpenVPNHistoryExpiresAndRedactsDNS() {
+    var history = MihomoHistory()
+    let start = Date()
+    history.sample(100, 200, route: "first", at: start)
+    history.sample(110, 220, route: "second", at: start.addingTimeInterval(5))
+    let summary = history.describe(at: start.addingTimeInterval(91))
+    #expect(!summary.contains("first"))
+    #expect(summary.contains("10/20 second"))
+    let dns = ["192.0.2.1", "192.0.2.2"]
+    let reordered = MihomoSession.dnsChange(dns, Array(dns.reversed()))
+    #expect(!reordered.contains("192.0.2"))
+    #expect(reordered != MihomoSession.dnsChange(dns, dns))
+    #expect(reordered != MihomoSession.dnsChange(dns, []))
+}
+
+@Test func macEngineAcceptsGeneratedPlan() throws {
+    guard let binary = ProcessInfo.processInfo.environment["COMMUTATOR_CHECK_MIHOMO"] else { return }
+    var tap = MihomoLane(domains: ["work.test"], networks: ["10.77.0.0/16"], dns: ["10.77.0.1"])
+    tap.kind = "openvpn_adapter"
+    tap.adapter = "utun4"
+    let direct = MihomoLane(domains: [], networks: [], dns: ["192.0.2.53"])
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let api = MihomoControl(runner: .live, socket: dir.appendingPathComponent("api.sock").path)
+    let file = dir.appendingPathComponent("fixture.json")
+    for live in [false, true] {
+        let plan = try MihomoPlan.compile([tap, direct], physical: "en0", device: "utun80",
+                                          generation: 1, probe: "fixture.commutator.test", liveRoutes: live)
+        if live { try api.writeWorkRules(MihomoWorkRules(tap)) }
+        try api.configuration(plan).write(to: file)
+        _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
+    }
+}
+
+@Test func unifiedMihomoKeepsMacPriority() throws {
+    let first = MihomoLane(domains: ["work.test"], networks: ["10.0.0.0/8"], dns: ["192.0.2.1"])
+    let second = MihomoLane(domains: ["dev.work.test"], networks: [], dns: ["192.0.2.2"])
+    let rest = MihomoLane(domains: [], networks: [], dns: ["192.0.2.3"])
+    let plan = try MihomoPlan.compile([first, second, rest], physical: "en0", device: "utun80",
+                                      generation: 1, probe: "fixture.commutator.test")
+    #expect(plan.pool == "198.19.64.1/18")
+    #expect(plan.config.contains("DOMAIN-SUFFIX,work.test,lane-0"))
+    #expect(!plan.config.contains("DOMAIN-SUFFIX,dev.work.test,lane-1"))
+    #expect(plan.config.contains("MATCH,lane-2"))
+}
+#endif
+
+#if SINGBOX_NATIVE
+private func samplePlan() -> NativePlan {
+    let vpn = NativePlan.Lane(domains: ["private.test"], networks: ["10.0.0.0/8"],
+                              interface: "utun3", direct: false, resolver: "10.0.0.2")
+    let direct = NativePlan.Lane(domains: ["direct.test"], networks: [], interface: nil, direct: true, resolver: nil)
+    let down = NativePlan.Lane(domains: ["blocked.test"], networks: [], interface: nil, direct: false, resolver: nil)
+    return NativePlan(physical: "en0", endpoints: ["vpn.private.test"], lanes: [down, vpn, direct], fallback: vpn)
+}
+
+@Test func nativeConfigSeparatesBootstrapFakeIPAndRealLookups() throws {
+    typealias Object = [String: Any]
+    let data = try samplePlan().configuration(tun: "utun80", subnet: "198.19.0", probe: "probe.commutator.test")
+    let config = try #require(JSONSerialization.jsonObject(with: data) as? Object)
+    let dns = try #require(config["dns"] as? Object)
+    let rules = try #require(dns["rules"] as? [Object])
+    #expect(rules[1]["domain"] as? [String] == ["vpn.private.test"])
+    #expect(rules[1]["server"] as? String == "physical")
+    #expect(rules[2]["query_type"] as? [String] == ["AAAA", "HTTPS", "SVCB"])
+    #expect(rules[3]["rcode"] as? String == "SERVFAIL")
+    #expect(rules[4]["server"] as? String == "synthetic")
+    #expect(rules[4]["inbound"] as? String == "system-dns")
+    #expect(rules[5]["server"] as? String == "vpn-1")
+    #expect(rules[5]["inbound"] == nil)
+    #expect(rules[6]["server"] as? String == "physical")
+    #expect(rules[6]["domain_suffix"] as? [String] == ["direct.test"])
+    #expect(rules[6]["disable_cache"] as? Bool == true)
+    #expect(rules[7]["domain_suffix"] as? [String] == ["home.arpa", "internal", "lan", "local", "localhost"])
+    #expect(rules[7]["server"] as? String == "physical")
+    #expect(rules[8]["server"] as? String == "synthetic")
+    let servers = try #require(dns["servers"] as? [Object])
+    #expect(servers[2]["bind_interface"] as? String == "utun3")
+    let route = try #require(config["route"] as? Object)
+    let actions = try #require(route["rules"] as? [Object])
+    #expect(actions[4]["action"] as? String == "reject")
+    #expect(actions[5]["outbound"] as? String == "vpn-1")
+    #expect(actions[6]["outbound"] as? String == "network")
+    #expect(actions.last?["action"] as? String == "reject")
+    if let binary = ProcessInfo.processInfo.environment["COMMUTATOR_CHECK_ENGINE"] {
+        let process = Process()
+        let input = Pipe()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["check", "-c", "stdin"]
+        process.standardInput = input
+        try process.run()
+        try input.fileHandleForWriting.write(contentsOf: data)
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+}
+
+@Test func nativePoolIsNotReusedDuringBoot() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let boot = UUID()
+    for slot in 0..<16 {
+        #expect(try NativePoolCursor.reserve(boot: boot, file: file) == slot)
+    }
+    #expect(throws: RouterErrorInfo.self) { try NativePoolCursor.reserve(boot: boot, file: file) }
+    #expect(try NativePoolCursor.reserve(boot: UUID(), file: file) == 0)
+    try Data([0]).write(to: file)
+    #expect(throws: DecodingError.self) { try NativePoolCursor.reserve(boot: boot, file: file) }
+}
+
+@Test func nativePlanBlocksMissingTunnelDNS() throws {
+    let blocked = EngineLane(domains: ["a.test"], networks: [], interface: "utun3", direct: false, dns: false)
+    let direct = EngineLane(domains: [], networks: [], interface: "en0", direct: true, dns: true)
+    let plan = try EngineLane.compile([blocked, direct])
+    #expect(plan[0].resolver == nil && plan[0].exit4 == nil)
+    #expect(plan[1].resolver == "en0" && plan[1].exit6 == nil)
+}
+
+@Test func nativePoolRejectsBothBroaderAndNarrowerRoutes() throws {
+    try samplePlan().validate(["192.168.0.0/16", "10.0.0.2", "fd00::/8", "198.18.0.1/30"])
+    for value in ["198.19.1.1", "198.19.0.0/24", "198.0.0.0/8"] {
+        #expect(throws: RouterErrorInfo.self) { try samplePlan().validate([value]) }
+    }
+}
+
+@Test func nativeLocalNamesRespectExplicitRulesAndRequireNetworkDNS() throws {
+    let rules = try RuleSet(lists: [(work, domains("corp.internal")), (direct, domains("dev.example.test"))])
+    let table = UpstreamTable()
+    table.update(.init(ruleSet: rules, network: ["192.0.2.53"], lanes: [work: [], direct: ["192.0.2.53"]], rest: []))
+    for name in ["localhost", "box.localhost", "box.local", "box.lan", "box.internal", "box.home.arpa", "dev.example.test"] {
+        #expect(table.servers(for: name) == ["192.0.2.53"])
+    }
+    for name in ["box.corp.internal", "notlocal", "local.example.test"] {
+        #expect(table.servers(for: name).isEmpty)
+    }
+    table.update(.init(ruleSet: rules, network: [], lanes: [:], rest: ["192.0.2.2"]))
+    #expect(table.servers(for: "box.lan").isEmpty)
+}
+
+@Test func nativeRealAddressFollowsDirectionPriorityAndClosesOnFailure() throws {
+    var state = directPolicy([])
+    state.lanes = [.init(interface: "utun3", addresses: ["203.0.113.0/24"]), .init(direct: true)]
+    let address = try #require(IPAddress("203.0.113.42"))
+    #expect(state.peerPath(address, rank: 0) == "en0")
+    #expect(state.peerPath(address, rank: 1) == "utun3")
+    state.lanes[0].interface = nil
+    #expect(state.peerPath(address, rank: 1) == nil)
+    state.defaultInterface = "utun4"
+    state.peerInterfaces["203.0.113.42"] = "en0"
+    #expect(RouteController.routes(for: state).contains { $0.destination == "203.0.113.42/32" && $0.gateway == "192.168.1.1" })
+    state.closePeers()
+    #expect(state.blockedPeers == ["203.0.113.42"])
+    #expect(state.directPeers.isEmpty)
+    #expect(!RouteController.routes(for: state).contains { $0.destination == "203.0.113.42/32" })
+}
+
+@Test func nativeFirewallRestrictsRealAnswersToThePhysicalInterface() throws {
+    var policy = FirewallPolicyInput(physicalInterface: "en0",
+        lanes: [.init(interface: "utun80", addresses: [NativePlan.reserved])], tunnels: ["utun3"])
+    policy.directPeers = ["192.0.2.1"]
+    policy.networkDNS = ["192.0.2.53"]
+    policy.blockedPeers = ["192.0.2.2"]
+    policy.tunnelPeers = ["utun3": ["192.0.2.3"]]
+    let text = try FirewallPolicyRenderer.render(policy)
+    #expect(text.contains("pass out quick on utun3 all no state"))
+    #expect(text.contains("on en0 inet proto { tcp udp } from any to <direct_peers> port != 53 no state"))
+    #expect(text.contains("block drop out quick to <direct_peers>"))
+    #expect(text.contains("block drop out quick to <blocked_peers>"))
+    #expect(!text.contains("user root"))
+    #expect(text.contains("on utun3 inet proto { tcp udp } from any to <vpn_peers0> port != 53 no state"))
+    #expect(text.contains("block drop out quick to <vpn_peers0>"))
+    #expect(text.contains("block drop out quick proto { tcp udp } from any to <network_dns> port 53"))
+    #expect(!text.contains("pass out quick on en0 all"))
+    #expect(text.hasSuffix("block drop out quick all\n"))
+    policy.directPeers = ["0.0.0.0/0"]
+    #expect(throws: RouterErrorInfo.self) { try FirewallPolicyRenderer.render(policy) }
+}
+#endif
+
 private func domains(_ values: String...) -> [RoutingRule] { values.map { .init(kind: .domain, value: $0) } }
 private func networks(_ values: String...) -> [RoutingRule] { values.map { .init(kind: .cidr, value: $0) } }
 
@@ -22,6 +349,41 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
     #expect(rules.classify(domain: "xn--e1afmkfd.xn--p1ai") == .direction(direct))
     #expect(rules.classify(domain: "example.com") == nil)
     #expect(RuleSet.normalizeDomain(".РФ.") == "xn--p1ai")
+    // The core's reading, as on Windows: digits and dots alone are a mistyped address.
+    #expect(RuleSet.normalizeDomain("1.2.3") == nil)
+    #expect(throws: RouterErrorInfo.self) { try RuleSet(lists: [(work, domains("1.2.3"))]) }
+}
+
+@Test func disabledExceptionsLeaveTrafficWithTheNextDirection() throws {
+    let rules = try RuleSet(lists: [
+        (direct, [
+            RoutingRule(kind: .domain, value: "private.work.test", enabled: false),
+            RoutingRule(kind: .domain, value: "public.work.test"),
+            RoutingRule(kind: .ip, value: "192.0.2.42", enabled: false),
+            RoutingRule(kind: .cidr, value: "2001:db8:1::/48", enabled: false),
+        ]),
+        (work, domains("work.test") + networks("192.0.2.0/24", "2001:db8::/32")),
+    ])
+    #expect(rules.classify(domain: "private.work.test") == .direction(work))
+    #expect(rules.classify(domain: "public.work.test") == .direction(direct))
+    #expect(rules.classify(ip: "192.0.2.42") == work)
+    #expect(rules.classify(ip: "2001:db8:1::42") == work)
+}
+
+@Test func checkedHostsKeepAddressesAndRestoreEquivalentDisabledRules() throws {
+    let disabled = RoutingRule(kind: .cidr, value: "2001:0DB8::7/128", enabled: false)
+    var direction = Direction(name: "Работа", path: .direct, rules: [disabled])
+    let restored = try direction.addCheckedHost("2001:db8::7")
+    #expect(restored == "2001:db8::7")
+    #expect(direction.rules.first?.id == disabled.id)
+    #expect(direction.rules.first?.enabled == true)
+    _ = try direction.addCheckedHost("192.0.2.7")
+    _ = try direction.addCheckedHost("2001:0DB8::8")
+    _ = try direction.addCheckedHost("Check.Example.")
+    _ = try direction.addCheckedHost("check.example")
+    #expect(throws: RouterErrorInfo.self) { try direction.addCheckedHost("192.0.2.0/24") }
+    #expect(direction.rules.map(\.kind) == [.cidr, .ip, .ip, .domain])
+    #expect(direction.rules.map(\.value) == ["2001:0DB8::7/128", "192.0.2.7", "2001:db8::8", "check.example"])
 }
 
 @Test func pastedProfilePicksItsEngine() {
@@ -55,22 +417,35 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
         .init(id: direct, name: "Напрямую", path: .direct, rules: domains(".ru", "example.com")),
     ], defaultDirection: nil)
     let draft = RoutingDraft(settings: settings)
+    let expectedExport = "# Коммутатор: маршруты. Импорт — в разделе «Маршруты».\n"
+        + "[Работа]\ncorp.example.com\n10.0.0.0/8\n[Напрямую]\n.ru\nexample.com\n"
+    #expect(try draft.exported() == expectedExport)
     // Onto the same routes, by name: everything comes back as it was.
-    #expect(draft.importing(draft.exported) == draft)
-    #expect(draft.importing("просто текст из буфера") == nil)
+    #expect(try draft.importing(expectedExport) == draft)
+    #expect(throws: RouterErrorInfo.self) { try draft.importing("просто текст из буфера") }
+    // The import checks the lists at once and changes nothing if one has a line that is not a rule.
+    #expect(throws: RouterErrorInfo.self) { try draft.importing(expectedExport + "[Новое]\nnot a site!\n") }
+    // The export refuses a line the import would read as a comment or a new route.
+    var commented = draft
+    commented.texts[work] = "# заметка"
+    #expect(throws: RouterErrorInfo.self) { try commented.exported() }
 
     // On a Mac without these routes they arrive off and with no VPN: run as
     // direct, work sites would leave through the network.
-    let elsewhere = RoutingDraft(settings: .init(directions: [], defaultDirection: nil)).importing(draft.exported)
-    #expect(elsewhere?.directions.map(\.name) == ["Работа", "Напрямую"])
-    #expect(elsewhere?.directions.allSatisfy { !$0.enabled && $0.path == .unset } == true)
-    #expect(elsewhere.flatMap { $0.texts[$0.directions[0].id] } == "corp.example.com\n10.0.0.0/8")
+    let elsewhere = try RoutingDraft(settings: .init(directions: [], defaultDirection: nil)).importing(draft.exported())
+    #expect(elsewhere.directions.map(\.name) == ["Работа", "Напрямую"])
+    #expect(elsewhere.directions.allSatisfy { !$0.enabled && $0.path == .unset })
+    #expect(elsewhere.texts[elsewhere.directions[0].id] == "corp.example.com\n10.0.0.0/8")
 
     // An export from before routes lands in the routes its lists became.
-    let old = draft.importing("[openvpn]\nnew.corp.example\n[direct]\n.ru\n.рф\n")
-    #expect(old?.directions.count == 2)
-    #expect(old?.texts[work] == "new.corp.example")
-    #expect(old?.texts[direct] == ".ru\n.рф")
+    let old = try draft.importing("[openvpn]\nnew.corp.example\n[direct]\n.ru\n.рф\n")
+    #expect(old.directions.count == 2)
+    #expect(old.texts[work] == "new.corp.example")
+    #expect(old.texts[direct] == ".ru\n.рф")
+    // Unless a route is named so: then the names are its own.
+    var named = draft
+    named.directions[1].name = "direct"
+    #expect(try named.importing("[direct]\n.рф\n").texts[direct] == ".рф")
 
     var edited = draft
     edited.texts[work] = "https://site.org/path?q=1"
@@ -148,36 +523,35 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
 
 @Test func openVPNRejectsTapAndExtractsRoutes() throws {
     #expect(throws: RouterErrorInfo.self) {
-        try OpenVPNProfileParser.parse("client\ndev tap\n<ca>\nx\n</ca>\n")
+        try OpenVPNProfileParser.parse("client\ndev tap\nremote vpn.example\n<ca>\nx\n</ca>\n")
     }
     let profile = try OpenVPNProfileParser.parse("""
         client
         dev tun
+        remote vpn.example 1194
         auth-user-pass
         route 10.20.0.0 255.255.0.0
+        route 198.51.100.10 255.255.255.255 net_gateway
         redirect-gateway def1
-        up /trusted/script
         <ca>
         test
         </ca>
         """)
     #expect(profile.requiresCredentials)
+    // net_gateway leaves through the ordinary network, not this tunnel.
     #expect(profile.staticRoutes == ["10.20.0.0/16"])
-    #expect(profile.dangerousDirectives == ["up /trusted/script"])
+    #expect(profile.dangerousDirectives.isEmpty)
     #expect(!profile.sanitizedConfiguration.contains("redirect-gateway def1"))
-    let trusted = try OpenVPNProfileParser.parse("client\ndev tun\nup /trusted/script\n", allowUnsafe: true)
-    #expect(trusted.sanitizedConfiguration.contains("script-security 2"))
-    #expect(throws: RouterErrorInfo.self) {
-        try OpenVPNProfileParser.parse("client\ndev tun\nconfig /tmp/other.conf\n")
+    #expect(profile.sanitizedConfiguration.contains("auth-user-pass\n<ca>\ntest\n</ca>\nroute-noexec\n"))
+    // Scripts and plugins refuse the import now, approved or not.
+    for line in ["up /trusted/script", "--up /trusted/script", "config /tmp/other.conf", "route not-an-ip 255.255.255.0"] {
+        #expect(throws: RouterErrorInfo.self) {
+            try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\n\(line)\n", allowUnsafe: true)
+        }
     }
-    #expect(throws: RouterErrorInfo.self) {
-        try OpenVPNProfileParser.parse("client\ndev tun\nroute not-an-ip 255.255.255.0\n")
-    }
-    let prefixed = try OpenVPNProfileParser.parse("client\ndev tun\n--up /trusted/script\n")
-    #expect(prefixed.dangerousDirectives == ["--up /trusted/script"])
-    let linux = try OpenVPNProfileParser.parse("client\ndev tun\nscript-security 2\nup /etc/openvpn/update-resolv-conf\ndown /etc/openvpn/update-resolv-conf\n")
-    #expect(linux.dangerousDirectives.isEmpty)
+    let linux = try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\nscript-security 2\nup /etc/openvpn/update-resolv-conf\ndown /etc/openvpn/update-resolv-conf\n")
     #expect(!linux.sanitizedConfiguration.contains("update-resolv-conf"))
+    #expect(!linux.sanitizedConfiguration.contains("script-security"))
 }
 
 @Test func pushedOpenVPNOptionsDiscardInvalidAddresses() {
@@ -190,11 +564,11 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
     #expect(throws: RouterErrorInfo.self) {
         try AmneziaWGProfileParser.parse("""
             [Interface]
-            PrivateKey = secret
+            PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
             Address = 10.0.0.2/32
             PostUp = touch /tmp/owned
             [Peer]
-            PublicKey = peer
+            PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
             Endpoint = vpn.example:51820
             AllowedIPs = 0.0.0.0/0
             """)
@@ -204,13 +578,13 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
 @Test func amneziaParserProducesSetConf() throws {
     let profile = try AmneziaWGProfileParser.parse("""
         [Interface]
-        PrivateKey = secret
+        PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
         Address = 10.0.0.2/32, fd00::2/128
         DNS = 1.1.1.1
         Jc = 4
 
         [Peer]
-        PublicKey = peer
+        PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
         Endpoint = vpn.example:51820
         AllowedIPs = 0.0.0.0/0, ::/0
         """)
@@ -222,12 +596,12 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
 
     let wireGuard = try AmneziaWGProfileParser.parse("""
         [Interface]
-        PrivateKey = secret
+        PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
         Address = 10.0.0.2/32
         SaveConfig = true
 
         [Peer]
-        PublicKey = peer
+        PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
         Endpoint = vpn.example:51820
         AllowedIPs = 0.0.0.0/0
         """)
@@ -237,8 +611,8 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
 }
 
 /// Mirrors Qt's `qCompress`: 4-byte big-endian uncompressed size, then a zlib
-/// stream (the Adler-32 trailer, which nothing reads, is left out), base64url
-/// with no padding.
+/// stream with its Adler-32 trailer, which the core checks; base64url with no
+/// padding.
 private func makeVpnLink(_ json: [String: Any]) throws -> String {
     let data = try JSONSerialization.data(withJSONObject: json)
     let source = [UInt8](data)
@@ -253,6 +627,10 @@ private func makeVpnLink(_ json: [String: Any]) throws -> String {
     withUnsafeBytes(of: &size) { blob.append(contentsOf: $0) }
     blob.append(contentsOf: [0x78, 0xDA])
     blob.append(contentsOf: compressed[0..<compressedCount])
+    var a: UInt32 = 1, b: UInt32 = 0
+    for byte in source { a = (a + UInt32(byte)) % 65521; b = (b + a) % 65521 }
+    var checksum = ((b << 16) | a).bigEndian
+    withUnsafeBytes(of: &checksum) { blob.append(contentsOf: $0) }
     let base64 = blob.base64EncodedString()
         .replacingOccurrences(of: "+", with: "-")
         .replacingOccurrences(of: "/", with: "_")
@@ -264,12 +642,12 @@ private let testAmneziaNativeConfig = """
     [Interface]
     Address = 10.8.1.2/32
     DNS = 1.1.1.1, 1.0.0.1
-    PrivateKey = client-priv
+    PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
     Jc = 4
 
     [Peer]
-    PublicKey = server-pub
-    PresharedKey = psk
+    PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
+    PresharedKey = cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrMTI=
     AllowedIPs = 0.0.0.0/0, ::/0
     Endpoint = vpn.example:51820
     PersistentKeepalive = 25
@@ -278,7 +656,7 @@ private let testAmneziaNativeConfig = """
 /// testAmneziaNativeConfig in an "amnezia-awg2" container with mtu "1376",
 /// packed by Python's zlib the way Qt packs it: the helper above shares the
 /// decoder's framework, so only this catches a mismatch with the real format.
-private let qtPackedAmneziaLink = "vpn://AAACXnjahZHBTsMwDIbve4oq565ruxWmShwQcBiTpkoc1wlljcci0jRK0g6Y9u44CUIrF5IenP_7nbj2eRLhIk0nLeUStCFltPWaW-ffaOxCE6GthC9Op_T0lpN4bEQNLeNsDwQ19hWvOXBnIOeahEONp5psV9KCPtAGdnUt7xnTYEx0F2VpskyyJJ_Nc9QfNy9OS_yOMUhxZwgqzQdqYQ2fyBvBQdqpQg3Rc4PSAgP8thWAdg9U_V7wJtgN6AH0VPV7fxGYI9XAAlPm3ZUjRHcCtqpcRal_NJ2lcVSWsxTxk2Sq49IiHJRM4IO2SkBZZMvc4Qpby43FktYAigo-ADrzoiYx_vixM3ZDWwhtuMoPWHXaOlQUi3zhhNb2wZrNb29qcvnTf99ql-R67JPIiF8m42gX0gmDA-2FffhnzIRJkzn2M4MrOQ-ynwiZXL4BtXSmTQ"
+private let qtPackedAmneziaLink = "vpn://AAACNnicjVFhT8IwEP0rpJ9xbENUSPiAinMQyRQzcIyYbjugseuWtgyQ8N-9bUT9ZEzb5N57d5e7viOJM6EpEyAV6TUWxx-MkNBUwCejF3S3tkkT8W6N9JFwqvQ7Zq5YickxJDUIEYVk4QoNckVjWIahGCSJBKUa_YZlGjeGZditto38_WRackZ1mhiYeCwUPMkKqmEMB9Snjq8ipzuP2iMVDDc8cvaFb3cPkfPiBrO9iqykiNP9x9Or28faUYw1lxjgXXgAspzA20acxXW_2PF5nGoO81sezEcymPNdMPMP1PY739rsgb3Zz_1qFlAbKiE5Vz9O5H_eeZoB59kOEtcrtzerBc2W2Wz0ei0T5aFI8owJjWKRCwP2NM059DrWjV3KHnrClAahxwA55awAzLQ7IToRklRv69-22tdXNbXJlJ7QFGr-V8tazjOpS6nqfyKn0xIdTWBFt1zf_eV6IpRV8mevyOkLYwS2MA"
 
 private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: String = "awg", lastConfig: [String: Any]? = nil) throws -> String {
     let lastConfig = lastConfig ?? ["config": testAmneziaNativeConfig, "hostName": "vpn.example", "port": 51820]
@@ -421,14 +799,31 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     #expect(throws: RouterErrorInfo.self) { try DNSMessage.parse(Data(packet)) }
 }
 
-@Test func dnsAcceptsDuplicateQuestionsWithoutCrashing() throws {
+@Test func dnsRefusesDuplicateQuestionsWithoutCrashing() throws {
     let packet = Data([
         0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0,
         1, 97, 0, 0, 1, 0, 1,
         1, 97, 0, 0, 1, 0, 1,
     ])
-    let message = try DNSMessage.parse(packet)
-    #expect(message.questions.count == 2)
+    // A standard query has one question; the shared core refuses the rest.
+    #expect(throws: RouterErrorInfo.self) { try DNSMessage.parse(packet) }
+}
+
+@Test func dnsReplyMustAnswerTheQueryAndItsLabelsKeepTheirDots() throws {
+    let query = Data([
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x09, 0x65, 0x76, 0x69, 0x6c, 0x2e, 0x63, 0x6f, 0x72, 0x70, 0x02, 0x72, 0x75, 0x00, 0x00, 0x01, 0x00, 0x01,
+    ])
+    // One label "evil.corp" under ru is not a name under corp.ru.
+    #expect(try DNSMessage.question(of: query).name == "evil\\046corp.ru")
+    var reply = query
+    reply[2] = 0x81
+    reply[3] = 0x80
+    #expect(try DNSMessage.parse(reply, answering: query).questions.first?.name == "evil\\046corp.ru")
+    reply[1] = 0x35
+    #expect(throws: RouterErrorInfo.self) { try DNSMessage.parse(reply, answering: query) }
+    #expect(DNSMessage.upstream(traffic: "tunnel", ownDNS: false) == "network")
+    #expect(DNSMessage.upstream(traffic: "blocked", ownDNS: true) == "none")
 }
 
 @Test func firewallRejectsUntrustedTableValues() {
@@ -494,7 +889,7 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     #expect(settings.directions.map(\.name) == ["Работа", "Напрямую", "Личный"])
     let (work, direct, personal) = (settings.directions[0], settings.directions[1], settings.directions[2])
     #expect(work.path == .vpn(LegacyIDs.openVPN) && !work.enabled && work.blockWhenDown)
-    #expect(work.rules.map(\.value) == ["corp.example"] && work.rules.allSatisfy { $0.target == nil })
+    #expect(work.rules.map(\.value) == ["corp.example"])
     #expect(direct.path == .direct && direct.rules.map(\.value) == [".ru", ".рф", "bank.example"])
     #expect(personal.path == .vpn(LegacyIDs.xray) && personal.enabled && !personal.blockWhenDown)
     #expect(settings.defaultDirection == LegacyIDs.personal)
@@ -503,6 +898,98 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     let encoded = try IPCCodec.encoder.encode(settings)
     #expect(!String(decoding: encoded, as: UTF8.self).contains("killSwitch"))
     #expect(try IPCCodec.decoder.decode(RouterSettings.self, from: encoded) == settings)
+}
+
+@Test func disabledMacExceptionsSurviveSavingAndCanBeEnabledAgain() throws {
+    let saved = #"""
+    {"directions":[
+      {"id":"\#(LegacyIDs.direct)","name":"Напрямую","path":{"direct":{}},"rules":[
+        {"value":"public.work.test"},{"value":"private.work.test","enabled":false},
+        {"value":"192.0.2.42","enabled":false},{"value":"2001:db8:1::/48","enabled":false},
+        {"value":"bank.test","enabled":true}]},
+      {"id":"\#(LegacyIDs.work)","name":"Работа","path":{"vpn":{"_0":"\#(LegacyIDs.openVPN)"}},
+       "enabled":true,"blockWhenDown":false,"rules":[{"value":"work.test"},{"value":"192.0.2.0/24"},{"value":"2001:db8::/32"}]}
+    ]}
+    """#
+    let settings = try IPCCodec.decoder.decode(RouterSettings.self, from: Data(saved.utf8))
+    let encoded = try IPCCodec.encoder.encode(settings)
+    var restored = try IPCCodec.decoder.decode(RouterSettings.self, from: encoded)
+    #expect(restored == settings)
+    for current in [settings, restored] {
+        let exceptions = current.directions[0].rules
+        #expect(exceptions.map(\.value) == ["public.work.test", "private.work.test", "192.0.2.42", "2001:db8:1::/48", "bank.test"])
+        #expect(exceptions.map(\.enabled) == [true, false, false, false, true])
+        #expect(exceptions.map(\.kind) == [.domain, .domain, .ip, .cidr, .domain])
+        #expect(Set(exceptions.map(\.id)).count == 5)
+        let policy = try RuleSet(lists: current.activeDirections.map { ($0.id, $0.rules) })
+        #expect(policy.classify(domain: "private.work.test") == .direction(LegacyIDs.work))
+        #expect(policy.classify(ip: "192.0.2.42") == LegacyIDs.work)
+        #expect(policy.classify(ip: "2001:db8:1::42") == LegacyIDs.work)
+        #expect(policy.classify(domain: "public.work.test") == .direction(LegacyIDs.direct))
+        #expect(policy.classify(domain: "bank.test") == .direction(LegacyIDs.direct))
+    }
+    var draft = RoutingDraft(settings: restored)
+    draft.texts[LegacyIDs.direct] = "new.test\n" + (draft.texts[LegacyIDs.direct] ?? "")
+    let edited = try draft.applied(to: restored)
+    #expect(edited.directions[0].rules.map(\.enabled) == [true, true, false, false, false, true])
+    restored.directions[0].enableRule("private.work.test")
+    #expect(restored.directions[0].rules.map(\.enabled) == [true, true, false, false, true])
+    let enabled = try IPCCodec.decoder.decode(RouterSettings.self, from: IPCCodec.encoder.encode(restored))
+    let policy = try RuleSet(lists: enabled.activeDirections.map { ($0.id, $0.rules) })
+    #expect(policy.classify(domain: "private.work.test") == .direction(LegacyIDs.direct))
+}
+
+@Test func returningFromFallbackKeepsDisabledExceptionsAfterRestart() throws {
+    let direct = LegacyIDs.direct
+    let old = try IPCCodec.encoder.encode([LegacyIDs.personal: "personal.test"])
+    var parked = try IPCCodec.decoder.decode(ParkedRules.self, from: old)
+    let unchanged = try IPCCodec.decoder.decode([UUID: String].self, from: IPCCodec.encoder.encode(parked))
+    #expect(unchanged == [LegacyIDs.personal: "personal.test"])
+    var settings = withVPNs()
+    settings.directions[0].rules = domains("work.test")
+    settings.directions[2].rules = [
+        .init(kind: .domain, value: "private.work.test", enabled: false),
+        .init(kind: .domain, value: "public.work.test"),
+        .init(kind: .domain, value: "public.work.test", enabled: false)
+    ]
+    settings.directions.swapAt(0, 2)
+    var draft = RoutingDraft(settings: settings, parked: parked.texts)
+    #expect(draft.texts[LegacyIDs.personal] == "personal.test")
+    draft.defaultDirection = direct
+    let applied = try draft.applied(to: settings, parked: parked)
+    parked.update(from: draft, replacing: settings)
+    #expect(applied.directions[0].rules.isEmpty)
+    let restarted = try IPCCodec.decoder.decode(RouterSettings.self, from: IPCCodec.encoder.encode(applied))
+    var saved = try IPCCodec.decoder.decode(ParkedRules.self, from: IPCCodec.encoder.encode(parked))
+    var back = RoutingDraft(settings: restarted, parked: saved.texts)
+    saved.update(from: back, replacing: restarted)
+    back.defaultDirection = LegacyIDs.personal
+    let restored = try back.applied(to: restarted, parked: saved)
+    #expect(restored.directions[0].rules.map(\.enabled) == [false, true, false])
+    let policy = try RuleSet(lists: restored.activeDirections.map { ($0.id, $0.rules) })
+    #expect(policy.classify(domain: "private.work.test") == .direction(LegacyIDs.work))
+    #expect(policy.classify(domain: "public.work.test") == .direction(direct))
+}
+
+@Test func preDirectionSettingsKeepDisabledRulesAfterAddingZones() throws {
+    let saved = #"""
+    {"directRU":true,"directSU":false,"directRF":true,"useOpenVPN":false,"rules":[
+      {"target":"corporate","value":"corp.test","enabled":false},
+      {"target":"direct","value":"private.test","enabled":false},
+      {"target":"direct","value":"public.test"}]}
+    """#
+    let settings = try IPCCodec.decoder.decode(RouterSettings.self, from: Data(saved.utf8))
+    let restored = try IPCCodec.decoder.decode(RouterSettings.self, from: IPCCodec.encoder.encode(settings))
+    #expect(restored == settings)
+    #expect(restored.directions.map(\.id) == [LegacyIDs.work, LegacyIDs.direct, LegacyIDs.personal])
+    #expect(restored.directions.map(\.enabled) == [false, true, true])
+    #expect(restored.directions[0].rules.map(\.enabled) == [false])
+    #expect(restored.directions[1].rules.map(\.value) == [".ru", ".рф", "private.test", "public.test"])
+    #expect(restored.directions[1].rules.map(\.enabled) == [true, true, false, true])
+    let policy = try RuleSet(lists: restored.activeDirections.map { ($0.id, $0.rules) })
+    #expect(policy.classify(domain: "private.test") == nil)
+    #expect(restored.activeDefault?.id == LegacyIDs.personal)
+    #expect(policy.classify(domain: "public.test") == .direction(LegacyIDs.direct))
 }
 
 @Test func stateFromBeforeRoutesKeepsEveryProfileUnderTheIdsItsRoutesUse() throws {
@@ -640,7 +1127,11 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect(table.servers(for: "vpn.corp.example") == ["192.168.1.1", "192.168.1.2"])
     #expect(table.servers(for: "example.com") == ["10.8.0.1"])
     #expect(table.tracksAddresses(for: "www.example.ru"))
+    #if SINGBOX_NATIVE
+    #expect(table.tracksAddresses(for: "example.com"))
+    #else
     #expect(!table.tracksAddresses(for: "example.com"))
+    #endif
 
     // The rest's VPN down: its resolver lives behind the tunnel, so we refuse
     // rather than quietly leak the name to the network's DNS.
@@ -856,11 +1347,11 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect(throws: RouterErrorInfo.self) {
         try AmneziaWGProfileParser.parse("""
             [Interface]
-            PrivateKey = secret
+            PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
             Address = 10.0.0.2/32
             ThisLineHasNoEquals
             [Peer]
-            PublicKey = peer
+            PublicKey = cGVlcmtleXBlZXJrZXlwZWVya2V5cGVlcmtleWFiY2Q=
             Endpoint = vpn.example:51820
             AllowedIPs = 0.0.0.0/0
             """)
@@ -882,7 +1373,7 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect {
         try AmneziaWGProfileParser.parse(short)
     } throws: { error in
-        (error as? RouterErrorInfo)?.message == "Ровно один AWG peer должен содержать 0.0.0.0/0"
+        (error as? RouterErrorInfo)?.message == "Профилю VPN нужны IPv4 Address, PrivateKey и один Peer с PublicKey, Endpoint и AllowedIPs = 0.0.0.0/0."
     }
 }
 
@@ -928,7 +1419,7 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect(profile.supportsIPv6)
 }
 
-@Test func openVPNKeepsFilesInlineAndNativeCodeBehindApproval() throws {
+@Test func openVPNKeepsFilesInlineAndRefusesNativeCode() throws {
     // A path after the inline block used to pass, because the block had been seen.
     #expect(throws: RouterErrorInfo.self) {
         try OpenVPNProfileParser.parse("client\ndev tun\n<ca>\nx\n</ca>\nca /etc/other.pem\n")
@@ -936,8 +1427,13 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect(throws: RouterErrorInfo.self) {
         try OpenVPNProfileParser.parse("client\ndev tun\n<connection>\nremote vpn.example 1194\n</connection>\n")
     }
-    let profile = try OpenVPNProfileParser.parse("client\ndev tun\nproviders legacy default\nengine dynamic\nproviders /tmp/module\n")
-    #expect(profile.dangerousDirectives == ["engine dynamic", "providers /tmp/module"])
+    let profile = try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\nproviders legacy default\n")
+    #expect(profile.sanitizedConfiguration.contains("providers \"legacy\" \"default\"\n"))
+    for line in ["engine dynamic", "providers /tmp/module"] {
+        #expect(throws: RouterErrorInfo.self) {
+            try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\n\(line)\n")
+        }
+    }
 }
 
 @Test func routesCoveringTheDefaultAreRefused() {
@@ -948,7 +1444,7 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
 }
 
 @Test func amneziaPassesProtocol3KeysThroughToSetConf() throws {
-    // AmneziaWG 3.x adds interface knobs; awg setconf validates them, not us.
+    // AmneziaWG 3.x adds interface knobs; the core lists them, awg setconf checks their values.
     let profile = try AmneziaWGProfileParser.parse("""
         [Interface]
         PrivateKey = SGVsbG9Xb3JsZEhlbGxvV29ybGRIZWxsb1dvcmxkMTI=
@@ -995,12 +1491,16 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     #expect(dig(proxy, "streamSettings", "network") as? String == "raw")
     #expect(dig(proxy, "streamSettings", "realitySettings", "publicKey") as? String == "PUBLICKEY")
 
-    let xhttp = try XrayProfileParser.server(fromLink: "vless://\(testUUID)@203.0.113.5:443?type=xhttp&security=tls&sni=cdn.example&path=%2Fup&mode=packet-up&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A4%7D%2C%22downloadSettings%22%3A%7B%22sockopt%22%3A%7B%22interface%22%3A%22en9%22%7D%7D%7D")
+    let xhttp = try XrayProfileParser.server(fromLink: "vless://\(testUUID)@203.0.113.5:443?type=xhttp&security=tls&sni=cdn.example&path=%2Fup&mode=packet-up&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A4%7D%2C%22sockopt%22%3A%7B%22interface%22%3A%22en9%22%7D%7D")
     let x = try outbounds(xhttp)[0]
     #expect(dig(x, "streamSettings", "xhttpSettings", "path") as? String == "/up")
     #expect(dig(x, "streamSettings", "xhttpSettings", "extra", "xmux", "maxConcurrency") as? Int == 4)
-    // extra is the server's to shape, but not to bind root's sockets.
-    #expect(dig(x, "streamSettings", "xhttpSettings", "extra", "downloadSettings", "sockopt", "interface") == nil)
+    // extra may tune the framing, but not bind root's sockets.
+    #expect(dig(x, "streamSettings", "xhttpSettings", "extra", "sockopt") == nil)
+    // A download server that names no server, only root's sockets, refuses the link.
+    #expect(throws: RouterErrorInfo.self) {
+        try XrayProfileParser.server(fromLink: "vless://\(testUUID)@203.0.113.5:443?type=xhttp&extra=%7B%22downloadSettings%22%3A%7B%22sockopt%22%3A%7B%22interface%22%3A%22en9%22%7D%7D%7D")
+    }
 
     let trojan = try outbounds(XrayProfileParser.server(fromLink: "trojan://p%40ss@tr.example:443?type=ws&path=%2Fws&host=tr.example#T"))[0]
     #expect(dig(trojan, "settings", "password") as? String == "p@ss")
@@ -1051,7 +1551,7 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
         "profile-update-interval": "6",
     ])
     #expect(plain.servers.map(\.name) == ["A", "C"])
-    #expect(plain.skipped == ["Протокол tuic не поддерживается"])
+    #expect(plain.skipped == ["Протокол tuic не поддерживается: нужна ссылка VLESS, VMess, Trojan, Shadowsocks или Hysteria2."])
     #expect(plain.title == "Мой VPN" && plain.usedBytes == 1000 && plain.totalBytes == 10000)
     #expect(plain.updateInterval == 21_600)
 
@@ -1075,8 +1575,8 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     let server = fromJSON.servers[0]
     #expect(server.host == "j.example" && server.port == 443)
     let hops = try outbounds(server)
-    #expect(hops.map { $0["tag"] as? String } == ["proxy", "frag"])
-    #expect(dig(hops[0], "streamSettings", "sockopt", "dialerProxy") as? String == "frag")
+    #expect(hops.map { $0["tag"] as? String } == ["proxy", "fragment"])
+    #expect(dig(hops[0], "streamSettings", "sockopt", "dialerProxy") as? String == "fragment")
     #expect(dig(hops[0], "streamSettings", "sockopt", "interface") == nil)
     #expect(dig(hops[0], "streamSettings", "tlsSettings", "masterKeyLog") == nil)
     #expect(dig(hops[0], "streamSettings", "tlsSettings", "certificates") == nil)
@@ -1090,6 +1590,18 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     #expect(rules.classify(domain: "mail.corp.example") == .direction(work))
     #expect(rules.classify(domain: "a.vpn.corp.example") == .direction(work))
     #expect(rules.domainSuffixes.contains("vpn.corp.example"))
+}
+
+@Test func aRefreshKeepsTheServersRoutesPicked() throws {
+    let first = try XrayProfileParser.server(fromLink: "trojan://pw@first.example:443#First")
+    let second = try XrayProfileParser.server(fromLink: "trojan://pw@second.example:443#Second")
+    let rotated = try XrayProfileParser.server(fromLink: "trojan://new@second.example:443#Second")
+    // Reordered and rotated: the same servers. Gone and picked: kept with its last config.
+    let refreshed = try XrayProfileParser.refresh(previous: [first, second], current: [rotated], assigned: [0])
+    #expect(refreshed.matches == [1])
+    #expect(refreshed.retained == [0])
+    let unpicked = try XrayProfileParser.refresh(previous: [first, second], current: [rotated], assigned: [])
+    #expect(unpicked.retained.isEmpty)
 }
 
 @Test func subscriptionHeadersCarryTheProvidersWordsButOnlyWebLinks() throws {
@@ -1173,6 +1685,9 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     #expect(VPNRouterVersion.isNewer("v1.0.10", than: "1.0.9"))
     #expect(!VPNRouterVersion.isNewer("v1.0.6", than: "1.0.6"))
     #expect(!VPNRouterVersion.isNewer("1.0.5", than: "1.0.6"))
+    // The core's comparison, as on Windows: a preview tag is never offered, a missing part is zero.
+    #expect(!VPNRouterVersion.isNewer("v1.0.7-beta", than: "1.0.6"))
+    #expect(!VPNRouterVersion.isNewer("2.2.0.0", than: "v2.2.0"))
     func latest(_ tag: String, asset: String = "Commutator.pkg") -> Data {
         Data("""
         {"tag_name": "\(tag)", "body": "Что нового", "assets": [
@@ -1186,6 +1701,16 @@ private func dig(_ value: Any?, _ path: String...) -> Any? {
     #expect(AppRelease.parse(latest("v1.0.6"), installed: "1.0.6") == nil)
     #expect(AppRelease.parse(latest("v1.0.7", asset: "Other.zip"), installed: "1.0.6") == nil)
     #expect(AppRelease.parse(Data("{}".utf8), installed: "1.0.6") == nil)
+}
+
+@Test func confirmedUpdateRequiresTheSamePackageAfterCopying() throws {
+    let bytes = Data("abc".utf8)
+    let original = ConfirmedUpdate(path: "/tmp/Commutator.pkg", contents: bytes)
+    let encoded = try IPCCodec.encoder.encode(original)
+    let received = try IPCCodec.decoder.decode(ConfirmedUpdate.self, from: encoded)
+    #expect(received.path == original.path)
+    #expect(received.matches(bytes))
+    #expect(!received.matches(Data("xyz".utf8)))
 }
 
 @Test func aFreshInstallHasWorkPersonalAndDirectAndNothingBlocksTurningOn() {

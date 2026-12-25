@@ -26,7 +26,7 @@ final class AppModel: ObservableObject {
     @Published var routing: RoutingDraft
     /// The list of the route that takes the rest: not applied (that route has
     /// no rules), but kept, so marking another route for the rest brings it back.
-    private var parked: [UUID: String]
+    private var parked: ParkedRules
     /// The route whose «Добавить новый VPN…» opened the add sheet; nil lets
     /// the new VPN find a route waiting for one.
     var adoptSlot: UUID?
@@ -88,7 +88,17 @@ final class AppModel: ObservableObject {
     private var logCursor = 0
     @Published private(set) var report: ConnectionReport?
     @Published private(set) var checking = false
-    private var checkAgain = false
+    @Published var automaticChecks = true {
+        didSet {
+            if !XPCClient.isDemo { UserDefaults.standard.set(automaticChecks, forKey: "automaticChecks") }
+        }
+    }
+    private var observedDirections: [Direction]?
+    private var observedDefault: UUID?
+    private var observedProtection: ProtectionState?
+    private var observedActiveVPN = false
+    private var probeTask: Task<Void, Never>?
+    private var probeGeneration = 0
     @Published private(set) var routeCheck: RouteCheck?
     @Published private(set) var checkingRoute = false
 
@@ -130,6 +140,7 @@ final class AppModel: ObservableObject {
     private var syncedToDaemon = false
     private let settingsKey = "router-settings"
     private var unsafeImportContinuation: CheckedContinuation<String?, Never>?
+    var presentUnsafeImport: (() -> Void)?
     private var settingsPushPending = false
     private var settingsPushRunning = false
 
@@ -139,33 +150,38 @@ final class AppModel: ObservableObject {
         if XPCClient.isDemo {
             settings = RouterSettings()
             routing = RoutingDraft(settings: RouterSettings())
-            parked = [:]
+            parked = ParkedRules()
             fillDemo()
             return
         }
         let defaults = UserDefaults.standard
+        automaticChecks = defaults.object(forKey: "automaticChecks") as? Bool ?? true
         // Left by development builds that had a simple and an advanced mode.
         defaults.removeObject(forKey: "simple-mode")
         defaults.removeObject(forKey: "router-settings-other")
+        #if MIHOMO_UNIFIED
+        let stored = Self.loadSettings().fixedOrder()
+        #else
         let stored = Self.loadSettings()
-        let kept = defaults.data(forKey: Self.parkedKey).flatMap { try? IPCCodec.decoder.decode([UUID: String].self, from: $0) } ?? [:]
+        #endif
+        let kept = defaults.data(forKey: Self.parkedKey).flatMap { try? IPCCodec.decoder.decode(ParkedRules.self, from: $0) } ?? ParkedRules()
         settings = stored
         parked = kept
-        routing = RoutingDraft(settings: stored, parked: kept)
+        routing = RoutingDraft(settings: stored, parked: kept.texts)
         Task { await bootstrap() }
     }
 
     private static let parkedKey = "simple-parked"
 
     /// The draft the applied settings read back as, the rest's list from what was kept aside.
-    private func freshDraft() -> RoutingDraft { RoutingDraft(settings: settings, parked: parked) }
+    private func freshDraft() -> RoutingDraft { RoutingDraft(settings: settings, parked: parked.texts) }
 
     private func fillDemo() {
         let since = Calendar.current.date(bySettingHour: 9, minute: 12, second: 0, of: Date()) ?? Date()
         let work = UUID(), subscription = UUID()
         settings = RouterSettings(directions: [
             .init(id: LegacyIDs.work, name: "Работа", path: .vpn(work), rules: [.init(kind: .domain, value: "corp.example.com"), .init(kind: .cidr, value: "10.0.0.0/8")]),
-            .init(id: LegacyIDs.direct, name: "Напрямую", path: .direct, rules: RouterSettings.zoneRules(ru: true, su: true, rf: true)),
+            .init(id: LegacyIDs.direct, name: "Напрямую", path: .direct, rules: [".ru", ".su", ".рф"].map { .init(kind: .domain, value: $0) }),
             .init(id: LegacyIDs.personal, name: "Личный", path: .vpn(subscription), server: .init(name: "Германия", host: "de.example", port: 443, protocolName: "vless")),
         ], defaultDirection: LegacyIDs.personal)
         routing = freshDraft()
@@ -296,31 +312,34 @@ final class AppModel: ObservableObject {
     }
 
     /// A new VPN from a file. nil means the daemon stored it.
-    func addProfile(at url: URL) async -> String? {
+    func addProfile(at url: URL, adoptAutomatically: Bool = true) async -> String? {
         guard let kind = Self.kind(of: url) else { return "Подходят файлы .ovpn и .conf" }
-        do { return await addConfiguration(try String(contentsOf: url, encoding: .utf8), as: kind) }
+        do {
+            return await addConfiguration(try String(contentsOf: url, encoding: .utf8),
+                                          as: kind, adoptAutomatically: adoptAutomatically)
+        }
         catch { return error.localizedDescription }
     }
 
     /// Whatever was pasted — Amnezia's «Поделиться VPN» link, a share link or a
     /// subscription — goes to the engine it is for.
-    func addLink(_ text: String) async -> String? {
+    func addLink(_ text: String, adoptAutomatically: Bool = true) async -> String? {
         switch ExitEngine(profile: text) {
-        case .amneziaWG: return await addConfiguration(text, as: .amneziaWG)
+        case .amneziaWG: return await addConfiguration(text, as: .amneziaWG, adoptAutomatically: adoptAutomatically)
         case .xray:
             let id = UUID()
             if let message = await xrayRequest(.init(connection: id, source: text)) { return message }
             lastAdded = id
-            adopt(id, openVPN: false)
+            if adoptAutomatically { adopt(id, openVPN: false) }
             return nil
         }
     }
 
-    private func addConfiguration(_ text: String, as kind: VPNKind) async -> String? {
+    private func addConfiguration(_ text: String, as kind: VPNKind, adoptAutomatically: Bool) async -> String? {
         let id = UUID()
         if let message = await importConfiguration(text, as: kind, connection: id) { return message }
         lastAdded = id
-        adopt(id, openVPN: kind == .openVPN)
+        if adoptAutomatically { adopt(id, openVPN: kind == .openVPN) }
         return nil
     }
 
@@ -395,7 +414,10 @@ final class AppModel: ObservableObject {
                 if !inspected.dangerousDirectives.isEmpty {
                     guard unsafeImportContinuation == nil else { return "Другой профиль уже ждёт подтверждения" }
                     pendingUnsafe = .init(configuration: configuration, directives: inspected.dangerousDirectives, connection: connection)
-                    return await withCheckedContinuation { unsafeImportContinuation = $0 }
+                    return await withCheckedContinuation {
+                        unsafeImportContinuation = $0
+                        presentUnsafeImport?()
+                    }
                 }
             }
             return await storeAndSend(kind, configuration: configuration, authorization: nil, connection: connection)
@@ -626,12 +648,15 @@ final class AppModel: ObservableObject {
 
     func saveRules() {
         do {
-            settings = try routing.applied(to: settings)
-            if let id = settings.defaultDirection { parked[id] = routing.texts[id] ?? "" }
-            // Read back the way it was stored, so an applied edit shows no changes.
-            routing = freshDraft()
+            acceptRoutes(try routing.applied(to: settings, parked: parked), from: routing)
             applySettings()
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func acceptRoutes(_ applied: RouterSettings, from draft: RoutingDraft) {
+        parked.update(from: draft, replacing: settings)
+        settings = applied
+        routing = freshDraft()
     }
 
     /// Compared with what the applied settings read back as.
@@ -663,7 +688,7 @@ final class AppModel: ObservableObject {
     /// Why «Применить» would fail, said while the lists are still being typed.
     var rulesError: String? {
         guard rulesChanged else { return nil }
-        do { _ = try routing.applied(to: settings); return nil } catch { return error.localizedDescription }
+        do { _ = try routing.applied(to: settings, parked: parked); return nil } catch { return error.localizedDescription }
     }
 
     /// A site from «Трафик» or the route check, applied at once: the click is
@@ -677,7 +702,12 @@ final class AppModel: ObservableObject {
         let hadEdits = rulesChanged
         let edited = adding(routing)
         do {
-            settings = try adding(freshDraft()).applied(to: settings)
+            var proposed = try adding(freshDraft()).applied(to: settings, parked: parked)
+            // Adding a site explicitly can re-enable that one saved exception.
+            if let index = proposed.directions.firstIndex(where: { $0.id == direction }) {
+                proposed.directions[index].enableRule(host)
+            }
+            settings = proposed
             routing = hadEdits ? edited : freshDraft()
             applySettings()
         } catch { errorMessage = error.localizedDescription }
@@ -733,19 +763,19 @@ final class AppModel: ObservableObject {
     }
 
     func exportRules() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(routing.exported, forType: .string)
+        do {
+            let text = try routing.exported()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        } catch { errorMessage = error.localizedDescription }
     }
 
     /// Fills the page rather than applying: the lists stay to be looked over,
     /// and «Отменить» still brings the old ones back.
     func importRules() {
         let text = NSPasteboard.general.string(forType: .string) ?? ""
-        guard let imported = routing.importing(text) else {
-            errorMessage = "В буфере обмена нет маршрутов Коммутатора: сначала скопируйте их кнопкой «Скопировать маршруты»"
-            return
-        }
-        routing = imported
+        do { routing = try routing.importing(text) }
+        catch { errorMessage = error.localizedDescription }
     }
 
     /// «Добавить новый VPN…» of a route: the VPN then goes to that route.
@@ -852,58 +882,85 @@ final class AppModel: ObservableObject {
 
     /// The lines shown, plus what whoever reads them needs and the page does not:
     /// the Mac and which VPN kinds are set up. No names: those can be servers.
-    func copyDiagnostics(_ lines: [String]) {
+    var diagnosticsSystem: String {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         var size = 0
         sysctlbyname("hw.model", nil, &size, nil, 0)
         var hardware = [UInt8](repeating: 0, count: max(size, 1))
         sysctlbyname("hw.model", &hardware, &size, nil, 0)
         let kinds = connections.map { $0.protocolTitle ?? $0.kind.title }
-        let system = "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · \(String(decoding: hardware.prefix { $0 != 0 }, as: UTF8.self)) · "
-            + "VPN: \(kinds.isEmpty ? "нет" : kinds.joined(separator: ", ")) · "
-            + "скопировано \(Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .colon)))"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(diagnostics + "\n" + system + "\n\n" + lines.joined(separator: "\n"), forType: .string)
+        return "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · \(String(decoding: hardware.prefix { $0 != 0 }, as: UTF8.self)) · "
+            + "VPN: \(kinds.isEmpty ? "нет" : kinds.joined(separator: ", "))"
     }
 
-    /// Where foreign and Russian sites see you from, by an ordinary request
-    /// each, routed as a browser's would be. Works with VPN off too. Runs at
-    /// launch and whenever VPN comes up or goes off, otherwise on request.
+    func diagnosticsReport(_ lines: [String], summary: String? = nil) -> String {
+        let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .colon))
+        return (summary ?? diagnostics) + "\n" + diagnosticsSystem + " · сформировано " + stamp
+            + "\n\n" + lines.joined(separator: "\n")
+    }
+
+    func copyDiagnostics(_ lines: [String]) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(diagnosticsReport(lines), forType: .string)
+    }
+
+    // Only confirmed changes of the applied path invalidate external checks.
+    private func observeCheckPath() {
+        guard desktopServiceReady, !settingsPushRunning, pendingEnabled == nil, !XPCClient.isDemo else { return }
+        let activeVPN = status.protection == .protected && settings.activeDirections.contains {
+            $0.path != .direct && status.tunnels[$0.id]?.phase == .connected
+        }
+        guard observedDirections != settings.directions || observedDefault != settings.defaultDirection ||
+                observedProtection != status.protection || observedActiveVPN != activeVPN else { return }
+        observedActiveVPN = activeVPN
+        probeTask?.cancel()
+        observedDirections = settings.directions
+        observedDefault = settings.defaultDirection
+        observedProtection = status.protection
+        probeGeneration += 1
+        report = nil
+        routeCheck = nil
+        checking = false
+        if automaticChecks && activeVPN {
+            runChecks()
+        }
+    }
+
     func runChecks() {
-        // VPN going on or off mid-check: the running one answers for the old path,
-        // so one more follows it instead of the request being dropped.
-        guard !checking else { checkAgain = true; return }
+        guard !checking, !XPCClient.isDemo, desktopServiceReady, !settingsPushRunning, pendingEnabled == nil,
+              status.protection == .protected || status.protection == .off || status.protection == .degraded else { return }
+        let generation = probeGeneration
         checking = true
-        Task {
+        probeTask = Task {
             async let cloudflare = NetworkProbes.echo(NetworkProbes.cloudflareCheck)
             async let yandex = NetworkProbes.echo(NetworkProbes.yandexCheck)
-            report = await ConnectionReport(cloudflare: cloudflare, yandex: yandex)
+            let result = await ConnectionReport(cloudflare: cloudflare, yandex: yandex)
+            guard generation == probeGeneration else { return }
             checking = false
-            if checkAgain {
-                checkAgain = false
-                runChecks()
-            }
+            report = result
         }
     }
 
     func checkRoute(_ input: String) {
-        let host = RoutingDraft.site(input.trimmingCharacters(in: .whitespaces))
-        guard !host.isEmpty, !checkingRoute else { return }
-        checkingRoute = true
         Task {
-            defer { checkingRoute = false }
-            do {
-                var check = try await NetworkProbes.checkRoute(host)
-                // The name the daemon last resolved to this address: another site
-                // there means a shared CDN address, and the route is that site's.
-                if let named = try? await client.request(.lookupNames, payload: [check.address], as: [String: String].self)[check.address],
-                   RuleSet.normalizeDomain(named) != RuleSet.normalizeDomain(host) {
-                    check.sharedWith = named
-                }
-                routeCheck = check
-            }
+            do { try await checkRouteAndWait(input) }
             catch { errorMessage = error.localizedDescription }
         }
+    }
+
+    func checkRouteAndWait(_ input: String) async throws {
+        let host = RoutingDraft.site(input.trimmingCharacters(in: .whitespaces))
+        guard !host.isEmpty, !checkingRoute else { return }
+        routeCheck = nil
+        checkingRoute = true
+        defer { checkingRoute = false }
+        var check = try await NetworkProbes.checkRoute(host)
+        // A shared CDN address may have been routed for a different site.
+        if let named = try? await client.request(.lookupNames, payload: [check.address], as: [String: String].self)[check.address],
+           RuleSet.normalizeDomain(named) != RuleSet.normalizeDomain(host) {
+            check.sharedWith = named
+        }
+        routeCheck = check
     }
 
     /// The routes whose tunnel is this interface, by name.
@@ -941,6 +998,11 @@ final class AppModel: ObservableObject {
         alert.addButton(withTitle: "Удалить").hasDestructiveAction = true
         alert.addButton(withTitle: "Отмена")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        uninstallConfirmed()
+    }
+
+    func uninstallConfirmed() {
+        guard !XPCClient.isDemo else { return }
         Task {
             // Off through the daemon first, as for an update: its teardown on
             // SIGTERM has twenty seconds before launchd kills it, and anything
@@ -1074,8 +1136,7 @@ final class AppModel: ObservableObject {
     /// The daemon installs without a password, see `RouterDaemon.installUpdate`.
     func installUpdate() {
         guard case .ready(let release) = update, canInstallUpdate else { return }
-        let wasOn = status.desiredEnabled
-        if wasOn {
+        if status.desiredEnabled {
             // From the menu bar panel the alert would open behind other windows.
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
@@ -1085,6 +1146,19 @@ final class AppModel: ObservableObject {
             alert.addButton(withTitle: "Отмена")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
+        installConfirmedUpdate(release)
+    }
+
+    func downloadedUpdate() async throws -> ConfirmedUpdate {
+        let package = updatePackage
+        return try await Task.detached {
+            try ConfirmedUpdate(path: package.path, contents: Data(contentsOf: package))
+        }.value
+    }
+
+    func installConfirmedUpdate(_ release: AppRelease, package: ConfirmedUpdate? = nil) {
+        guard update == .ready(release), canInstallUpdate, !XPCClient.isDemo else { return }
+        let wasOn = status.desiredEnabled
         update = .installing(release)
         Task {
             if wasOn {
@@ -1094,7 +1168,11 @@ final class AppModel: ObservableObject {
             // The old copy must not sync its settings into the new daemon.
             pollTask?.cancel()
             do {
-                _ = try await client.request(.installUpdate, payload: updatePackage.path, as: RouterStatus.self)
+                if let package {
+                    _ = try await client.request(.installUpdate, payload: package, as: RouterStatus.self)
+                } else {
+                    _ = try await client.request(.installUpdate, payload: updatePackage.path, as: RouterStatus.self)
+                }
                 // The daemon only starts the install; it is done once the new
                 // daemon answers. Three minutes is far past a slow disk.
                 for _ in 0..<90 {
@@ -1137,7 +1215,6 @@ final class AppModel: ObservableObject {
     }
 
     private func bootstrap() async {
-        runChecks()
         configureLoginItem()
         startPolling()
         watchUpdates()
@@ -1306,6 +1383,73 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
+    var desktopServiceReady: Bool { syncedToDaemon && !installingUpdate }
+
+    /// The shared window has confirmed it and taken the VPN out of its directions already.
+    func deleteDesktopConnection(_ id: UUID) async -> String? {
+        do {
+            status = try await client.request(.deleteConnection, payload: id, as: RouterStatus.self)
+            connectionErrors[id] = nil
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    func waitForDesktopAction() async {
+        while settingsPushPending || settingsPushRunning || pendingEnabled != nil || busyConnection != nil {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    func applyDesktopSiteRule(_ host: String, to id: UUID) async throws -> String {
+        guard id != settings.defaultDirection, let index = settings.directions.firstIndex(where: { $0.id == id })
+        else {
+            throw RouterErrorInfo(.invalidConfiguration, "В это направление нельзя добавить правило сайта.")
+        }
+        var proposed = settings
+        let added = try proposed.directions[index].addCheckedHost(host)
+        guard proposed.directions[index].rules != settings.directions[index].rules else { return added }
+        // Validate the total in the core without replacing saved rule IDs and switches.
+        _ = try RoutingDraft(settings: proposed).applied(to: proposed)
+        try await commitDesktopRoutes(proposed, from: freshDraft())
+        return added
+    }
+
+    func applyDesktopRoutes(_ draft: RoutingDraft) async throws {
+        var proposed = try draft.applied(to: settings, parked: parked)
+        if !XPCClient.isDemo {
+            let key = "routes-before-fixed"
+            let defaults = UserDefaults.standard
+            if defaults.object(forKey: key) == nil {
+                let backup = [
+                    "settings": try IPCCodec.encoder.encode(settings),
+                    "parked": try IPCCodec.encoder.encode(parked)
+                ]
+                defaults.set(backup, forKey: key)
+                guard defaults.dictionary(forKey: key) as? [String: Data] == backup else {
+                    throw RouterErrorInfo(.internalError, "Не удалось сохранить прежние настройки маршрутов.")
+                }
+            }
+        }
+        // Preserve IDs and disabled flags for lists the editor did not change.
+        let original = freshDraft()
+        for index in proposed.directions.indices {
+            let id = proposed.directions[index].id
+            if id != proposed.defaultDirection, id != settings.defaultDirection, draft.texts[id] == original.texts[id],
+               let existing = settings.directions.first(where: { $0.id == id }) {
+                proposed.directions[index].rules = existing.rules
+            }
+        }
+        try await commitDesktopRoutes(proposed, from: draft)
+    }
+
+    private func commitDesktopRoutes(_ proposed: RouterSettings, from draft: RoutingDraft) async throws {
+        status = try await client.request(.updateRules, payload: proposed, as: RouterStatus.self)
+        acceptRoutes(proposed, from: draft)
+        observeCheckPath()
+        errorMessage = nil
+        try persistSettings()
+    }
+
     private func startPolling() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
@@ -1325,14 +1469,19 @@ final class AppModel: ObservableObject {
                         if syncedToDaemon { resumeAfterUpdate() }
                     } else {
                         notifyTransitions(from: previousStatus, to: latest)
-                        // The path changed under both answers: up, or off altogether.
-                        let pathChanged = latest.protection != previousStatus?.protection && (latest.protection == .protected || latest.protection == .off)
                         previousStatus = latest
                         status = latest
                         traffic.follow(latest, directions: settings.activeDirections, recording: settings.watchTraffic)
-                        if pathChanged { runChecks() }
                     }
-                } catch { syncedToDaemon = false /* Component may still be awaiting approval. */ }
+                    observeCheckPath()
+                } catch {
+                    syncedToDaemon = false
+                    observedActiveVPN = false
+                    probeTask?.cancel()
+                    probeGeneration += 1
+                    checking = false
+                    report = nil
+                }
                 try? await Task.sleep(for: .seconds(2))
             }
         }

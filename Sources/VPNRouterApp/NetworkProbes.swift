@@ -24,6 +24,7 @@ struct RouteCheck: Equatable {
 /// One request to an address-echo service and what it says about the path.
 struct EchoResult: Equatable {
     var ip: String?
+    var loopback = false
     var country: String?
     var city: String?
     /// The network the address belongs to: «AS24940 Hetzner Online GmbH».
@@ -124,11 +125,21 @@ enum NetworkProbes {
         }, uniquingKeysWith: { first, _ in first })
         let ip = fields["ip"] ?? body.trimmingCharacters(in: CharacterSet(charactersIn: "\" \n"))
         let local = metrics.localAddress.map { $0.split(separator: "%").first.map(String.init) ?? $0 }
-        let address = IPAddress(ip) == nil ? nil : ip
+        // A loopback answer cannot identify an external IP. Skip geolocation too.
+        let parsedIP = IPAddress(ip)
+        let address = parsedIP.flatMap { parsed -> String? in
+            let bytes = parsed.bytes
+            if parsed.family == .v4 { return bytes[0] == 127 ? nil : ip }
+            if bytes.dropLast().allSatisfy({ $0 == 0 }) && bytes.last == 1 { return nil }
+            if bytes.prefix(10).allSatisfy({ $0 == 0 }) && bytes[10...12].elementsEqual([255, 255, 127]) { return nil }
+            return ip
+        }
         var geo: (country: String?, city: String?, org: String?)?
+        guard !Task.isCancelled else { return nil }
         if let address { geo = await Self.geo(address) }
         return .init(
             ip: address,
+            loopback: parsedIP != nil && address == nil,
             country: fields["loc"] ?? geo?.country,
             city: geo?.city,
             org: geo?.org,

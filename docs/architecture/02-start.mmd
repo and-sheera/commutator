@@ -1,0 +1,20 @@
+flowchart TB
+  start["Оператор включает VPN"] --> lock["WFP закрывает доступ приложений<br/>Разрешены служебные соединения"]
+  lock --> network["Определить физическую сеть<br/>Закрепить пути к серверам VPN"]
+  network --> ovpn["Запустить OpenVPN<br/>Дождаться TAP, адреса и параметров PUSH"]
+  ovpn --> ok{"Туннель и параметры<br/>готовы?"}
+  ok -->|Да| rust["Rust собирает план<br/>Начальное состояние групп VPN · REJECT"]
+  rust --> run["Запустить Mihomo<br/>TUN, FakeIP и встроенный VPN"]
+  run --> check{"Готовы маршруты, TUN<br/>и локальный путь DNS?"}
+  ok -->|Нет| wait["Доступ закрыт<br/>Ожидание или повтор запуска"]
+  check -->|Нет| wait
+  check -->|Да| allow["Первый общий допуск<br/>Применить разрешения WFP и открыть группы"]
+  allow --> monitor["Следить за каждым VPN отдельно"]
+  class start,rust,run main
+  class lock guard
+  class wait stopPath
+  class allow,monitor directPath
+  classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
+  classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305
+  classDef stopPath fill:#ffebea,stroke:#c94748,color:#882525

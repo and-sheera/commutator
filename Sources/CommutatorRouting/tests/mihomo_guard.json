@@ -1,0 +1,32 @@
+{
+  "plans": [
+    { "order": ["work", "direct", "other"], "workDns": false, "target": "REJECT" },
+    { "order": ["direct", "work", "other"], "workDns": false, "target": "lane-0" },
+    { "order": ["work", "direct", "other"], "workDns": true,  "target": "lane-0" },
+    { "order": ["direct", "work", "other"], "workDns": true,  "target": "lane-0" },
+    { "order": ["direct", "other", "work"], "workDns": false, "target": null }
+  ],
+  "transitions": [
+    { "event": "initial",             "intent": false, "guard": false, "clients": false },
+    { "event": "start",               "intent": true,  "guard": true,  "clients": false },
+    { "event": "guardUnconfirmed",    "intent": true,  "guard": true,  "clients": false },
+    { "event": "dnsNotReady",         "intent": true,  "guard": true,  "clients": false },
+    { "event": "settingsChanged",     "intent": true,  "guard": true,  "clients": false },
+    { "event": "sessionReplaced",     "intent": true,  "guard": true,  "clients": false },
+    { "event": "cancelledProbe",      "intent": true,  "guard": true,  "clients": false },
+    { "event": "filterInstallFailed", "intent": true,  "guard": true,  "clients": false },
+    { "event": "verified",            "intent": true,  "guard": true,  "clients": true },
+    { "event": "vpnLost",             "intent": true,  "guard": true,  "clients": false },
+    { "event": "verified",            "intent": true,  "guard": true,  "clients": true },
+    { "event": "filterRevokeFailed",  "intent": true,  "guard": true,  "clients": false, "revokePending": true },
+    { "event": "retryRevoke",         "intent": true,  "guard": true,  "clients": false },
+    { "event": "verified",            "intent": true,  "guard": true,  "clients": true },
+    { "event": "suspend",             "intent": true,  "guard": true,  "clients": false },
+    { "event": "wake",                "intent": true,  "guard": true,  "clients": false },
+    { "event": "suspend",             "intent": true,  "guard": true,  "clients": false },
+    { "event": "wake",                "intent": true,  "guard": true,  "clients": false },
+    { "event": "verified",            "intent": true,  "guard": true,  "clients": true },
+    { "event": "stop",                "intent": false, "guard": true,  "clients": false },
+    { "event": "cleanupComplete",     "intent": false, "guard": false, "clients": false }
+  ]
+}

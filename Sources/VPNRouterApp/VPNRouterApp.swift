@@ -2,7 +2,9 @@ import AppKit
 import SwiftUI
 import VPNRouterCore
 
+#if !SLINT_DESKTOP
 @main
+#endif
 struct VPNRouterApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     /// People, not the app, decide whether the icon takes menu bar space.
@@ -202,7 +204,7 @@ extension RouterStatus {
             }
             guard !down.isEmpty else { return "VPN подключены не полностью" }
             return down.map { direction in
-                "«\(direction.name)»: " + (direction.blockWhenDown ? "заблокировано" : "напрямую")
+                "«\(direction.name)»: заблокировано"
             }.joined(separator: ", ") + " — пока VPN не подключится"
         case .error:
             return desiredEnabled ? "Не удалось применить правила" : "Маршрутизация выключена из-за ошибки"
@@ -1379,12 +1381,6 @@ private struct DirectionEditor: View {
                 )) {
                     Text("Для остального трафика")
                     Text("Сюда пойдёт всё, чего нет в правилах других направлений, поэтому своих правил ему не нужно")
-                }
-                if direction.wrappedValue.path != .direct {
-                    Toggle(isOn: direction.blockWhenDown) {
-                        Text("Блокировать, если VPN отключился")
-                        Text("Пока VPN не подключён, сайты направления не открываются. Выключено — идут напрямую")
-                    }
                 }
             } header: {
                 HStack {

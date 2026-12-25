@@ -6,3 +6,5 @@ Vendor/sources/*
 !Vendor/sources/.gitkeep
 .DS_Store
 local/
+scripts/browser-load/sites.txt
+scripts/browser-load/results/

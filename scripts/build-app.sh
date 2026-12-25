@@ -4,6 +4,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Commutator"
 OUTPUT="$ROOT/Build/$APP_NAME.app"
+DAEMON_FLAGS=()
+if [[ "${1:-}" == --mihomo ]]; then
+    OUTPUT="$ROOT/Build/MihomoUnified/$APP_NAME.app"
+    DAEMON_FLAGS=(-Xswiftc -DMIHOMO_UNIFIED)
+    export MIHOMO_UNIFIED=1
+    /bin/zsh "$ROOT/scripts/prepare-mihomo-macos.sh"
+fi
+if [[ "${1:-}" == --sing-box ]]; then
+    OUTPUT="$ROOT/Build/SingBoxNative/$APP_NAME.app"
+    DAEMON_FLAGS=(-Xswiftc -DSINGBOX_NATIVE)
+    /bin/zsh "$ROOT/scripts/prepare-sing-box-macos.sh"
+fi
 BUNDLE_ID="${BUNDLE_ID:-com.vpnrouter.app}"
 TEAM_ID="${TEAM_ID:-}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
@@ -38,12 +50,30 @@ cd "$ROOT"
 mkdir -p "$ROOT/.build/module-cache"
 export CLANG_MODULE_CACHE_PATH="$ROOT/.build/module-cache"
 export SWIFT_MODULECACHE_PATH="$ROOT/.build/module-cache"
-swift build --disable-sandbox -c release --arch arm64
+/bin/zsh "$ROOT/scripts/build-routing-core-macos.sh" \
+    swift build --disable-sandbox -c release --arch arm64 --product VPNRouterDaemon "${DAEMON_FLAGS[@]}"
+/bin/zsh "$ROOT/scripts/build-desktop-macos.sh"
 BIN_DIR="$(swift build --disable-sandbox -c release --arch arm64 --show-bin-path)"
 
-[[ "$OUTPUT" == "$ROOT/Build/$APP_NAME.app" ]] || { print -u2 "Некорректный путь сборки"; exit 1; }
+# Every Rust crate linked into the core and the shell ships with its license text: the committed
+# THIRD_PARTY_LICENSES.txt has to list it. The tree is read as scripts/third-party-licenses.ps1
+# reads it: normal dependencies, proc macros and Commutator's own path crates aside.
+LINKED="$(for manifest in CommutatorRouting CommutatorDesktop; do
+    cargo tree --locked --manifest-path "$ROOT/Sources/$manifest/Cargo.toml" --target aarch64-apple-darwin \
+        -e normal --prefix none --format '{p}'
+done | awk 'NF == 2 || (NF == 3 && $3 == "(*)") { sub(/^v/, "", $2); print $1 " " $2 }' | LC_ALL=C sort -u)"
+LISTED="$(awk '/^crate / { print $2 " " $3 }' "$ROOT/THIRD_PARTY_LICENSES.txt" | LC_ALL=C sort -u)"
+MISSING="$(LC_ALL=C comm -23 <(print -r -- "$LINKED") <(print -r -- "$LISTED"))"
+if [[ -n "$MISSING" ]]; then
+    print -u2 "В THIRD_PARTY_LICENSES.txt нет лицензий крейтов:"
+    print -u2 -r -- "$MISSING"
+    print -u2 "Выполните pwsh -File scripts/third-party-licenses.ps1 и закоммитьте результат."
+    exit 1
+fi
+
+[[ "$OUTPUT" == "$ROOT/Build/$APP_NAME.app" || "$OUTPUT" == "$ROOT/Build/SingBoxNative/$APP_NAME.app" ]] || { print -u2 "Некорректный путь сборки"; exit 1; }
 rm -rf -- "$OUTPUT"
-mkdir -p "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Resources/VPNTools" "$OUTPUT/Contents/Library/LaunchDaemons"
+mkdir -p "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Frameworks" "$OUTPUT/Contents/Resources/VPNTools" "$OUTPUT/Contents/Library/LaunchDaemons"
 cp "$ROOT/Config/AppInfo.plist" "$OUTPUT/Contents/Info.plist"
 cp "$ROOT/Config/com.vpnrouter.daemon.plist" "$OUTPUT/Contents/Library/LaunchDaemons/com.vpnrouter.daemon.plist"
 cp "$ROOT/Config/com.vpnrouter.daemon.legacy.plist" "$OUTPUT/Contents/Resources/com.vpnrouter.daemon.legacy.plist"
@@ -60,8 +90,23 @@ xcrun actool "$ROOT/Config/Symbols.xcassets" --compile "$OUTPUT/Contents/Resourc
 # The Russian name macOS shows; the non-localized one has to match the file name.
 cp -R "$ROOT/Config/ru.lproj" "$OUTPUT/Contents/Resources/"
 cp "$BIN_DIR/VPNRouterApp" "$BIN_DIR/VPNRouterDaemon" "$OUTPUT/Contents/MacOS/"
+cp "$ROOT/Build/Slint/aarch64-apple-darwin/release/libcommutator_desktop.dylib" "$OUTPUT/Contents/Frameworks/"
+cp "$ROOT/Sources/CommutatorDesktop/LICENSE-Slint.md" "$OUTPUT/Contents/Resources/"
 cp "$TOOLS/openvpn" "$TOOLS/amneziawg-go" "$TOOLS/awg" "$TOOLS/xray" "$OUTPUT/Contents/Resources/VPNTools/"
-cp "$ROOT/THIRD_PARTY_NOTICES.md" "$OUTPUT/Contents/Resources/"
+if [[ "${1:-}" == --sing-box ]]; then
+    ENGINE="$OUTPUT/Contents/Resources/VPNTools/sing-box"
+    cp "$ROOT/Build/SingBoxNative/engine/sing-box" "$ENGINE"
+    cp "$ROOT/Build/SingBoxNative/engine/LICENSE" "$OUTPUT/Contents/Resources/LICENSE-sing-box"
+    codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$ENGINE"
+    "$ENGINE" version | grep -Fx "sing-box version 1.14.9"
+fi
+if [[ "${1:-}" == --mihomo ]]; then
+    ENGINE="$OUTPUT/Contents/Resources/VPNTools/mihomo"
+    cp "$ROOT/Build/MihomoUnified/engine/mihomo" "$ENGINE"
+    cp "$ROOT/Build/MihomoUnified/engine/LICENSE" "$OUTPUT/Contents/Resources/LICENSE-mihomo"
+    codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$ENGINE"
+fi
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/THIRD_PARTY_LICENSES.txt" "$OUTPUT/Contents/Resources/"
 if [[ -f "$ROOT/Vendor/SHA256SUMS" ]]; then cp "$ROOT/Vendor/SHA256SUMS" "$OUTPUT/Contents/Resources/"; fi
 SOURCE_ARCHIVES=("$ROOT"/Vendor/sources/*.tar.gz(N))
 if (( ${#SOURCE_ARCHIVES} )); then
@@ -86,6 +131,7 @@ codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OU
 codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Resources/VPNTools/xray"
 codesign --force --options runtime --timestamp=none --entitlements "$ROOT/Config/OpenVPN.entitlements" --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Resources/VPNTools/openvpn"
 codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/MacOS/VPNRouterDaemon"
+codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Frameworks/libcommutator_desktop.dylib"
 codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT"
 codesign --verify --deep --strict "$OUTPUT"
 

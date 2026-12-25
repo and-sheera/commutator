@@ -8,7 +8,7 @@ TOOLS := Vendor/bin/arm64/openvpn
 
 test:
 	mkdir -p .build/module-cache
-	$(MODULE_CACHE) swift test --disable-sandbox
+	$(MODULE_CACHE) zsh scripts/build-routing-core-macos.sh swift test --disable-sandbox
 
 tools:
 	./scripts/build-vpn-tools.sh
@@ -39,6 +39,26 @@ install: app
 
 installer: app
 	./scripts/build-installer.sh
+
+.PHONY: test-mihomo installer-mihomo
+test-mihomo:
+	mkdir -p .build/module-cache
+	zsh scripts/prepare-mihomo-macos.sh
+	$(MODULE_CACHE) COMMUTATOR_CHECK_MIHOMO="$(CURDIR)/Build/MihomoUnified/engine/mihomo" MIHOMO_UNIFIED=1 zsh scripts/build-routing-core-macos.sh swift test --disable-sandbox -Xswiftc -DMIHOMO_UNIFIED
+
+installer-mihomo: $(TOOLS) test-mihomo
+	./scripts/build-app.sh --mihomo
+	./scripts/build-installer.sh --mihomo
+
+.PHONY: test-sing-box installer-sing-box
+test-sing-box:
+	mkdir -p .build/module-cache
+	zsh scripts/prepare-sing-box-macos.sh
+	$(MODULE_CACHE) COMMUTATOR_CHECK_ENGINE="$(CURDIR)/Build/SingBoxNative/engine/sing-box" zsh scripts/build-routing-core-macos.sh swift test --disable-sandbox -Xswiftc -DSINGBOX_NATIVE
+
+installer-sing-box: $(TOOLS) test-sing-box
+	./scripts/build-app.sh --sing-box
+	./scripts/build-installer.sh --sing-box
 
 # make version V=1.0.7: both places the version lives, plus the build number.
 version:

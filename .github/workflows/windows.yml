@@ -1,0 +1,63 @@
+name: Windows checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  service-tests:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Test the Rust routing policy
+        shell: powershell
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.95.0 test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore --features mihomo-preview
+      - name: Prepare the pinned Mihomo engine for Independent
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.35
+          $asset = @($release.assets | Where-Object name -Match '^mihomo-windows-amd64-compatible(-v1\.19\.35)?\.zip$')
+          if ($asset.Count -ne 1) { throw 'Expected one Windows amd64 compatible archive' }
+          $zip = Join-Path $env:RUNNER_TEMP mihomo.zip
+          Invoke-WebRequest $asset[0].browser_download_url -OutFile $zip
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $exe = @($archive.Entries | Where-Object Name -Like '*.exe')
+            if ($exe.Count -ne 1) { throw 'Expected one engine executable' }
+            $dir = New-Item -ItemType Directory -Force local/build-tools/mihomo-1.19.35
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($exe[0], (Join-Path $dir.FullName mihomo.exe))
+          } finally { $archive.Dispose() }
+          # check-mihomo-config.ps1 verifies the SHA-256 before executing the engine.
+      - name: Build and test the Windows service
+        shell: powershell
+        run: |
+          $env:RUSTUP_TOOLCHAIN = '1.95.0'
+          .\scripts\build-windows.ps1 -Test
+      - name: Check the VMware window probe and capture parser without starting a guest
+        shell: powershell
+        run: .\scripts\windows-stand\directions\check.ps1
+
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Build the Slint desktop executable
+        shell: powershell
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          $env:RUSTUP_TOOLCHAIN = '1.95.0'
+          .\scripts\build-desktop-windows.ps1

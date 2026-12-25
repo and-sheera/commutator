@@ -1,0 +1,148 @@
+﻿[CmdletBinding()]
+param(
+    [Alias('TestMihomo')][switch]$Test,
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
+    [string]$Target = 'x86_64-pc-windows-msvc',
+    [string]$OutputDirectory,
+    [version]$ApplicationVersion
+)
+
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$features = @('--features', 'mihomo-preview')
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $projectRoot 'Build\WindowsMihomoIndependent' }
+$output = Join-Path $outputDirectory 'Commutator.exe'
+$compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+    throw 'Запустите сборку через Windows PowerShell (powershell.exe).'
+}
+
+$null = New-Item -ItemType Directory -Force -Path $outputDirectory
+$routingManifest = Join-Path $projectRoot 'Sources\CommutatorRouting\Cargo.toml'
+$routingBuild = Join-Path $projectRoot 'Build\RoutingCoreMihomo'
+$routingLibrary = Join-Path $outputDirectory 'commutator_routing.dll'
+$cargo = Get-Command cargo -CommandType Application
+$linkOptions = @()
+# The offline package must load the routing DLL before a VC redistributable is installed.
+if ($Target -eq 'x86_64-pc-windows-msvc') { $linkOptions = @('--', '-C', 'target-feature=+crt-static') }
+& $cargo.Source rustc --locked --release --manifest-path $routingManifest --lib --crate-type cdylib `
+    --target $Target --target-dir $routingBuild @features @linkOptions | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать библиотеку маршрутизации Коммутатора.' }
+Copy-Item -LiteralPath (Join-Path $routingBuild "$Target\release\commutator_routing.dll") -Destination $routingLibrary -Force
+
+$sources = Join-Path $projectRoot 'Sources\VPNRouterWindows'
+if (-not $ApplicationVersion) {
+    $appInfo = [xml](Get-Content -Raw -LiteralPath (Join-Path $projectRoot 'Config\AppInfo.plist'))
+    $ApplicationVersion = [version]$appInfo.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::string[1]").InnerText
+}
+$branding = & (Join-Path $PSScriptRoot 'windows-branding.ps1') -OutputDirectory (Join-Path $outputDirectory 'Branding')
+$versionSource = Join-Path $outputDirectory 'Version.cs'
+# Explorer, Task Manager and the service list show these values for Commutator.exe.
+Set-Content -LiteralPath $versionSource -Encoding UTF8 -Value @(
+    ('[assembly: System.Reflection.AssemblyVersion("{0}")]' -f $ApplicationVersion)
+    '[assembly: System.Reflection.AssemblyTitle("Служба Коммутатора")]'
+    ('[assembly: System.Reflection.AssemblyProduct("{0}")]' -f $branding.Product)
+    ('[assembly: System.Reflection.AssemblyCompany("{0}")]' -f $branding.Publisher)
+    ('[assembly: System.Reflection.AssemblyCopyright("{0}")]' -f $branding.Copyright)
+)
+$arguments = @(
+    '/nologo'
+    '/target:winexe'
+    '/platform:x64'
+    '/optimize+'
+    '/warnaserror+'
+    '/codepage:65001'
+    '/reference:System.Windows.Forms.dll'
+    '/reference:System.Drawing.dll'
+    '/reference:System.Management.dll'
+    '/reference:System.ServiceProcess.dll'
+    '/reference:System.Security.dll'
+    '/reference:System.Web.Extensions.dll'
+    "/out:$output"
+    "/resource:$projectRoot\Config\AppIcon.png,Commutator.AppIcon.png"
+    "/win32icon:$($branding.Icon)"
+    $versionSource
+    (Join-Path $sources 'AtomicFile.cs')
+    (Join-Path $sources 'Program.cs')
+    (Join-Path $sources 'DesktopClient.cs')
+    (Join-Path $sources 'OverviewChecks.cs')
+    (Join-Path $sources 'DesktopPings.cs')
+    (Join-Path $sources 'WindowsUpdater.cs')
+    (Join-Path $sources 'MainWindow.cs')
+    (Join-Path $sources 'ProfilesWindow.cs')
+    (Join-Path $sources 'SubscriptionWindow.cs')
+    (Join-Path $sources 'OpenVpnSession.cs')
+    (Join-Path $sources 'OpenVpnProfile.cs')
+    (Join-Path $sources 'OpenVpnRuleReader.cs')
+    (Join-Path $sources 'VpnProfiles.cs')
+    (Join-Path $sources 'WireGuardProfile.cs')
+    (Join-Path $sources 'WireGuardTunnel.cs')
+    (Join-Path $sources 'XrayProfile.cs')
+    (Join-Path $sources 'XraySubscription.cs')
+    (Join-Path $sources 'VpnProcess.cs')
+    (Join-Path $sources 'RoutingTunnel.cs')
+    (Join-Path $sources 'DomainRules.cs')
+    (Join-Path $sources 'IPv4Network.cs')
+    (Join-Path $sources 'RoutingSystem.cs')
+    (Join-Path $sources 'SplitRoutingSession.cs')
+    (Join-Path $sources 'WindowsDnsPolicy.cs')
+    (Join-Path $sources 'RoutingDns.cs')
+    (Join-Path $sources 'LeakProtection.cs')
+    (Join-Path $sources 'ConnectivityTrace.cs')
+    (Join-Path $sources 'SplitDnsProxy.cs')
+    (Join-Path $sources 'DnsDiagnostics.cs')
+    (Join-Path $sources 'TrafficMonitor.cs')
+    (Join-Path $sources 'SystemNetwork.cs')
+    (Join-Path $sources 'NetworkRecovery.cs')
+    (Join-Path $sources 'WindowsIPv4.cs')
+    (Join-Path $sources 'RoutingController.cs')
+    (Join-Path $sources 'RoutingJournal.cs')
+    (Join-Path $sources 'RoutingCheckpoint.cs')
+    (Join-Path $sources 'RoutingDirections.cs')
+    (Join-Path $sources 'RoutingCore.cs')
+    (Join-Path $sources 'RoutingPolicy.cs')
+    (Join-Path $sources 'LocalOperators.cs')
+    (Join-Path $sources 'RoutingPipe.cs')
+    (Join-Path $sources 'RoutingService.cs')
+    (Join-Path $sources 'WindowsNetworkEvents.cs')
+)
+$mihomoImage = Join-Path $outputDirectory 'mihomo.exe'
+Copy-Item -LiteralPath (Join-Path $projectRoot 'local\build-tools\mihomo-1.19.35\mihomo.exe') -Destination $mihomoImage -Force
+$arguments += Join-Path $sources 'MihomoUnified.cs'
+$arguments += Join-Path $sources 'MihomoMonitor.cs'
+$arguments += Join-Path $sources 'MihomoOpenVpn.cs'
+$arguments += Join-Path $sources 'MihomoIndependent.cs'
+$arguments += Join-Path $sources 'NativeAdapter.cs'
+$arguments += Join-Path $sources 'NativeDns.cs'
+$arguments += Join-Path $sources 'NativeFilters.cs'
+$arguments += Join-Path $sources 'UnifiedTun.cs'
+& $compiler @arguments
+if ($LASTEXITCODE -ne 0) {
+    throw "Сборка Commutator завершилась с кодом $LASTEXITCODE."
+}
+& (Join-Path $PSScriptRoot 'check-mihomo-config.ps1') -Application $output -Engine $mihomoImage | Out-Host
+Write-Output $output
+
+if ($Test) {
+    $testOutput = Join-Path $outputDirectory 'ServiceTests.exe'
+    $testSource = Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\ServiceTests.cs'
+    # Override the entry point, output and subsystem while keeping the application build settings.
+    $testArguments = @($arguments | Where-Object { $_ -notlike '/out:*' -and $_ -ne '/target:winexe' })
+    # Legacy route fixtures are linked only into ServiceTests.
+    $testArguments += '/define:MIHOMO_TEST'
+    $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\MihomoTests.cs'
+    $testArguments += Join-Path $sources 'DnsAddressBinding.cs'
+    $testArguments += Join-Path $sources 'XrayTunnel.cs'
+    $guardCases = Join-Path $projectRoot 'Sources\CommutatorRouting\tests\mihomo_guard.json'
+    $testArguments += "/resource:$guardCases,mihomo_guard.json"
+    $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\MihomoGuardTests.cs'
+    $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\MihomoIndependentTests.cs'
+    $policyCases = Join-Path $projectRoot 'Sources\CommutatorRouting\tests\policy.json'
+    & $compiler /target:exe /main:Commutator.ServiceTests "/out:$testOutput" "/resource:$policyCases,policy.json" @testArguments $testSource
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать проверки службы Коммутатора.' }
+    & $testOutput --check-updates
+    if ($LASTEXITCODE -ne 0) { throw 'Проверки обновлений завершились ошибкой.' }
+    & $testOutput --check-mihomo
+    if ($LASTEXITCODE -ne 0) { throw 'Проверки Mihomo завершились ошибкой.' }
+    & (Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\DnsPolicyTests.ps1') -AssemblyPath $output
+}

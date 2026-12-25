@@ -1,0 +1,24 @@
+sequenceDiagram
+  autonumber
+  participant B as Браузер
+  participant S as DNS службы
+  participant M as Mihomo
+  participant V as Рабочий VPN
+  participant H as Сайт
+  B->>S: Адрес mail.corp.example?
+  S->>M: Локальный запрос DNS
+  M-->>S: FakeIP для этого имени
+  S-->>B: Виртуальный IPv4
+  B->>M: TCP к FakeIP через TUN
+  Note over M: Восстановить имя<br/>и выбрать «Работу»
+  alt Рабочий VPN доступен
+    M->>V: Запросить реальный IP у DNS этого VPN
+    V-->>M: Реальный адрес сайта
+    M->>V: Открыть соединение
+    V->>H: Подключиться к порту 443
+    H-->>V: Ответ
+    V-->>M: Данные туннеля
+    M-->>B: Ответ по соединению
+  else Рабочий VPN закрыт
+    M--xB: Отказ без перехода на прямой выход
+  end

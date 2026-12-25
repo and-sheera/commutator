@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The two kinds a profile file or pasted text can be; Xray arrives as links
@@ -167,6 +168,8 @@ public struct ConnectionSummary: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct RouterStatus: Codable, Equatable, Sendable {
+    public var mihomoResult: String?
+    public var recoveringAfterSleep: Bool?
     public var protection: ProtectionState
     /// The tunnel of each route that is on and has a VPN, by route id.
     public var tunnels: [UUID: TunnelStatus]
@@ -189,32 +192,23 @@ public struct RouterStatus: Codable, Equatable, Sendable {
     }
 }
 
-/// Only for reading settings saved before routes: which list a rule was in.
-public enum RuleTarget: String, Codable, CaseIterable, Sendable {
-    case corporate, direct
-}
-
 public enum RuleKind: String, Codable, CaseIterable, Sendable {
     case domain, ip, cidr
 }
 
 public struct RoutingRule: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
-    /// Set only in settings from before routes; a route's own rules have none.
-    public var target: RuleTarget?
     public var kind: RuleKind
     public var value: String
     public var enabled: Bool
 
     public init(
         id: UUID = UUID(),
-        target: RuleTarget? = nil,
         kind: RuleKind,
         value: String,
         enabled: Bool = true
     ) {
         self.id = id
-        self.target = target
         self.kind = kind
         self.value = value
         self.enabled = enabled
@@ -315,17 +309,19 @@ public struct RouterSettings: Codable, Equatable, Sendable {
     /// What every subscription is fetched with; nil is ours.
     public var subscriptionUserAgent: String?
 
-    /// A fresh install: the same three routes settings from 1.0.7 become, so a
-    /// newcomer starts where most end up. Work and personal wait, off, for a
-    /// VPN: a route that is on yet cannot run would block «Включить». The
-    /// personal one takes the rest; .ru and friends go direct.
+    /// A fresh install, as the core lays it out for both platforms: the same
+    /// three routes settings from 1.0.7 become, so a newcomer starts where most
+    /// end up. Work and personal wait, off, for a VPN: a route that is on yet
+    /// cannot run would block «Включить». The personal one takes the rest; .ru
+    /// and friends go direct.
+    public init() { self = Self.fresh }
+
+    // The core is linked in: a failure here is a build that cannot work at all.
+    private static let fresh = try! RouterSettings(core: CoreCall.run("defaults", [String: String](), as: CoreSettings.self))
+
     public init(
-        directions: [Direction] = [
-            .init(id: LegacyIDs.work, name: "Работа", path: .unset, enabled: false),
-            .init(id: LegacyIDs.personal, name: "Личный", path: .unset, enabled: false),
-            .init(id: LegacyIDs.direct, name: "Напрямую", path: .direct, rules: RouterSettings.zoneRules(ru: true, su: true, rf: true)),
-        ],
-        defaultDirection: UUID? = LegacyIDs.personal,
+        directions: [Direction],
+        defaultDirection: UUID?,
         launchAtLogin: Bool = false,
         watchTraffic: Bool = false,
         subscriptionUserAgent: String? = nil
@@ -354,47 +350,14 @@ public struct RouterSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case directions, defaultDirection, launchAtLogin, watchTraffic, subscriptionUserAgent
-        // Before routes; read once, never written.
-        case rules, directRU, directSU, directRF, useOpenVPN, useAmneziaWG, killSwitch, exitEngine
     }
 
+    /// Every form a Mac saved, from before routes on, read by the core as on
+    /// Windows. Settings from before routes become work, direct and personal
+    /// under LegacyIDs, in the order that keeps the old precedence.
     public init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        launchAtLogin = try values.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
-        watchTraffic = try values.decodeIfPresent(Bool.self, forKey: .watchTraffic) ?? false
-        subscriptionUserAgent = try values.decodeIfPresent(String.self, forKey: .subscriptionUserAgent)
-        if let directions = try values.decodeIfPresent([Direction].self, forKey: .directions) {
-            self.directions = directions
-            defaultDirection = try values.decodeIfPresent(UUID.self, forKey: .defaultDirection)
-            return
-        }
-        // The work list, the direct list and whatever carried the rest become
-        // three routes, in the order that keeps the old precedence: work first.
-        let rules = try values.decodeIfPresent([RoutingRule].self, forKey: .rules) ?? []
-        func list(_ target: RuleTarget) -> [RoutingRule] {
-            rules.filter { $0.target == target }.map { var rule = $0; rule.target = nil; return rule }
-        }
-        let exit = try values.decodeIfPresent(ExitEngine.self, forKey: .exitEngine) ?? .amneziaWG
-        directions = [
-            .init(
-                id: LegacyIDs.work, name: "Работа", path: .vpn(LegacyIDs.openVPN), rules: list(.corporate),
-                enabled: try values.decodeIfPresent(Bool.self, forKey: .useOpenVPN) ?? true
-            ),
-            .init(
-                id: LegacyIDs.direct, name: "Напрямую", path: .direct,
-                rules: Self.zoneRules(
-                    ru: try values.decodeIfPresent(Bool.self, forKey: .directRU) ?? true,
-                    su: try values.decodeIfPresent(Bool.self, forKey: .directSU) ?? true,
-                    rf: try values.decodeIfPresent(Bool.self, forKey: .directRF) ?? true
-                ) + list(.direct)
-            ),
-            .init(
-                id: LegacyIDs.personal, name: "Личный", path: .vpn(exit == .xray ? LegacyIDs.xray : LegacyIDs.amneziaWG),
-                enabled: try values.decodeIfPresent(Bool.self, forKey: .useAmneziaWG) ?? true,
-                blockWhenDown: try values.decodeIfPresent(Bool.self, forKey: .killSwitch) ?? true
-            ),
-        ]
-        defaultDirection = LegacyIDs.personal
+        let saved = try SavedJSON(from: decoder)
+        self = try RouterSettings(core: CoreCall.run("read_macos_settings", saved, as: CoreSettings.self))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -406,17 +369,13 @@ public struct RouterSettings: Codable, Equatable, Sendable {
         try values.encodeIfPresent(subscriptionUserAgent, forKey: .subscriptionUserAgent)
     }
 
-    /// The zone boxes of old, as the lines they now are.
-    public static func zoneRules(ru: Bool, su: Bool, rf: Bool) -> [RoutingRule] {
-        [(ru, ".ru"), (su, ".su"), (rf, ".рф")].filter(\.0).map { .init(kind: .domain, value: $0.1) }
-    }
-
     /// The routes that are on, in their order.
     public var activeDirections: [Direction] { directions.filter(\.enabled) }
 
     /// What carries the rest, if a route that is on does.
     public var activeDefault: Direction? {
-        directions.first { $0.id == defaultDirection && $0.enabled }
+        let fallback = directions.firstIndex { $0.id == defaultDirection && $0.enabled }
+        return RoutingCore.select(fallback: fallback).map { directions[$0] }
     }
 }
 
@@ -506,9 +465,26 @@ public enum VPNRouterVersion {
 
     /// Numeric per component: "1.0.10" is newer than "1.0.9". A leading "v"
     /// is the release tag's, not the version's.
+    /// Up to four numbers, `v` allowed, compared as the core does on Windows:
+    /// a preview tag is not a version an update may offer.
     public static func isNewer(_ candidate: String, than installed: String) -> Bool {
-        func trimmed(_ version: String) -> String { version.hasPrefix("v") ? String(version.dropFirst()) : version }
-        return trimmed(candidate).compare(trimmed(installed), options: .numeric) == .orderedDescending
+        struct Versions: Encodable { let candidate: String, installed: String }
+        return (try? CoreCall.run("version_newer", Versions(candidate: candidate, installed: installed), as: Bool.self)) ?? false
+    }
+}
+
+/// The release metadata alone cannot identify the bytes in the user's writable cache.
+public struct ConfirmedUpdate: Codable, Sendable, Equatable {
+    public let path: String
+    private let sha256: Data
+
+    public init(path: String, contents: Data) {
+        self.path = path
+        sha256 = Data(SHA256.hash(data: contents))
+    }
+
+    public func matches(_ contents: Data) -> Bool {
+        sha256 == Data(SHA256.hash(data: contents))
     }
 }
 
@@ -540,7 +516,43 @@ public struct AppRelease: Codable, Sendable, Equatable {
     }
 }
 
+public struct EngineMonitor: Codable, Sendable {
+    public struct Row: Codable, Sendable {
+        public var name: String
+        public var down = 0.0, up = 0.0
+        public var active = 0, seen = 0, failed = 0
+        public init(_ name: String) { self.name = name }
+    }
+    public struct Sample: Codable, Sendable {
+        public let generation: String
+        public let stamp: Int64
+        public var valid = false
+        public var down = 0.0, up = 0.0
+        public var active = 0, unknown = 0
+        public var lanes = [Row]()
+        public init(generation: String, stamp: Int64) {
+            self.generation = generation
+            self.stamp = stamp
+        }
+    }
+    public struct Problem: Codable, Sendable {
+        public let lane: String, reason: String, time: String
+        public var count: Int
+        public init(lane: String, reason: String, time: String, count: Int) {
+            self.lane = lane
+            self.reason = reason
+            self.time = time
+            self.count = count
+        }
+    }
+    public var sample: Sample
+    public var listening = false
+    public var problems = [Problem]()
+    public init(_ sample: Sample) { self.sample = sample }
+}
+
 public struct Diagnostics: Codable, Sendable {
+    public var monitor: EngineMonitor?
     public var appVersion: String
     public var daemonVersion: String
     public var status: RouterStatus

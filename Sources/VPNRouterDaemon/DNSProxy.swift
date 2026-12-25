@@ -32,7 +32,12 @@ final class UpstreamTable: @unchecked Sendable {
         let plan = self.plan
         lock.unlock()
         guard let plan else { return false }
+        #if SINGBOX_NATIVE
+        // A direct fallback can become a tunnel while the request is in flight.
+        return true
+        #else
         return plan.ruleSet.classify(domain: domain) != nil
+        #endif
     }
 
     /// An empty list means "refuse": either we are not running yet, or the route
@@ -46,7 +51,11 @@ final class UpstreamTable: @unchecked Sendable {
         switch plan.ruleSet.classify(domain: domain) {
         case .endpoint?: return plan.network
         case .direction(let id)?: return plan.lanes[id] ?? []
-        case nil: return plan.rest
+        case nil:
+            #if SINGBOX_NATIVE
+            if plan.ruleSet.isLocalDefault(domain) { return plan.network }
+            #endif
+            return plan.rest
         }
     }
 }
@@ -56,6 +65,11 @@ final class DNSProxy: @unchecked Sendable {
     // the system resolver can only ever reach us here. The /etc/resolver files
     // carry whatever this says, so both paths stay on one number.
     static let port: NWEndpoint.Port = 53
+    #if SINGBOX_NATIVE
+    static let listenerPort = NWEndpoint.Port(rawValue: NativePlan.backend)!
+    #else
+    static let listenerPort = port
+    #endif
     private static let upstreamPort: NWEndpoint.Port = 53
     // Two servers per class at two seconds each keeps the worst case under the
     // five seconds a client typically waits before giving up on us.
@@ -66,13 +80,13 @@ final class DNSProxy: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.vpnrouter.dns")
     private let upstreams: UpstreamTable
-    private let didReceiveResponse: @Sendable (Data, String) async -> Void
+    private let didReceiveResponse: @Sendable (Data, String) async -> Bool
     private var udpListener: NWListener?
     private var tcpListener: NWListener?
 
     init(
         upstreams: UpstreamTable,
-        didReceiveResponse: @escaping @Sendable (Data, String) async -> Void
+        didReceiveResponse: @escaping @Sendable (Data, String) async -> Bool
     ) {
         self.upstreams = upstreams
         self.didReceiveResponse = didReceiveResponse
@@ -81,7 +95,7 @@ final class DNSProxy: @unchecked Sendable {
     // Binding the wildcard address would expose the resolver to the whole LAN;
     // the PF anchor only filters outbound traffic and would not cover it.
     private static func loopback(_ parameters: NWParameters) -> NWParameters {
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: listenerPort)
         return parameters
     }
 
@@ -146,11 +160,46 @@ final class DNSProxy: @unchecked Sendable {
         }
     }
 
+    #if SINGBOX_NATIVE
+    private func localhost(_ name: String, query: Data) -> Data? {
+        guard name == "localhost" || name.hasSuffix(".localhost") else { return nil }
+        return (try? DNSMessage.directAnswer(for: query)) ?? DNSMessage.serverFailure(for: query)
+    }
+    #endif
+
+    private func checkedAnswer(_ response: Data, query: Data, name: String, server: String) async -> Data {
+        #if SINGBOX_NATIVE
+        guard upstreams.servers(for: name).contains(server),
+              let question = try? DNSMessage.question(of: query) else { return DNSMessage.serverFailure(for: query) }
+        let answer: Data
+        if question.type == 1 || question.type == 28 {
+            guard let real = try? DNSMessage.directAnswer(for: query, reply: response) else {
+                return DNSMessage.serverFailure(for: query)
+            }
+            answer = real
+        } else {
+            answer = response
+        }
+        guard await didReceiveResponse(answer, name), upstreams.servers(for: name).contains(server)
+        else { return DNSMessage.serverFailure(for: query) }
+        return answer
+        #else
+        _ = await didReceiveResponse(response, name)
+        return DNSMessage.cappingTTL(response, to: Self.trackedTTL)
+        #endif
+    }
+
     private func forwardUDP(_ query: Data, to client: NWConnection) {
-        guard let name = try? DNSMessage.parse(query).questions.first?.name else {
+        guard let name = try? DNSMessage.question(of: query).name else {
             failUDP(query, to: client)
             return
         }
+        #if SINGBOX_NATIVE
+        if let local = localhost(name, query: query) {
+            client.send(content: local, completion: .contentProcessed { _ in })
+            return
+        }
+        #endif
         startUDPForward(query, name: name, servers: upstreams.servers(for: name)[...], client: client)
     }
 
@@ -158,6 +207,9 @@ final class DNSProxy: @unchecked Sendable {
     /// exhausted, so a dead first server costs one timeout instead of the class.
     private func startUDPForward(_ query: Data, name: String, servers: ArraySlice<String>, client: NWConnection) {
         guard let server = servers.first else { failUDP(query, to: client); return }
+        #if SINGBOX_NATIVE
+        guard upstreams.servers(for: name).contains(server) else { failUDP(query, to: client); return }
+        #endif
         let connection = NWConnection(host: NWEndpoint.Host(server), port: Self.upstreamPort, using: .udp)
         let once = Once()
         let next: @Sendable () -> Void = { [weak self, weak client] in
@@ -173,7 +225,9 @@ final class DNSProxy: @unchecked Sendable {
                 connection.send(content: query, completion: .contentProcessed { error in
                     guard error == nil else { next(); return }
                     connection.receiveMessage { response, _, _, _ in
-                        guard let response, once.claim() else { next(); return }
+                        // Only a reply to this very query: another may be forged.
+                        guard let response, (try? DNSMessage.parse(response, answering: query)) != nil, once.claim()
+                        else { next(); return }
                         let deliver = {
                             client.send(content: response, completion: .contentProcessed { _ in })
                             connection.cancel()
@@ -181,15 +235,14 @@ final class DNSProxy: @unchecked Sendable {
                         guard self.upstreams.tracksAddresses(for: name) else {
                             // Only the traffic view's names need this one, so the
                             // answer goes out without waiting on the actor.
-                            Task { await self.didReceiveResponse(response, name) }
+                            Task { _ = await self.didReceiveResponse(response, name) }
                             return deliver()
                         }
                         // The route and the PF pass must exist before the client
                         // learns the address, so this answer waits on the actor.
                         // It is kept no longer than the route is: see bindingLifetime.
-                        let answer = DNSMessage.cappingTTL(response, to: Self.trackedTTL)
                         Task {
-                            await self.didReceiveResponse(response, name)
+                            let answer = await self.checkedAnswer(response, query: query, name: name, server: server)
                             client.send(content: answer, completion: .contentProcessed { _ in })
                             connection.cancel()
                         }
@@ -228,15 +281,24 @@ final class DNSProxy: @unchecked Sendable {
     }
 
     private func forwardTCP(_ query: Data, to client: NWConnection) {
-        guard let name = try? DNSMessage.parse(query).questions.first?.name else {
+        guard let name = try? DNSMessage.question(of: query).name else {
             failTCP(query, to: client)
             return
         }
+        #if SINGBOX_NATIVE
+        if let local = localhost(name, query: query) {
+            client.send(content: Self.framed(local), completion: .contentProcessed { _ in client.cancel() })
+            return
+        }
+        #endif
         startTCPForward(query, name: name, servers: upstreams.servers(for: name)[...], client: client)
     }
 
     private func startTCPForward(_ query: Data, name: String, servers: ArraySlice<String>, client: NWConnection) {
         guard let server = servers.first else { failTCP(query, to: client); return }
+        #if SINGBOX_NATIVE
+        guard upstreams.servers(for: name).contains(server) else { failTCP(query, to: client); return }
+        #endif
         let upstream = NWConnection(host: NWEndpoint.Host(server), port: Self.upstreamPort, using: .tcp)
         let once = Once()
         let next: @Sendable () -> Void = { [weak self, weak client] in
@@ -259,7 +321,8 @@ final class DNSProxy: @unchecked Sendable {
                     let size = Int(header[header.startIndex]) << 8 | Int(header[header.index(after: header.startIndex)])
                     guard size > 0 else { next(); return }
                     self.receiveExactly(size, from: upstream) { response in
-                        guard let response, once.claim() else { next(); return }
+                        guard let response, (try? DNSMessage.parse(response, answering: query)) != nil, once.claim()
+                        else { next(); return }
                         let deliver = {
                             client.send(content: Self.framed(response), completion: .contentProcessed { _ in
                                 upstream.cancel()
@@ -269,12 +332,11 @@ final class DNSProxy: @unchecked Sendable {
                         guard self.upstreams.tracksAddresses(for: name) else {
                             // Only the traffic view's names need this one, so the
                             // answer goes out without waiting on the actor.
-                            Task { await self.didReceiveResponse(response, name) }
+                            Task { _ = await self.didReceiveResponse(response, name) }
                             return deliver()
                         }
-                        let answer = DNSMessage.cappingTTL(response, to: Self.trackedTTL)
                         Task {
-                            await self.didReceiveResponse(response, name)
+                            let answer = await self.checkedAnswer(response, query: query, name: name, server: server)
                             client.send(content: Self.framed(answer), completion: .contentProcessed { _ in
                                 upstream.cancel()
                                 client.cancel()

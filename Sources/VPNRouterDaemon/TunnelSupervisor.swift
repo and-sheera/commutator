@@ -11,6 +11,9 @@ final class TunnelSupervisor: @unchecked Sendable {
         let pushedOptions: @Sendable (String, PushedOptions) -> Void
         let failed: @Sendable (String, RouterErrorInfo) -> Void
         let note: @Sendable (String) -> Void
+        #if MIHOMO_UNIFIED
+        var traffic: @Sendable (String, UInt64, UInt64) -> Void = { _, _, _ in }
+        #endif
     }
 
     struct Credentials: Sendable {
@@ -37,6 +40,9 @@ final class TunnelSupervisor: @unchecked Sendable {
         var credentials = Credentials()
         /// Only touched on the management connection's own queue.
         var managementBuffer = ""
+        #if MIHOMO_UNIFIED
+        var pendingPush = PushedOptions()
+        #endif
 
         init(id: String, title: String, slot: Int) {
             self.id = id
@@ -123,7 +129,9 @@ final class TunnelSupervisor: @unchecked Sendable {
             arguments: ["--config", configURL.path],
             environment: [:]
         ) { [weak self, weak tunnel] line in
+            #if !MIHOMO_UNIFIED
             TunnelLog.shared.write(source, line)
+            #endif
             if let tunnel { self?.parseOpenVPNLine(line, tunnel) }
         }
         connectManagement(tunnel, path: socket, attempt: 0, for: process)
@@ -293,6 +301,13 @@ final class TunnelSupervisor: @unchecked Sendable {
         try? FileManager.default.removeItem(at: runtimeDirectory)
     }
 
+    #if MIHOMO_UNIFIED
+    func hasExited(_ id: String) -> Bool {
+        guard let tunnel = lock.withLock({ tunnels[id] }), let process = tunnel.process else { return false }
+        return !process.isRunning
+    }
+    #endif
+
     func stop(_ id: String) {
         guard let tunnel = lock.withLock({ tunnels.removeValue(forKey: id) }) else { return }
         TunnelLog.shared.write("supervisor", "остановка «\(tunnel.title)»")
@@ -362,7 +377,11 @@ final class TunnelSupervisor: @unchecked Sendable {
             case .ready:
                 // A half line left by the previous connection is not the start of this one's.
                 tunnel.managementBuffer = ""
+                #if MIHOMO_UNIFIED
+                self.send("state on\nlog on all\nbytecount 5\nhold release\n", to: connection)
+                #else
                 self.send("state on\nlog on all\nhold release\n", to: connection)
+                #endif
                 self.receiveManagement(tunnel, connection)
             // A socket that exists but is not accepting yet reports .waiting, not
             // .failed, and NWConnection then retries on its own schedule forever.
@@ -400,8 +419,24 @@ final class TunnelSupervisor: @unchecked Sendable {
 
     private func parseManagementLine(_ line: String, _ tunnel: Tunnel, connection: NWConnection) {
         // ">LOG:" repeats what the process already printed on its pipe.
+        #if MIHOMO_UNIFIED
+        if line.hasPrefix(">BYTECOUNT:") {
+            let fields = line.dropFirst(">BYTECOUNT:".count).split(separator: ",")
+            if fields.count == 2, let incoming = UInt64(fields[0]), let outgoing = UInt64(fields[1]) {
+                callbacks.traffic(tunnel.id, incoming, outgoing)
+            }
+            return
+        }
+        // Consume PUSH only from the process pipe, never its management echo.
+        // The process pipe provides ordered PUSH and initialization messages.
+        // Consume restart on that same stream to avoid a late management echo.
+        if line.hasPrefix(">STATE:"), line.contains(",RECONNECTING,") {
+            callbacks.note("OpenVPN · переподключение")
+        }
+        #else
         if !line.hasPrefix(">LOG:") { TunnelLog.shared.write("mgmt:\(tunnel.slot)", line) }
         parseOpenVPNLine(line, tunnel)
+        #endif
         if line.hasPrefix(">PASSWORD:Need ") {
             answerPasswordRequest(line, tunnel, connection: connection)
         } else if line.hasPrefix(">HOLD:") {
@@ -466,19 +501,45 @@ final class TunnelSupervisor: @unchecked Sendable {
         if line.hasPrefix(">STATE:"), let step = line.dropFirst(7).split(separator: ",", omittingEmptySubsequences: false).dropFirst().first {
             callbacks.note("«\(tunnel.title)» OpenVPN state: \(step)")
         }
+        #if MIHOMO_UNIFIED
+        let restarting = line.contains("SIGUSR1[") && line.contains("restarting")
+        #else
+        let restarting = line.contains("RECONNECTING")
+        #endif
         if line.contains(",CONNECTED,SUCCESS") || line.contains("Initialization Sequence Completed") {
             tunnel.connected = true
             callbacks.status(tunnel.id, .init(phase: .connected, interfaceName: tunnel.interface))
-        } else if line.contains("RECONNECTING") {
+        } else if restarting {
             callbacks.status(tunnel.id, .init(phase: .reconnecting, interfaceName: tunnel.interface))
             // Longer than a first connect: openvpn holds before each retry and the
             // hold is released after its own back-off, up to thirty seconds.
+            #if MIHOMO_UNIFIED
+            tunnel.connected = false
+            tunnel.deadline?.cancel()
+            tunnel.lock.withLock { tunnel.pendingPush = PushedOptions() }
+            #else
             startOpenVPNDeadline(tunnel, 90, reconnect: true)
+            #endif
         }
+        #if MIHOMO_UNIFIED
+        if line.contains("PUSH: Received control message: 'PUSH_REPLY,") {
+            do {
+                let ready = try tunnel.lock.withLock { () throws -> PushedOptions? in
+                    guard try OpenVPNProfileParser.appendPush(line, to: &tunnel.pendingPush) else { return nil }
+                    defer { tunnel.pendingPush = PushedOptions() }
+                    return tunnel.pendingPush
+                }
+                if let ready { callbacks.pushedOptions(tunnel.id, ready) }
+            } catch {
+                callbacks.failed(tunnel.id, .init(.tunnelFailure, "Не удалось получить правила OpenVPN"))
+            }
+        }
+        #else
         if line.contains("PUSH_REPLY,") {
             let pushed = OpenVPNProfileParser.pushedOptions(from: line)
             callbacks.pushedOptions(tunnel.id, .init(routes: pushed.routes, dns: pushed.dns, domains: pushed.domains))
         }
+        #endif
     }
 
     private func startHealthMonitoring(_ tunnel: Tunnel, interface: String, endpoint: String) {
@@ -606,7 +667,7 @@ enum LineSplitter {
     }
 }
 
-private final class LineAccumulator: @unchecked Sendable {
+final class LineAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = ""
     private let onLine: @Sendable (String) -> Void

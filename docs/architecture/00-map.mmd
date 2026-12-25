@@ -1,0 +1,46 @@
+flowchart TB
+  user["Пользователь · профили VPN и правила"] --> ui["Окно Slint · применить настройки"]
+  ui -->|Именованный канал| win["Windows x64<br/>Системная служба"]
+  ui -->|XPC| mac["macOS на Apple Silicon<br/>Системный демон"]
+  win -.-> wfp["WFP · фильтры Windows<br/>Общий запрет и разрешения"]
+  wfp -.-> watch["Служба Windows следит за сеансом<br/>Сеть, адаптеры и DNS"]
+  watch -->|Отказ одного VPN| one["Закрыть его группу в Mihomo<br/>Завершить её TCP и UDP"]
+  watch -->|Потеря общего TUN| all["Закрыть все направления<br/>до восстановления сеанса"]
+  one --> rest["Остальные выходы работают<br/>Нет перехода на прямой путь"]
+  rest --> test["Проверить путь и DNS этого VPN"]
+  test -->|Успех| reopen["Открыть только восстановленный VPN"]
+  win --> core["Общее ядро Rust · mihomo_plan<br/>Домены, сети, DNS и выходы"]
+  mac --> core
+  mac -.-> pf["PF · фильтры macOS<br/>Ограничения интерфейсов"]
+  mac -.-> goal["Тест для Mac · защита<br/>Раздельный возврат VPN"]
+  core -.-> engine["Mihomo · один процесс на устройстве"]
+  app["Браузер или мессенджер"] -->|Имя сайта| dns["Системный DNS<br/>Windows · NRPT / Mac · loopback"]
+  dns --> fake["DNS Mihomo<br/>Имя ↔ виртуальный IP"]
+  app -->|TCP или UDP к виртуальному IP| tun["Виртуальный интерфейс<br/>Windows · TUN / Mac · utun"]
+  fake --> engine
+  tun --> engine
+  engine --> rule{"Первое подходящее<br/>правило"}
+  rule --> work["1 · Работа<br/>Рабочие домены и сети"]
+  rule --> direct["2 · Напрямую<br/>Исключения без VPN"]
+  rule --> personal["3 · Личный<br/>Остальной трафик"]
+  work --> ovpn["OpenVPN · отдельный процесс<br/>TAP в Windows / utun на Mac"]
+  direct --> lan["Обычный интерфейс<br/>DNS текущей сети"]
+  personal --> wg["AmneziaWG или WireGuard<br/>Внутри Mihomo"]
+  ovpn --> corp["Корпоративная сеть"]
+  lan --> net["Открытый интернет"]
+  wg --> remote["Интернет через VPN"]
+  class user,ui,win,mac,core,engine main
+  class work,ovpn,corp workPath
+  class direct,lan,net directPath
+  class personal,wg,remote personalPath
+  class wfp,pf,watch,test guard
+  class one,all stopPath
+  class rest,reopen main
+  class goal target
+  classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
+  classDef workPath fill:#e5f0ff,stroke:#2364b4,color:#123d75
+  classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
+  classDef personalPath fill:#f2eaff,stroke:#8152b3,color:#512888
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305
+  classDef stopPath fill:#ffebea,stroke:#c94748,color:#882525
+  classDef target fill:#fff6e2,stroke:#ac7122,stroke-dasharray:5 4,color:#70420a

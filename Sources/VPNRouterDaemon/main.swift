@@ -3,7 +3,21 @@ import Network
 import SystemConfiguration
 import VPNRouterCore
 
+#if MIHOMO_UNIFIED
+import PowerEvents
+#endif
+
 let coordinator = RouterCoordinator()
+#if MIHOMO_UNIFIED
+if !CommutatorWatchPower({ sleeping, token in
+    Task {
+        await coordinator.powerChanged(sleeping: sleeping)
+        if sleeping { CommutatorAllowSleep(token) }
+    }
+}) {
+    TunnelLog.shared.write("router", "События сна недоступны, остаётся проверка сети по таймеру")
+}
+#endif
 let service = DaemonService(coordinator: coordinator)
 let delegate = ListenerDelegate(service: service)
 let listener = NSXPCListener(machServiceName: "com.vpnrouter.daemon")

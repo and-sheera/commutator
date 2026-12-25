@@ -1,0 +1,772 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Pipes;
+using System.Linq;
+using System.Management;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Commutator
+{
+    internal class OpenVpnSessionException : Exception
+    {
+        public Func<Task> RetryCleanup { get; private set; }
+
+        public OpenVpnSessionException(string message, Func<Task> retryCleanup = null) : base(message)
+        {
+            RetryCleanup = retryCleanup;
+        }
+    }
+
+    internal abstract class VpnEndpointPendingException : OpenVpnSessionException
+    {
+        public const int Retries = 2;
+        public static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(2);
+        protected VpnEndpointPendingException(string message) : base(message) { }
+    }
+
+    internal sealed class OpenVpnTapDns
+    {
+        internal const string FileName = "tap-dns";
+        private readonly string path, id, name;
+        private bool recorded;
+
+        internal OpenVpnTapDns(string directory, string id, string name)
+        {
+            path = Path.Combine(directory, FileName);
+            this.id = id;
+            this.name = name;
+        }
+
+        // Even an empty first result is final: later DNS changes may belong to the administrator.
+        internal void RecordFirst(IPAddress[] dns)
+        {
+            if (recorded) return;
+            if (dns.Length != 0)
+            {
+                File.WriteAllLines(path + ".tmp", new[] { id, name }.Concat(dns.Select(ip => ip.ToString())));
+                AtomicFile.Commit(path + ".tmp", path, false);
+            }
+            recorded = true;
+        }
+
+        internal static bool TryRestore(string[] saved, string id, string name, OperationalStatus status,
+            IPAddress[] dns, Action reset)
+        {
+            if (saved.Length < 3 || saved[0] != id || !string.Equals(saved[1], name, StringComparison.OrdinalIgnoreCase) ||
+                !saved.Skip(2).SequenceEqual(dns.Select(ip => ip.ToString()))) return true;
+            // The private engine dies with its job, but TAP can report the disconnect later.
+            if (status != OperationalStatus.Down) return false;
+            reset();
+            return true;
+        }
+
+        internal static bool TryRestore(string directory)
+        {
+            string path = Path.Combine(directory, FileName);
+            if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return true;
+            string[] saved = File.ReadAllLines(path);
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.Id != saved.FirstOrDefault() || !adapter.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                var properties = adapter.GetIPProperties();
+                return TryRestore(saved, adapter.Id, adapter.Name, adapter.OperationalStatus,
+                    WindowsIPv4.DnsServers(properties).Distinct().ToArray(),
+                    () => Reset(properties.GetIPv4Properties().Index));
+            }
+            return true;
+        }
+
+        private static void Reset(int index)
+        {
+            // Only an adapter without IPv4 DNS is accepted when the tunnel is created.
+            using (var reset = VpnProcess.Start(Path.Combine(Environment.SystemDirectory, "netsh.exe"),
+                "interface ipv4 set dnsservers name=" + index.ToString(CultureInfo.InvariantCulture) + " source=dhcp",
+                Environment.SystemDirectory))
+            {
+                if (!reset.WaitForExit(5000) || reset.ExitCode != 0)
+                    throw new OpenVpnSessionException("Не удалось восстановить DNS адаптера OpenVPN.");
+            }
+        }
+    }
+
+    internal static class OpenVpnSession
+    {
+        private const string PersonalAdapter = "Commutator";
+        private const string WorkAdapter = "Commutator Work";
+        private const int ServiceHexFieldBytes = 20;
+        private const uint EntireIPv4 = 0;
+        private static readonly uint HalfMask = BitConverter.ToUInt32(new byte[] { 128, 0, 0, 0 }, 0);
+
+        internal static async Task<bool> PrepareTunnelsAsync(IEnumerable<RoutingTunnel> tunnels,
+            Action<RoutingTunnel, IPAddress> reserve, Func<bool> isCurrent, CancellationToken stop, int timeoutMs = 30000,
+            Action<string> trace = null)
+        {
+            // Revalidate even engines that started probing while other adapters were pending.
+            // Keep the guard until we can select the initial routes and DNS together.
+            var elapsed = Stopwatch.StartNew();
+            while (isCurrent())
+            {
+                stop.ThrowIfCancellationRequested();
+                bool waiting = false;
+                foreach (var tunnel in tunnels)
+                {
+                    tunnel.Refresh(address => reserve(tunnel, address));
+                    var tap = tunnel as Tunnel;
+                    if (tap != null)
+                    {
+                        tap.CheckTapError(trace);
+                        if (tap.HasExited) throw new MihomoPlanException(await tap.ExitMessageAsync());
+                    }
+                    // A nested administrator config must still select its endpoint before NRPT.
+                    if (tunnel.Endpoints.Count == 0)
+                    {
+                        if (tunnel.HasExited)
+                        {
+                            tunnel.FinishStartup(trace, "отказ");
+                            throw new OpenVpnSessionException(await tunnel.ExitMessageAsync());
+                        }
+                        if (elapsed.Elapsed >= TimeSpan.FromSeconds(45))
+                        {
+                            tunnel.FinishStartup(trace, "сервер не выбран");
+                            throw new OpenVpnSessionException("OpenVPN не выбрал доступный адрес сервера IPv4.");
+                        }
+                        waiting = true;
+                    }
+                    else if (!tunnel.Upstream.Connected && !tunnel.StartupFailed &&
+                        (timeoutMs == Timeout.Infinite || elapsed.ElapsedMilliseconds < timeoutMs))
+                        waiting = true;
+                    else if (tunnel.Starting)
+                        tunnel.FinishStartup(trace, tunnel.Upstream.Connected ? "готов" :
+                            tunnel.StartupFailed ? "отказ" : "истекло ожидание");
+                }
+                if (!waiting)
+                {
+                    stop.ThrowIfCancellationRequested();
+                    return isCurrent();
+                }
+                await Task.Delay(250, stop);
+            }
+            return false;
+        }
+
+#if MIHOMO_TEST
+        internal static async Task<bool> ConfirmTunnelAsync(RoutingTunnel tunnel, Action<IPAddress> reserve,
+            Func<CancellationToken, Task<bool>> probe, CancellationToken stop, int graceMs = 5000)
+        {
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
+            {
+                if (graceMs > 0) deadline.CancelAfter(graceMs);
+                var token = deadline.Token;
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    tunnel.Refresh(reserve);
+                    while (!tunnel.HasExited)
+                    {
+                        if (tunnel.CanProbe)
+                        {
+                            var path = tunnel.Upstream;
+                            uint gateway = path.NextHop;
+                            var servers = path.AdapterDns.ToArray();
+                            bool answered = await probe(token);
+                            token.ThrowIfCancellationRequested();
+                            tunnel.Refresh(reserve);
+                            if (answered && !tunnel.HasExited && path.Connected &&
+                                path.NextHop == gateway && path.AdapterDns.SequenceEqual(servers)) return true;
+                        }
+                        if (graceMs == 0) break;
+                        await Task.Delay(250, token);
+                        tunnel.Refresh(reserve);
+                    }
+                }
+                catch (OperationCanceledException) { stop.ThrowIfCancellationRequested(); }
+                return false;
+            }
+        }
+
+        internal static async Task<string[]> CheckRetainedAsync(IReadOnlyDictionary<string, RoutingTunnel> tunnels,
+            ISet<string> desired, Func<string, string> fingerprint, Action<RoutingTunnel, IPAddress> reserve,
+            SplitRoutingSession routing, Action<string> trace, CancellationToken stop, int graceMs = 5000)
+        {
+            var restart = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in tunnels)
+            {
+                var tunnel = pair.Value;
+                if (!desired.Contains(pair.Key) || tunnel.HasExited || tunnel.Fingerprint == null ||
+                    fingerprint(pair.Key) != tunnel.Fingerprint)
+                {
+                    restart.Add(pair.Key);
+                    continue;
+                }
+                var wg = tunnel as WireGuardTunnel;
+                if (wg != null) wg.SetTrace(trace);
+                foreach (var address in tunnel.Pinned) reserve(tunnel, address);
+                routing.RestoreHosts(tunnel);
+            }
+            // A silent peer must not consume the recovery window of other VPNs.
+            var results = await Task.WhenAll(tunnels.Where(item => !restart.Contains(item.Key)).Select(async pair =>
+            {
+                var tunnel = pair.Value;
+                bool confirmed = await ConfirmTunnelAsync(tunnel, address => reserve(tunnel, address),
+                    token => routing.ProbeTunnelAsync(pair.Key, tunnel.Upstream, token), stop, graceMs);
+                trace("Восстановление VPN · " + tunnel.GetType().Name + " if=" + tunnel.Index +
+                    (confirmed ? " · ответ DNS подтверждён, туннель сохранён" :
+                    " · связь не подтверждена, перезапуск профиля"));
+                return confirmed ? null : pair.Key;
+            }));
+            restart.UnionWith(results.Where(profile => profile != null));
+            return restart.ToArray();
+        }
+
+        // A live engine owns reconnects. A missing DNS answer, stale
+        // handshake or temporary loss of the peer is not a process exit.
+        internal static string[] ExitedOnWake(IReadOnlyDictionary<string, RoutingTunnel> tunnels)
+        {
+            return tunnels.Where(pair => pair.Value.HasExited).Select(pair => pair.Key).ToArray();
+        }
+
+#endif
+
+        public static string FailureMessage(Exception error)
+        {
+            if (error is OpenVpnSessionException)
+                return error.Message;
+            if (error is TimeoutException)
+                return "Служба OpenVPN не ответила. Проверьте, что она запущена.";
+            return "Ошибка Windows при работе с VPN (0x" + error.HResult.ToString("X8") + ").";
+        }
+
+        internal static string TapName(int number)
+        {
+            return number == 1 ? "Commutator TAP" : "Commutator TAP " + number.ToString(CultureInfo.InvariantCulture);
+        }
+
+        internal static Task EnsurePrivateAdaptersAsync(string catalog, Func<HashSet<string>> adapterNames,
+            Func<Task> repair, CancellationToken stop)
+        {
+            stop.ThrowIfCancellationRequested();
+            // Mirror Restore-CommutatorTapAdapters' no-op case only. The installer
+            // still owns creation and repair. Tunnel checks identity and DNS on use.
+            int count;
+            string marker = Path.Combine(catalog, "private-engines");
+            if (File.Exists(marker) && File.Exists(Path.Combine(catalog, "OpenVPN", "tapctl.exe")) &&
+                int.TryParse(File.ReadAllText(marker), NumberStyles.Integer, CultureInfo.InvariantCulture, out count) &&
+                count >= 1 && count <= RoutingDirections.MaxDirections)
+            {
+                var existing = adapterNames();
+                if (Enumerable.Range(1, count).Select(TapName).All(existing.Contains))
+                    return Task.FromResult(true);
+            }
+            stop.ThrowIfCancellationRequested();
+            return repair();
+        }
+
+        internal static async Task RestorePrivateAdaptersAsync(string catalog, CancellationToken stop)
+        {
+            string directory = Path.GetDirectoryName(catalog);
+            string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            string script = Path.Combine(directory, "setup-windows.ps1");
+            using (var repair = VpnProcess.Start(shell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+                script + "\" -RestoreAdapters", directory))
+            {
+                var elapsed = Stopwatch.StartNew();
+                while (!repair.WaitForExit(0))
+                {
+                    if (elapsed.Elapsed >= TimeSpan.FromSeconds(60))
+                        throw new OpenVpnSessionException("Восстановление адаптеров OpenVPN не завершилось вовремя.");
+                    await Task.Delay(250, stop);
+                }
+                if (repair.ExitCode != 0)
+                    throw new OpenVpnSessionException("Не удалось восстановить адаптеры TAP-Windows6 Коммутатора.");
+            }
+        }
+
+        // Observe transport bytes, including control traffic. A sample is not a
+        // packet timestamp. Never infer activity from a baseline or a counter reset.
+        internal sealed class TransportHistory
+        {
+            private sealed class SamplePoint
+            {
+                internal DateTime At;
+                internal ulong Received, Sent;
+                internal int Generation;
+            }
+
+            private readonly Queue<SamplePoint> samples = new Queue<SamplePoint>();
+            private SamplePoint previous;
+            private int generation;
+            private string updated;
+
+            internal string Describe(DateTime end)
+            {
+                DateTime start = end.AddSeconds(-90);
+                SamplePoint before = null;
+                var text = new List<string>();
+                foreach (var point in samples)
+                {
+                    if (point.At < start || point.At >= end) continue;
+                    bool baseline = before == null || before.Generation != point.Generation;
+                    text.Add(point.At.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " " +
+                        (baseline ? "начало" : (point.Received - before.Received) + "/" + (point.Sent - before.Sent)));
+                    before = point;
+                }
+                return text.Count == 0 ? "нет замеров" : string.Join(" | ", text);
+            }
+            internal DateTime? LastGrowth { get; private set; }
+            internal DateTime? LastSample { get; private set; }
+
+            internal void Reset() { generation++; previous = null; LastGrowth = LastSample = null; }
+
+            internal void Sample(string path, DateTime now)
+            {
+                if (path == null) return;
+                const string incoming = "TCP/UDP read bytes,", outgoing = "TCP/UDP write bytes,";
+                try
+                {
+                    using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        if (file.Length > 16384) return;
+                        using (var reader = new StreamReader(file))
+                        {
+                            if (reader.ReadLine() != "OpenVPN STATISTICS") return;
+                            ulong? received = null, sent = null;
+                            string stamp = null;
+                            string line;
+                            while ((line = reader.ReadLine()) != null)
+                            {
+                                if (line == "END")
+                                {
+                                    if (!received.HasValue || !sent.HasValue || stamp == null || stamp == updated) return;
+                                    updated = stamp;
+                                    if (previous != null && (received.Value < previous.Received ||
+                                        sent.Value < previous.Sent || now < previous.At)) Reset();
+                                    if (previous != null && received.Value > previous.Received) LastGrowth = now;
+                                    previous = new SamplePoint { At = now, Received = received.Value,
+                                        Sent = sent.Value, Generation = generation };
+                                    while (samples.Count != 0 && (samples.Count >= 64 ||
+                                        samples.Peek().At < now.AddSeconds(-90))) samples.Dequeue();
+                                    samples.Enqueue(previous);
+                                    LastSample = now;
+                                    return;
+                                }
+                                // Re-reading the same file is not evidence of zero traffic.
+                                if (line.StartsWith("Updated,", StringComparison.Ordinal)) { stamp = line; continue; }
+                                bool read = line.StartsWith(incoming, StringComparison.Ordinal);
+                                if (!read && !line.StartsWith(outgoing, StringComparison.Ordinal)) continue;
+                                ulong count;
+                                if ((read ? received : sent).HasValue ||
+                                    !ulong.TryParse(line.Substring(read ? incoming.Length : outgoing.Length),
+                                    NumberStyles.None, CultureInfo.InvariantCulture, out count)) return;
+                                if (read) received = count; else sent = count;
+                            }
+                        }
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        internal sealed class Tunnel : RoutingTunnel
+        {
+            internal bool TapConnected { get { ruleReader.Read(); return ruleReader.Connected; } }
+            internal bool PushComplete { get { return ruleReader.PushComplete; } }
+            internal int PushRevision { get { return ruleReader.PushRevision; } }
+            private const string WaitingForAddress = "ожидание IPv4 TAP в состоянии Preferred";
+            internal bool WaitingForReconnect
+            {
+                get
+                {
+                    return ruleReader.ReconnectingAfterKeepalive &&
+                        (!ruleReader.Connected || TapWait == WaitingForAddress) && !HasExited;
+                }
+            }
+            internal readonly TransportHistory Traffic = new TransportHistory();
+            internal DateTime RestartObservedUtc { get { return ruleReader.RestartObservedUtc; } }
+            internal IPAddress CurrentPeer { get { return ruleReader.RemoteAddress; } }
+            private string statusFile;
+            internal void SampleTraffic() { Traffic.Sample(statusFile, DateTime.UtcNow); }
+            internal int RestartCount { get { return ruleReader.RestartCount; } }
+            internal IPAddress RestartPeer { get { return ruleReader.RestartPeer; } }
+            internal string RestartReason { get { return ruleReader.LastRestart; } }
+            internal string OpenVpnWait { get { return ruleReader.WaitReason; } }
+            internal string TapWait { get; private set; }
+            internal void CheckTapError(Action<string> trace)
+            {
+                string error = ruleReader.Connected && (!PushComplete || ruleReader.TunnelGateway == null)
+                    ? "OpenVPN не подтвердил параметры PUSH и шлюз TAP."
+                    : ruleReader.TerminalFailure ?? (HasExited ? ruleReader.LoginError : null);
+                if (error == null) return;
+                // Only fixed messages from the reader, never arbitrary process output.
+                if (trace != null) trace("OpenVPN · " + error);
+                throw new MihomoPlanException(error);
+            }
+
+            internal void CheckTapIdentity(string id, uint index)
+            {
+                if (id != adapterId || index != Index)
+                    throw MihomoStartupPendingException.TapLost("заменён адаптер TAP");
+            }
+            internal IPAddress[] PushedDns { get { return ruleReader.PushedDns; } }
+            private readonly string adapterName, adapterId;
+            private readonly bool useTap;
+            private readonly TaskCompletionSource<int> started = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private EventWaitHandle exit;
+            private NamedPipeClientStream pipe;
+            private VpnProcess process;
+            private OpenVpnTapDns privateTapDns;
+            private OpenVpnRuleReader ruleReader;
+            public string AdapterName { get { return adapterName; } }
+            private Task<string> Finished { get; set; }
+            public override bool HasExited { get { return Finished != null && Finished.IsCompleted; } }
+
+#if MIHOMO_TEST
+            internal void TestProcessExit() { Finished = Task.FromResult<string>(null); }
+
+            internal Tunnel(OpenVpnRuleReader reader, uint testIndex)
+            {
+                ruleReader = reader;
+                Upstream = new DnsUpstream(testIndex);
+                Endpoints.Add(IPAddress.Parse("192.0.2.8"), () => { });
+            }
+#endif
+
+            public Tunnel(string adapterName, bool useTap)
+            {
+                this.adapterName = adapterName;
+                this.useTap = useTap;
+                var adapter = FindAdapter(adapterName);
+                if (adapter == null)
+                    throw new OpenVpnSessionException("На стенде нужен адаптер OpenVPN «" + adapterName + "».");
+                adapterId = adapter.Id;
+                Upstream = new DnsUpstream(AdapterIndex(adapter));
+                if (WindowsIPv4.DnsServers(adapter.GetIPProperties()).Any())
+                    throw new OpenVpnSessionException("На адаптере «" + adapterName + "» уже настроен DNS. Нужен свободный адаптер стенда.");
+            }
+
+            public async Task StartAsync(string profile, string workingDirectory, string log, IPv4Network[] networks,
+                uint servicePid, string executable, CancellationToken stop)
+            {
+                ruleReader = new OpenVpnRuleReader(log, networks);
+                Upstream.ServerRules = ruleReader.Rules;
+                string eventName = VpnProfiles.OpenVpnStopEvent(log);
+                exit = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
+                // Session cancellation revokes routing. Only the engine owner
+                // signals exit, after it has decided whether to keep this TAP.
+                if (stop.IsCancellationRequested)
+                {
+                    Finished = Task.FromResult<string>(null);
+                    return;
+                }
+
+                string options = Options(profile, log, servicePid == 0, eventName);
+                if (useTap && servicePid == 0)
+                {
+                    statusFile = Path.Combine(Path.GetDirectoryName(log), VpnProfiles.RuntimeStatusFile);
+                    options += " --status \"" + statusFile + "\" 5";
+                }
+                if (servicePid == 0)
+                {
+                    privateTapDns = new OpenVpnTapDns(Path.GetDirectoryName(log), adapterId, adapterName);
+                    process = VpnProcess.Start(executable, options, workingDirectory);
+                    started.TrySetResult(0);
+                    WasRequested = true;
+                    Finished = WaitForProcessAsync();
+                    return;
+                }
+                pipe = new NamedPipeClientStream(".", @"openvpn\service", PipeDirection.InOut,
+                    PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
+                await Task.Run(() => pipe.Connect(3000));
+
+                // The pipe name alone does not identify the privileged service.
+                uint serverPid;
+                if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out serverPid) || serverPid != servicePid)
+                    throw new OpenVpnSessionException("Не удалось подтвердить, что канал принадлежит службе OpenVPN.");
+                pipe.ReadMode = PipeTransmissionMode.Message;
+                byte[] request = Encoding.Unicode.GetBytes(workingDirectory + "\0" + options + "\0\0");
+                WasRequested = true;
+                await pipe.WriteAsync(request, 0, request.Length);
+                Finished = ReadServiceAsync(pipe, started);
+            }
+
+            private async Task<string> WaitForProcessAsync()
+            {
+                while (!process.WaitForExit(0))
+                    await Task.Delay(200);
+                uint code = process.ExitCode;
+                return code == 0 ? null : "OpenVPN завершился с ошибкой 0x" +
+                    code.ToString("X8", CultureInfo.InvariantCulture) + ".";
+            }
+
+            public override async Task<string> ExitMessageAsync()
+            {
+                string exitMessage;
+                try { exitMessage = await Finished; }
+                catch (Exception error) { exitMessage = FailureMessage(error); }
+                // Read the final lines after the process exits, before the runtime directory is removed.
+                try { ruleReader.Read(); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                return ruleReader.FailureMessage ?? exitMessage ?? "OpenVPN завершил подключение.";
+            }
+
+            private bool ReserveObservedEndpoint(Action<IPAddress> reserve)
+            {
+                ruleReader.Read();
+                var remote = ruleReader.RemoteAddress;
+                if (remote == null || Endpoints.ContainsKey(remote))
+                    return false;
+                // Administrator-installed profiles can keep their original remote selection.
+                reserve(remote);
+                return true;
+            }
+
+            public override bool Refresh(Action<IPAddress> reserve)
+            {
+                bool newEndpoint = ReserveObservedEndpoint(reserve);
+                uint nextHop;
+                var dns = ReadConnectedDns(out nextHop);
+                bool changed = newEndpoint || Upstream.Connected != (dns != null) || Upstream.ServerRules != ruleReader.Rules ||
+                    Upstream.NextHop != nextHop || (dns != null && !Upstream.AdapterDns.SequenceEqual(dns));
+                Upstream.Connected = dns != null;
+                Upstream.NextHop = nextHop;
+                if (dns != null)
+                {
+                    if (privateTapDns != null) privateTapDns.RecordFirst(dns);
+                    Upstream.AdapterDns = dns;
+                }
+                Upstream.ServerRules = ruleReader.Rules;
+                return changed;
+            }
+
+            private IPAddress[] PendingAdapter(string reason)
+            {
+                TapWait = reason;
+                return null;
+            }
+
+            private IPAddress[] ReadConnectedDns(out uint nextHop)
+            {
+                nextHop = 0;
+                TapWait = null;
+#if MIHOMO_TEST
+                if (adapterId == null)
+                {
+                    if (!ruleReader.Connected) return null;
+                    if (ruleReader.TunnelGateway == null) return PendingAdapter("не получен шлюз TAP");
+                    nextHop = BitConverter.ToUInt32(ruleReader.TunnelGateway.GetAddressBytes(), 0);
+                    return ruleReader.PushedDns;
+                }
+#endif
+                if (!started.Task.IsCompleted || Finished.IsCompleted || !ruleReader.Connected)
+                    return null;
+                var adapter = FindAdapter(adapterName);
+                if (adapter == null) return PendingAdapter("адаптер TAP не найден");
+                CheckTapIdentity(adapter.Id, adapter.OperationalStatus == OperationalStatus.Up ? AdapterIndex(adapter) : Index);
+                if (adapter.OperationalStatus != OperationalStatus.Up) return PendingAdapter("адаптер TAP не поднят");
+                var properties = adapter.GetIPProperties();
+                // OpenVPN reports completion while Windows can still reject the
+                // tunnel's source address during duplicate address detection.
+                var addresses = properties.UnicastAddresses.Where(entry =>
+                    entry.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                    entry.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred).ToArray();
+                if (addresses.Length == 0)
+                    return PendingAdapter(WaitingForAddress);
+
+                var routes = WindowsIPv4.ReadRoutes();
+                if (routes.Any(route => route.InterfaceIndex == Index && route.Mask == EntireIPv4))
+                    throw new OpenVpnSessionException("Профиль OpenVPN установил собственный шлюз IPv4.");
+                if (useTap)
+                {
+                    // TAP answers ARP only within the virtual subnet. Route external destinations via its peer.
+                    var gateway = ruleReader.TunnelGateway;
+                    if (gateway == null) return PendingAdapter("не получен шлюз TAP");
+                    if (!addresses.Any(entry => !entry.Address.Equals(gateway) &&
+                        ((IPv4Network.Number(entry.Address) ^ IPv4Network.Number(gateway)) & IPv4Network.Number(entry.IPv4Mask)) == 0))
+                        return PendingAdapter("шлюз TAP вне подсети адаптера");
+                    nextHop = BitConverter.ToUInt32(gateway.GetAddressBytes(), 0);
+                }
+                return WindowsIPv4.DnsServers(properties).Distinct().ToArray();
+            }
+
+            public override bool IsRestored()
+            {
+                var adapter = FindAdapter(adapterName);
+                return adapter != null && adapter.Id == adapterId && !WindowsIPv4.DnsServers(adapter.GetIPProperties()).Any();
+            }
+
+            public static HashSet<string> AdapterNames()
+            {
+                return new HashSet<string>(NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(adapter => adapter.Supports(NetworkInterfaceComponent.IPv4))
+                    .Select(adapter => adapter.Name), StringComparer.OrdinalIgnoreCase);
+            }
+
+            private static NetworkInterface FindAdapter(string adapterName)
+            {
+                return NetworkInterface.GetAllNetworkInterfaces().SingleOrDefault(adapter =>
+                    string.Equals(adapter.Name, adapterName, StringComparison.OrdinalIgnoreCase) &&
+                    adapter.Supports(NetworkInterfaceComponent.IPv4));
+            }
+
+            private static uint AdapterIndex(NetworkInterface adapter)
+            {
+                return (uint)adapter.GetIPProperties().GetIPv4Properties().Index;
+            }
+
+            private string Options(string profile, string log, bool direct, string eventName)
+            {
+                // OpenVPN parses the profile immediately, so logging must already be configured.
+                return "--log \"" + log + "\" --suppress-timestamps --config \"" + profile + "\"" +
+                    " --verb 3 --mute 0 --route-noexec" +
+                    " --dev tun --windows-driver " + (useTap ? "tap-windows6 --ip-win32 netsh" : "wintun") +
+                    " --dev-node \"" + adapterName + "\"" +
+                    " --pull-filter ignore block-outside-dns" +
+                    " --pull-filter ignore redirect-gateway --pull-filter ignore redirect-private" +
+                    " --pull-filter ignore \"route \" --pull-filter ignore route-ipv6 --pull-filter ignore ifconfig-ipv6" +
+                    " --pull-filter ignore route-method --script-security " + (direct ? "1" : "0") +
+                    " --service " + eventName + " 0";
+            }
+
+            public override void SignalStop()
+            {
+                if (exit != null)
+                    exit.Set();
+            }
+
+            public override async Task WaitForExitAsync()
+            {
+                if (Finished == null)
+                    return;
+                // The service normally closes the pipe after stopping OpenVPN and undoing its changes.
+                if (await Task.WhenAny(Finished, Task.Delay(10000)) != Finished)
+                    throw new OpenVpnSessionException("OpenVPN ещё не завершился. Повторите выключение.");
+                try { await Finished; }
+                catch (IOException)
+                {
+                    if (!started.Task.IsCompleted)
+                        throw;
+                    try
+                    {
+                        using (var process = Process.GetProcessById(started.Task.Result))
+                            if (string.Equals(process.ProcessName, "openvpn", StringComparison.OrdinalIgnoreCase) && !process.HasExited)
+                                throw new OpenVpnSessionException("OpenVPN ещё не завершился. Повторите выключение.");
+                    }
+                    catch (ArgumentException) { }
+                }
+            }
+
+            public override void Dispose()
+            {
+                if (pipe != null)
+                    pipe.Dispose();
+                if (process != null)
+                    process.Dispose();
+                if (exit != null)
+                    exit.Dispose();
+            }
+        }
+
+        private static async Task<string> ReadServiceAsync(NamedPipeClientStream pipe, TaskCompletionSource<int> started)
+        {
+            var buffer = new byte[4096];
+            string error = null;
+            bool firstChunk = true;
+            while (true)
+            {
+                int count = await pipe.ReadAsync(buffer, 0, buffer.Length);
+                if (count == 0)
+                    return error;
+
+                // A reply starts with a hexadecimal status. Discard text, which can contain profile paths.
+                if (firstChunk && count >= ServiceHexFieldBytes)
+                {
+                    string status = Encoding.Unicode.GetString(buffer, 0, ServiceHexFieldBytes);
+                    uint code;
+                    if (status.StartsWith("0x", StringComparison.Ordinal) &&
+                        uint.TryParse(status.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                    {
+                        int pidOffset = ServiceHexFieldBytes + sizeof(char);
+                        if (code == 0 && count >= pidOffset + ServiceHexFieldBytes)
+                        {
+                            string process = Encoding.Unicode.GetString(buffer, pidOffset, ServiceHexFieldBytes);
+                            int pid;
+                            if (process.StartsWith("0x", StringComparison.Ordinal) &&
+                                int.TryParse(process.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out pid) && pid > 0)
+                                started.TrySetResult(pid);
+                        }
+                        else if (code != 0)
+                            error = "OpenVPN завершился с ошибкой 0x" + code.ToString("X8") + ".";
+                    }
+                }
+                firstChunk = pipe.IsMessageComplete;
+            }
+        }
+
+        private static uint FindInteractiveService()
+        {
+            using (var query = new ManagementObjectSearcher(
+                "SELECT ProcessId FROM Win32_Service WHERE Name = 'OpenVPNServiceInteractive' AND Started = TRUE"))
+            using (var services = query.Get())
+            {
+                foreach (ManagementObject service in services)
+                {
+                    using (service)
+                    {
+                        uint processId = (uint)service["ProcessId"];
+                        if (processId != 0)
+                            return processId;
+                    }
+                }
+            }
+            throw new OpenVpnSessionException("На стенде должна работать служба OpenVPN Interactive Service.");
+        }
+
+        internal static IPv4Route[] CheckBaseline(IPv4Route[] routes)
+        {
+            var gateways = routes.Where(route => route.Mask == EntireIPv4 && route.NextHop != 0).ToArray();
+            if (gateways.Length == 0)
+                throw new OpenVpnSessionException("Для стенда нужен исходный шлюз IPv4.");
+            if (HasTunnelRoutes(routes, gateways))
+                throw new OpenVpnSessionException("В таблице IPv4 уже есть маршруты, которые может затронуть OpenVPN.");
+            return gateways;
+        }
+
+        internal static void VerifyCleanup(IPv4Route[] baseline, IPv4Route[] gateways, RoutingTunnel[] tunnels, IPv4Route[] routes)
+        {
+            // Windows owns the physical default routes and may replace them while we stop the VPN.
+            bool tunnelRoutesRemain = routes.Any(route => tunnels.Any(tunnel => tunnel.Index == route.InterfaceIndex &&
+                !baseline.Any(previous => SameRoute(route, previous))));
+            if (HasTunnelRoutes(routes, gateways) || tunnelRoutesRemain || tunnels.Any(tunnel => !tunnel.IsRestored()))
+                throw new OpenVpnSessionException("Не удалось подтвердить восстановление маршрутов IPv4 и DNS.");
+        }
+
+        private static bool SameRoute(IPv4Route first, IPv4Route second)
+        {
+            return first.Destination == second.Destination && first.Mask == second.Mask &&
+                first.InterfaceIndex == second.InterfaceIndex && first.NextHop == second.NextHop && first.Metric1 == second.Metric1;
+        }
+
+        private static bool HasTunnelRoutes(IPv4Route[] routes, IPv4Route[] gateways)
+        {
+            // def1 uses two /1 routes and can pin a transport endpoint via an original gateway.
+            return routes.Any(route => route.Mask == HalfMask ||
+                (route.Mask == uint.MaxValue && gateways.Any(gateway =>
+                    gateway.InterfaceIndex == route.InterfaceIndex && gateway.NextHop == route.NextHop)));
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint processId);
+    }
+}

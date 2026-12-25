@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="84" height="84" viewBox="0 0 84 84"><defs>
+<linearGradient id="edge" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="#bffbff"/><stop offset=".27" stop-color="#71c7ff"/><stop offset=".69" stop-color="#3068fe"/><stop offset="1" stop-color="#3822b7"/></linearGradient>
+<linearGradient id="azure" x1=".35" y1="0" x2=".6" y2="1"><stop stop-color="#38c6ff"/><stop offset=".47" stop-color="#0088ff"/><stop offset="1" stop-color="#3041e8"/></linearGradient>
+<linearGradient id="gloss" x1="0" y1="0" x2="1" y2=".7"><stop stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="#dfffff" stop-opacity=".02"/></linearGradient>
+<linearGradient id="lime" x2=".25" y2="1"><stop stop-color="#6af095"/><stop offset=".9" stop-color="#18b74e"/></linearGradient>
+<filter id="sh"><feDropShadow dx="0" dy="2" stdDeviation="2.1" flood-color="#18377a" flood-opacity=".28"/></filter></defs>
+<g filter="url(#sh)"><path fill="url(#edge)" d="M37 3Q40 2 43 3L69 13Q74 15 74 20V35Q74 61 43 78Q40 80 37 78Q6 61 6 35V20Q6 15 11 13Z"/>
+<path stroke="url(#gloss)" fill="url(#azure)" d="M38 8Q40 7 42 8L66 17Q69 18 69 21V35Q69 58 42 73Q40 74 38 73Q11 58 11 35V21Q11 18 14 17Z"/>
+<path fill="url(#gloss)" opacity=".55" d="M40 7L14 17Q11 18 11 21V35Q11 58 40 74Z"/>
+<path fill="#fff" opacity=".16" d="M40 7L66 17Q69 18 69 21V26Q35 22 13 46Q11 41 11 35V21Q11 18 14 17Z"/>
+<g fill="white" filter="url(#sh)"><path d="M40 23a8.6 8.6 0 0 1 4.1 16.2L46 50Q46.4 53 43.5 53H36.5Q33.6 53 34 50L35.9 39.2A8.6 8.6 0 0 1 40 23Z"/></g></g>
+<g filter="url(#sh)"><circle cx="64" cy="61" r="15" fill="url(#lime)" stroke="white" stroke-width="2.5"/><path d="M57 61L62 66 71 56" stroke="white" fill="none" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"/></g>
+</svg>

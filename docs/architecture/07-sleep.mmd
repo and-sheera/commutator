@@ -1,0 +1,25 @@
+flowchart TB
+  a["Защищённый сеанс"] --> s["Системный Suspend<br/>Закрыть доступ приложений через WFP"]
+  s --> keep["Сохранить OpenVPN, Mihomo, FakeIP<br/>и перехват DNS"]
+  keep --> wake{"Какая сеть после<br/>пробуждения?"}
+  wake -->|Нет сети| wait["Ждать с закрытым доступом"]
+  wait -->|Сеть вернулась| wake
+  wake -->|Другая| newSession["Перезапустить сеанс под WFP<br/>Повторить общий запуск"]
+  wake -->|Прежняя| verify["Сверить сеть, TUN и маршруты<br/>Сохранить работающие процессы"]
+  verify --> direct["Напрямую<br/>Открыть после проверки маршрутов"]
+  verify --> v1["Работа · проверить TAP,<br/>маршруты и путь DNS"]
+  verify --> v2["Личный · проверить<br/>маршруты и путь DNS"]
+  v1 -->|Готов| w["Открыть Работу"]
+  v2 -->|Готов| p["Открыть Личный"]
+  v1 -->|Не готов| retry["Ждать только этот VPN<br/>Сохранить прежние запреты DNS"]
+  v2 -->|Не готов| retry
+  class a,keep,verify main
+  class s,wait,retry guard
+  class direct directPath
+  class v1,w workPath
+  class v2,p personalPath
+  classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
+  classDef workPath fill:#e5f0ff,stroke:#2364b4,color:#123d75
+  classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
+  classDef personalPath fill:#f2eaff,stroke:#8152b3,color:#512888
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305
