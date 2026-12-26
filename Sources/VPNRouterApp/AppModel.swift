@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import Security
 import ServiceManagement
@@ -21,6 +22,8 @@ final class AppModel: ObservableObject {
     /// empty, not known to be: every route read «VPN удалён» and the window
     /// asked to add a VPN that was there all along.
     @Published private(set) var statusLoaded = false
+    enum InitialLoad { case waiting, slow, finished }
+    @Published private(set) var initialLoad = InitialLoad.waiting
     @Published var settings: RouterSettings
     /// «Маршруты» as edited; only «Применить» turns it into settings.
     @Published var routing: RoutingDraft
@@ -68,7 +71,9 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String? {
         didSet { if errorMessage != nil { dismissedError = nil } }
     }
-    @Published var systemComponentMessage: String?
+    @Published var systemComponentMessage: String? {
+        didSet { if systemComponentMessage != nil { finishInitialLoad() } }
+    }
     @Published var pendingUnsafe: PendingUnsafeProfile?
     @Published private(set) var diagnosticsInfo: Diagnostics?
     /// Ping by server endpoint, so a refreshed list keeps what was measured.
@@ -152,6 +157,7 @@ final class AppModel: ObservableObject {
             routing = RoutingDraft(settings: RouterSettings())
             parked = ParkedRules()
             fillDemo()
+            initialLoad = .finished
             return
         }
         let defaults = UserDefaults.standard
@@ -169,6 +175,25 @@ final class AppModel: ObservableObject {
         parked = kept
         routing = RoutingDraft(settings: stored, parked: kept.texts)
         Task { await bootstrap() }
+        // A silent XPC connection must release the UI before Slint's ten-second deadline.
+        Task { [weak self] in
+            try await Task.sleep(for: .seconds(3))
+            guard self?.initialLoad == .waiting else { return }
+            self?.initialLoad = .slow
+            try await Task.sleep(for: .seconds(6))
+            self?.finishInitialLoad()
+        }
+    }
+
+    private func finishInitialLoad() {
+        if initialLoad != .finished { initialLoad = .finished }
+    }
+
+    func waitForInitialLoad() async {
+        guard initialLoad != .finished else { return }
+        // Filter before bridging to AsyncSequence so a slow-to-finished change
+        // in one run loop turn cannot drop the final value.
+        for await _ in $initialLoad.first(where: { $0 == .finished }).values { return }
     }
 
     private static let parkedKey = "simple-parked"
@@ -204,7 +229,7 @@ final class AppModel: ObservableObject {
         )
         report = ConnectionReport(
             cloudflare: .init(ip: "203.0.113.24", country: "NL", city: "Amsterdam", org: "AS64500 Example Hosting", interface: "utun5", milliseconds: 48),
-            yandex: .init(ip: "198.51.100.17", country: "RU", city: "Москва", org: "AS64501 Домашний провайдер", interface: "en0", milliseconds: 12)
+            domestic: .init(result: .init(ip: "198.51.100.17", country: "RU", city: "Москва", org: "AS64501 Домашний провайдер", interface: "en0", milliseconds: 12))
         )
     }
 
@@ -933,8 +958,8 @@ final class AppModel: ObservableObject {
         checking = true
         probeTask = Task {
             async let cloudflare = NetworkProbes.echo(NetworkProbes.cloudflareCheck)
-            async let yandex = NetworkProbes.echo(NetworkProbes.yandexCheck)
-            let result = await ConnectionReport(cloudflare: cloudflare, yandex: yandex)
+            async let domestic = NetworkProbes.domesticEcho()
+            let result = await ConnectionReport(cloudflare: cloudflare, domestic: domestic)
             guard generation == probeGeneration else { return }
             checking = false
             report = result
@@ -1324,6 +1349,7 @@ final class AppModel: ObservableObject {
 
     private func syncConfiguration() async {
         syncedToDaemon = await sendSettings()
+        finishInitialLoad()
     }
 
     /// nil means the daemon stored the configuration and returned fresh status.
@@ -1476,6 +1502,7 @@ final class AppModel: ObservableObject {
                     observeCheckPath()
                 } catch {
                     syncedToDaemon = false
+                    finishInitialLoad()
                     observedActiveVPN = false
                     probeTask?.cancel()
                     probeGeneration += 1
@@ -1490,7 +1517,12 @@ final class AppModel: ObservableObject {
     private func notifyTransitions(from old: RouterStatus?, to new: RouterStatus) {
         // One notice per change of protection, the reason in its body: a notice
         // per tunnel phase used to post five for a single «Включить».
+        #if MIHOMO_UNIFIED
+        guard let old, new.shouldNotify(after: old) else { return }
+        if new.protection == .protected, new.tunnels.isEmpty { return }
+        #else
         guard let old, old.protection != new.protection, new.protection != .starting else { return }
+        #endif
         notify("VPN: " + new.protection.russianTitle.lowercased(), new.summary(settings))
     }
 

@@ -354,7 +354,7 @@ namespace Commutator
             {
                 var lane = active == null || policy == null ? null : policy.ForName(question.Name);
                 if (active != null) grant = active.Grant(lane);
-                if (active == null ||
+                if (active == null || (blockedFallback != null && lane == blockedFallback) ||
                     grant == null || MovingName(question.Name) ||
                     BlockedName(policy, blockedIds, question.Name))
                 {
@@ -398,12 +398,28 @@ namespace Commutator
             internal string[] Dns;
         }
 
+        private RoutingDirections engineSettings;
+        private RoutingDirection blockedFallback;
+
         private object[] Inputs(VpnProfiles profiles, RoutingDirections settings, CancellationToken stop, RoutingUpdates updates = null)
         {
             if (settings.Unassigned != null || !settings.TunnelProfiles.Any())
                 throw new MihomoPlanException("Выберите VPN для включённых направлений.");
             configured = settings;
-            policy = new RoutingPolicy(settings, profile => taps.ContainsKey(profile) ? taps[profile].Rules : DirectionRules.Empty);
+            // After a common restart there is no TAP for disabled Work. Keep its
+            // saved rules and any PUSH still known in this session ahead of MATCH.
+            var visible = settings.Visible;
+            engineSettings = visible.WithBlockedRules();
+            var blockedWork = visible.DisabledWork;
+            var blockedPersonal = visible.DisabledPersonal;
+            policy = new RoutingPolicy(engineSettings, profile =>
+            {
+                DirectionRules saved;
+                if (blockedWork != null && profile == blockedWork.Profile)
+                    return updates != null && updates.ServerRules.TryGetValue(profile, out saved) ? saved : DirectionRules.Empty;
+                return taps.ContainsKey(profile) ? taps[profile].Rules : DirectionRules.Empty;
+            });
+            blockedFallback = blockedPersonal == null ? null : policy.Fallback;
             var result = new List<object>();
             var prepared = new Dictionary<string, PreparedMihomoProfile>();
             var subscriptions = new Dictionary<string, XraySubscription>();
@@ -427,6 +443,12 @@ namespace Commutator
                 if (profile == RoutingDirections.Direct && lane != policy.Fallback && domains.Length + networks.Length == 0) continue;
                 string key = "lane-" + result.Count;
                 monitorRoutes[key] = lane;
+                if (lane != null && ((blockedWork != null && lane.Id == blockedWork.Id) ||
+                    (blockedPersonal != null && lane.Id == blockedPersonal.Id)))
+                {
+                    result.Add(new { kind = "blocked", domains, networks, dns = Array.Empty<string>() });
+                    continue;
+                }
                 if (profile == RoutingDirections.Direct)
                 {
                     string kind = lane != null && lane == policy.LocalNames ? "local" : "direct";
@@ -996,7 +1018,8 @@ namespace Commutator
 
         private void ReportUnified(RoutingUpdates updates, RoutingDirections settings, bool ready, Action<string, string[]> status)
         {
-            var enabled = settings.Items.Where(d => d.Enabled).ToArray();
+            updates.ReportedSwitches = settings.Switches;
+            var enabled = (updates.ReportedSwitches ?? settings).Items.Where(d => d.Enabled).ToArray();
             updates.Degraded = !ready || blockedIds.Count != 0;
             updates.Health = enabled.ToDictionary(d => d.Id, d => blockedIds.Contains(d.Id)
                 ? DirectionHealth.Blocked : ready ? DirectionHealth.Ready :

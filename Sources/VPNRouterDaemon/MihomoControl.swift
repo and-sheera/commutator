@@ -200,6 +200,76 @@ struct MihomoHistory {
     }
 }
 
+/// Time spent waiting for a manually restarted OpenVPN while the network is awake.
+struct MihomoOpening {
+    private var remaining: TimeInterval = 30
+    private var since: TimeInterval?
+
+    init(now: TimeInterval, paused: Bool) { since = paused ? nil : now }
+
+    mutating func pause(at now: TimeInterval) {
+        if let since { remaining -= max(0, now - since) }
+        since = nil
+    }
+
+    mutating func resume(at now: TimeInterval) {
+        if since == nil { since = now }
+    }
+
+    func pending(at now: TimeInterval) -> Bool {
+        remaining > max(0, now - (since ?? now))
+    }
+}
+
+/// Fast failures end a single attempt. Once the second TXT has started, either
+/// answer can succeed until the common deadline. A stale round cannot settle a new one.
+struct MihomoDNSRound {
+    let token = UUID()
+    private var inFlight = 1
+    private var sentSecond = false
+
+    mutating func startSecond() -> Bool {
+        guard !sentSecond, inFlight == 1 else { return false }
+        sentSecond = true
+        inFlight += 1
+        return true
+    }
+
+    mutating func receive(success: Bool, expired: Bool) -> Bool? {
+        guard inFlight > 0 else { return nil }
+        if expired || success {
+            inFlight = 0
+            return !expired
+        }
+        inFlight -= 1
+        return inFlight == 0 ? false : nil
+    }
+}
+
+/// A surviving utun proves a local path, not that the peer has replied since wake.
+struct MihomoWake {
+    private var pending = Set<String>()
+    private var baseline = [String: UInt64]()
+
+    mutating func begin(_ ids: Set<String>) {
+        pending = ids
+        baseline.removeAll()
+    }
+
+    func waiting(_ id: String) -> Bool { pending.contains(id) }
+
+    mutating func confirm(_ id: String) {
+        pending.remove(id)
+        baseline[id] = nil
+    }
+
+    mutating func sample(_ id: String, incoming: UInt64) {
+        guard pending.contains(id) else { return }
+        if let old = baseline[id], incoming > old { confirm(id) }
+        else { baseline[id] = incoming }
+    }
+}
+
 struct MihomoSession {
     let control: MihomoControl
     let device: String
@@ -216,18 +286,69 @@ struct MihomoSession {
     let order: [String]
     let tunnelByLane: [String: String]
     let probe: String
+    var engineEndpoints = Set<String>()
     var monitor = MihomoCounters()
     var transport = [String: MihomoHistory]()
     var retryDNS = [String: Date]()
-    var scheduledDNS = [String: UUID]()
+    var scheduledDNS = [String: MihomoDNSRound]()
+    var wake = MihomoWake()
     var closed = Set<String>()
     var paused = false
+    var needsNewPlan = false
     var lastTick = Date()
     var lastControl = Date()
-    var unavailable: Set<String> { Set(closed.compactMap { gates[$0] }).union(retryDNS.keys) }
+    var disabled = Set<String>()
+    var opening = [String: MihomoOpening]()
+    var unavailable: Set<String> { Set(closed.compactMap { gates[$0] }).union(retryDNS.keys).union(disabled) }
+
+    enum PushAction { case wait, unchanged, updateWork, replace }
+
+    func pushAction(_ id: String, device: String?, received: PushedOptions, connected: Bool) -> PushAction {
+        guard connected, let device, let old = initialPush[id] else { return .wait }
+        let gate = gates[device]
+        let wasBound = gates.values.contains { tunnelByLane[$0] == id }
+        if needsNewPlan || (wasBound && gate.flatMap({ tunnelByLane[$0] }) != id) ||
+            old.dns != received.dns { return .replace }
+        if Self.samePolicy(old, received) { return .unchanged }
+        return gate == "lane-0" && workRules != nil ? .updateWork : .replace
+    }
+
+    // Match by tunnel, since reconnecting can change both utun and selector.
+    func missingRequiredDNS(_ id: String, received: PushedOptions, fallback: [String]) -> Bool {
+        gates.values.contains { tunnelByLane[$0] == id } &&
+            !(received.dns + fallback).contains { IPAddress($0)?.family == .v4 }
+    }
+
+    var retryByTunnel: [String: Date] {
+        var due = [String: Date]()
+        for (lane, date) in retryDNS {
+            if let id = tunnelByLane[lane] { due[id] = date }
+        }
+        return due
+    }
+
+    func acceptsDNS(_ lane: String) -> Bool {
+        !paused && checks.contains(lane) && !disabled.contains(lane) &&
+            !closed.contains(where: { gates[$0] == lane })
+    }
+
+    func pendingDNS(_ lane: String, token: UUID) -> Bool {
+        scheduledDNS[lane]?.token == token && acceptsDNS(lane)
+    }
+
+    mutating func disable(_ lane: String) {
+        if let id = tunnelByLane[lane] { wake.confirm(id) }
+        disabled.insert(lane)
+        scheduledDNS[lane] = nil
+        retryDNS[lane] = nil
+        for (device, target) in gates where target == lane { closed.insert(device) }
+    }
 
     var allowedDNS: [String: [String]] {
-        vpnDNS.filter { !closed.contains($0.key) }
+        vpnDNS.filter { entry in
+            guard let lane = gates[entry.key] else { return false }
+            return !closed.contains(entry.key) && !disabled.contains(lane)
+        }
     }
 
     // Only fixed classifications and generated lane identifiers leave the pipe.
@@ -236,14 +357,27 @@ struct MihomoSession {
               let lane = text[range].range(of: #"lane-[0-9]+"#, options: .regularExpression),
               let error = text.range(of: " error: ", range: range.upperBound..<text.endIndex) else { return nil }
         let message = text[error.upperBound...].lowercased()
-        let timeout = message.contains("timeout") || message.contains("deadline exceeded") || message.contains("timed out")
-        let dns = message.contains("dns resolve failed") || message.contains("all dns requests failed") || message.hasPrefix("lookup ")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"")))
+        let dns = message.contains("resolve failed") || message.contains("all dns requests failed") || message.hasPrefix("lookup ")
+        let timeout = message == "timeout" || message.hasPrefix("timeout ") || message.hasSuffix(" timeout") ||
+            message.contains("deadline exceeded") || message.contains("timed out")
         let reason: String
-        if message.contains("servfail") { reason = "DNS · ошибка сервера (SERVFAIL)" }
+        var check = false
+        if message.contains("server failure: servfail") {
+            reason = "DNS · ошибка сервера (SERVFAIL)"
+            check = true
+        } else if message.contains("server failure: refused") { reason = "DNS · запрос отклонён (REFUSED)" }
+        else if message.hasSuffix("nxdomain") || message.hasSuffix("no such host") { reason = "DNS · имя не найдено" }
         else if message.contains("couldn't find ip") { reason = "DNS · нет IP-адреса" }
-        else if timeout { reason = dns ? "DNS · тайм-аут" : "Нет ответа" }
-        else { reason = dns ? "Сбой DNS" : "Не удалось подключиться" }
-        return (String(text[lane]), reason, dns && timeout)
+        else if message.contains("permission denied") || message.contains("operation not permitted") {
+            reason = dns ? "DNS · доступ запрещён" : "Доступ запрещён"
+        } else if timeout {
+            reason = dns ? "DNS · тайм-аут" : "Нет ответа"
+            check = dns
+        } else if message.contains("connection refused") || message == "refused" {
+            reason = dns ? "DNS · соединение отклонено" : "Соединение отклонено"
+        } else { reason = dns ? "DNS · причина не уточнена" : "Не удалось подключиться" }
+        return (String(text[lane]), reason, check)
     }
 
     static func dnsChange(_ old: [String], _ new: [String]) -> String {

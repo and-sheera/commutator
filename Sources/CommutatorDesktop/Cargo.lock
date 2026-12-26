@@ -758,6 +758,7 @@ dependencies = [
  "base64",
  "commutator-routing",
  "i-slint-backend-testing",
+ "i-slint-core",
  "serde",
  "serde_json",
  "slint",

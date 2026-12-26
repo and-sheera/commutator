@@ -140,6 +140,9 @@ private final class DesktopBridge {
             }
             return Reply(release_notes: ReleaseNotes(version: release.version, text: release.notes))
         case "poll", "snapshot":
+            // Share the first XPC poll with the native menu. Before it completes,
+            // desktopServiceReady is false even on a healthy launch.
+            await model.waitForInitialLoad()
             var reply = stateReply()
             if request.view_log == true, model.desktopServiceReady {
                 reply.log = await log()
@@ -377,7 +380,9 @@ private final class DesktopBridge {
             }
         }
         let routes = model.routing.directions.map { direction in
-            let row = route(direction, in: model.routing)
+            var applied = direction
+            if let enabled = status.appliedDirections { applied.enabled = enabled.contains(direction.id) }
+            let row = route(applied, in: model.routing)
             if let item = model.connection(direction.connection), !choices.contains(where: { $0.id == row.vpn }) {
                 choices.append(Choice(id: row.vpn, name: direction.server?.name ?? item.title, parent: item.id.uuidString))
             }
@@ -387,7 +392,8 @@ private final class DesktopBridge {
             EngineProtection(result: $0, recovering_after_sleep: status.recoveringAfterSleep == true)
         }
         return Snapshot(engine_monitor: protection != nil, monitor: model.diagnosticsInfo?.monitor,
-                        protection: protection, phase: status.protection.rawValue, message: status.lastError?.message ?? "",
+                        protection: protection, independent_switches: status.fallbackBlocked != nil,
+                        fallback_blocked: status.fallbackBlocked == true, phase: status.protection.rawValue, message: status.lastError?.message ?? "",
                         running: model.displayedEnabled, can_toggle: model.pendingEnabled == nil,
                         now: Int(Date().timeIntervalSince1970), utc_offset: TimeZone.current.secondsFromGMT(),
                         routes: routes, fallback: model.routing.defaultDirection?.uuidString ?? "", profiles: profiles, choices: choices,
@@ -410,7 +416,8 @@ private final class DesktopBridge {
                             if Calendar.current.isDateInYesterday(date) { return "вчера в " + time }
                             return date.formatted(date: .numeric, time: .shortened)
                         } ?? "",
-                        foreign_check: echo(model.report?.cloudflare), domestic_check: echo(model.report?.yandex),
+                        foreign_check: echo(model.report?.cloudflare),
+                        domestic_check: echo(model.report?.domestic.result, fallback: model.report?.domestic.fallback ?? false),
                         site: model.routeCheck.map { check in
                             SiteCheck(host: check.host, address: check.address, connected: check.connected,
                                       via: model.via(check.interface), milliseconds: check.milliseconds,
@@ -439,23 +446,31 @@ private final class DesktopBridge {
         return UpdateStatus(message: message, phase: phase, version: update.release.version, notes: true)
     }
 
-    private func echo(_ result: EchoResult?) -> ConnectionCheck {
+    private func echo(_ result: EchoResult?, fallback: Bool = false) -> ConnectionCheck {
         if model.checking { return ConnectionCheck(status: "Проверка…") }
         guard model.report != nil else { return ConnectionCheck(status: "Ожидает проверки") }
-        guard let result else { return ConnectionCheck(status: "Нет ответа") }
+        guard let result else { return ConnectionCheck(status: "Нет ответа", fallback: fallback) }
         let status = result.loopback ? "Локальный адрес" : (result.ip == nil ? "Адрес не получен" : "Проверено")
-        return ConnectionCheck(status: status, address: result.ip ?? "",
+        return ConnectionCheck(status: status, fallback: fallback, address: result.ip ?? "",
                                location: [result.country, result.city].compactMap { $0 }.joined(separator: ", "),
                                provider: result.org ?? "", route: model.via(result.interface),
                                duration: "\(result.milliseconds) мс")
     }
 
     private func route(_ direction: Direction, in draft: RoutingDraft) -> Route {
-        let tunnel = model.status.tunnels[direction.id].map { status in
+        var tunnel = model.status.tunnels[direction.id].map { status in
             let blocked = direction.enabled && direction.path != .direct &&
-                model.status.protection == .degraded && status.phase != .connected
+                model.status.protection == .degraded && status.phase != .connected &&
+                status.opening != true && status.confirmingAfterWake != true
             return Tunnel(phase: status.phase.rawValue, message: status.message,
-                          since: Int(status.changedAt.timeIntervalSince1970), outcome: blocked ? "blocked" : nil)
+                          since: Int(status.changedAt.timeIntervalSince1970), outcome: blocked ? "blocked" : nil,
+                          opening: status.opening == true,
+                          traffic: status.confirmingAfterWake == true ? "Восстановление соединения" : nil)
+        }
+        // Direct has no VPN tunnel. Only report it as ready after the daemon admitted this plan.
+        if direction.enabled, direction.path == .direct,
+           let result = model.status.mihomoResult, result == "active" || result == "partial" {
+            tunnel = Tunnel(phase: "connected", message: nil, since: 0, outcome: nil)
         }
         let quota = model.connection(direction.connection)?.xray.map { xray in
             Quota(expires_at: xray.expiresAt.map { Int($0.timeIntervalSince1970) }, used: xray.usedBytes, total: xray.totalBytes)
@@ -687,6 +702,8 @@ private struct Snapshot: Encodable {
     var engine_monitor: Bool
     var monitor: EngineMonitor?
     var protection: EngineProtection? = nil
+    var independent_switches: Bool
+    var fallback_blocked: Bool
     let fixed_routes = true
     /// ProtectionState's raw value; the shell words it as the SwiftUI window does.
     var phase: String
@@ -745,6 +762,7 @@ private struct SiteCheck: Encodable {
 
 private struct ConnectionCheck: Encodable {
     var status: String
+    var fallback = false
     var address = ""
     var location = ""
     var provider = ""
@@ -803,6 +821,8 @@ private struct Tunnel: Codable {
     var message: String?
     var since: Int
     var outcome: String?
+    var opening = false
+    var traffic: String? = nil
 }
 
 private struct Quota: Codable {

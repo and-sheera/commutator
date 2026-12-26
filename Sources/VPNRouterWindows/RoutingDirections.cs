@@ -35,6 +35,43 @@ namespace Commutator
         public readonly string Fallback;
         public readonly RoutingDirection[] Items;
 
+        // Keep the running plan and the rank of closed lanes. The desktop sees
+        // the switches requested by the operator, including both off together.
+        internal volatile RoutingDirections Switches;
+        internal RoutingDirections Visible { get { return Switches ?? this; } }
+
+        internal RoutingDirection DisabledPersonal
+        {
+            get
+            {
+                if (Fallback != "c0de0000-0000-4000-8000-000000000013" && Fallback != "personal" && Fallback != "home")
+                    return null;
+                var row = Items.FirstOrDefault(d => d.Id == Fallback && !d.Enabled);
+                return row != null && row.Profile.Length != 0 && row.Profile != Direct ? row : null;
+            }
+        }
+
+        internal RoutingDirection DisabledWork
+        {
+            get
+            {
+                var work = Items.FirstOrDefault();
+                return work != null && !work.Enabled && work.Id != Fallback &&
+                    (work.Id == "c0de0000-0000-4000-8000-000000000011" || work.Id == "work") &&
+                    work.Profile.EndsWith(".ovpn", StringComparison.OrdinalIgnoreCase) &&
+                    !TunnelProfiles.Contains(work.Profile, StringComparer.OrdinalIgnoreCase) ? work : null;
+            }
+        }
+
+        internal RoutingDirections WithBlockedRules()
+        {
+            var work = DisabledWork;
+            var personal = DisabledPersonal;
+            if (work == null && personal == null) return this;
+            return new RoutingDirections(Fallback, Items.Select(d => d != work && d != personal ? d :
+                new RoutingDirection(d.Id, d.Name, true, d.Profile, d.RuleText, d.BlockWhenDown)).ToArray());
+        }
+
         public RoutingDirections(string fallback, RoutingDirection[] items)
         {
             Fallback = fallback ?? "";
@@ -219,6 +256,19 @@ namespace Commutator
             }
         }
 
+        // A disabled native proxy is still loaded until this plan is retired.
+        // Profile or subscription edits must invalidate its cached credentials.
+        internal IEnumerable<string> LoadedProfiles
+        {
+            get
+            {
+                var visible = Visible;
+                var personal = visible.DisabledPersonal;
+                return personal == null ? visible.TunnelProfiles :
+                    visible.TunnelProfiles.Concat(Items.Where(d => d.Enabled && d.Id == personal.Id).Select(d => d.Profile));
+            }
+        }
+
         public string Classify(string name)
         {
             var direction = new RoutingPolicy(this, profile => DirectionRules.Empty).ForName(name);
@@ -231,7 +281,7 @@ namespace Commutator
         }
     }
 
-    internal enum DirectionHealth { Connecting, Guarded, Pending, Ready, DnsUnavailable, Blocked, DirectFallback, Failed }
+    internal enum DirectionHealth { Connecting, Guarded, Pending, Ready, DnsUnavailable, Blocked, DirectFallback, Failed, Recovering, Opening }
     internal enum RoutingHealth { Initial, Offline, Off, Starting, Connected, Partial, Disconnected, Stopping, Cleanup, Failed }
 
 #if MIHOMO_TEST
@@ -268,12 +318,58 @@ namespace Commutator
 #endif
     internal sealed partial class RoutingUpdates
     {
+        internal static bool OpeningDirections(IEnumerable<DirectionHealth> states)
+        {
+            return states.Contains(DirectionHealth.Opening) &&
+                states.All(h => h == DirectionHealth.Opening || h == DirectionHealth.Ready);
+        }
+
 #if MIHOMO_TEST
         public readonly EndpointRetries EndpointRetries = new EndpointRetries();
 #endif
         // A settings replacement and admission of a verified generation must
         // have a single order, just like BeginSession and EndSession.
         private volatile RoutingDirections current;
+        internal void ApplyDirections(RoutingDirections next)
+        {
+            Action closeSelector = null;
+            lock (sessionGate)
+            {
+                var previous = current.Visible;
+                bool sameRules = previous.WithBlockedRules().SameMihomoPlan(next.WithBlockedRules());
+                if (previous.SameMihomoPlan(next) && sameRules)
+                {
+                    previous.UpdateLabels(next);
+                    return;
+                }
+                if (sameRules && !Stopping && GuardConfirmed && Session != null)
+                {
+                    try
+                    {
+                        if (!Session.SwitchDirections(current, next, out closeSelector)) Current = next;
+                    }
+                    catch (Exception error)
+                    {
+                        // The saved edit still applies. Withdraw the full publication
+                        // if WFP cannot confirm the narrower one.
+                        if (error is GuardReadbackException) GuardConfirmed = false;
+                        Trace("WFP · не удалось переключить направление · " + RoutingJournal.Error(error));
+                        Current = next;
+                    }
+                }
+                else Current = next;
+            }
+            // A native proxy has no TAP grant. Confirm REJECT and retire its
+            // TCP/UDP flows before returning, without holding sessionGate.
+            if (closeSelector == null) return;
+            try { closeSelector(); }
+            catch (Exception error)
+            {
+                Current = next;
+                Trace("Mihomo · не подтверждена блокировка направления · " + RoutingJournal.Error(error));
+            }
+        }
+
         public RoutingDirections Current
         {
             get { return current; }
@@ -297,6 +393,7 @@ namespace Commutator
             }
         }
         public volatile RoutingDirections Applied;
+        internal volatile RoutingDirections ReportedSwitches;
         public readonly TaskCompletionSource<bool> InitialPolicy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly DnsDiagnostics Diagnostics = new DnsDiagnostics();
         internal RoutingDns Dns;

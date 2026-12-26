@@ -254,8 +254,9 @@ pub(crate) mod windows {
 
         pub(crate) fn copy(p: &TrayPanel, w: &DesktopWindow, t: &Tray) {
             p.set_online(t.get_online());
-            p.set_status(t.get_status());
-            p.set_summary(w.get_summary());
+            p.set_startup(w.get_startup());
+            p.set_headline(w.get_banner_headline());
+            p.set_summary(w.get_banner_summary());
             p.set_state(t.get_state());
             p.set_running(t.get_running());
             p.set_can_toggle(t.get_can_toggle());

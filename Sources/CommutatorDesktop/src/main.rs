@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // SAFETY: Set this process-local option before starting Slint or any worker threads.
         unsafe { std::env::set_var("SLINT_NO_MUDA", "1") };
         let bridge = windows::Bridge::new();
-        commutator_desktop::run(bridge, move || instance.take_signal())?;
+        commutator_desktop::run(bridge, move |notify| instance.listen(notify))?;
     }
     Ok(())
 }

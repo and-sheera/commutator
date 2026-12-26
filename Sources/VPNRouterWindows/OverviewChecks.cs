@@ -65,7 +65,14 @@ namespace Commutator
         private async Task<Report> RunAsync(CancellationToken stop = default(CancellationToken))
         {
             var foreign = Task.Run(() => Check(new Uri("https://cloudflare.com/cdn-cgi/trace"), true, stop), stop);
-            var domestic = Task.Run(() => Check(new Uri("https://yandex.ru/internet/api/v0/ip"), false, stop), stop);
+            var domestic = Task.Run(() =>
+            {
+                var primary = Check(new Uri("https://whatismyip.ru/api/ip"), false, stop);
+                if (primary.address.Length != 0) return primary;
+                var backup = Check(new Uri("https://curlmyip.ru/ip"), false, stop);
+                backup.fallback = true;
+                return backup;
+            }, stop);
             await Task.WhenAll(foreign, domestic).ConfigureAwait(false);
             return new Report(foreign.Result, domestic.Result, DateTime.Now.ToString("HH:mm"));
         }
@@ -80,7 +87,10 @@ namespace Commutator
             string body = response.Body;
             string country = trace ? TraceField(body, "loc=") : "";
             IPAddress ip;
-            if (!IPAddress.TryParse(trace ? TraceField(body, "ip=") : body.Trim().Trim('"'), out ip))
+            string address = trace ? TraceField(body, "ip=") : body.Trim();
+            // .NET also accepts integers and shortened IPv4 addresses such as "404".
+            if (!IPAddress.TryParse(address, out ip) ||
+                (ip.AddressFamily == AddressFamily.InterNetwork && ip.ToString() != address))
                 return new Result("Адрес не получен") { duration = duration };
 
             bool loopback = IPAddress.IsLoopback(ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip);
@@ -135,7 +145,8 @@ namespace Commutator
 
         private static Response Fetch(Uri uri, CancellationToken stop)
         {
-            string timeout = uri.Host == "ipinfo.io" ? "5" : "8";
+            // Split the eight-second domestic check between its two endpoints.
+            string timeout = uri.Host == "ipinfo.io" ? "5" : uri.Host == "cloudflare.com" ? "8" : "4";
             // Windows curl supplies the actual endpoints and uses the system TLS stack.
             // Ignore user curl settings so they cannot change the probe's output or routing.
             var options = new ProcessStartInfo
@@ -208,6 +219,7 @@ namespace Commutator
                 address = location = provider = duration = route = "";
             }
             public string status { get; private set; }
+            public bool fallback { get; set; }
             public string address { get; set; }
             public string location { get; set; }
             public string provider { get; set; }

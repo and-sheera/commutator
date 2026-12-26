@@ -14,24 +14,16 @@ func renderMenuBar(_ source: UnsafePointer<CChar>) {
 
 private struct PanelSnapshot: Decodable {
     struct Direction: Decodable, Identifiable {
-        let id, name, detail, warning: String
+        let id, name, detail, warning, effect: String
         let enabled, usable, direct, fallback, failed: Bool
     }
 
-    let visible, online, running, canToggle, canEdit, addVPN, modal, checks, checking: Bool
-    let state, status, summary, error, update, checkTitle, checkedAt, foreign, domestic: String
+    let visible, startup, online, running, canToggle, canEdit, addVPN, modal, checks, checking: Bool
+    let state, status, headline, summary, error, update, checkTitle, checkedAt, foreign, domestic: String
     let directions: [Direction]
 
     var protection: ProtectionState {
         state == "transition" ? .starting : ProtectionState(rawValue: state) ?? .error
-    }
-
-    var title: String {
-        switch protection {
-        case .protected: "VPN включён"
-        case .off: "VPN выключен"
-        default: status
-        }
     }
 }
 
@@ -50,7 +42,8 @@ private final class SlintMenuBar: NSObject, ObservableObject {
     private let popover = NSPopover()
 
     func render(_ data: Data) {
-        guard let next = try? JSONDecoder().decode(PanelSnapshot.self, from: data), next.visible else {
+        guard let next = try? JSONDecoder().decode(PanelSnapshot.self, from: data), next.visible,
+              !next.startup || (UserDefaults.standard.object(forKey: "showsMenuBarExtra") as? Bool ?? true) else {
             // Never leave an old green status visible after a malformed snapshot.
             popover.performClose(nil)
             if let item { NSStatusBar.system.removeStatusItem(item) }
@@ -66,8 +59,9 @@ private final class SlintMenuBar: NSObject, ObservableObject {
             item?.button?.action = #selector(togglePanel)
         }
         guard let button = item?.button else { return }
-        button.toolTip = "Коммутатор · \(next.status)"
-        button.setAccessibilityLabel("Коммутатор, \(next.status)")
+        let status = next.startup ? next.summary : next.status
+        button.toolTip = "Коммутатор · \(status)"
+        button.setAccessibilityLabel("Коммутатор, \(status)")
         guard changed || button.image == nil else { return }
         let symbol = NSImage(named: NSImage.Name(next.protection.menuBarSymbol))
             ?? NSImage(systemSymbolName: "network", accessibilityDescription: next.status)
@@ -105,22 +99,15 @@ private final class SlintMenuBar: NSObject, ObservableObject {
 @MainActor
 private struct QuickPanel: View {
     @ObservedObject var menu: SlintMenuBar
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: PanelPalette { PanelPalette(scheme: colorScheme) }
 
     var body: some View {
         if let state = menu.snapshot {
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Image(systemName: icon(state.protection))
-                        .font(.largeTitle)
-                        .foregroundStyle(state.protection.leverColor ?? .secondary)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading) {
-                        Text(state.title).font(.headline)
-                        Text(state.online ? "Коммутатор" : "Состояние защиты неизвестно")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if state.online {
+                MenuStatusBanner(protection: state.startup ? .starting : state.protection,
+                                 headline: state.headline, summary: state.summary, startup: state.startup) {
+                    if state.online && !state.startup && (!state.addVPN || state.running) {
                         Toggle("VPN", isOn: Binding(get: { state.running }, set: {
                             menu.send(.init(op: "power", enabled: $0))
                         }))
@@ -128,45 +115,47 @@ private struct QuickPanel: View {
                         .disabled(!state.canToggle)
                     }
                 }
-                .help(state.summary)
-                .padding()
                 Divider()
-                ViewThatFits(in: .vertical) {
-                    contents(state).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { contents(state) }
+                if state.startup {
+                    MenuLoadingRows()
+                } else {
+                    ViewThatFits(in: .vertical) {
+                        contents(state).fixedSize(horizontal: false, vertical: true)
+                        ScrollView { contents(state) }
+                    }
+                    .frame(maxHeight: 390)
                 }
-                .frame(maxHeight: 390)
                 Divider()
                 HStack {
                     Button("Открыть Коммутатор…") { menu.send(.init(op: "open", page: -1)) }
                     Spacer()
                     Button("Настройки…") { menu.send(.init(op: "open", page: 3)) }.buttonStyle(.link)
                     Menu {
-                        Button("Маршруты") { menu.send(.init(op: "open", page: 1)) }
-                        Button("Диагностика") { menu.send(.init(op: "open", page: 4)) }
+                        Button("Маршруты", systemImage: "arrow.triangle.branch") { menu.send(.init(op: "open", page: 1)) }
+                        Button("Диагностика", systemImage: "waveform.path.ecg.rectangle") { menu.send(.init(op: "open", page: 4)) }
                         Divider()
-                        Button("Выйти") { menu.send(.init(op: "exit")) }
+                        Button("Выйти", systemImage: "power") { menu.send(.init(op: "exit")) }
                     } label: { Label("Ещё", systemImage: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).labelsHidden().fixedSize()
                 }
                 .padding()
+                .background(palette.card)
             }
             .toggleStyle(.switch)
             .controlSize(.small)
             .frame(width: 340)
+            .background(palette.canvas)
+            .tint(palette.accent)
         }
     }
 
     private func contents(_ state: PanelSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if !state.error.isEmpty {
-                Label(state.error, systemImage: "xmark.octagon.fill").foregroundStyle(.red)
+                Label(state.error, systemImage: "xmark.octagon.fill").foregroundStyle(palette.error)
                 Button("Скрыть") { menu.send(.init(op: "dismiss")) }
             } else if !state.update.isEmpty {
                 Button(state.update) { menu.send(.init(op: "open", page: 3)) }.disabled(state.modal)
-            }
-            if state.protection == .degraded || state.protection == .error {
-                Text(state.summary).font(.callout)
             }
             ForEach(state.directions) { row in
                 direction(row, state)
@@ -181,20 +170,27 @@ private struct QuickPanel: View {
         }
         .textSelection(.enabled)
         .padding()
+        .background(palette.card)
     }
 
     private func direction(_ row: PanelSnapshot.Direction, _ state: PanelSnapshot) -> some View {
-        HStack {
+        let tint = row.direct ? palette.direct : row.fallback ? palette.personal : palette.work
+        return HStack {
             Image(systemName: row.direct ? "globe" : row.fallback ? "person" : "briefcase")
-                .font(.title3)
-                .foregroundStyle(row.direct ? Color.teal : row.fallback ? .purple : .blue)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 30, height: 30)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(tint.opacity(colorScheme == .dark ? 0.24 : 0.16), lineWidth: 1)
+                }
                 .accessibilityHidden(true)
             VStack(alignment: .leading) {
-                Text(row.name).fontWeight(.medium)
+                Text(row.name).fontWeight(.medium).foregroundStyle(palette.title)
                 Text(state.online ? row.detail : "Состояние неизвестно")
-                    .font(.caption).foregroundStyle(row.failed ? Color.orange : .secondary)
+                    .font(.caption).foregroundStyle(state.online && row.failed ? palette.warning : palette.muted)
                 if state.online && !row.warning.isEmpty {
-                    Text(row.warning).font(.caption).foregroundStyle(.orange)
+                    Text(row.warning).font(.caption).foregroundStyle(palette.warning)
                 }
             }
             Spacer()
@@ -203,6 +199,8 @@ private struct QuickPanel: View {
                     menu.send(.init(op: "direction", id: row.id, enabled: $0))
                 }))
                 .labelsHidden().disabled(!row.usable || !state.canEdit)
+                .tint(palette.toggle)
+                .help(row.effect)
             }
         }
     }
@@ -210,12 +208,12 @@ private struct QuickPanel: View {
     @ViewBuilder private func checks(_ state: PanelSnapshot) -> some View {
         Divider()
         HStack {
-            Text("Как вас видят сайты").fontWeight(.medium)
+            Text("Проверка подключения").fontWeight(.medium).foregroundStyle(palette.title)
             Spacer()
             if state.checking {
                 ProgressView().controlSize(.small)
             } else {
-                Text(state.checkedAt).font(.caption).foregroundStyle(.secondary)
+                Text(state.checkedAt).font(.caption).foregroundStyle(palette.muted)
             }
             Button(state.checkTitle, systemImage: "arrow.clockwise") {
                 menu.send(.init(op: "check"))
@@ -225,16 +223,6 @@ private struct QuickPanel: View {
         }
         LabeledContent("Зарубежные сайты", value: state.foreign)
         LabeledContent("Российские сайты", value: state.domestic)
-    }
-
-    private func icon(_ state: ProtectionState) -> String {
-        switch state {
-        case .protected: "checkmark.shield.fill"
-        case .off: "power"
-        case .starting: "ellipsis.circle"
-        case .degraded: "exclamationmark.triangle.fill"
-        case .error: "xmark.shield.fill"
-        }
     }
 }
 #endif

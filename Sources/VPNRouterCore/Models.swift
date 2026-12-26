@@ -96,6 +96,8 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     /// An address behind the tunnel for the app to ping, filled in by the daemon:
     /// the corporate DNS, for OpenVPN only.
     public var probeAddress: String?
+    public var opening: Bool?
+    public var confirmingAfterWake: Bool?
 
     public init(
         phase: TunnelPhase = .disconnected,
@@ -170,6 +172,9 @@ public struct ConnectionSummary: Codable, Equatable, Identifiable, Sendable {
 public struct RouterStatus: Codable, Equatable, Sendable {
     public var mihomoResult: String?
     public var recoveringAfterSleep: Bool?
+    /// Present only on daemons that keep disabled routes in the Mihomo policy.
+    public var fallbackBlocked: Bool?
+    public var appliedDirections: [UUID]?
     public var protection: ProtectionState
     /// The tunnel of each route that is on and has a VPN, by route id.
     public var tunnels: [UUID: TunnelStatus]

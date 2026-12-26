@@ -128,7 +128,7 @@ private struct MenuBarLabel: View {
                 Image(state.menuBarSymbol)
             }
         }
-        .accessibilityLabel("Коммутатор: \(model.status.protection.russianTitle)")
+        .accessibilityLabel(model.initialLoad == .finished ? "Коммутатор: \(state.russianTitle)" : "Запуск Коммутатора")
     }
 }
 
@@ -196,12 +196,16 @@ extension RouterStatus {
         case .off: return "Трафик идёт без VPN"
         case .starting: return "Подключение VPN…"
         case .protected:
+            if fallbackBlocked == true { return "Остальной трафик заблокирован." }
             guard let rest = settings.activeDefault, rest.path != .direct else { return "Сайты из направлений — по своим VPN, остальной трафик — напрямую" }
             return "Сайты из направлений — по своим VPN, остальной трафик — через «\(rest.name)»"
         case .degraded:
+            if mihomoResult == "blocked" { return "Доступ закрыт для всех направлений." }
             let down = settings.activeDirections.filter { direction in
-                tunnels[direction.id].map { $0.phase != .connected } ?? false
+                tunnels[direction.id].map { $0.phase != .connected && $0.opening != true && $0.confirmingAfterWake != true } ?? false
             }
+            if down.isEmpty, tunnels.values.contains(where: { $0.confirmingAfterWake == true }) { return "Восстановление соединения" }
+            if down.isEmpty, tunnels.values.contains(where: { $0.opening == true }) { return "Подключение направления" }
             guard !down.isEmpty else { return "VPN подключены не полностью" }
             return down.map { direction in
                 "«\(direction.name)»: заблокировано"
@@ -250,17 +254,47 @@ private let linkFormats = "Подходит файл .ovpn (OpenVPN), файл .
 private struct MenuContent: View {
     @ObservedObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: PanelPalette { PanelPalette(scheme: colorScheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            LabeledContent {
-                PowerSwitch(model: model)
-            } label: {
-                Text("Коммутатор").font(.headline)
+            let ready = model.desktopServiceReady
+            let loading = model.initialLoad != .finished
+            let progress = model.initialLoad == .slow ? "Служба отвечает дольше обычного" : "Подключаемся к службе…"
+            MenuStatusBanner(
+                protection: ready ? model.status.protection : (loading ? .starting : .error),
+                headline: ready ? menuHeadline : (loading ? "Запуск Коммутатора" : "Служба недоступна"),
+                summary: ready ? menuSummary : (loading ? progress : "Состояние защиты неизвестно."),
+                startup: loading
+            ) {
+                if ready { PowerSwitch(model: model).frame(width: 60, alignment: .trailing) }
+            }
+
+            if loading {
+                Divider()
+                MenuLoadingRows()
+            } else {
+                menuSections
+            }
+            Divider()
+            HStack {
+                Button("Открыть Коммутатор…") { show(nil) }
+                Spacer()
+                Button("Выйти") { NSApp.terminate(nil) }
             }
             .padding(12)
+            .background(palette.card)
+        }
+        .labeledContentStyle(MenuRowStyle())
+        .frame(width: 340)
+        .background(palette.canvas)
+        .tint(palette.accent)
+    }
 
-            notices
+    private var menuSections: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            notices.padding(.top, 10)
 
             Divider()
             VStack(alignment: .leading, spacing: 8) {
@@ -276,13 +310,14 @@ private struct MenuContent: View {
                 }
             }
             .padding(12)
+            .background(palette.card)
 
             // The connection check in brief: which country foreign and Russian
             // sites see you from. Details are left to the window.
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    header("Как вас видят сайты")
+                    header("Проверка подключения")
                     Spacer()
                     if model.checking {
                         ProgressView().controlSize(.small)
@@ -298,24 +333,49 @@ private struct MenuContent: View {
                         .disabled(model.checking)
                 }
                 seenAs("Зарубежные сайты", model.report?.cloudflare)
-                seenAs("Российские сайты", model.report?.yandex)
+                seenAs("Российские сайты", model.report?.domestic.result)
             }
             .padding(12)
-
-            Divider()
-            HStack {
-                Button("Открыть Коммутатор…") { show(nil) }
-                Spacer()
-                Button("Выйти") { NSApp.terminate(nil) }
-            }
-            .padding(12)
+            .background(palette.card)
         }
-        .labeledContentStyle(MenuRowStyle())
-        .frame(width: 340)
     }
 
     private func header(_ title: String) -> some View {
-        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(palette.title)
+    }
+
+    private var menuHeadline: String {
+        switch model.status.protection {
+        case .protected:
+            let connected = model.settings.activeDirections.compactMap { direction -> UUID? in
+                guard case .vpn(let id) = direction.path,
+                      model.tunnel(of: direction)?.phase == .connected else { return nil }
+                return id
+            }
+            switch Set(connected).count {
+            case 0: return "VPN включён"
+            case 1: return "Подключён один VPN"
+            case 2: return "Оба VPN подключены"
+            case let count: return "Подключено VPN: \(count)"
+            }
+        case .off: return "VPN выключен"
+        case .starting: return "Включаем VPN"
+        case .degraded: return "VPN работает частично"
+        case .error: return "Ошибка"
+        }
+    }
+
+    private var menuSummary: String {
+        switch model.status.protection {
+        case .protected:
+            guard let rest = model.settings.activeDefault, rest.path != .direct else {
+                return "Остальной трафик идёт напрямую."
+            }
+            return "Остальной трафик идёт через «\(rest.name)»."
+        case .starting: return "Ожидаем подтверждения подключения."
+        case .off: return "Трафик идёт напрямую, без VPN."
+        case .degraded, .error: return model.status.summary(model.settings)
+        }
     }
 
     /// What the window says in alerts and its toolbar, as rows in the menu:
@@ -326,12 +386,12 @@ private struct MenuContent: View {
             LabeledContent {
                 Button("Скрыть", action: model.dismissError)
             } label: {
-                Label(error, systemImage: "xmark.octagon.fill").foregroundStyle(.red)
+                Label(error, systemImage: "xmark.octagon.fill").foregroundStyle(palette.error)
             }
             .padding([.horizontal, .bottom], 12)
         } else if let message = model.systemComponentMessage {
             VStack(alignment: .leading) {
-                Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(palette.warning)
                 if let fix = model.componentFix {
                     Button(fix == .install ? "Установить…" : "Открыть настройки", action: model.fixSystemComponent)
                 }
@@ -352,7 +412,7 @@ private struct MenuContent: View {
                 Text(result.country.map(countryName) ?? result.ip ?? "ответили")
                     .textSelection(.enabled)
             } else {
-                Label("нет ответа", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Label("нет ответа", systemImage: "exclamationmark.triangle.fill").foregroundStyle(palette.warning)
             }
         }
     }
@@ -529,7 +589,7 @@ private struct OverviewPage: View {
                 }
                 Section {
                     CheckRow(title: "Зарубежные сайты", result: echo(model.report?.cloudflare, url: NetworkProbes.cloudflareCheck))
-                    CheckRow(title: "Российские сайты", result: echo(model.report?.yandex, url: NetworkProbes.yandexCheck))
+                    CheckRow(title: "Российские сайты", result: echo(model.report?.domestic.result, url: model.report?.domestic.url ?? NetworkProbes.domesticCheck))
                     HStack {
                         TextField("Сайт или IP", text: $checkHost, prompt: Text("site.org"))
                             .labelsHidden()
@@ -560,7 +620,7 @@ private struct OverviewPage: View {
                             .disabled(model.checking)
                     }
                 } footer: {
-                    Note("cloudflare.com и yandex.ru отвечают, с каким адресом вас видят, — так же, как их видит браузер, с VPN и без. Страна, город и провайдер определяются по этому адресу через ipinfo.io. «Проверить сайт» открывает настоящее соединение и показывает, через что оно прошло, по применённым правилам. Какие соединения идут через что прямо сейчас — в «Диагностике», вкладка «Трафик».")
+                    Note("Cloudflare и whatismyip.ru сообщают, какой IP-адрес они видят. Если whatismyip.ru не вернёт внешний IP, запрос уйдёт на curlmyip.ru. Страну, город и провайдера определяет ipinfo.io. «Проверить сайт» открывает настоящее соединение и показывает, через что оно прошло, по применённым правилам. Какие соединения идут через что прямо сейчас — в «Диагностике», вкладка «Трафик».")
                 }
             }
             .formStyle(.grouped)
@@ -571,7 +631,11 @@ private struct OverviewPage: View {
         var rows = [("Запрос", (url.host() ?? "") + url.path())]
         guard model.report != nil else { return .init(ok: false, rows: rows + [("Ответ", model.checking ? "проверка…" : "ещё не проверялось")]) }
         guard let result else { return .init(ok: false, rows: rows + [("Ответ", "не пришёл за 8 секунд")]) }
-        if let ip = result.ip { rows.append(("Видят адрес", ip)) }
+        guard let ip = result.ip else {
+            let reason = result.loopback ? "Сервис вернул локальный адрес вместо внешнего IP" : "Сервис не сообщил внешний IP"
+            return .init(ok: false, rows: rows + [("Ответ", reason)])
+        }
+        rows.append(("Видят адрес", ip))
         if let place = place(result) { rows.append(("Откуда", place)) }
         if let org = result.org { rows.append(("Провайдер", org)) }
         rows.append(("Маршрут", model.via(result.interface)))

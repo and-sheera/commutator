@@ -239,6 +239,7 @@ fn candidate(
     generation: u8,
     block: u8,
     live_routes: bool,
+    idle: bool,
 ) -> Result<(Value, Vec<Option<String>>), String> {
     if physical.trim().is_empty() || dns_port == 0 {
         return Err(UNSUPPORTED.into());
@@ -255,6 +256,7 @@ fn candidate(
     let mut proxies = vec![];
     let mut native: Vec<(Value, String)> = vec![];
     let mut resolvers = vec![];
+    let mut first_vpn = None;
     for (rank, d) in directions.into_iter().enumerate() {
         // Preserve the rank of an unavailable VPN. Removing its rules would
         // silently hand protected names and subnets to the next direction.
@@ -275,6 +277,9 @@ fn candidate(
         }
         let mut name = format!("lane-{rank}");
         let direct = matches!(d.exit, Exit::Direct);
+        if !direct {
+            first_vpn.get_or_insert(rank);
+        }
         let mut proxy = match d.exit {
             Exit::Blocked => unreachable!(),
             Exit::Direct => json!({"type":"direct"}),
@@ -356,9 +361,25 @@ fn candidate(
             add(format!("IP-CIDR,{net}"))
         }
     }
-    let fallback = plan.last().ok_or(DNS)?.exit4.as_ref().ok_or(DNS)?;
-    rules.extend([format!("MATCH,{fallback}"), "MATCH,REJECT".into()]);
+    let fallback = plan.last().ok_or(DNS)?.exit4.as_ref();
+    if let Some(target) = fallback {
+        rules.push(format!("MATCH,{target}"));
+    }
+    rules.push("MATCH,REJECT".into());
     let ns = resolvers.last().ok_or(DNS)?;
+    // Mihomo requires an IP bootstrap resolver even when normal queries
+    // receive a local refusal. Use a configured VPN, never the physical DNS.
+    let bootstrap = if fallback.is_some() {
+        ns.clone()
+    } else if let Some(first) = first_vpn {
+        resolvers[first].clone()
+    } else if idle {
+        // No VPN and no proxy hostname to resolve. A syntactically valid
+        // bootstrap IP is still mandatory. Never use a physical resolver.
+        vec!["udp://127.0.0.1:9#REJECT".to_owned()]
+    } else {
+        return Err(DNS.into());
+    };
     let exits = plan.iter().map(|lane| lane.exit4.clone()).collect();
     Ok((
         json!({
@@ -368,7 +389,7 @@ fn candidate(
             "dns":{"enable":true,"ipv6":false,"listen":format!("127.0.0.1:{dns_port}"),
                 "enhanced-mode":"fake-ip","fake-ip-range":pool,"fake-ip-ttl":1,
                 "use-hosts":false,"use-system-hosts":false,"fake-ip-filter":[],
-                "default-nameserver":ns,"nameserver":ns,"nameserver-policy":policy,
+                "default-nameserver":bootstrap,"nameserver":ns,"nameserver-policy":policy,
                 "respect-rules":false,"fallback":[]},
             "tun":{"enable":true,"stack":"gvisor","auto-route":true,"auto-detect-interface":false,
                 "dns-mode":"disabled","dns-hijack":[],"route-address":["0.0.0.0/2","64.0.0.0/2","128.0.0.0/2","192.0.0.0/2"]},
@@ -391,6 +412,8 @@ pub(crate) struct Request {
     independent: bool,
     #[serde(default)]
     live_routes: bool,
+    #[serde(default)]
+    idle: bool,
     probe: String,
     lanes: Vec<InputLane>,
 }
@@ -424,6 +447,7 @@ pub(crate) fn render(request: Request) -> Result<Value, String> {
         block,
         independent,
         live_routes,
+        idle,
         probe,
         lanes,
     } = request;
@@ -444,9 +468,21 @@ pub(crate) fn render(request: Request) -> Result<Value, String> {
     if live_routes && (!independent || lanes.len() < 2 || lanes[0].kind != "openvpn_adapter") {
         return Err(UNSUPPORTED.into());
     }
+    if idle
+        && (!independent
+            || !lanes.iter().any(|lane| lane.kind == "blocked")
+            || lanes
+                .iter()
+                .any(|lane| !matches!(lane.kind.as_str(), "blocked" | "direct" | "local")))
+    {
+        return Err(UNSUPPORTED.into());
+    }
     let direct = lanes.iter().any(|lane| lane.kind == "direct");
     let mut local = false;
-    if lanes.last().is_some_and(|lane| lane.kind == "local") {
+    if lanes
+        .last()
+        .is_some_and(|lane| lane.kind == "local" || (lane.kind == "blocked" && !independent))
+    {
         return Err(UNSUPPORTED.into());
     }
     let mut directions = Vec::new();
@@ -530,8 +566,15 @@ pub(crate) fn render(request: Request) -> Result<Value, String> {
         });
     }
     let resolvers: Vec<_> = directions.iter().map(|d| d.dns.clone()).collect();
-    let (mut config, exits) =
-        candidate(directions, &physical, port, generation, block, live_routes)?;
+    let (mut config, exits) = candidate(
+        directions,
+        &physical,
+        port,
+        generation,
+        block,
+        live_routes,
+        idle,
+    )?;
     if live_routes {
         config["rule-providers"] = json!({
             "work-routes":{"type":"file", "behavior":"ipcidr", "format":"text", "path":"./work-routes.txt"},
@@ -757,6 +800,7 @@ mod tests {
                 0,
                 0,
                 false,
+                false,
             )
             .unwrap();
             let dns = &result["dns"];
@@ -784,7 +828,18 @@ mod tests {
         ] {
             let mut work = lane(&["work.test"], 1);
             work.dns = dns;
-            assert!(candidate(vec![work, lane(&[], 2)], "fixture", 53001, 0, 0, false).is_err());
+            assert!(
+                candidate(
+                    vec![work, lane(&[], 2)],
+                    "fixture",
+                    53001,
+                    0,
+                    0,
+                    false,
+                    false
+                )
+                .is_err()
+            );
         }
         let unsupported = "trojan://synthetic@192.0.2.1:443?security=tls&type=ws";
         assert!(pinned_link(unsupported, None).is_err());
@@ -929,6 +984,65 @@ mod tests {
         let rules = config["rules"].as_array().unwrap();
         assert!(rules.contains(&json!("DOMAIN-SUFFIX,public.test,lane-1")));
         assert!(rules.contains(&json!("MATCH,guard-lane-3")));
+    }
+
+    #[test]
+    fn darwin_idle_requires_explicit_denial_and_preserves_the_direct_list() {
+        for direct in [true, false] {
+            let mut lanes = vec![json!({"kind":"blocked","domains":["corp.test"],
+                "networks":["10.1.0.0/16"],"dns":[]})];
+            if direct {
+                lanes.push(json!({"kind":"direct","domains":["public.test"],
+                    "networks":[],"dns":["192.0.2.53"]}));
+            }
+            lanes
+                .push(json!({"kind":"local","domains":["lan"],"networks":[],"dns":["192.0.2.53"]}));
+            lanes.push(json!({"kind":"blocked","domains":[],"networks":[],"dns":[]}));
+            let mut request = json!({"lanes":lanes,"generation":1,"physical":"en0","device":"utun80",
+                "probe":"fixture.commutator.test","port":53,"independent":true,"idle":true});
+            let result = render(serde_json::from_value(request.clone()).unwrap()).unwrap();
+            assert_eq!(result["checks"], json!([]));
+            assert_eq!(result["direct"], direct);
+            let config: Value = serde_json::from_str(result["config"].as_str().unwrap()).unwrap();
+            let rules = config["rules"].as_array().unwrap();
+            assert!(rules.contains(&json!("DOMAIN-SUFFIX,corp.test,REJECT")));
+            assert_eq!(
+                rules.contains(&json!("DOMAIN-SUFFIX,public.test,lane-1")),
+                direct
+            );
+            assert_eq!(rules.last(), Some(&json!("MATCH,REJECT")));
+            assert_eq!(config["dns"]["nameserver"], json!(["rcode://refused"]));
+            assert_eq!(
+                config["dns"]["default-nameserver"],
+                json!(["udp://127.0.0.1:9#REJECT"])
+            );
+            request["idle"] = json!(false);
+            assert!(render(serde_json::from_value(request).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn disabled_personal_rejects_unmatched_traffic_and_dns() {
+        let input = json!({"lanes":[
+            {"kind":"openvpn_adapter","adapter":"Commutator TAP","domains":["corp.test"],
+             "networks":[],"dns":["10.1.0.53"]},
+            {"kind":"direct","domains":["public.test"],"networks":[],"dns":["192.0.2.53"]},
+            {"kind":"blocked","domains":[],"networks":[],"dns":[]}],
+            "generation":0,"physical":"Ethernet","device":"cmip-test",
+            "probe":"probe.commutator.test","port":53001,"independent":true,"live_routes":true});
+        let result = render(serde_json::from_value(input).unwrap()).unwrap();
+        let config: Value = serde_json::from_str(result["config"].as_str().unwrap()).unwrap();
+        assert_eq!(result["checks"], json!(["lane-0"]));
+        let rules = config["rules"].as_array().unwrap();
+        assert!(rules.contains(&json!("RULE-SET,work-domains,guard-lane-0")));
+        assert!(rules.contains(&json!("DOMAIN-SUFFIX,public.test,lane-1")));
+        assert_eq!(rules.last(), Some(&json!("MATCH,REJECT")));
+        assert!(!rules.contains(&json!("MATCH,lane-1")));
+        assert_eq!(config["dns"]["nameserver"], json!(["rcode://refused"]));
+        assert_eq!(
+            config["dns"]["default-nameserver"],
+            json!(["udp://10.1.0.53:53#guard-lane-0"])
+        );
     }
 
     #[test]
@@ -1151,11 +1265,12 @@ mod tests {
     fn disjoint_generations_never_wrap() {
         let mut pools = std::collections::BTreeSet::new();
         for index in 0..8 {
-            let (c, _) = candidate(vec![lane(&[], 1)], "fixture", 53001, index, 0, false).unwrap();
+            let (c, _) =
+                candidate(vec![lane(&[], 1)], "fixture", 53001, index, 0, false, false).unwrap();
             assert!(pools.insert(c["dns"]["fake-ip-range"].as_str().unwrap().to_owned()));
             assert_eq!(c["profile"]["store-fake-ip"], false);
             assert_eq!(c["rules"][1], "IP-CIDR,198.18.0.0/15,REJECT,no-resolve");
         }
-        assert!(candidate(vec![lane(&[], 1)], "fixture", 53001, 8, 0, false).is_err());
+        assert!(candidate(vec![lane(&[], 1)], "fixture", 53001, 8, 0, false, false).is_err());
     }
 }

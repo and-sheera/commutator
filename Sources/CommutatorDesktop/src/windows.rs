@@ -203,14 +203,25 @@ mod tests {
         let first = Instance::open(&path, Activation::Overview)
             .unwrap()
             .unwrap();
-        assert_eq!(first.take_signal(), None);
+        let (send, receive) = std::sync::mpsc::channel();
+        let listener = first
+            .listen(Box::new(move |action| send.send(action).unwrap()))
+            .unwrap();
+        assert!(receive.try_recv().is_err());
         assert!(
             Instance::open(&path, Activation::Overview)
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(first.take_signal(), Some(Activation::Overview));
-        assert_eq!(first.take_signal(), None);
+        assert_eq!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap(),
+            Activation::Overview
+        );
+        assert!(receive.try_recv().is_err());
+        drop(listener);
+        assert!(Instance::open(&path, Activation::Window).unwrap().is_some());
     }
     #[test]
     fn missing_companion_reports_how_to_open_the_installed_app() {
@@ -235,9 +246,21 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(installed_window.take_signal(), Some(Activation::Window));
-        assert_eq!(preview_window.take_signal(), None);
-        assert_eq!(installed_window.take_signal(), None);
+        let (send, receive) = std::sync::mpsc::channel();
+        let _installed = installed_window
+            .listen(Box::new(move |action| send.send(action).unwrap()))
+            .unwrap();
+        let (send, other) = std::sync::mpsc::channel();
+        let _preview = preview_window
+            .listen(Box::new(move |action| send.send(action).unwrap()))
+            .unwrap();
+        assert_eq!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap(),
+            Activation::Window
+        );
+        assert!(other.try_recv().is_err() && receive.try_recv().is_err());
     }
 }
 
@@ -246,7 +269,12 @@ unsafe extern "system" {
     fn CreateEventW(attributes: *const (), manual: i32, initial: i32, name: *const u16) -> usize;
     fn GetLastError() -> u32;
     fn SetEvent(event: usize) -> i32;
-    fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
+    fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const usize,
+        all: i32,
+        milliseconds: u32,
+    ) -> u32;
     fn CloseHandle(handle: usize) -> i32;
 }
 
@@ -256,6 +284,21 @@ pub struct Instance {
 }
 
 struct Event(usize);
+
+pub struct Listener {
+    stop: std::sync::Arc<Event>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // Wake the blocking wait before releasing the instance's named handles.
+        unsafe { SetEvent(self.stop.0) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 impl Instance {
     pub fn open(executable: &Path, activation: Activation) -> std::io::Result<Option<Self>> {
@@ -285,12 +328,29 @@ impl Instance {
         Ok(Some(Self { window, overview }))
     }
 
-    pub fn take_signal(&self) -> Option<Activation> {
-        if self.overview.signalled() {
-            Some(Activation::Overview)
-        } else {
-            self.window.signalled().then_some(Activation::Window)
+    pub fn listen(self, notify: Box<dyn Fn(Activation) + Send>) -> std::io::Result<Listener> {
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if handle == 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        let stop = std::sync::Arc::new(Event(handle));
+        let signal = stop.clone();
+        let thread = std::thread::Builder::new().spawn(move || {
+            let handles = [signal.0, self.overview.0, self.window.0];
+            // Both the instance and the stop event must outlive the wait.
+            loop {
+                match unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, u32::MAX) } {
+                    1 => notify(Activation::Overview),
+                    2 => notify(Activation::Window),
+                    _ => break,
+                }
+            }
+            drop(self);
+        })?;
+        Ok(Listener {
+            stop,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -304,10 +364,6 @@ impl Event {
             }
             Ok((Self(handle), GetLastError() == 183))
         }
-    }
-
-    fn signalled(&self) -> bool {
-        unsafe { WaitForSingleObject(self.0, 0) == 0 }
     }
 }
 

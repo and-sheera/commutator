@@ -38,6 +38,9 @@ var
 begin
   Progress := UninstallProgressForm;
   Progress.ProgressBar.Style := npbstMarquee;
+  StyleWizardText(Progress.PageNameLabel, True);
+  StyleWizardText(Progress.PageDescriptionLabel, False);
+  StyleWizardText(Progress.StatusLabel, False);
   RemovalInteractive := UninstallSilent;
   for I := 1 to ParamCount do
     if CompareText(ParamStr(I), '/VERYSILENT') = 0 then RemovalInteractive := False;
@@ -70,6 +73,8 @@ begin
   Heading.Font.Style := [fsBold];
   Heading.Font.Size := RemovalForm.Font.Size * 14 div 9;
   Details := RemovalText(RemovalForm, X, ScaleY(64), W, H - ScaleY(64) - Gap);
+  StyleWizardText(Heading, True);
+  StyleWizardText(Details, False);
   DismissButton := TNewButton.Create(RemovalForm);
   DismissButton.Parent := RemovalForm;
   DismissButton.SetBounds(Progress.CancelButton.Left, Progress.CancelButton.Top,

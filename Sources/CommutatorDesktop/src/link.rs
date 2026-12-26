@@ -26,15 +26,21 @@ impl<W: Write> Link<W> {
         std::thread::spawn(move || {
             for line in output.lines() {
                 let Ok(line) = line else { break };
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                    continue;
+                // Large replies go straight into the typed snapshot. Only malformed
+                // messages need a second pass to identify the waiting request.
+                let (id, reply) = match serde_json::from_str::<Reply>(&line) {
+                    Ok(reply) => (reply.seq, reply),
+                    Err(_) => {
+                        #[derive(serde::Deserialize)]
+                        struct Envelope {
+                            seq: u64,
+                        }
+                        let Ok(envelope) = serde_json::from_str::<Envelope>(&line) else {
+                            continue;
+                        };
+                        (envelope.seq, Reply::failed(UNEXPECTED_REPLY))
+                    }
                 };
-                // A line without a number answers no request.
-                let Some(id) = message.get("seq").and_then(Value::as_u64) else {
-                    continue;
-                };
-                let reply = serde_json::from_value(message)
-                    .unwrap_or_else(|_| Reply::failed(UNEXPECTED_REPLY));
                 let waiting = replies
                     .lock()
                     .unwrap()
@@ -157,6 +163,25 @@ mod tests {
                 .as_deref()
                 .unwrap_or(""),
             "dialog"
+        );
+    }
+
+    #[test]
+    fn malformed_snapshot_fails_only_the_matching_request() {
+        let (_client_reads, input) = std::io::pipe().unwrap();
+        let (output, mut client) = std::io::pipe().unwrap();
+        let mut link = Link::new(input, BufReader::new(output));
+        let first = link.send(1, json!({"op":"poll"})).unwrap();
+        let second = link.send(2, json!({"op":"poll"})).unwrap();
+        writeln!(client, r#"{{"state":false,"seq":1}}"#).unwrap();
+        writeln!(client, r#"{{"seq":2,"state":null}}"#).unwrap();
+        let failed = first.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(failed.error.as_deref(), Some(UNEXPECTED_REPLY));
+        assert!(
+            second
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unchanged_poll()
         );
     }
 

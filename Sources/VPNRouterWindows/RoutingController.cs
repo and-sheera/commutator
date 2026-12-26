@@ -573,6 +573,26 @@ namespace Commutator
         {
             watchTraffic = enabled;
             ResetEngineMonitor();
+            UpdateTrafficTimer();
+        }
+
+#if MIHOMO_TEST
+        internal bool TrafficTimerRunning { get { lock (gate) return trafficTimer != null; } }
+#endif
+
+        // Called under gate. Renewing diagnostics must not postpone the next sample.
+        private void UpdateTrafficTimer()
+        {
+            if (phase == Active && (watchTraffic || DiagnosticsRequested()))
+            {
+                if (trafficTimer == null)
+                    trafficTimer = new Timer(state => SampleTraffic(), null, 2000, 2000);
+            }
+            else if (trafficTimer != null)
+            {
+                trafficTimer.Dispose();
+                trafficTimer = null;
+            }
         }
 
         private SplitRoutingSession.EngineMonitor CurrentMonitor()
@@ -606,13 +626,17 @@ namespace Commutator
                 SplitRoutingSession session;
                 lock (gate)
                 {
+                    recording = watchTraffic;
+                    diagnostics = DiagnosticsRequested();
+                    if (phase != Active || (!recording && !diagnostics))
+                    {
+                        UpdateTrafficTimer();
+                        return;
+                    }
                     var updates = directionUpdates;
                     session = updates == null ? null : updates.Session;
                     var applied = updates == null ? null : updates.Applied;
-                    if (phase != Active || session == null || applied == null || applied != updates.Current) return;
-                    recording = watchTraffic;
-                    diagnostics = DiagnosticsRequested();
-                    if (!recording && !diagnostics) return;
+                    if (session == null || applied == null || applied != updates.Current) return;
                     version = recordingEpoch;
                 }
                 // Diagnostics never control access to the data path.
@@ -659,12 +683,12 @@ namespace Commutator
         private void SaveProfile(string profile, Action save)
         {
             bool running = phase == Active && directionUpdates != null;
-            running = running && directionUpdates.Current.TunnelProfiles.Contains(profile, StringComparer.OrdinalIgnoreCase);
+            running = running && directionUpdates.Current.LoadedProfiles.Contains(profile, StringComparer.OrdinalIgnoreCase);
             var before = running ? savedProfiles.Fingerprint(profile) : null;
             save();
             if (before != null && before == savedProfiles.Fingerprint(profile)) return;
             if (running)
-                directionUpdates.Current = new RoutingDirections(directionUpdates.Current.Fallback, directionUpdates.Current.Items);
+                directionUpdates.Current = new RoutingDirections(directionUpdates.Current.Fallback, directionUpdates.Current.Visible.Items);
         }
 
         private void RequireDirectionsEditable()
@@ -695,13 +719,24 @@ namespace Commutator
                 AtomicFile.Commit(temporary, SettingsPath, File.Exists(SettingsPath));
             }
             finally { File.Delete(temporary); }
-            if (directionUpdates != null && directionUpdates.Current.SameMihomoPlan(resolved))
-            {
-                directionUpdates.Current.UpdateLabels(resolved);
-                return;
-            }
             if (directionUpdates != null)
-                directionUpdates.Current = resolved;
+            {
+                var plan = directionUpdates.Current;
+                var previous = plan.Visible;
+                directionUpdates.ApplyDirections(resolved);
+                // The worker may still be stopping the old TAP. Preserve confirmed
+                // neighbours only for an in-place switch on the published plan.
+                var session = directionUpdates.Session;
+                if (plan == reportedSettings && plan == directionUpdates.Current && previous != plan.Visible &&
+                    session != null && session.MihomoPublished)
+                {
+                    var enabled = plan.Visible.Items.Where(d => d.Enabled);
+                    directionHealth = enabled.ToDictionary(d => d.Id, d =>
+                        previous.Items.Any(old => old.Id == d.Id && !old.Enabled) ? DirectionHealth.Opening :
+                        directionHealth.ContainsKey(d.Id) ? directionHealth[d.Id] : DirectionHealth.Connecting);
+                    directionDegraded = directionHealth.Values.Any(h => h != DirectionHealth.Ready);
+                }
+            }
         }
 
         private Task<bool> StartDirections(RoutingDirections settings, SecurityIdentifier user, string identity = null)
@@ -779,7 +814,7 @@ namespace Commutator
                     previousDns.Append(line.Insert(line.IndexOf(" UTC ", StringComparison.Ordinal) + 5, "Сеанс " + generation + " · "));
             }
             tcpSummary = Array.Empty<string>();
-            trafficTimer = new Timer(state => SampleTraffic(), null, 2000, 2000);
+            UpdateTrafficTimer();
             waitingForNetwork = false;
             string prefix = "Сеанс " + (++generation) + " · ";
             directionUpdates.Trace = text => stateEvents.Add(prefix + text);
@@ -802,6 +837,9 @@ namespace Commutator
                     {
                         if (!ConfirmStartupNetwork(updates))
                             return;
+                        // A report prepared before a rapid off/on must not confirm the retired TAP.
+                        if (updates.Applied == updates.Current && updates.Current.Switches != null &&
+                            updates.ReportedSwitches != updates.Current.Switches) return;
                         message = text;
                         directionStates = states;
                         directionHealth = updates.Health;
@@ -864,7 +902,13 @@ namespace Commutator
                 SplitRoutingSession.EngineMonitor monitor;
                 bool watch;
                 int version;
-                lock (gate) { monitor = CurrentMonitor(); watch = watchTraffic; version = recordingEpoch; }
+                lock (gate)
+                {
+                    UpdateTrafficTimer();
+                    monitor = CurrentMonitor();
+                    watch = watchTraffic;
+                    version = recordingEpoch;
+                }
                 if (monitor != null)
                 {
                     var reply = monitor.Reply(request[0] == "monitor.traffic", watch, version);
@@ -1207,7 +1251,7 @@ namespace Commutator
                             if (directionUpdates != null)
                             {
                                 var previous = subscription.Snapshot.Servers.ToDictionary(server => server.Key, server => server.Fingerprint);
-                                var active = new HashSet<string>(directionUpdates.Current.TunnelProfiles, StringComparer.OrdinalIgnoreCase);
+                                var active = new HashSet<string>(directionUpdates.Current.LoadedProfiles, StringComparer.OrdinalIgnoreCase);
                                 restartChangedTunnels = downloaded.Servers.Any(server =>
                                 {
                                     string fingerprint;
@@ -1225,7 +1269,7 @@ namespace Commutator
                         if (downloaded != null)
                             subscriptionCatalogVersion++;
                         if (restartChangedTunnels)
-                            directionUpdates.Current = new RoutingDirections(directionUpdates.Current.Fallback, directionUpdates.Current.Items);
+                            directionUpdates.Current = new RoutingDirections(directionUpdates.Current.Fallback, directionUpdates.Current.Visible.Items);
                         subscriptionSaveErrors.Remove(id);
                     }
                 }
@@ -1459,12 +1503,8 @@ namespace Commutator
                 stop = null;
             }
             retryCleanup = cleanup;
-            if (trafficTimer != null)
-            {
-                trafficTimer.Dispose();
-                trafficTimer = null;
-            }
             phase = cleanup == null ? Off : CleanupRequired;
+            UpdateTrafficTimer();
             message = result;
             failed = result != OffMessage;
             if (phase == Off && disabling) ReleaseGuard();
@@ -1545,12 +1585,15 @@ namespace Commutator
                 return "Маршрутизация: " + (suspended ? "сон" : waitingForNetwork ? "ожидание сети" :
                     failed ? "завершилась с ошибкой" : "ожидание перезапуска") + " · трафик заблокирован";
             var health = DesktopHealth();
-            string routing = "Маршрутизация: " + (RecoveringAfterSleep(health)
+            string routing = "Маршрутизация: " + (health == RoutingHealth.Connected &&
+                !reportedSettings.Visible.Items.Any(d => d.Enabled) ? "все направления выключены" :
+                health == RoutingHealth.Partial && RoutingUpdates.OpeningDirections(directionHealth.Values)
+                ? "подключение направления" : RecoveringAfterSleep(health)
                 ? "восстановление соединения" : DescribeHealth(health));
             routing += " · раздельная защита направлений";
             if (phase != Active)
                 return routing;
-            var settings = directionUpdates.Current;
+            var settings = directionUpdates.Current.Visible;
             // As AppModel.diagnostics on the Mac: the direction's name is the user's own, its VPN
             // only by kind, since a profile's name can be a server.
             return routing + String.Concat(settings.Items.Where(item => item.Enabled).Select(item =>
@@ -1590,6 +1633,7 @@ namespace Commutator
             {
                 case DirectionHealth.Guarded: return "подключение · трафик заблокирован";
                 case DirectionHealth.Pending: return "не все маршруты подтверждены";
+                case DirectionHealth.Recovering: return "восстановление соединения";
                 case DirectionHealth.Ready: return "подключён";
                 case DirectionHealth.DnsUnavailable: return "DNS недоступен";
                 case DirectionHealth.Blocked: return "трафик заблокирован";
@@ -1611,13 +1655,18 @@ namespace Commutator
                 return RoutingHealth.Stopping;
             // A status from the previous settings cannot confirm the new path,
             // even when a direction kept its ID across the edit.
-            if (reportedSettings != directionUpdates.Current || reportedSettings.Items.Any(item =>
+            if (reportedSettings != directionUpdates.Current || reportedSettings.Visible.Items.Any(item =>
                 item.Enabled && !directionHealth.ContainsKey(item.Id)))
                 return RoutingHealth.Starting;
             var health = directionHealth.Values;
-            // An implicit direct fallback has no row in the direction list.
             var activeSession = directionUpdates.Session;
-            if (health.Contains(DirectionHealth.Blocked) && reportedSettings.FallbackProfile == RoutingDirections.Direct &&
+            // A live plan can have just one pending row and no explicit Direct
+            // row. The individual grants, not this presentation, control access.
+            if (RoutingUpdates.OpeningDirections(health) && activeSession != null && activeSession.MihomoPublished)
+                return RoutingHealth.Partial;
+            // An implicit direct fallback has no row in the direction list.
+            if (health.Contains(DirectionHealth.Blocked) && reportedSettings.Visible.DisabledPersonal == null &&
+                reportedSettings.FallbackProfile == RoutingDirections.Direct &&
                 activeSession != null && activeSession.MihomoPublished)
                 return RoutingHealth.Partial;
             // The reported plan stays blocked even between EndSession and the
@@ -1625,7 +1674,7 @@ namespace Commutator
             if (health.Contains(DirectionHealth.DnsUnavailable) && !health.Contains(DirectionHealth.Ready))
                 return RoutingHealth.Disconnected;
             if (directionDegraded || health.Any(state => state != DirectionHealth.Ready))
-                return health.Any(state => state == DirectionHealth.Ready || state == DirectionHealth.DnsUnavailable)
+                return health.Any(state => state == DirectionHealth.Ready || state == DirectionHealth.Recovering || state == DirectionHealth.DnsUnavailable)
                     ? RoutingHealth.Partial : RoutingHealth.Disconnected;
             return RoutingHealth.Connected;
         }
@@ -1666,15 +1715,19 @@ namespace Commutator
             var protection = new[] { "@publication", publication, recovery, ProtectionField, "mihomo_independent", result };
             var header = status.Take(2).Concat(new[] { health.ToString(), subscriptionCatalogVersion.ToString(CultureInfo.InvariantCulture) });
             if (phase != Active) return header.Concat(protection).ToArray();
+            if (publication.Length != 0 && directionUpdates.Current.Visible.DisabledPersonal != null)
+                protection = new[] { "@blocked-fallback", directionUpdates.Current.Visible.Fallback, "Blocked" }
+                    .Concat(protection).ToArray();
             var details = new Dictionary<string, string>(StringComparer.Ordinal);
             if (health != RoutingHealth.Starting)
                 for (int i = 2; i + 1 < status.Length; i += 2)
                     details[status[i]] = status[i + 1];
-            return header.Concat(directionUpdates.Current.Items.Where(item => item.Enabled).SelectMany(item =>
+            return header.Concat(directionUpdates.Current.Visible.Items.Where(item => item.Enabled).SelectMany(item =>
             {
                 string detail;
                 details.TryGetValue(item.Id, out detail);
                 var state = ReportedHealth(item.Id, health);
+                if (state == DirectionHealth.Opening) detail = "Подключение";
                 if (withdrawn) { state = DirectionHealth.Guarded; detail = ""; }
                 return new[] { item.Id, detail ?? "", state.ToString() };
             })).Concat(protection).ToArray();
@@ -1690,7 +1743,7 @@ namespace Commutator
             var settings = directionUpdates.Current;
             bool published = directionUpdates.Applied == settings && session.MihomoPublished;
             var report = new List<string> { "dns-check" };
-            foreach (var item in settings.Items.Where(d => d.Enabled && (id == null || d.Id == id)))
+            foreach (var item in settings.Visible.Items.Where(d => d.Enabled && (id == null || d.Id == id)))
             {
                 string line = item.Name + " · " + session.CheckConnection(item, published);
                 if (id != null) return new[] { line };
@@ -1718,7 +1771,7 @@ namespace Commutator
             settings.Items[index] = update(item);
             settings = settings.Validated();
             // A rule edit keeps the runtime's resolved profile paths, including unaffected directions.
-            var active = directionUpdates == null ? null : directionUpdates.Current;
+            var active = directionUpdates == null ? null : directionUpdates.Current.Visible;
             var resolved = active == null ? null : new RoutingDirections(active.Fallback, active.Items.Select(update).ToArray());
             WriteDirections(settings, resolved);
             return host;
@@ -1770,7 +1823,7 @@ namespace Commutator
             var monitor = CurrentMonitor();
             if (monitor != null) dns = dns.Concat(monitor.DialReport(generation)).ToArray();
             var interfaces = session != null && directionUpdates.Applied == directionUpdates.Current
-                ? session.DiagnosticInterfaces(directionUpdates.Current.Items) : Array.Empty<string>();
+                ? session.DiagnosticInterfaces(directionUpdates.Current.Visible.Items) : Array.Empty<string>();
             // Very long user direction names can dominate a frame. Drop old history before
             // truncating a line or losing the entire reply to the named pipe's size limit.
             Func<string[], int> size = fields => fields.Sum(field => System.Text.Encoding.UTF8.GetByteCount(field) + 1);

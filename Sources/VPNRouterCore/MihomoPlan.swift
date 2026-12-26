@@ -34,6 +34,7 @@ public struct MihomoPlan: Decodable, Sendable {
         let port = 53
         let independent = true
         let live_routes: Bool
+        let idle: Bool
         let probe: String
     }
 
@@ -49,19 +50,76 @@ public struct MihomoPlan: Decodable, Sendable {
         return result
     }
 
+    public static func blocked(domains: [String] = [], networks: [String] = []) -> MihomoLane {
+        var lane = MihomoLane(domains: domains, networks: networks, dns: [])
+        lane.kind = "blocked"
+        return lane
+    }
+
     public static func compile(_ lanes: [MihomoLane], physical: String, device: String,
-                               generation: Int, probe: String, liveRoutes: Bool = false) throws -> Self {
+                               generation: Int, probe: String, liveRoutes: Bool = false, idle: Bool = false) throws -> Self {
         try CoreCall.run("mihomo_plan", Input(lanes: lanes, physical: physical, device: device,
-                                               generation: generation, live_routes: liveRoutes, probe: probe), as: Self.self)
+                                               generation: generation, live_routes: liveRoutes, idle: idle, probe: probe), as: Self.self)
     }
 }
 extension RouterSettings {
+    public var blocksPersonal: Bool {
+        defaultDirection == LegacyIDs.personal && directions.contains {
+            $0.id == LegacyIDs.personal && !$0.enabled && $0.connection != nil
+        }
+    }
+
+    public func dedicatedWork(openVPN: Set<UUID>) -> Direction? {
+        guard let work = directions.first, work.id == LegacyIDs.work, work.id != defaultDirection,
+              let id = work.connection, openVPN.contains(id),
+              !activeDirections.contains(where: { $0.id != work.id && $0.connection == id }) else { return nil }
+        return work
+    }
+
+    /// Compare complete assignments, not just UUIDs. A profile/rule change needs a new plan.
+    public func switches(from previous: Self, openVPN: Set<UUID>) -> [Direction]? {
+        guard directions.count == previous.directions.count, defaultDirection == previous.defaultDirection else { return nil }
+        var changes = [Direction]()
+        for (row, old) in zip(directions, previous.directions) {
+            var comparable = row
+            comparable.enabled = old.enabled
+            guard comparable == old else { return nil }
+            if row.enabled == old.enabled { continue }
+            if row.id == LegacyIDs.work {
+                guard dedicatedWork(openVPN: openVPN) != nil, previous.dedicatedWork(openVPN: openVPN) != nil else { return nil }
+            } else {
+                guard row.id == LegacyIDs.personal, defaultDirection == row.id,
+                      let profile = row.connection, !openVPN.contains(profile),
+                      !directions.contains(where: { $0.id != row.id && $0.connection == profile }) else { return nil }
+            }
+            changes.append(row)
+        }
+        return changes
+    }
+
     public func fixedOrder() -> Self {
         let ids = [LegacyIDs.work, LegacyIDs.direct, LegacyIDs.personal]
         guard directions.count == ids.count, Set(directions.map(\.id)) == Set(ids) else { return self }
         var copy = self
         copy.directions = ids.compactMap { id in directions.first { $0.id == id } }
         return copy
+    }
+}
+
+extension RouterStatus {
+    /// An opening is not an outage. A removed outage is not a recovery.
+    public func shouldNotify(after old: Self) -> Bool {
+        guard protection != .starting, recoveringAfterSleep != true else { return false }
+        let failed = Set(tunnels.filter { $0.value.phase != .connected && $0.value.opening != true && $0.value.confirmingAfterWake != true }.keys)
+        let previous = Set(old.tunnels.filter { $0.value.phase != .connected && $0.value.opening != true && $0.value.confirmingAfterWake != true }.keys)
+        if protection == .degraded {
+            return !failed.isEmpty && (old.recoveringAfterSleep == true || !failed.isSubset(of: previous) ||
+                old.protection != .degraded)
+        }
+        if protection == .protected && old.protection == .degraded {
+            return old.recoveringAfterSleep != true && previous.contains { tunnels[$0]?.phase == .connected }
+        }
+        return protection != old.protection
     }
 }
 #endif

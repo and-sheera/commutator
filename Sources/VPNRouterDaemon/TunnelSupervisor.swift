@@ -149,7 +149,11 @@ final class TunnelSupervisor: @unchecked Sendable {
         tunnel.connected = false
         tunnel.deadline?.cancel()
         tunnel.deadline = Task.detached { [weak self, weak tunnel] in
+            #if MIHOMO_UNIFIED
+            try? await Task.sleep(for: .seconds(seconds), clock: .suspending)
+            #else
             try? await Task.sleep(for: .seconds(seconds))
+            #endif
             guard !Task.isCancelled, let self, let tunnel, !tunnel.connected else { return }
             self.callbacks.failed(tunnel.id, .init(
                 .tunnelFailure,

@@ -225,16 +225,15 @@ impl TrafficEntry {
 /// The rows the table shows: those with the search text in a destination, address, app, process
 /// or route, case ignored, sorted by a column (0 time, 1 app, 2 destination, 3 route, 4 port) or, with
 /// none, in the order they came, newest first.
-pub fn traffic_rows<'a>(
-    entries: &'a [TrafficEntry],
+pub fn traffic_rows(
+    entries: &[TrafficEntry],
     query: &str,
     column: i32,
     ascending: bool,
-) -> Vec<&'a TrafficEntry> {
+) -> Vec<usize> {
     let query = query.trim().to_lowercase();
-    let mut rows: Vec<&TrafficEntry> = entries
-        .iter()
-        .filter(|entry| query.is_empty() || entry.matches(&query))
+    let mut rows: Vec<_> = (0..entries.len())
+        .filter(|&i| query.is_empty() || entries[i].matches(&query))
         .collect();
     let key = |entry: &TrafficEntry| match column {
         1 => entry.app.to_lowercase(),
@@ -242,9 +241,9 @@ pub fn traffic_rows<'a>(
         _ => entry.via.to_lowercase(),
     };
     match column {
-        0 => rows.sort_by(|a, b| a.stamp.total_cmp(&b.stamp)),
-        1..=3 => rows.sort_by_key(|entry| key(entry)),
-        4 => rows.sort_by_key(|entry| entry.port.parse::<u16>().ok()),
+        0 => rows.sort_by(|&a, &b| entries[a].stamp.total_cmp(&entries[b].stamp)),
+        1..=3 => rows.sort_by_cached_key(|&i| key(&entries[i])),
+        4 => rows.sort_by_key(|&i| entries[i].port.parse::<u16>().ok()),
         _ => return rows,
     }
     if !ascending {
@@ -354,6 +353,8 @@ impl TunnelPhase {
 #[serde(default)]
 pub struct Tunnel {
     pub phase: TunnelPhase,
+    /// The service is admitting a manually re-enabled route in the live plan.
+    pub opening: bool,
     pub pending_routes: bool,
     /// Windows reports the applied policy separately from the saved switch.
     pub traffic: Option<String>,
@@ -362,6 +363,14 @@ pub struct Tunnel {
     pub message: Option<String>,
     /// Unix seconds of the last phase change.
     pub since: Option<i64>,
+}
+
+impl Tunnel {
+    pub fn opening_direction(&self) -> bool {
+        self.opening
+            && self.phase == TunnelPhase::Connecting
+            && self.outcome == super::notice::Outcome::Unknown
+    }
 }
 
 /// What a subscription's provider reports about its limits.
@@ -603,8 +612,18 @@ impl Row<'_> {
     }
 }
 
-/// What the state means for traffic, under the directions.
+/// What the state means for traffic, below the connection headline.
 pub fn summary(phase: Phase, running: bool, rows: &[Row], message: &str) -> String {
+    // Older services can repeat the same startup detail for every route.
+    if phase == Phase::Starting {
+        let mut enabled = rows.iter().filter(|row| row.enabled).peekable();
+        if let Some(reason) = enabled.next().and_then(Row::traffic)
+            && enabled.peek().is_some()
+            && enabled.all(|row| row.traffic() == Some(reason))
+        {
+            return format!("Все направления · {reason}");
+        }
+    }
     if matches!(phase, Phase::Starting | Phase::Degraded) {
         let applied = rows
             .iter()
@@ -619,19 +638,16 @@ pub fn summary(phase: Phase, running: bool, rows: &[Row], message: &str) -> Stri
         }
     }
     match phase {
-        Phase::Off => "Трафик идёт без VPN".into(),
-        Phase::Starting => "Подключение VPN…".into(),
-        Phase::Blocked => "Доступ закрыт для всех направлений до восстановления связи".into(),
+        Phase::Off => "Трафик идёт напрямую, без VPN.".into(),
+        Phase::Starting => "Ожидаем подтверждения подключения.".into(),
+        Phase::Blocked => "Трафик всех направлений заблокирован до восстановления связи.".into(),
         Phase::Unconfirmed => "Неизвестно, заблокирован ли трафик вне VPN.".into(),
         Phase::Protected => match rows
             .iter()
             .find(|row| row.fallback && row.enabled && !row.direct())
         {
-            Some(rest) => format!(
-                "Сайты из направлений — по своим VPN, остальной трафик — через «{}»",
-                rest.name
-            ),
-            None => "Сайты из направлений — по своим VPN, остальной трафик — напрямую".into(),
+            Some(rest) => format!("Остальной трафик идёт через «{}».", rest.name),
+            None => "Остальной трафик идёт напрямую.".into(),
         },
         Phase::Degraded => {
             let down = rows
@@ -655,7 +671,7 @@ pub fn summary(phase: Phase, running: bool, rows: &[Row], message: &str) -> Stri
                 })
                 .collect::<Vec<_>>();
             if down.is_empty() {
-                "VPN подключены не полностью".into()
+                "Не все VPN подключены.".into()
             } else {
                 format!("{} — пока VPN не подключится", down.join(", "))
             }
@@ -1129,11 +1145,18 @@ mod tests {
         assert!(markup.starts_with("\u{a0}\u{a0}1\\. \\*важно\\* \\[ссылка\\]"));
         assert_eq!(markup.split("\n\n").count(), lines.len());
         assert_eq!(
-            crate::log::selection(&lines, &Default::default(), " СТРОКА ", 20).0,
+            crate::log::selection(
+                &lines,
+                &Default::default(),
+                " СТРОКА ",
+                20,
+                crate::EventFilter::All
+            )
+            .0,
             vec!["обычная строка".to_string()]
         );
         assert_eq!(
-            crate::log::selection(&lines, &Default::default(), "", 2).0,
+            crate::log::selection(&lines, &Default::default(), "", 2, crate::EventFilter::All).0,
             lines[3..].to_vec()
         );
     }

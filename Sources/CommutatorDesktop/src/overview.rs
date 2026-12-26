@@ -17,7 +17,7 @@ pub(super) fn status(state: &Snapshot, row: &Row, clock: Clock) -> (String, Stri
     } else if row.vpn == "direct" {
         "Без VPN"
     } else if !state.running {
-        "Не активно"
+        "Включится с VPN"
     } else {
         match phase {
             Connected => {
@@ -57,11 +57,27 @@ pub(super) fn status(state: &Snapshot, row: &Row, clock: Clock) -> (String, Stri
     (text.into(), help)
 }
 
-pub(super) fn summary(state: &Snapshot, rows: &[Row], original: &str) -> String {
-    if state.protection_mode() == ProtectionMode::Minimal {
-        return original.into();
+// The overview and both quick panels present the same applied snapshot.
+pub(super) fn headline(state: &Snapshot, rows: &[Row]) -> String {
+    if let Some(title) = state.idle_headline() {
+        return title.into();
+    }
+    if state.opening_direction() {
+        return OPENING_DIRECTION.into();
+    }
+    if state.recovering_after_sleep() {
+        return WAKE_RECOVERY.into();
     }
     match state.phase {
+        Phase::Off => "VPN выключен".into(),
+        Phase::Starting => "Включаем VPN".into(),
+        Phase::Stopping => "Выключаем VPN".into(),
+        Phase::Protected | Phase::Degraded
+            if state.protection_mode() == ProtectionMode::Minimal =>
+        {
+            "Без защиты".into()
+        }
+        Phase::Degraded => "VPN работает частично".into(),
         Phase::Protected => {
             let count = rows
                 .iter()
@@ -73,53 +89,64 @@ pub(super) fn summary(state: &Snapshot, rows: &[Row], original: &str) -> String 
                 .map(|r| r.vpn)
                 .collect::<HashSet<_>>()
                 .len();
-            let start = match count {
-                2 => "Оба VPN подключены. ".to_owned(),
-                1 => "Подключён один VPN. ".to_owned(),
-                0 => String::new(),
-                n => format!("Подключено VPN: {n}. "),
-            };
-            let rest = rows
-                .iter()
-                .find(|r| r.fallback && r.enabled && r.vpn != "direct")
-                .map_or_else(|| "напрямую".into(), |r| format!("через «{}»", r.name));
-            format!("{start}Остальной трафик идёт {rest}.")
-        }
-        Phase::Degraded => {
-            let blocked = rows
-                .iter()
-                .filter(|r| profile_state(state.phase, state.running, r) == ProfileState::Blocked)
-                .map(|r| format!("«{}»", r.name))
-                .collect::<Vec<_>>();
-            if blocked.is_empty() {
-                return original.into();
+            match count {
+                2 => "Оба VPN подключены".into(),
+                1 => "Подключён один VPN".into(),
+                0 => "VPN включён".into(),
+                n => format!("Подключено VPN: {n}"),
             }
-            let names = blocked.join(", ");
-            let what = if blocked.len() == 1 {
-                "направления"
-            } else {
-                "направлений"
-            };
-            let other = if rows
-                .iter()
-                .filter(|r| {
-                    r.enabled
-                        && profile_state(state.phase, state.running, r) != ProfileState::Blocked
-                })
-                .any(|r| {
-                    r.vpn == "direct"
-                        || profile_state(state.phase, state.running, r) == ProfileState::Connected
-                }) {
-                " Остальные направления работают."
-            } else {
-                ""
-            };
-            format!("Трафик {what} {names} заблокирован.{other}")
         }
-        Phase::Off => "Весь трафик идёт напрямую.".into(),
-        Phase::Blocked => "Доступ к сети закрыт до восстановления подключения.".into(),
-        _ => original.into(),
+        phase => phase.title().into(),
     }
+}
+
+pub(super) fn degraded_summary(state: &Snapshot, rows: &[Row], original: String) -> String {
+    let opening = rows
+        .iter()
+        .filter(|r| r.enabled && r.tunnel.is_some_and(Tunnel::opening_direction))
+        .map(|r| format!("«{}»", r.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if state.opening_direction() {
+        let mut text = format!("До подключения VPN трафик через {opening} закрыт.");
+        if state.fallback_blocked {
+            text.push_str(" Остальной трафик заблокирован.");
+        }
+        return text;
+    }
+    let blocked = rows
+        .iter()
+        .filter(|r| profile_state(state.phase, state.running, r) == ProfileState::Blocked)
+        .map(|r| format!("«{}»", r.name))
+        .collect::<Vec<_>>();
+    if blocked.is_empty() {
+        return original;
+    }
+    let names = blocked.join(", ");
+    if !opening.is_empty() {
+        return format!("Подключение — {opening}. Трафик через {names} заблокирован.");
+    }
+    let what = if blocked.len() == 1 {
+        "направления"
+    } else {
+        "направлений"
+    };
+    let mut remaining = rows
+        .iter()
+        .filter(|r| {
+            r.enabled && profile_state(state.phase, state.running, r) != ProfileState::Blocked
+        })
+        .peekable();
+    let other = if remaining.peek().is_some()
+        && remaining.all(|r| {
+            r.vpn == "direct"
+                || profile_state(state.phase, state.running, r) == ProfileState::Connected
+        }) {
+        " Остальные направления работают."
+    } else {
+        ""
+    };
+    format!("Трафик {what} {names} заблокирован.{other}")
 }
 
 fn exact(host: &str, text: &str) -> bool {

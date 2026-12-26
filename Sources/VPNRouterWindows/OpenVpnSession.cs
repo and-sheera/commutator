@@ -324,6 +324,8 @@ namespace Commutator
             }
             internal DateTime? LastGrowth { get; private set; }
             internal DateTime? LastSample { get; private set; }
+            internal long Samples { get; private set; }
+            internal long LastGrowthSample { get; private set; }
 
             internal void Reset() { generation++; previous = null; LastGrowth = LastSample = null; }
 
@@ -350,7 +352,12 @@ namespace Commutator
                                     updated = stamp;
                                     if (previous != null && (received.Value < previous.Received ||
                                         sent.Value < previous.Sent || now < previous.At)) Reset();
-                                    if (previous != null && received.Value > previous.Received) LastGrowth = now;
+                                    Samples++;
+                                    if (previous != null && received.Value > previous.Received)
+                                    {
+                                        LastGrowth = now;
+                                        LastGrowthSample = Samples;
+                                    }
                                     previous = new SamplePoint { At = now, Received = received.Value,
                                         Sent = sent.Value, Generation = generation };
                                     while (samples.Count != 0 && (samples.Count >= 64 ||
@@ -380,6 +387,7 @@ namespace Commutator
         internal sealed class Tunnel : RoutingTunnel
         {
             internal bool TapConnected { get { ruleReader.Read(); return ruleReader.Connected; } }
+            internal bool LogBusy { get { return ruleReader.LogBusy; } }
             internal bool PushComplete { get { return ruleReader.PushComplete; } }
             internal int PushRevision { get { return ruleReader.PushRevision; } }
             private const string WaitingForAddress = "ожидание IPv4 TAP в состоянии Preferred";
@@ -400,6 +408,7 @@ namespace Commutator
             internal IPAddress RestartPeer { get { return ruleReader.RestartPeer; } }
             internal string RestartReason { get { return ruleReader.LastRestart; } }
             internal string OpenVpnWait { get { return ruleReader.WaitReason; } }
+            internal bool ConnectionFailed { get { return HasExited || ruleReader.FailureMessage != null; } }
             internal string TapWait { get; private set; }
             internal void CheckTapError(Action<string> trace)
             {
@@ -431,6 +440,7 @@ namespace Commutator
             public override bool HasExited { get { return Finished != null && Finished.IsCompleted; } }
 
 #if MIHOMO_TEST
+            internal void TestStatusFile(string file) { statusFile = file; }
             internal void TestProcessExit() { Finished = Task.FromResult<string>(null); }
 
             internal Tunnel(OpenVpnRuleReader reader, uint testIndex)

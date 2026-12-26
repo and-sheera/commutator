@@ -1,0 +1,364 @@
+import { Palette, ScrollView } from "std-widgets.slint";
+
+export enum LogLevel { info, success, warning, error }
+
+export global Ink {
+    out property <[color]> vpn-colors: [#2581dd, #af52de, #009e87, #da4771, #6570cf, #8b9b31];
+    out property <color> shadow: dark ? #00000065 : #14213d30;
+    out property <color> scrim: dark ? #070b148c : #16274352;
+    in property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    in-out property <bool> windows;
+    out property <color> canvas: dark ? #101b20 : #f2f5f6;
+    out property <color> card: dark ? #18282e : white;
+    out property <color> line: dark ? #ffffff18 : #17384324;
+    out property <color> muted: dark ? #a8bec6 : #52666e;
+    out property <color> title: dark ? #edf8fb : #11262d;
+    out property <color> accent: dark ? #7ee3cd : #006e62;
+    out property <color> selected: dark ? #1d4049 : #def1ef;
+    out property <color> action: dark ? #169b8b : #078477;
+    out property <color> success: dark ? #59dbac : #00745d;
+    out property <color> work: dark ? #71d9ce : #147877;
+    out property <color> direct: dark ? #97c5eb : #3b739f;
+    out property <color> personal: dark ? #c3a2ff : #7b5fac;
+    out property <color> warning: dark ? #ffbd66 : #a75403;
+    out property <color> error: dark ? #ff8c94 : #c13845;
+
+    // Navigation and connection summaries have dark surfaces in both themes.
+    out property <color> rail: dark ? #0b161d : #12262f;
+    out property <color> rail-selection: dark ? #193d43 : #1d4049;
+    out property <color> rail-text: #76ead2;
+    out property <color> rail-title: #dce8ec;
+    out property <color> rail-muted: #a0b7bf;
+    out property <color> rail-line: #a0b7bf3d;
+    out property <brush> banner: @linear-gradient(110deg, #142731, #12353f);
+    out property <color> banner-title: #f3fffd;
+    out property <color> banner-muted: #bbd4db;
+    public pure function halo(tint: color) -> color {
+        return tint.with-alpha(dark ? 0.16 : 0.085);
+    }
+    public pure function log-color(level: LogLevel) -> color {
+        return level == LogLevel.error ? error : level == LogLevel.warning ? warning
+            : level == LogLevel.success ? success : accent;
+    }
+    public pure function direction-color(direct: bool, fallback: bool) -> color {
+        return direct ? Ink.direct : fallback ? Ink.personal : work;
+    }
+}
+
+// Shared by the sidebar, quick panel, shortcuts and help.
+export global Symbols {
+    out property <image> routes: @image-url("icons/routes.svg");
+    out property <image> vpn: @image-url("icons/shield.svg");
+    out property <image> diagnostics: @image-url("icons/activity.svg");
+    out property <image> settings: @image-url("icons/settings.svg");
+    out property <[image]> pages: [
+        @image-url("icons/home.svg"), routes, vpn, settings, diagnostics, @image-url("icons/help.svg")
+    ];
+}
+
+export global Metrics {
+    out property <length> icon-size: 18px;
+    out property <length> icon-slot: 24px;
+    out property <length> secondary-size: 13px;
+    out property <length> body-size: 14px;
+    out property <length> heading-size: 16px;
+    out property <length> path-size: 18px;
+    out property <length> dialog-title-size: 19px;
+    out property <length> page-title-size: 23px;
+    out property <length> tight-gap: 2px;
+    out property <length> caption-gap: 3px;
+    out property <length> compact-gap: 4px;
+    out property <length> item-gap: 5px;
+    out property <length> related-gap: 6px;
+    out property <length> control-gap: 8px;
+    out property <length> section-gap: 10px;
+    out property <length> group-gap: 12px;
+    out property <length> wide-gap: 16px;
+    out property <length> row-radius: 5px;
+    out property <length> navigation-radius: 8px;
+    out property <length> section-radius: Ink.windows ? 9px : 12px;
+    out property <length> dialog-radius: Ink.windows ? 10px : 14px;
+    out property <length> banner-radius: section-radius;
+    out property <length> title-size: Ink.windows ? 28px : heading-size;
+    out property <length> banner-size: 21px;
+    out property <length> menu-action-width: 36px;
+    // Both Fluent and Cupertino reserve this width even for short menus.
+    out property <length> menu-width: 280px;
+    out property <length> small-inset: 8px;
+    out property <length> toolbar-inset: 10px;
+    out property <length> panel-inset: 12px;
+    out property <length> section-inset: 16px;
+    out property <length> page-inset: 20px;
+    out property <length> arrow-size: 11px;
+    out property <length> status-size: 16px;
+    out property <length> dot-size: 7px;
+    out property <length> toolbar-height: 34px;
+    out property <length> action-inset: 8px;
+    out property <length> action-gap: 6px;
+    out property <length> route-height: 53px;
+    out property <length> compact-route-height: 48px;
+    out property <length> event-height: 46px;
+    out property <length> level-width: 108px;
+    out property <length> report-width: 760px;
+    out property <length> report-height: 390px;
+    out property <length> time-column: 70px;
+    out property <length> scale-column: 82px;
+    out property <length> profile-label: 150px;
+}
+
+export component ActionArea inherits TouchArea {
+    mouse-cursor: self.enabled ? pointer : default;
+}
+
+// Dialog actions share the same dimensions even when the safe default changes.
+export component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: true;
+    in property <bool> on-dark;
+    in property <bool> enabled: true;
+    callback clicked();
+    private property <bool> bright: on-dark || Ink.dark;
+    private property <color> label-color: !enabled ? (on-dark ? Ink.rail-muted : Ink.muted)
+        : primary ? (bright ? Ink.rail : white) : on-dark ? Ink.rail-title : Ink.title;
+    private property <color> fill: enabled && primary ? (bright ? Ink.rail-text : Ink.accent)
+        : on-dark ? Ink.rail-selection : Ink.card;
+    min-width: content.min-width;
+    min-height: max(Ink.windows ? 32px : 28px, content.min-height + 8px);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Ink.windows ? Metrics.row-radius : Metrics.navigation-radius;
+    border-width: primary && enabled ? 0px : 1px;
+    border-color: on-dark ? Ink.rail-line : Ink.line;
+    // mix() weights the first colour. Keep the label legible on both light and dark surfaces.
+    private property <color> interaction-tint: primary && !bright ? black : label-color;
+    background: !enabled ? fill : hit.pressed ? fill.mix(interaction-tint, 0.84)
+        : hit.has-hover ? fill.mix(interaction-tint, 0.92) : fill;
+    opacity: enabled ? 1 : 0.65;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if self.enabled { self.clicked(); } }
+    forward-focus: keys;
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return { root.clicked(); return accept; }
+            reject
+        }
+    }
+    if keys.has-focus: Rectangle {
+        width: parent.width + 4px; height: parent.height + 4px;
+        border-width: 1px; border-radius: root.border-radius + 2px;
+        border-color: root.on-dark ? Ink.rail-text : Ink.accent;
+    }
+    content := HorizontalLayout {
+        padding-left: 12px; padding-right: self.padding-left;
+        alignment: center;
+        Text {
+            text: root.text; color: root.label-color; vertical-alignment: center;
+            font-size: Ink.windows ? Metrics.body-size : Metrics.secondary-size;
+            accessible-role: none;
+        }
+    }
+    hit := ActionArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+export component Heading inherits Text {
+    font-size: Metrics.heading-size;
+    font-weight: FontWeight.semi-bold;
+    color: Ink.title;
+    vertical-alignment: center;
+}
+
+// A label for a group of controls, subordinate to the selected item or article.
+export component SectionLabel inherits Text {
+    font-size: Metrics.secondary-size;
+    font-weight: FontWeight.medium;
+    color: Ink.muted;
+    vertical-alignment: center;
+}
+
+export component Hint inherits Text {
+    font-size: Metrics.secondary-size;
+    color: Ink.muted;
+    wrap: word-wrap;
+    vertical-alignment: center;
+}
+
+export component SectionBox inherits Rectangle {
+    background: Ink.card;
+    border-color: Ink.line;
+    border-width: 1px;
+    border-radius: Metrics.section-radius;
+    VerticalLayout {
+        padding-left: Metrics.section-inset;
+        padding-right: Metrics.section-inset;
+        padding-top: Metrics.panel-inset;
+        padding-bottom: Metrics.panel-inset;
+        spacing: Metrics.control-gap;
+        @children
+    }
+}
+
+export component Divider inherits Rectangle {
+    height: 1px;
+    background: Ink.line;
+}
+
+// The same transparent globe is used by the macOS menu panel.
+export component OrbitArtwork inherits Image {
+    source: @image-url("../../../Config/Symbols.xcassets/orbit.imageset/orbit.png");
+    image-fit: fill;
+    animate opacity { duration: 180ms; }
+}
+
+export component IconDisc inherits Rectangle {
+    in property <image> symbol;
+    in property <color> tint: Ink.accent;
+    in property <length> diameter: 30px;
+    width: diameter; height: diameter;
+    border-radius: Ink.windows ? 6px : 9px;
+    border-width: 1px;
+    border-color: tint.with-alpha(Ink.dark ? 0.24 : 0.18);
+    Image {
+        source: root.symbol; colorize: root.tint;
+        width: root.diameter * 0.6; height: self.width;
+    }
+}
+
+export component FormPage inherits ScrollView {
+    in property <length> side-inset;
+
+    in property <bool> dense;
+    vertical-stretch: 1;
+    VerticalLayout {
+        width: min(900px, parent.width - 2 * root.side-inset);
+        x: (parent.width - self.width) / 2;
+        padding-top: root.dense ? 6px : Metrics.section-inset;
+        padding-bottom: root.dense ? Metrics.small-inset : Metrics.page-inset;
+        alignment: start;
+        spacing: root.dense ? 6px : Metrics.section-gap;
+        @children
+    }
+}
+
+export component ToolAction inherits Rectangle {
+    in property <bool> badge;
+    in property <bool> dismiss;
+    in property <bool> boxed;
+    in property <bool> on-rail;
+    in property <image> symbol;
+    in property <string> label;
+    in property <string> caption;
+    in property <bool> available: true;
+    in property <color> tint: on-rail ? Ink.rail-title : Ink.title;
+    in property <color> icon-tint: tint;
+    callback clicked();
+    min-width: 32px;
+    preferred-width: caption == "" ? 36px : content.preferred-width;
+    horizontal-stretch: 0;
+    height: 32px;
+    border-radius: badge ? self.height / 2 : Ink.windows ? 4px : 8px;
+    background: badge || boxed ? tint.with-alpha(hit.pressed ? 0.18 : hit.has-hover ? 0.13 : 0.07)
+        : hit.pressed || hit.has-hover ? (on-rail ? Ink.rail-title : Ink.title).with-alpha(hit.pressed ? 0.11 : 0.055)
+        : transparent;
+    border-width: focus.has-focus || boxed ? 1px : 0px;
+    border-color: focus.has-focus ? (on-rail ? Ink.rail-text : Ink.accent) : tint.with-alpha(0.24);
+    opacity: available ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: available;
+    accessible-action-default => { if self.available { self.clicked(); } }
+    forward-focus: focus;
+    content := HorizontalLayout {
+        alignment: center;
+        padding-left: root.caption == "" ? 0px : Metrics.action-inset;
+        padding-right: self.padding-left;
+        spacing: Metrics.action-gap;
+        Image {
+            y: (parent.height - self.height)/2;
+            width: Metrics.icon-size;
+            height: self.width;
+            source: root.symbol;
+            colorize: root.icon-tint;
+        }
+        if root.caption != "": Text {
+            text: root.caption;
+            color: !root.on-rail && (root.boxed || root.badge || hit.pressed) ? Ink.title : root.tint;
+            font-size: Metrics.secondary-size; overflow: elide; vertical-alignment: center;
+        }
+        if root.badge && root.dismiss: Text {
+            text: "×"; color: root.tint; font-size: Metrics.heading-size; vertical-alignment: center;
+        }
+        if root.badge && !root.dismiss: Image {
+            width: Metrics.arrow-size; height: self.width;
+            source: @image-url("icons/right.svg"); colorize: root.tint;
+            y: (parent.height - self.height)/2;
+        }
+    }
+    focus := FocusScope {
+        enabled: root.available;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return { root.clicked(); return accept; }
+            reject
+        }
+    }
+    hit := ActionArea { enabled: root.available; clicked => { root.clicked(); } }
+    if root.caption != root.label: Tooltip {
+        text: root.badge && root.caption != root.label
+            ? @markdown("\{root.label} · \{root.caption}") : @markdown("\{root.label}");
+    }
+}
+
+export component MenuTrigger inherits ToolAction {
+    symbol: @image-url("icons/more.svg");
+    width: Metrics.menu-action-width;
+    out property <length> anchor: self.width - Metrics.menu-width;
+}
+
+// Slint has no DisclosureGroup. Keep the title and arrow together as one accessible button.
+export component DisclosureHeader inherits ActionArea {
+    in property <string> title;
+    in-out property <bool> open;
+
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.open = !root.open; }
+    clicked => { root.open = !root.open; }
+    min-height: 22px;
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return { root.open = !root.open; return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        background: root.pressed ? Ink.line : root.has-hover ? Ink.title.with-alpha(0.055) : transparent;
+        border-radius: Metrics.row-radius;
+        border-width: keys.has-focus ? 1px : 0px;
+        border-color: Ink.accent;
+    }
+    HorizontalLayout {
+        spacing: Metrics.related-gap;
+        Image {
+            width: Metrics.arrow-size;
+            height: Metrics.arrow-size;
+            y: (parent.height - self.height) / 2;
+            source: root.open ? @image-url("icons/down.svg") : @image-url("arrow.svg");
+            colorize: Ink.muted;
+        }
+        Text { text: root.title; color: Ink.title; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+    }
+}
+
+export component Limitation inherits VerticalLayout {
+    in property <string> title;
+    in property <string> text;
+
+    spacing: Metrics.caption-gap;
+    Text { text: root.title; color: Ink.title; wrap: word-wrap; }
+    Hint { text: root.text; }
+}

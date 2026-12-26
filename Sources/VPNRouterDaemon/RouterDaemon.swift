@@ -15,12 +15,17 @@ actor RouterCoordinator {
     private var dnsProxy: DNSProxy?
     #if MIHOMO_UNIFIED
     private var mihomo: Process?
+    private var engineID = UUID()
     private var session: MihomoSession?
     private var wakeTime: Date?
     private var sleeping = false
+    // The supervisor echoes a unique process token. Queued PUSH/CONNECTED from a stopped
+    // process must never open the gate of its replacement, even within the same session.
+    private var tapInstances = [String: String]()
     private var tapEvents: Task<Void, Never>?
     private var control: MihomoControl?
     private var disconnectedTaps = Set<String>()
+    private var pendingTapPush = [String: PushedOptions]()
     private var tapPins = [String: String]()
     private var restartTapAt = [String: Date]()
     private var tapSupervisor: TunnelSupervisor?
@@ -511,6 +516,9 @@ actor RouterCoordinator {
         var next = storedState()
         next.settings = newSettings
         try next.save()
+        #if MIHOMO_UNIFIED
+        let previous = settings
+        #endif
         let changed = newSettings != settings
         let agentChanged = newSettings.subscriptionUserAgent != settings.subscriptionUserAgent
         settings = newSettings
@@ -522,6 +530,11 @@ actor RouterCoordinator {
             return
         }
         record("Изменены направления")
+        #if MIHOMO_UNIFIED
+        if status.desiredEnabled, !startingRuntime, let live = session,
+           let changes = settings.switches(from: previous, openVPN: Set(openProfiles.keys)),
+           switchInPlace(changes, live: live) { return }
+        #endif
         await reconcileIfRunning()
     }
 
@@ -724,7 +737,12 @@ actor RouterCoordinator {
             }
         }
         let desired = desiredTunnels()
-        guard !desired.isEmpty else {
+        #if MIHOMO_UNIFIED
+        let idlePlan = settings.blocksPersonal || blockedWork != nil
+        #else
+        let idlePlan = false
+        #endif
+        guard !desired.isEmpty || idlePlan else {
             throw RouterErrorInfo(.invalidConfiguration, "Ни одно включённое направление не идёт через VPN")
         }
         guard !NetworkSnapshot.hasConflictingVPN(using: runner) else {
@@ -967,9 +985,17 @@ actor RouterCoordinator {
 
     /// Each route's own rules, and for OpenVPN the domains its server sent.
     private func ruleSetFor(_ settings: RouterSettings) throws -> RuleSet {
-        let lists = settings.activeDirections.map { direction -> (UUID, [RoutingRule]) in
+        #if MIHOMO_UNIFIED
+        let work = settings.dedicatedWork(openVPN: Set(openProfiles.keys))
+        let directions = settings.directions.filter { $0.enabled || $0.id == work?.id }
+        #else
+        let directions = settings.activeDirections
+        #endif
+        let lists = directions.map { direction -> (UUID, [RoutingRule]) in
             guard let plan = plan(for: direction), plan.isOpenVPN else { return (direction.id, direction.rules) }
-            return (direction.id, direction.rules + (pushed[plan.id]?.domains ?? []).map { .init(kind: .domain, value: $0) })
+            // Previous PUSH is usable only for denying access to a disabled route.
+            let received = direction.enabled ? pushed[plan.id] : connection(plan.connection)?.pushed
+            return (direction.id, direction.rules + (received?.domains ?? []).map { .init(kind: .domain, value: $0) })
         }
         return try RuleSet(lists: lists, endpoints: endpointHosts())
     }
@@ -1508,16 +1534,33 @@ actor RouterCoordinator {
             result.tunnels[direction.id] = tunnel
         }
         #if MIHOMO_UNIFIED
-        switch status.protection {
+        result.appliedDirections = settings.activeDirections.map(\.id)
+        result.fallbackBlocked = settings.blocksPersonal && session != nil && status.desiredEnabled
+        if let live = session {
+            for direction in settings.activeDirections {
+                guard let id = plan(for: direction)?.id else { continue }
+                if !live.paused, live.wake.waiting(id), result.tunnels[direction.id]?.phase == .connected {
+                    result.tunnels[direction.id]?.phase = .reconnecting
+                    result.tunnels[direction.id]?.confirmingAfterWake = true
+                    if result.protection == .protected { result.protection = .degraded }
+                }
+                guard live.opening[id]?.pending(at: ProcessInfo.processInfo.systemUptime) == true,
+                      result.tunnels[direction.id]?.phase == .reconnecting else { continue }
+                result.tunnels[direction.id]?.phase = .connecting
+                result.tunnels[direction.id]?.opening = true
+            }
+        }
+        switch result.protection {
         case .protected: result.mihomoResult = session != nil && mihomo?.isRunning == true ? "active" : "unknown"
-        case .degraded: result.mihomoResult = session?.paused == true ? "blocked" : "partial"
+        case .degraded: result.mihomoResult = session?.paused == false ? "partial" : "blocked"
         case .off: result.mihomoResult = "off"
         case .starting: result.mihomoResult = "waiting"
         case .error: result.mihomoResult = "unknown"
         }
-        result.recoveringAfterSleep = status.protection == .degraded &&
+        result.recoveringAfterSleep = !sleeping && result.protection == .degraded &&
+            session?.opening.isEmpty == true && session?.needsNewPlan == false &&
             wakeTime.map { Date().timeIntervalSince($0) < 30 } == true &&
-            !tunnelStatus.values.contains { $0.phase == .error }
+            !result.tunnels.values.contains { $0.phase == .error }
         #endif
         result.connections = connections.compactMap(summary)
         return result
@@ -1741,6 +1784,93 @@ actor RouterCoordinator {
 
 #if MIHOMO_UNIFIED
 extension RouterCoordinator {
+    private var blockedWork: Direction? {
+        guard let work = settings.dedicatedWork(openVPN: Set(openProfiles.keys)), !work.enabled else { return nil }
+        return work
+    }
+
+    private func switchInPlace(_ changes: [Direction], live: MihomoSession) -> Bool {
+        guard mihomo?.isRunning == true, !live.needsNewPlan, let network = snapshot else { return false }
+        if changes.isEmpty { return true }
+        var switches = [(Direction, TunnelPlan, String)]()
+        for direction in changes {
+            guard let plan = plan(for: direction), running[plan.id]?.fingerprint == plan.fingerprint,
+                  let lane = live.checks.first(where: { live.tunnelByLane[$0] == plan.id }),
+                  live.disabled.contains(lane) == direction.enabled else { return false }
+            if plan.isOpenVPN {
+                guard let device = tapDevices[plan.id], live.gates[device] == lane, tapSupervisor != nil else { return false }
+            }
+            switches.append((direction, plan, lane))
+        }
+        var next = live
+        do {
+            // Withdraw before publishing any grants, including simultaneous changes.
+            for (row, plan, lane) in switches where !row.enabled {
+                next.disable(lane)
+                next.opening[plan.id] = nil
+                if plan.isOpenVPN { try publishMihomo(next) }
+                try next.control.select(lane, open: false)
+                try next.control.closeFlows([lane])
+                if plan.isOpenVPN {
+                    try routes.bindMihomo(Set(next.allowedDNS.keys), endpoints: next.endpoints, network: network)
+                    restartTapAt[plan.id] = nil
+                    disconnectedTaps.insert(plan.id)
+                    if let token = tapInstances.removeValue(forKey: plan.id) { tapSupervisor?.stop(token) }
+                    pushed[plan.id] = nil
+                    pendingTapPush[plan.id] = nil
+                    next.transport[plan.id] = nil
+                }
+                tunnelStatus[plan.id] = nil
+                record("Mihomo · направление выключено · \(lane)")
+            }
+            if !next.paused { try verifyCapture(next) }
+            for (row, plan, lane) in switches where row.enabled {
+                next.disabled.remove(lane)
+                if plan.isOpenVPN {
+                    next.opening[plan.id] = .init(now: ProcessInfo.processInfo.systemUptime, paused: next.paused)
+                    tunnelStatus[plan.id] = .init(phase: .reconnecting)
+                    if next.paused || !tapEndpointsReady(plan.id, repair: true) {
+                        restartTapAt[plan.id] = Date()
+                    } else {
+                        do { try launchTap(plan) }
+                        catch {
+                            next.opening[plan.id] = nil
+                            tunnelStatus[plan.id] = .init(phase: .error)
+                        }
+                    }
+                } else {
+                    if !next.paused { try next.control.select(lane, open: true) }
+                    tunnelStatus[plan.id] = .init(phase: .connected, interfaceName: next.device)
+                }
+                record("Mihomo · направление включено · \(lane)")
+            }
+            session = next
+            updateProtectionState()
+        } catch { mihomoExited(generation) }
+        return true
+    }
+
+    private func launchTap(_ plan: TunnelPlan) throws {
+        guard let supervisor = tapSupervisor, case .openVPN(_, let credentials) = plan.engine,
+              let profile = openProfiles[plan.connection] else {
+            throw RouterErrorInfo(.tunnelFailure, "Профиль OpenVPN недоступен")
+        }
+        let config = try profile.pinnedConfiguration(tapPins, preferring: connection(plan.connection)?.preferredRemote)
+        if let token = tapInstances.removeValue(forKey: plan.id) { supervisor.stop(token) }
+        let token = UUID().uuidString
+        disconnectedTaps.insert(plan.id)
+        pendingTapPush[plan.id] = nil
+        pushed[plan.id] = nil
+        tapInstances[plan.id] = token
+        do {
+            try supervisor.startOpenVPN(id: token, title: plan.title, configuration: config, credentials: credentials)
+        } catch {
+            tapInstances[plan.id] = nil
+            supervisor.stop(token)
+            throw error
+        }
+    }
+
     private func mihomoPin(_ host: String, dns: [String]) throws -> String {
         if IPAddress(host)?.family == .v4 { return host }
         if let normalized = RuleSet.normalizeDomain(host) {
@@ -1759,13 +1889,20 @@ extension RouterCoordinator {
         case traffic(String, UInt64, UInt64)
         case push(String, PushedOptions)
         case failure(String, Bool)
+
+        var token: String {
+            switch self {
+            case .state(let token, _), .traffic(let token, _, _), .push(let token, _), .failure(let token, _): token
+            }
+        }
     }
 
     private func tapEvent(_ event: TapEvent, started: Int) {
-        guard generation == started, tapSupervisor != nil, !tapFailedThisSession else { return }
+        guard generation == started, tapSupervisor != nil, !tapFailedThisSession,
+              let id = tapInstances.first(where: { $0.value == event.token })?.key else { return }
         do {
             switch event {
-            case let .traffic(id, incoming, outgoing):
+            case let .traffic(_, incoming, outgoing):
                 guard let network = snapshot, session != nil, !sleeping, !disconnectedTaps.contains(id),
                       let plan = running[id] else { return }
                 let peers = Set(plan.hosts.compactMap { tapPins[$0] })
@@ -1781,34 +1918,37 @@ extension RouterCoordinator {
                         break
                     }
                 }
+                if session?.paused == false { session?.wake.sample(id, incoming: incoming) }
                 session?.transport[id, default: .init()].sample(incoming, outgoing, route: route)
-            case let .state(id, value):
+            case let .state(_, value):
                 switch value.phase {
                 case .connected:
                     guard let name = value.interfaceName else { return }
                     if let old = tapDevices[id], old != name {
-                        try closeTap(id, failed: true)
-                        return
+                        guard session != nil, name != session?.device,
+                              name.range(of: "^utun[0-9]+$", options: .regularExpression) != nil,
+                              !tapDevices.values.contains(name) else {
+                            try closeTap(id, failed: true)
+                            return
+                        }
                     }
                     tapDevices[id] = name
                     disconnectedTaps.remove(id)
-                    try reopenTap(id)
+                    try acceptTapPush(id, started: started)
                 case .connecting: break
-                default: try closeTap(id, failed: value.phase == .error)
+                default:
+                    pendingTapPush[id] = nil
+                    try closeTap(id, failed: value.phase == .error)
                 }
-            case let .push(id, value):
-                if let original = session?.initialPush[id] {
-                    record(MihomoSession.dnsChange(original.dns, value.dns))
-                    if !MihomoSession.samePolicy(original, value) {
-                        try updateWorkPush(id, original, value)
-                    }
-                }
-                pushed[id] = value
-                record("OpenVPN · получено DNS \(value.dns.count), сетей \(value.routes.count), доменов \(value.domains.count)")
-                try reopenTap(id)
-            case let .failure(id, recoverable):
+            case let .push(_, value):
+                // PUSH_REPLY can precede CONNECTED by seconds, or be abandoned.
+                // Leave unrelated lanes alone until the new transport is usable.
+                pendingTapPush[id] = value
+                try acceptTapPush(id, started: started)
+            case let .failure(_, recoverable):
+                if !recoverable || tapSupervisor?.hasExited(event.token) == true { pendingTapPush[id] = nil }
                 try closeTap(id, failed: true)
-                if recoverable && session != nil && tapSupervisor?.hasExited(id) == true {
+                if recoverable && session != nil && tapSupervisor?.hasExited(event.token) == true {
                     restartTapAt[id] = Date().addingTimeInterval(5)
                 }
             }
@@ -1816,6 +1956,40 @@ extension RouterCoordinator {
             tapFailedThisSession = true
             mihomoExited(started)
         }
+    }
+
+    private func acceptTapPush(_ id: String, started: Int) throws {
+        guard let value = pendingTapPush[id], tapDevices[id] != nil else { return }
+        let connected = !disconnectedTaps.contains(id)
+        if let live = session {
+            let action = live.pushAction(id, device: tapDevices[id], received: value, connected: connected)
+            guard let original = live.initialPush[id], action != .wait else { return }
+            record(MihomoSession.dnsChange(original.dns, value.dns))
+            switch action {
+            case .replace:
+                if let plan = running[id], live.missingRequiredDNS(id, received: value, fallback: openProfiles[plan.connection]?.staticDNS ?? []) {
+                    tunnelStatus[id] = .init(phase: .error, message: "OpenVPN без обязательного DNS")
+                    record("OpenVPN · ожидание обязательного DNS под защитой PF")
+                }
+                markNewPlan(started)
+            case .updateWork: try updateWorkPush(id, original, value)
+            case .unchanged: break
+            case .wait: return
+            }
+            if !sleeping { session?.wake.confirm(id) }
+        }
+        guard connected else { return }
+        pendingTapPush[id] = nil
+        pushed[id] = value
+        // Preserve deny rules across a cold start with Work switched off.
+        if let index = connections.firstIndex(where: { $0.id.uuidString == id }),
+           connections[index].pushed.map({ MihomoSession.samePolicy($0, value) }) != true {
+            var updated = connections
+            updated[index].pushed = value
+            try store(updated)
+        }
+        record("OpenVPN · получено DNS \(value.dns.count), сетей \(value.routes.count), доменов \(value.domains.count)")
+        try reopenTap(id)
     }
 
     private func updateWorkPush(_ id: String, _ old: PushedOptions, _ next: PushedOptions) throws {
@@ -1866,6 +2040,7 @@ extension RouterCoordinator {
             record("OpenVPN · PF за 90 с · \(filterHistory.describe())")
         }
         live.scheduledDNS[lane] = nil
+        if failed { live.opening[id] = nil }
         session = live
         if live.closed.insert(device).inserted {
             // Withdraw packet access first. Keep the VPN transport and all other routes.
@@ -1887,19 +2062,34 @@ extension RouterCoordinator {
               let device = tapDevices[id], live.closed.contains(device),
               let lane = live.gates[device], let received = pushed[id], let old = live.initialPush[id],
               MihomoSession.samePolicy(old, received), let network = snapshot,
-              tapSupervisor?.hasExited(id) == false else { return }
+              !live.disabled.contains(lane), let token = tapInstances[id], tapSupervisor?.hasExited(token) == false else { return }
         do {
             try routes.bindMihomo(Set(live.allowedDNS.keys).union([device]), endpoints: live.endpoints, network: network)
         } catch { return }
-        guard tapReady(device) else { return }
+        guard tapReady(device), tapEndpointsReady(id, repair: true) else { return }
+        try verifyCapture(live)
         if live.retryDNS[lane] == nil { try live.control.select(lane, open: true) }
         live.closed.remove(device)
+        live.opening[id] = nil
         try publishMihomo(live)
         session = live
         guard live.retryDNS[lane] == nil else { return }
         tunnelStatus[id] = .init(phase: .connected, interfaceName: device)
         updateProtectionState()
         record("OpenVPN · направление открыто")
+    }
+
+    private func tapEndpointsReady(_ id: String, repair: Bool) -> Bool {
+        guard let network = snapshot, let plan = running[id], !plan.hosts.isEmpty else { return false }
+        return plan.hosts.allSatisfy { host in
+            guard let ip = tapPins[host] else { return false }
+            return routes.mihomoEndpoint(ip, network: network, repair: repair)
+        }
+    }
+
+    private func engineEndpointsReady(_ live: MihomoSession) -> Bool {
+        guard let network = snapshot else { return false }
+        return live.engineEndpoints.allSatisfy { routes.mihomoEndpoint($0, network: network, repair: live.paused) }
     }
 
     private func tapLinkUp(_ device: String) -> Bool {
@@ -1925,6 +2115,8 @@ extension RouterCoordinator {
         tapPins = pins
         let endpoints = Array(Set(pins.values))
         try pf.applyMihomo(physical: network.physicalInterface, dns: dns, endpoints: endpoints)
+        try routes.bindMihomo([], endpoints: endpoints, network: network)
+        guard endpoints.allSatisfy({ routes.mihomoEndpoint($0, network: network, repair: false) }) else { throw failure }
         // Each supervisor captures the generation that created it. Late events
         // from the previous process cannot publish a stale PUSH or interface.
         // A single consumer keeps RECONNECTING, PUSH and CONNECTED in arrival order.
@@ -1944,12 +2136,7 @@ extension RouterCoordinator {
         ))
         tapSupervisor = supervisor
         tapFailedThisSession = false
-        for plan in plans {
-            guard case .openVPN(_, let credentials) = plan.engine,
-                  let profile = openProfiles[plan.connection] else { throw failure }
-            let configuration = try profile.pinnedConfiguration(pins, preferring: connection(plan.connection)?.preferredRemote)
-            try supervisor.startOpenVPN(id: plan.id, title: plan.title, configuration: configuration, credentials: credentials)
-        }
+        for plan in plans { try launchTap(plan) }
         for _ in 0..<225 {
             guard generation == started else { throw CancellationError() }
             guard !tapFailedThisSession else { throw failure }
@@ -2010,12 +2197,60 @@ extension RouterCoordinator {
         return lane
     }
 
-    private func startMihomo(_ network: NetworkSnapshot, started: Int) async throws {
+    private func markNewPlan(_ started: Int) {
+        session?.needsNewPlan = true
+        pauseMihomo(started)
+    }
+
+    // A selector cannot change the interface or DNS embedded in the proxy.
+    // Replace just Mihomo, after a complete PUSH and CONNECTED, under the base PF rules.
+    private func replaceMihomo(_ started: Int) async {
+        guard generation == started, let live = session, live.needsNewPlan, live.paused,
+              !startingRuntime, !sleeping, let network = snapshot,
+              let current = try? NetworkSnapshot.capture(using: runner), current.ipv4Gateway != nil,
+              current.routingIdentity == network.routingIdentity else { return }
+        let taps = desiredTunnels().values.filter(\.isOpenVPN)
+        guard taps.allSatisfy({ plan in
+            guard let token = tapInstances[plan.id], let device = tapDevices[plan.id],
+                  let received = pushed[plan.id], !live.missingRequiredDNS(plan.id, received: received,
+                      fallback: openProfiles[plan.connection]?.staticDNS ?? []) else { return false }
+            return tapSupervisor?.hasExited(token) == false && !disconnectedTaps.contains(plan.id)
+                && tapLinkUp(device)
+        }) else { return }
+        startingRuntime = true
+        defer {
+            if generation == started {
+                startingRuntime = false
+                if missedNetworkChange {
+                    missedNetworkChange = false
+                    Task { [weak self] in await self?.networkChanged() }
+                }
+            }
+        }
+        do {
+            try pf.applyMihomo(physical: network.physicalInterface, dns: [], endpoints: live.endpoints)
+            stopEngine()
+            ruleSet = try ruleSetFor(settings)
+            try await startMihomo(network, started: started, replacing: live)
+            record("Mihomo · план заменён с сохранением OpenVPN")
+        } catch {
+            guard generation == started else { return }
+            failMihomo(network, error: .init(.routingFailure, "Не удалось обновить план Mihomo под защитой PF"))
+        }
+    }
+
+    private func startMihomo(_ network: NetworkSnapshot, started: Int, replacing previous: MihomoSession? = nil) async throws {
         let failure = RouterErrorInfo(.routingFailure, "Не подтверждены TUN и DNS Mihomo")
         let dns = network.dnsServers.filter { IPAddress($0)?.family == .v4 }
         guard let service = systemDNSService() else { throw failure }
-        try pf.applyMihomo(physical: network.physicalInterface, dns: dns)
-        let tapEndpoints = try await startMihomoTaps(network, dns: dns, started: started)
+        let tapEndpoints: [String]
+        if previous != nil {
+            tapEndpoints = Array(Set(tapPins.values))
+            try pf.applyMihomo(physical: network.physicalInterface, dns: dns, endpoints: tapEndpoints)
+        } else {
+            try pf.applyMihomo(physical: network.physicalInterface, dns: dns)
+            tapEndpoints = try await startMihomoTaps(network, dns: dns, started: started)
+        }
         guard generation == started else { throw CancellationError() }
         let fallback = settings.activeDefault
         var lanes = [MihomoLane]()
@@ -2025,6 +2260,13 @@ extension RouterCoordinator {
             lanes.append(lane)
             labels.append(direction?.name ?? label)
             owners.append(direction.flatMap { self.plan(for: $0)?.id })
+        }
+        if let work = blockedWork, let profile = work.connection {
+            let suffixes = ruleSet.domainsByDirection[work.id] ?? []
+            let networks = ruleSet.explicitNetworks.filter { $0.1 == work.id && $0.0.address.family == .v4 }
+                .map { "\($0.0.address)/\($0.0.prefixLength)" }
+            let denied = (openProfiles[profile]?.staticRoutes ?? []) + (connection(profile)?.pushed?.routes ?? [])
+            append(MihomoPlan.blocked(domains: suffixes, networks: networks + denied.filter { !$0.contains(":") }), work, label: "")
         }
         for direction in settings.activeDirections {
             if direction.id == fallback?.id {
@@ -2044,7 +2286,11 @@ extension RouterCoordinator {
         var local = MihomoLane(domains: try EngineLane.localDomains(), networks: [], dns: dns)
         local.kind = "local"
         append(local, nil, label: "Локальные имена")
-        append(try mihomoLane(fallback, dns: dns, fallback: true), fallback, label: "Напрямую")
+        if settings.blocksPersonal {
+            append(MihomoPlan.blocked(), nil, label: "Личный")
+        } else {
+            append(try mihomoLane(fallback, dns: dns, fallback: true), fallback, label: "Напрямую")
+        }
         let devices = try runner.checked("/sbin/ifconfig", ["-l"]).stdout.split(whereSeparator: \.isWhitespace)
         let bootID = try runner.checked("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])
         guard let device = (80...99).map({ "utun\($0)" }).first(where: { !devices.contains(Substring($0)) }),
@@ -2055,9 +2301,13 @@ extension RouterCoordinator {
         let useProviders = settings.activeDirections.first?.id == LegacyIDs.work &&
             lanes.first?.kind == "openvpn_adapter" && owners[0] == settings.activeDirections.first.flatMap { self.plan(for: $0)?.id }
         let workRules = useProviders ? try MihomoWorkRules(lanes[0]) : nil
+        // OpenVPN without DNS can itself be the only VPN. Its rules still
+        // reject traffic, and a later PUSH can restore the missing DNS.
+        let idle = lanes.contains { $0.kind == "blocked" } &&
+            lanes.allSatisfy { ["blocked", "local", "direct"].contains($0.kind) }
         let plan = try MihomoPlan.compile(lanes, physical: network.physicalInterface, device: device,
-                                          generation: slot, probe: probe, liveRoutes: useProviders)
-        guard !plan.checks.isEmpty else { throw failure }
+                                          generation: slot, probe: probe, liveRoutes: useProviders, idle: idle)
+        guard !plan.checks.isEmpty || idle else { throw failure }
         let endpoints = plan.servers + tapEndpoints
         var vpnDNS = [String: [String]]()
         for lane in lanes where lane.kind == "openvpn_adapter" { vpnDNS[lane.adapter] = lane.dns }
@@ -2078,42 +2328,65 @@ extension RouterCoordinator {
         control = api
         if let workRules { try api.writeWorkRules(workRules) }
         let launchPush = pushed
+        let instance = engineID
         let process = try runner.launchNative(api.configuration(plan), warning: { [weak self] text in
-            guard let (lane, reason, timeout) = MihomoSession.warning(text) else { return }
-            Task { await self?.dialWarning(started, lane: lane, reason: reason, timeout: timeout) }
+            guard let (lane, reason, check) = MihomoSession.warning(text) else { return }
+            Task { await self?.dialWarning(started, instance: instance, lane: lane, reason: reason, check: check) }
         }) { [weak self] in
-            Task { await self?.mihomoExited(started) }
+            Task { await self?.mihomoExited(started, instance: instance) }
         }
         mihomo = process
         let address = String(plan.pool.prefix { $0 != "/" })
         for _ in 0..<40 {
             guard generation == started else { throw CancellationError() }
+            while sleeping {
+                try await Task.sleep(for: .milliseconds(200))
+                guard generation == started else { throw CancellationError() }
+            }
             guard process.isRunning, !tapFailedThisSession else { throw failure }
             let check = try runner.run("/sbin/ifconfig", [device])
             if check.status == 0 && check.stdout.contains("inet \(address) ") {
                 let local = try runner.run("/usr/bin/dig", ["@127.0.0.1", "+short", "+tries=1", "+time=1", probe, "A"])
                 if local.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "192.0.2.17" {
-                    guard !sleeping, disconnectedTaps.isEmpty, gates.keys.allSatisfy({ tapReady($0) }) else { throw failure }
+                    guard !sleeping, try NetworkSnapshot.capture(using: runner).routingIdentity == network.routingIdentity,
+                          disconnectedTaps.isDisjoint(with: tapInstances.keys),
+                          tapInstances.values.allSatisfy({ tapSupervisor?.hasExited($0) == false }),
+                          gates.keys.allSatisfy({ tapReady($0) }),
+                          endpoints.allSatisfy({ routes.mihomoEndpoint($0, network: network, repair: true) })
+                    else { throw failure }
                     guard launchPush.allSatisfy({ id, original in
                         pushed[id].map { MihomoSession.samePolicy(original, $0) } == true
                     }) else { throw failure }
                     if let workRules { try api.verifyWorkRules(workRules) }
-                    for lane in plan.checks { try api.select(lane, open: true) }
+                    var retry = [String: Date]()
+                    let pending = previous?.retryByTunnel ?? [:]
+                    for lane in plan.checks {
+                        if let id = tunnelByLane[lane] { retry[lane] = pending[id] }
+                        try api.select(lane, open: retry[lane] == nil)
+                    }
                     let firstAlias = address.split(separator: ".").dropLast().joined(separator: ".") + ".4"
                     let selected = try runner.checked("/sbin/route", ["-n", "get", firstAlias])
                     guard process.isRunning, selected.stdout.split(separator: "\n").contains(where: {
                         $0.trimmingCharacters(in: .whitespaces) == "interface: \(device)"
                     }) else { throw failure }
                     try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
-                    let live = MihomoSession(control: api, device: device, address: address, endpoints: endpoints,
+                    var live = MihomoSession(control: api, device: device, address: address, endpoints: endpoints,
                                              dns: plan.direct || plan.local ? dns : [], direct: plan.direct,
                                              vpnDNS: vpnDNS, gates: gates, checks: plan.checks, initialPush: pushed,
                                              workRules: workRules, laneNames: names, order: order, tunnelByLane: tunnelByLane, probe: probe)
+                    live.engineEndpoints = Set(plan.servers)
+                    live.retryDNS = retry
+                    if let previous {
+                        live.wake = previous.wake
+                        live.transport = previous.transport
+                    }
                     try publishMihomo(live)
                     session = live
                     running = desiredTunnels()
                     for id in running.keys {
-                        if let tap = tapDevices[id], vpnDNS[tap] == nil {
+                        if pending[id] != nil {
+                            tunnelStatus[id] = .init(phase: .error, message: "DNS недоступен, направление заблокировано")
+                        } else if let tap = tapDevices[id], vpnDNS[tap] == nil {
                             tunnelStatus[id] = .init(phase: .error, message: "OpenVPN без DNS, трафик заблокирован")
                         } else {
                             tunnelStatus[id] = .init(phase: .connected, interfaceName: tapDevices[id] ?? device)
@@ -2134,42 +2407,71 @@ extension RouterCoordinator {
         throw failure
     }
 
-    private func dialWarning(_ started: Int, lane: String, reason: String, timeout: Bool) {
-        guard generation == started, let live = session, !live.paused, let name = live.laneNames[lane] else { return }
+    private func dialWarning(_ started: Int, instance: UUID, lane: String, reason: String, check: Bool) {
+        guard generation == started, instance == engineID, let live = session, !live.paused, let name = live.laneNames[lane] else { return }
         session?.monitor.failed(name: name, reason: reason)
-        if timeout && live.retryDNS[lane] == nil { checkDNS(started, lane: lane) }
+        if check && live.retryDNS[lane] == nil { checkDNS(started, lane: lane) }
     }
 
-    // Only a real client DNS timeout starts a private, lane-bound check.
+    // Only a client DNS timeout or SERVFAIL starts a private, lane-bound check.
     // No remote readiness probes on launch, network return or ordinary wake.
     private func checkDNS(_ started: Int, lane: String) {
-        guard let live = session, !live.paused, live.checks.contains(lane),
+        guard generation == started, let live = session, live.acceptsDNS(lane),
               let id = live.tunnelByLane[lane], !disconnectedTaps.contains(id),
               live.scheduledDNS[lane] == nil else { return }
-        let name = UUID().uuidString.lowercased() + "." + lane + "." + live.probe
-        let token = UUID()
-        session?.scheduledDNS[lane] = token
-        Task.detached { [weak self, runner] in
-            let answer = try? runner.run("/usr/bin/dig", ["@127.0.0.1", "+tries=1", "+time=2", name, "TXT"])
-            let ok = answer.map { $0.status == 0 && ($0.stdout.contains("status: NOERROR") || $0.stdout.contains("status: NXDOMAIN")) } ?? false
-            await self?.checkedDNS(started, lane: lane, id: id, token: token, ok: ok)
+        let round = MihomoDNSRound()
+        let token = round.token
+        session?.scheduledDNS[lane] = round
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        sendDNSProbe(started, lane: lane, id: id, token: token, deadline: deadline)
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(750))
+            await self?.sendDNSProbe(started, lane: lane, id: id, token: token, deadline: deadline, second: true)
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            await self?.checkedDNS(started, lane: lane, id: id, token: token, success: false, deadline: deadline)
         }
     }
 
-    private func checkedDNS(_ started: Int, lane: String, id: String, token: UUID, ok: Bool) {
-        guard generation == started, let live = session, !live.paused,
-              live.scheduledDNS[lane] == token, !disconnectedTaps.contains(id) else { return }
+    private func sendDNSProbe(_ started: Int, lane: String, id: String, token: UUID,
+                              deadline: ContinuousClock.Instant, second: Bool = false) {
+        guard generation == started, let live = session, live.pendingDNS(lane, token: token),
+              !disconnectedTaps.contains(id), ContinuousClock.now < deadline else { return }
+        if second && session?.scheduledDNS[lane]?.startSecond() != true { return }
+        let name = UUID().uuidString.lowercased() + "." + lane + "." + live.probe
+        Task.detached { [weak self, runner] in
+            guard ContinuousClock.now < deadline else { return }
+            let answer = try? runner.run("/usr/bin/dig", ["@127.0.0.1", "+tries=1", "+time=2", name, "TXT"])
+            let ok = answer.map { $0.status == 0 && ($0.stdout.contains("status: NOERROR") || $0.stdout.contains("status: NXDOMAIN")) } ?? false
+            await self?.checkedDNS(started, lane: lane, id: id, token: token, success: ok, deadline: deadline)
+        }
+    }
+
+    private func checkedDNS(_ started: Int, lane: String, id: String, token: UUID, success: Bool,
+                            deadline: ContinuousClock.Instant) {
+        guard generation == started, let live = session, live.pendingDNS(lane, token: token),
+              !disconnectedTaps.contains(id),
+              let ok = session?.scheduledDNS[lane]?.receive(success: success, expired: ContinuousClock.now >= deadline)
+        else { return }
         session?.scheduledDNS[lane] = nil
         do {
             if ok {
                 guard live.retryDNS[lane] != nil else { return }
-                if let tap = tapDevices[id], live.closed.contains(tap) || !tapReady(tap) { return }
+                try verifyCapture(live)
+                guard engineEndpointsReady(live) else { pauseMihomo(started); return }
+                if let tap = tapDevices[id], live.closed.contains(tap) || !tapReady(tap) || !tapEndpointsReady(id, repair: false) {
+                    return
+                }
                 try live.control.select(lane, open: true)
                 session?.retryDNS[lane] = nil
                 tunnelStatus[id] = .init(phase: .connected, interfaceName: tapDevices[id] ?? live.device)
                 record("Mihomo · DNS направления восстановлен")
             } else {
-                session?.retryDNS[lane] = Date().addingTimeInterval(5)
+                let due = Date().addingTimeInterval(5)
+                session?.retryDNS[lane] = due
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(5))
+                    await self?.retryDNSIfNeeded(started, lane: lane, due: due)
+                }
                 guard live.retryDNS[lane] == nil else { return }
                 try live.control.select(lane, open: false)
                 try live.control.closeFlows([lane])
@@ -2178,6 +2480,11 @@ extension RouterCoordinator {
             }
             updateProtectionState()
         } catch { mihomoExited(started) }
+    }
+
+    private func retryDNSIfNeeded(_ started: Int, lane: String, due: Date) {
+        guard generation == started, session?.retryDNS[lane] == due else { return }
+        checkDNS(started, lane: lane)
     }
 
     private func publishMihomo(_ live: MihomoSession) throws {
@@ -2189,6 +2496,10 @@ extension RouterCoordinator {
     }
 
     func powerChanged(sleeping: Bool) async {
+        if !self.sleeping {
+            let ids = Set(tapInstances.keys.filter { tunnelStatus[$0]?.phase == .connected })
+            session?.wake.begin(ids)
+        }
         self.sleeping = sleeping
         if sleeping {
             pauseMihomo(generation)
@@ -2202,29 +2513,51 @@ extension RouterCoordinator {
         guard var live = session, !live.paused else { return }
         do {
             live.paused = true
+            for id in Array(live.opening.keys) { live.opening[id]?.pause(at: ProcessInfo.processInfo.systemUptime) }
             live.scheduledDNS.removeAll()
             try publishMihomo(live)
             for lane in live.checks { try live.control.select(lane, open: false) }
             try live.control.closeAllFlows()
             session = live
             status.protection = .degraded
-            wakeTime = Date()
             record(sleeping ? "Сон · трафик заблокирован PF" : "Восстановление соединения · проверка сети под защитой PF")
         } catch { mihomoExited(started) }
     }
 
     private func resumeMihomo(_ started: Int) {
         guard var live = session, !sleeping, live.paused else { return }
-        for (id, device) in tapDevices where live.gates[device] != nil && !live.closed.contains(device) {
-            if disconnectedTaps.contains(id) || !tapReady(device) { return }
+        guard engineEndpointsReady(live) else { return }
+        if live.needsNewPlan {
+            // The old monitor is cancelled by stopEngine, so launch in a separate task.
+            Task { [weak self] in await self?.replaceMihomo(started) }
+            return
         }
         do {
             try verifyCapture(live)
+            // A sleeping Work tunnel must not hold the other lanes closed on wake.
+            for (id, device) in tapDevices where !live.closed.contains(device) {
+                guard let lane = live.gates[device],
+                      disconnectedTaps.contains(id) || !tapReady(device) || !tapEndpointsReady(id, repair: true)
+                else { continue }
+                live.closed.insert(device)
+                tunnelStatus[id] = .init(phase: .reconnecting)
+                if !tapLinkUp(device) {
+                    disconnectedTaps.insert(id)
+                    pushed[id] = nil
+                }
+                try live.control.verify(lane, open: false)
+            }
+            // Drop stale scope entries before reopenTap asks the kernel to add them again.
+            if let network = snapshot {
+                try routes.bindMihomo(Set(live.allowedDNS.keys), endpoints: live.endpoints, network: network)
+            }
             let unavailable = live.unavailable
             for lane in live.checks where !unavailable.contains(lane) {
                 try live.control.select(lane, open: true)
             }
             live.paused = false
+            live.lastTick = Date()
+            for id in Array(live.opening.keys) { live.opening[id]?.resume(at: ProcessInfo.processInfo.systemUptime) }
             try publishMihomo(live)
             session = live
             updateProtectionState()
@@ -2241,10 +2574,14 @@ extension RouterCoordinator {
     }
 
     private func watchMihomo(_ started: Int) async {
-        guard generation == started, !sleeping, let live = session else { return }
+        guard generation == started, !sleeping, !startingRuntime, let live = session else { return }
         let gap = Date().timeIntervalSince(live.lastTick)
         session?.lastTick = Date()
-        if gap > 8 { pauseMihomo(started) }
+        if gap > 8 && !live.paused {
+            session?.wake.begin(Set(tapInstances.keys.filter { tunnelStatus[$0]?.phase == .connected }))
+            wakeTime = Date()
+            pauseMihomo(started)
+        }
         guard let current = try? NetworkSnapshot.capture(using: runner), current.ipv4Gateway != nil else {
             pauseMihomo(started)
             return
@@ -2256,10 +2593,33 @@ extension RouterCoordinator {
         }
         do {
             try verifyCapture(live)
-            for (id, device) in tapDevices where live.gates[device] != nil {
-                if !live.closed.contains(device) && !tapReady(device) {
-                    // A missing scoped route alone produces no new OpenVPN PUSH.
+            guard let currentSession = session else { return }
+            if !engineEndpointsReady(currentSession) {
+                pauseMihomo(started)
+                return
+            }
+            for (id, device) in tapDevices {
+                let closed = currentSession.closed.contains(device) || currentSession.gates[device] == nil
+                let pinned = tapEndpointsReady(id, repair: closed || currentSession.paused)
+                if !closed && (!pinned || !tapReady(device)) {
+                    // A missing scoped route or /32 alone produces no new OpenVPN PUSH.
                     try closeTap(id, failed: false, routeOnly: tapLinkUp(device))
+                }
+            }
+            // A pending plan can itself be waiting for this process to return.
+            for (id, due) in restartTapAt where due <= Date() {
+                guard tapEndpointsReady(id, repair: true) else { continue }
+                restartTapAt[id] = nil
+                guard let plan = desiredTunnels()[id], plan.isOpenVPN else { continue }
+                if let token = tapInstances[id], tapSupervisor?.hasExited(token) != true { continue }
+                do {
+                    try launchTap(plan)
+                    tunnelStatus[id] = .init(phase: .reconnecting)
+                    record("OpenVPN · повторный запуск после завершения процесса")
+                } catch {
+                    session?.opening[id] = nil
+                    tunnelStatus[id] = .init(phase: .error)
+                    updateProtectionState()
                 }
             }
             resumeMihomo(started)
@@ -2271,53 +2631,54 @@ extension RouterCoordinator {
                 active.lastControl = Date()
                 session = active
             }
-            for (id, due) in restartTapAt where due <= Date() {
-                restartTapAt[id] = nil
-                guard let supervisor = tapSupervisor, supervisor.hasExited(id),
-                      let plan = running[id], case .openVPN(_, let credentials) = plan.engine,
-                      let profile = openProfiles[plan.connection] else { continue }
-                do {
-                    let config = try profile.pinnedConfiguration(tapPins, preferring: connection(plan.connection)?.preferredRemote)
-                    try supervisor.startOpenVPN(id: id, title: plan.title, configuration: config, credentials: credentials)
-                    tunnelStatus[id] = .init(phase: .reconnecting)
-                    record("OpenVPN · повторный запуск после завершения процесса")
-                } catch { tunnelStatus[id] = .init(phase: .error) }
-            }
             for id in tapDevices.keys { try reopenTap(id) }
-            for (lane, due) in live.retryDNS where due <= Date() { checkDNS(started, lane: lane) }
+            for (lane, due) in active.retryDNS where due <= Date() { checkDNS(started, lane: lane) }
         } catch { mihomoExited(started) }
     }
 
-    private func mihomoExited(_ started: Int) {
+    private func mihomoExited(_ started: Int, instance: UUID? = nil) {
+        if let instance, instance != engineID { return }
         guard generation == started, let network = snapshot, mihomo != nil else { return }
+        failMihomo(network, error: .init(.tunnelFailure, "Связь с Mihomo потеряна. Переподключите VPN."))
+    }
+
+    private func failMihomo(_ network: NetworkSnapshot, error: RouterErrorInfo) {
         try? pf.applyMihomo(physical: network.physicalInterface, dns: [])
         stopMihomo()
-        maintenance?.cancel()
         for id in running.keys { tunnelStatus[id] = .init(phase: .error) }
         status.protection = .error
-        status.lastError = .init(.tunnelFailure, "Связь с Mihomo потеряна. Переподключите VPN.")
+        status.lastError = error
     }
 
     private func stopMihomo() {
+        stopEngine()
         filterHistory = MihomoHistory()
         tapEvents?.cancel()
         tapEvents = nil
-        session = nil
+        tapInstances.removeAll()
         disconnectedTaps.removeAll()
+        pendingTapPush.removeAll()
         tapPins.removeAll()
         restartTapAt.removeAll()
         wakeTime = nil
+        let previous = tapSupervisor
+        tapSupervisor = nil
+        previous?.stopAll()
+        tapDevices.removeAll()
+        tapFailedThisSession = false
+    }
+
+    private func stopEngine() {
+        engineID = UUID()
+        maintenance?.cancel()
+        maintenance = nil
+        session = nil
         defer {
             if let control {
                 control.clearWorkRules()
                 try? FileManager.default.removeItem(atPath: control.socket)
             }
             control = nil
-            let previous = tapSupervisor
-            tapSupervisor = nil
-            previous?.stopAll()
-            tapDevices.removeAll()
-            tapFailedThisSession = false
         }
         guard let child = mihomo else { return }
         mihomo = nil

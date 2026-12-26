@@ -57,6 +57,8 @@ impl Status {
         use LogLevel::*;
         let recovering = state.recovering_after_sleep();
         let (heading, level) = match state.phase {
+            Phase::Protected if state.idle_headline().is_some() => ("Нет активных VPN", Info),
+            _ if state.opening_direction() => (super::OPENING_DIRECTION, Info),
             _ if recovering => (super::WAKE_RECOVERY, Info),
             Phase::Protected => ("Маршрутизация подключена", Success),
             Phase::Degraded if state.protection_mode() == super::ProtectionMode::Minimal => {
@@ -250,7 +252,325 @@ struct Group<'a> {
     count: u64,
 }
 
+// Lane numbers belong to a particular engine plan and can change between
+// sessions. A historical lane-2 cannot be identified from today's route order.
+fn session_summary(message: &str) -> &str {
+    let message = message.strip_prefix("Mihomo · ").unwrap_or(message);
+    let (action, rest) = message.split_once(" · ").unwrap_or((message, ""));
+    match action {
+        "Ручной запуск" => "Ручной запуск VPN",
+        "Автозапуск" => "Автоматический запуск VPN",
+        "раздельная защита направлений" => {
+            "Каждое направление защищено отдельно"
+        }
+        "направление открыто" => "Трафик через VPN разрешён",
+        "направление заблокировано" => "Трафик направления заблокирован",
+        "маршруты восстановлены" => {
+            "Маршруты восстановлены, проверяем подключения"
+        }
+        "ожидание маршрутов под блокировкой WFP" => {
+            "Трафик заблокирован до восстановления маршрутов"
+        }
+        "доступ восстановлен без перезапуска" => {
+            "Доступ восстановлен без перезапуска VPN"
+        }
+        "достигнут предел" => "Закончились виртуальные IP-адреса",
+        "смена правил" => "Повторный запуск с новыми правилами",
+        "Ошибка запуска" => "Не удалось запустить Mihomo",
+        "Повтор запуска VPN" => "Повторная попытка подключения VPN",
+        "Запуск" if rest.starts_with("все направления готовы") => {
+            "Все направления готовы"
+        }
+        "Запуск" if rest.starts_with("ожидание системного DNS") => {
+            "Ожидание системного DNS"
+        }
+        "Запуск" if rest.starts_with("подготовка правил") => {
+            "Подготовка правил маршрутизации"
+        }
+        "Запуск" => "Подготовка подключения VPN",
+        "Сквозная проверка DNS" | "Проверка DNS" if rest.contains("нет подтверждения") => {
+            "Не удалось подтвердить работу DNS"
+        }
+        "Сквозная проверка DNS" | "Проверка DNS"
+            if rest.contains("подтвердили ответ") || rest.contains("есть ответ") =>
+        {
+            "DNS отвечает"
+        }
+        "Проверка DNS" if rest.contains("нет ответа") => {
+            "DNS не ответил на проверку"
+        }
+        "Подключения Mihomo" => match rest
+            .split_once(" · ")
+            .map(|(_, reason)| reason)
+            .unwrap_or_default()
+        {
+            r if r.starts_with("DNS · нет IP-адреса") => {
+                "DNS не вернул IP-адрес для подключения"
+            }
+            r if r.starts_with("DNS · имя не найдено") => {
+                "DNS не нашёл запрошенное имя"
+            }
+            r if r.starts_with("DNS · тайм-аут") => {
+                "DNS не ответил вовремя при подключении"
+            }
+            r if r.starts_with("DNS · доступ запрещён") => {
+                "При подключении нет доступа к DNS"
+            }
+            r if r.starts_with("DNS · запрос отклонён") => {
+                "Сервер DNS отклонил запрос при подключении"
+            }
+            r if r.starts_with("DNS · ошибка сервера") => {
+                "Ошибка сервера DNS при подключении"
+            }
+            r if r.starts_with("DNS ·") => "Не удалось подключиться из-за сбоя DNS",
+            r if r.starts_with("Нет ответа") => "Сервер не ответил при подключении",
+            r if r.starts_with("Доступ запрещён") => "Доступ к серверу запрещён",
+            r if r.starts_with("Соединение отклонено") => {
+                "Сервер отклонил подключение"
+            }
+            _ => "Не удалось установить соединение",
+        },
+        _ if rest.starts_with("FakeIP · начало=") => {
+            "Подготовлены виртуальные адреса сайтов"
+        }
+        _ if message.contains("сеть изменилась") => "Сеть изменилась",
+        _ if message.contains(" · нет сети") => "Нет подключения к сети",
+        "OpenVPN" if rest.starts_with("направление заблокировано") => {
+            "Трафик через OpenVPN заблокирован"
+        }
+        "OpenVPN" if rest.starts_with("восстановление соединения после сна") => {
+            "OpenVPN восстанавливает связь после сна"
+        }
+        "OpenVPN" if rest.starts_with("процесс завершился") => {
+            "OpenVPN завершил работу"
+        }
+        "OpenVPN" if rest.starts_with("маршрут сервера") => {
+            "Проверка пути к серверу OpenVPN"
+        }
+        _ if message.contains("трафик заблокирован") => {
+            "Трафик заблокирован до восстановления связи"
+        }
+        _ if rest.contains("ошибка чтения рукопожатия") => {
+            "Не удалось проверить связь с сервером VPN"
+        }
+        _ if rest.contains("чтение рукопожатия восстановлено") => {
+            "Проверка связи с сервером VPN снова доступна"
+        }
+        "OpenVPN" if rest.starts_with("новый PUSH без обязательного DNS") => {
+            "Сервер OpenVPN не передал нужный DNS"
+        }
+        "OpenVPN" if rest.starts_with("новый PUSH") => {
+            "Сервер OpenVPN прислал новые настройки"
+        }
+        "OpenVPN" if rest.starts_with("PUSH=") => "Получены настройки DNS от OpenVPN",
+        "OpenVPN" => "Проверка подключения OpenVPN",
+        _ if action.starts_with("пробы DNS №") => "Проверка доступности DNS",
+        _ if rest.contains("ответ DNS подтверждён, туннель сохранён") => {
+            "DNS снова отвечает, VPN продолжает работать"
+        }
+        _ if action.contains('=') || action.starts_with("lane-") => "Сведения о подключении",
+        _ => action,
+    }
+}
+
+fn router_summary(message: &str) -> &str {
+    let action = message.split(" · ").next().unwrap_or_default();
+    match action.split(':').next().unwrap_or_default() {
+        "Сеть" => "Определены настройки сети",
+        "Изменилась сеть" => "Сеть изменилась",
+        "Состояние" => "Проверено состояние VPN",
+        "Интерфейсы туннелей" => "Обновлены сетевые интерфейсы VPN",
+        "Резолверы перенастроены" => "Настройки DNS обновлены",
+        "PF применён" => "Включена фильтрация трафика",
+        "Маршрутизация включена" => "Маршрутизация включена",
+        "Ошибка применения политики" => {
+            "Не удалось применить правила маршрутизации"
+        }
+        _ if action.starts_with("DNS-прокси слушает ") => {
+            "Локальный сервер DNS запущен"
+        }
+        _ if action.contains(" OpenVPN state:") => "Состояние OpenVPN изменилось",
+        _ if action.ends_with(": connected") => "VPN подключён",
+        _ if action.ends_with(": disconnected") => "VPN отключён",
+        _ if action.ends_with(": connecting") => "Подключение VPN",
+        _ if action.ends_with(": reconnecting") => "Повторное подключение VPN",
+        _ if action.ends_with(": error") => "Ошибка подключения VPN",
+        _ => action,
+    }
+}
+
 impl Group<'_> {
+    // The report keeps the level. In the list, distinguish routine events by
+    // topic without obscuring a warning, error or successful recovery.
+    fn label(&self) -> &'static str {
+        if self.level != LogLevel::Info {
+            return self.level.label();
+        }
+        let body = self.first.body;
+        match self.first.stage {
+            "Сон" => "Сон",
+            "Переход" | "Выход"
+                if body.starts_with("Переход в сон") || body.starts_with("Выход из сна") =>
+            {
+                "Сон"
+            }
+            "Изменение" | "Windows" if body.contains("Windows") => "Сеть",
+            "Направление" => "Маршруты",
+            "Маршрутизация:" => "VPN",
+            "Сеанс" if body.contains("раздельная защита") => "Защита",
+            "Сеанс"
+                if body.contains("направление открыто")
+                    || body.contains("направление заблокировано") =>
+            {
+                "Доступ"
+            }
+            "Сеанс"
+                if body.contains("Ручной запуск")
+                    || body.contains("Автозапуск")
+                    || body.contains(" · Запуск · ") =>
+            {
+                "Запуск"
+            }
+            _ if body.contains("DNS") || body.contains("FakeIP") => "DNS",
+            "Сеанс" | "[supervisor]" => "VPN",
+            stage
+                if stage.starts_with("[mgmt:")
+                    || stage.starts_with("[openvpn:")
+                    || stage.starts_with("[xray:")
+                    || stage.starts_with("[amneziawg:") =>
+            {
+                "VPN"
+            }
+            _ => self.level.label(),
+        }
+    }
+
+    // Keep the report's technical title and its search terms independent of
+    // the one-line description read in the event list.
+    fn summary(&self) -> String {
+        let body = self.first.body;
+        let text = match self.first.stage {
+            "Сеанс" if let Some((_, message)) = body.split_once(" · ") => {
+                session_summary(message)
+            }
+            "DNS" if body.starts_with(STARTUP_DNS) => {
+                "Часть запросов DNS отклонена во время запуска"
+            }
+            "Маршрутизация:" => match body.split(" · ").next().unwrap_or_default() {
+                "Маршрутизация: подключена" if self.level == LogLevel::Success => {
+                    "Подключение установлено"
+                }
+                "Маршрутизация: сон" => "Компьютер в режиме сна",
+                "Маршрутизация: выключена" => "VPN выключен",
+                "Маршрутизация: выключается" => "Отключение VPN",
+                "Маршрутизация: подключения недоступны" => {
+                    "Все подключения недоступны"
+                }
+                "Маршрутизация: завершилась с ошибкой" => {
+                    "Ошибка маршрутизации"
+                }
+                "Маршрутизация: требуется восстановление сетевых настроек" => {
+                    "Нужно восстановить настройки сети"
+                }
+                "Маршрутизация: ожидание сети" => "Ожидание сети",
+                "Маршрутизация: ожидание перезапуска" => {
+                    "Ожидание повторного запуска VPN"
+                }
+                _ => &self.title,
+            },
+            "Windows" if body == "Windows · изменение состояния сети" => {
+                "Состояние сети изменилось"
+            }
+            "Изменение" if body.starts_with("Изменение адресов Windows · ") => {
+                if body.ends_with(" · нет сети") {
+                    "Нет подключения к сети"
+                } else if body.ends_with(" · сеть изменилась") {
+                    "Сеть изменилась"
+                } else {
+                    "Сетевые адреса изменились"
+                }
+            }
+            "Переход" if body.starts_with("Переход в сон · ") => {
+                "Компьютер переходит в режим сна"
+            }
+            "Выход" if body.starts_with("Выход из сна · ") => {
+                "Компьютер вышел из режима сна"
+            }
+            "Сон" if body.contains("трафик заблокирован") => {
+                "На время сна трафик заблокирован"
+            }
+            "FakeIpStats" if self.level == LogLevel::Error => "Ошибка сетевого адаптера",
+            "FakeIpStats" if self.level == LogLevel::Warning => {
+                "Есть сбои при работе с виртуальными адресами"
+            }
+            "FakeIpStats" => "Статистика виртуальных адресов",
+            "DnsStats" | "DnsLane" => "Статистика запросов DNS",
+            "TcpPaths" if self.level == LogLevel::Warning => {
+                "Пути соединений расходятся с правилами"
+            }
+            "TcpPaths" => "Проверены пути соединений",
+            "AnswerBlocked" if !self.first.field("conflicts=").is_empty() => {
+                "Ответ DNS заблокирован из-за конфликта маршрутов"
+            }
+            "AnswerBlocked" | "Busy" => [" · ip=", " · интерфейсы ", " · ожидание "]
+                .iter()
+                .fold(self.title.as_str(), |text, field| {
+                    text.split_once(field).map_or(text, |(head, _)| head)
+                }),
+            _ if let Some((head, code)) = self
+                .title
+                .strip_suffix(')')
+                .and_then(|s| s.rsplit_once(" ("))
+                && !code.is_empty()
+                && code == self.first.field("code=") =>
+            {
+                head
+            }
+            _ if body.contains("AUTH_FAILED") => "Сервер VPN отклонил данные для входа",
+            stage if stage.starts_with("[mgmt:") => match self.level {
+                LogLevel::Success => "VPN подключён",
+                LogLevel::Error => "Ошибка подключения VPN",
+                _ if body.contains(",RECONNECTING,") => "Повторное подключение VPN",
+                _ if body.contains(",EXITING,") => "Отключение VPN",
+                _ => "Состояние подключения VPN изменилось",
+            },
+            "[router]" => router_summary(body.trim_start_matches("[router] ")),
+            "[supervisor]" if body.contains("] запуск ") => "Запуск VPN",
+            "[supervisor]" if body.contains("] остановка ") => "Остановка VPN",
+            "[supervisor]" => "Процесс VPN завершился",
+            stage
+                if ["[openvpn:", "[amneziawg:", "[xray:"]
+                    .iter()
+                    .any(|prefix| stage.starts_with(prefix)) =>
+            {
+                match self.level {
+                    LogLevel::Error => "Ошибка подключения VPN",
+                    LogLevel::Warning => "Предупреждение при подключении VPN",
+                    _ if body.contains("Initialization Sequence Completed") => {
+                        "OpenVPN готов к работе"
+                    }
+                    _ if body.contains("рукопожатие снова свежее") => {
+                        "Связь с сервером VPN восстановлена"
+                    }
+                    _ if stage.starts_with("[openvpn:") => "Сообщение OpenVPN",
+                    _ if stage.starts_with("[amneziawg:") => "Сообщение AmneziaWG",
+                    _ => "Сообщение Xray",
+                }
+            }
+            _ if self.title == body
+                && let Some((action, _)) = body.split_once(" · ") =>
+            {
+                action
+            }
+            _ => &self.title,
+        };
+        if self.count > 1 {
+            format!("{text} ×{}", self.count)
+        } else {
+            text.to_owned()
+        }
+    }
+
     fn render(&mut self, lines: &[String], status: &Status) -> LogEvent {
         self.ids.sort_unstable();
         // The expanded row alone can show names. Reports use the public title
@@ -272,10 +592,11 @@ impl Group<'_> {
         };
         LogEvent {
             time: time.into(),
+            summary: self.summary().into(),
             title: title.into(),
             raw: raw.into(),
             level: self.level,
-            label: self.level.label().into(),
+            label: self.label().into(),
             stamp: self.first.stamp.into(),
         }
     }
@@ -297,6 +618,7 @@ pub fn selection(
     status: &Status,
     query: &str,
     limit: usize,
+    filter: super::EventFilter,
 ) -> (Vec<String>, Vec<LogEvent>) {
     let needle = query.trim().to_lowercase();
     // macOS already streams its lines in order. With no filter it can skip the
@@ -342,6 +664,8 @@ pub fn selection(
     if !needle.is_empty() {
         for group in group_entries(&entries, status) {
             let matches = (group.title.to_lowercase().contains(&needle)
+                || group.summary().to_lowercase().contains(&needle)
+                || group.label().to_lowercase().contains(&needle)
                 || group
                     .first
                     .local_dns(status)
@@ -369,9 +693,28 @@ pub fn selection(
     // Remake the timeline from the selected records only. In particular a hidden
     // recovery must never turn a matching failure into a success.
     entries.retain(|e| keep[e.index]);
-    let events = group_entries(&entries, status)
+    // Apply severity to the final, grouped events. Keep exactly their source
+    // indices for the full report, never the locally expanded DNS details.
+    let groups = group_entries(&entries, status);
+    if filter != super::EventFilter::All {
+        keep.fill(false);
+    }
+    let events = groups
         .into_iter()
         .filter(|g| !g.ids.is_empty())
+        .filter(|g| {
+            if filter == super::EventFilter::All {
+                return true;
+            }
+            let failed = matches!(g.level, LogLevel::Warning | LogLevel::Error);
+            if failed != (filter == super::EventFilter::Failures) {
+                return false;
+            }
+            for &id in &g.ids {
+                keep[id] = true;
+            }
+            true
+        })
         .map(|mut g| g.render(lines, status))
         .collect();
     let shown = lines
@@ -456,6 +799,12 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 }
                 "Маршрутизация: работает частично" => {
                     (Warning, "Маршрутизация работает частично".into())
+                }
+                "Маршрутизация: подключение направления" => {
+                    (Info, super::OPENING_DIRECTION.into())
+                }
+                "Маршрутизация: все направления выключены" => {
+                    (Info, "Все направления выключены".into())
                 }
                 "Маршрутизация: восстановление соединения" => {
                     (Info, super::WAKE_RECOVERY.into())

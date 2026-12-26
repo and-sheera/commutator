@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="440" height="100" viewBox="0 0 440 100" preserveAspectRatio="none">
-<defs><linearGradient id="ribbon" x1="0" y1=".85" x2=".9" y2=".25"><stop stop-color="#b2ecff" stop-opacity="0"/><stop offset=".55" stop-color="#56cfff" stop-opacity=".34"/><stop offset="1" stop-color="#247afe" stop-opacity=".28"/></linearGradient></defs>
-<path fill="url(#ribbon)" d="M0 113C200 105 170 0 305 47S430 67 470 26V110Z"/>
-<path fill="url(#ribbon)" d="M40 118C225 138 245 18 372 -4L440 -20V113Z"/>
-<path fill="url(#ribbon)" d="M80 110C270 109 316 10 452 28V120Z"/>
-<path fill="none" stroke="#fff" opacity=".38" d="M0 113C200 105 170 0 305 47S430 67 470 26M40 118C225 138 245 18 372 -4M80 110C270 109 316 10 452 28"/>
-</svg>

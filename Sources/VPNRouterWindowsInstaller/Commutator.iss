@@ -53,10 +53,13 @@ CloseApplications=no
 RestartApplications=no
 #ifdef WizardTestDark
 WizardStyle=modern dark
+WizardBackColor=#101b20
 WizardBackImageFile=Flow-dark.png
 WizardImageFile={#BrandingDir}\WizardDark-*.png
 #else
 WizardStyle=modern dynamic
+WizardBackColor=#f2f5f6
+WizardBackColorDynamicDark=#101b20
 WizardBackImageFile=Flow-light.png
 WizardBackImageFileDynamicDark=Flow-dark.png
 WizardImageFile={#BrandingDir}\WizardLight-*.png
@@ -212,8 +215,35 @@ begin
   Result := not Updating and not RestartAfterSetup;
 end;
 
+// Leave native control states, keyboard focus and high-contrast colours to Inno.
+procedure StyleWizardText(Text: TNewStaticText; Accent: Boolean);
+var
+  I: Integer;
+begin
+  if HighContrastActive then Exit;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/NOSTYLE') = 0 then Exit;
+  Text.StyleElements := Text.StyleElements - [seFont];
+  if IsDarkInstallMode then
+  begin
+    if Accent then Text.Font.Color := StrToColor('#7ee3cd')
+    else Text.Font.Color := StrToColor('#edf8fb');
+  end
+  else
+  begin
+    if Accent then Text.Font.Color := StrToColor('#087968')
+    else Text.Font.Color := StrToColor('#11262d');
+  end;
+end;
+
 procedure InitializeWizard;
 begin
+  StyleWizardText(WizardForm.PageNameLabel, True);
+  StyleWizardText(WizardForm.PageDescriptionLabel, False);
+  StyleWizardText(WizardForm.ReadyLabel, False);
+  StyleWizardText(WizardForm.StatusLabel, False);
+  StyleWizardText(WizardForm.FinishedHeadingLabel, True);
+  StyleWizardText(WizardForm.FinishedLabel, False);
   // Ignore /DIR because the service and maintenance script use the fixed system path.
 #ifdef WizardTest
   WizardForm.DirEdit.Text := '{#WizardTestDirectory}\App';

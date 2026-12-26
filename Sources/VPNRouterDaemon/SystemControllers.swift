@@ -96,7 +96,7 @@ struct NetworkSnapshot: Codable, Equatable, Sendable {
         return result.stdout.components(separatedBy: .newlines).contains { $0.contains("(Connected)") }
     }
 
-    private static func value(after key: String, in text: String) -> String? {
+    fileprivate static func value(after key: String, in text: String) -> String? {
         text.components(separatedBy: .newlines).first { $0.contains(key) }?
             .split(separator: ":", maxSplits: 1).dropFirst().first?
             .trimmingCharacters(in: .whitespaces)
@@ -295,6 +295,28 @@ final class RouteController {
     init(runner: CommandRunner) { self.runner = runner }
 
     #if MIHOMO_UNIFIED
+    // The kernel can discard routes while the daemon's installed set survives sleep.
+    // Only re-add a pin we installed, after withdrawal, and verify the actual selection.
+    func mihomoEndpoint(_ ip: String, network: NetworkSnapshot, repair: Bool) -> Bool {
+        guard IPAddress(ip)?.family == .v4, network.ipv4Gateway != nil else { return false }
+        let pin = Route.physical(ip, snapshot: network)
+        func selected() -> Bool {
+            guard let reply = try? runner.checked("/sbin/route", ["-n", "get", ip]),
+                  NetworkSnapshot.value(after: "interface:", in: reply.stdout) == network.physicalInterface else { return false }
+            guard let pin else { return true } // directly connected LAN
+            let destination = NetworkSnapshot.value(after: "destination:", in: reply.stdout)
+            let mask = NetworkSnapshot.value(after: "mask:", in: reply.stdout)
+            return (destination == ip || destination == pin.destination) &&
+                (mask == nil || mask == "255.255.255.255" || mask == "0xffffffff") &&
+                NetworkSnapshot.value(after: "gateway:", in: reply.stdout) == pin.gateway
+        }
+        if selected() { return true }
+        guard repair, let pin, installed.contains(pin) else { return false }
+        // Never change or delete a competing route. An add can race the kernel.
+        try? add(pin)
+        return selected()
+    }
+
     func bindMihomo(_ devices: Set<String>, endpoints: [String], network: NetworkSnapshot) throws {
         var desired = Set(endpoints.compactMap { Route.physical($0, snapshot: network) })
         for device in devices {

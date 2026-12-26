@@ -97,12 +97,14 @@ namespace Commutator
                 PrivateLan(new IPPrefix(IPAddress.Parse("172.32.0.0"), 16)) ||
                 PrivateLan(new IPPrefix(IPAddress.Parse("198.18.0.0"), 15)))
                 throw new Exception("Invalid LAN scope");
-            var taps = new[] {
-                new SplitRoutingSession.TapPath { Index = 11, Dns = new[] { IPAddress.Parse("10.1.0.53") } },
-                new SplitRoutingSession.TapPath { Index = 12, Dns = Array.Empty<IPAddress>() }
-            };
             foreach (var direct in new[] { false, true })
+            foreach (uint activeTap in new uint[] { 11, 0, 13 })
             {
+                // The old TAP loses DNS before a replacement becomes available.
+                // Only the confirmed interface may get engine and packet permissions.
+                var taps = new uint[] { 11, 12, 13 }.Select(index => new SplitRoutingSession.TapPath {
+                    Index = index, Dns = index == activeTap ? new[] { IPAddress.Parse("10.1.0.53") } : Array.Empty<IPAddress>()
+                });
                 var app = new IntPtr(direct ? 222 : 111);
                 var packets = new HashSet<long>();
                 var aliases = new HashSet<long>();
@@ -113,6 +115,8 @@ namespace Commutator
                 {
                     try
                     {
+                        if (layer == Connect6 || layer == Receive6 || layer == OutboundPacketV6)
+                            throw new Exception("IPv4-only Mihomo paths must leave the IPv6 base blocks in force");
                         var fields = conditions.ToDictionary(c => c.Key);
                         long luid = fields[LocalInterface].Value.Data.ToInt64();
                         if (!direct && luid == 107)
@@ -167,11 +171,13 @@ namespace Commutator
                 }, new[] { lan });
                 if (!direct && (!localPackets || !localProtocols.SetEquals(new[] { 6, 17 })))
                     throw new Exception("Missing LAN packet or TCP/UDP permission");
-                var exits = direct ? new long[] { 107, 111 } : new long[] { 111 };
+                var exits = new List<long>();
+                if (direct) exits.Add(107);
+                if (activeTap != 0) exits.Add(100L + activeTap);
                 var expected = exits.Select(x => x + "/out").Concat(new[] { "120/out", "120/in" });
                 if (!packets.SetEquals(exits.Concat(new long[] { 120 })) || !aliases.SetEquals(exits) ||
                     !grants.SetEquals(expected.SelectMany(s => new[] { s + "/6", s + "/17" })))
-                    throw new Exception("Wrong TCP/UDP paths with direct=" + direct);
+                    throw new Exception("Wrong TCP/UDP paths with direct=" + direct + ", TAP=" + activeTap);
             }
         }
     }
@@ -211,16 +217,16 @@ namespace Commutator
                     Dns = dns ? new[] { IPAddress.Parse("10.1.0.53") } : Array.Empty<IPAddress>() };
             }
 
-            internal void BindTestOpenVpn(OpenVpnSession.Tunnel tunnel)
+            internal void BindTestOpenVpn(OpenVpnSession.Tunnel tunnel, string profile = "test")
             {
                 tunnel.Refresh(ip => { throw new Exception("Unreserved endpoint"); });
                 // Windows may report TAP DNS later than OpenVPN's PUSH.
                 tunnel.Upstream.AdapterDns = Array.Empty<IPAddress>();
-                owner.tapProcesses.Add("test", tunnel);
+                owner.tapProcesses.Add(profile, tunnel);
                 var tap = new TapPath { Index = tunnel.Index, Dns = tunnel.PushedDns,
                     PushedDns = tunnel.PushedDns,
                     Revision = tunnel.PushRevision, NextHop = tunnel.Upstream.NextHop, Rules = tunnel.Upstream.ServerRules };
-                owner.taps.Add("test", tap);
+                owner.taps.Add(profile, tap);
             }
 
             internal Action<int, int> TestCommit;

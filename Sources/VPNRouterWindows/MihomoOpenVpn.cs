@@ -24,6 +24,10 @@ namespace Commutator
             internal DateTime? ExitObservedUtc;
             internal bool ExitReported;
             internal long NextTransportSample;
+            internal int LastReadyPush = -1;
+            internal System.Diagnostics.Stopwatch LastWake;
+            internal long WakeSample;
+            internal bool Confirming;
             internal readonly TransportWindow Routes = new TransportWindow();
             internal int LastRevision = -1, DnsRevision = -1;
         }
@@ -61,18 +65,37 @@ namespace Commutator
                 tunnel.Endpoints.Add(ip, ReserveTransport(new TransportPermission(exe, ip, false)));
         }
 
-        private async Task<bool> StartTaps(VpnProfiles profiles, RoutingDirections settings, RoutingUpdates updates, CancellationToken stop)
+        private string OpenVpnExecutable()
         {
-            var ids = settings.TunnelProfiles.Where(p => !VpnProfiles.IsWireGuard(p) && !VpnProfiles.IsXray(p)).ToArray();
-            if (ids.Length == 0) return true;
-            if (ids.Any(Path.IsPathRooted))
-                throw new MihomoPlanException("Импортируйте профиль OpenVPN через «VPN».");
             var folder = Path.Combine(catalog, "OpenVPN");
             var exe = Path.Combine(folder, "openvpn.exe");
             if (!File.Exists(Path.Combine(catalog, "private-engines")) || !File.Exists(exe) ||
                 new[] { catalog, folder, exe }.Any(path => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0))
                 throw new OpenVpnSessionException("Проверьте установку OpenVPN Коммутатора.");
             Environment.SetEnvironmentVariable("OPENSSL_MODULES", folder);
+            return exe;
+        }
+
+        private async Task<IPAddress[]> LaunchTap(VpnProfiles profiles, string id, OpenVpnSession.Tunnel tunnel,
+            string exe, ISet<IPAddress> excludedDns, RoutingUpdates updates, CancellationToken stop)
+        {
+            tapProcesses.Add(id, tunnel);
+            IPv4Network[] networks;
+            IPAddress[] staticDns;
+            string path = profiles.Prepare(id, tunnel.RuntimeDirectories, host => ResolveEndpoints(host, stop, tunnel, excludedDns, updates),
+                out networks, out staticDns, address => ReserveTapEndpoint(exe, tunnel, address, excludedDns));
+            string log = profiles.CreateRuntimeLog(tunnel.RuntimeDirectories);
+            await tunnel.StartAsync(path, Path.GetDirectoryName(path), log, networks, 0, exe, stop);
+            return staticDns;
+        }
+
+        private async Task<bool> StartTaps(VpnProfiles profiles, RoutingDirections settings, RoutingUpdates updates, CancellationToken stop)
+        {
+            var ids = settings.Visible.TunnelProfiles.Where(p => !VpnProfiles.IsWireGuard(p) && !VpnProfiles.IsXray(p)).ToArray();
+            if (ids.Length == 0) return true;
+            if (ids.Any(Path.IsPathRooted))
+                throw new MihomoPlanException("Импортируйте профиль OpenVPN через «VPN».");
+            var exe = OpenVpnExecutable();
             await OpenVpnSession.EnsurePrivateAdaptersAsync(catalog, OpenVpnSession.Tunnel.AdapterNames,
                 () => OpenVpnSession.RestorePrivateAdaptersAsync(catalog, stop), stop);
             var adapters = OpenVpnSession.Tunnel.AdapterNames();
@@ -89,14 +112,7 @@ namespace Commutator
                 if (!current()) return false;
                 stop.ThrowIfCancellationRequested();
                 var tunnel = new OpenVpnSession.Tunnel(free.Dequeue(), true);
-                tapProcesses.Add(id, tunnel);
-                IPv4Network[] networks;
-                IPAddress[] staticDns;
-                string path = profiles.Prepare(id, tunnel.RuntimeDirectories, host => ResolveEndpoints(host, stop, tunnel, excludedDns, updates),
-                    out networks, out staticDns, address => reserve(tunnel, address));
-                profileDns.Add(id, staticDns);
-                string log = profiles.CreateRuntimeLog(tunnel.RuntimeDirectories);
-                await tunnel.StartAsync(path, Path.GetDirectoryName(path), log, networks, 0, exe, stop);
+                profileDns.Add(id, await LaunchTap(profiles, id, tunnel, exe, excludedDns, updates, stop));
             }
             // OpenVPN owns retries. Wait for the reserved endpoint while its process is alive.
             if (!await OpenVpnSession.PrepareTunnelsAsync(tapProcesses.Values, reserve, current, stop,
@@ -127,6 +143,66 @@ namespace Commutator
             return current();
         }
 
+        private async Task StopWorkTap(string profile, RoutingUpdates updates)
+        {
+            OpenVpnSession.Tunnel tunnel;
+            if (!tapProcesses.TryGetValue(profile, out tunnel)) return;
+            var tap = taps[profile];
+            lock (gate) RemoveRoutes(row => row.Index == tap.Index && row.Prefix == 1);
+            await tunnel.StopAsync(updates.Trace);
+            tapProcesses.Remove(profile);
+            tap.WaitReason = null;
+        }
+
+#if MIHOMO_TEST
+        internal Func<OpenVpnSession.Tunnel> TestWorkLaunch;
+#endif
+
+        private async Task StartWorkTap(string profile, RoutingUpdates updates, CancellationToken stop)
+        {
+            var old = taps[profile];
+            var staticDns = old.StaticDns ?? Array.Empty<IPAddress>();
+            Exception failure = null;
+            try
+            {
+                stop.ThrowIfCancellationRequested();
+#if MIHOMO_TEST
+                if (TestWorkLaunch != null) tapProcesses.Add(profile, TestWorkLaunch());
+                else
+#endif
+                {
+                    var exe = OpenVpnExecutable();
+                    var excluded = new HashSet<IPAddress>(taps.Values.SelectMany(t => t.Dns));
+                    var tunnel = new OpenVpnSession.Tunnel(old.Adapter, true);
+                    bool valid;
+                    lock (gate) valid = !retired && protection != null && tunnel.Index == old.Index &&
+                        protection.IsCurrentAdapter(old.Index);
+                    if (!valid)
+                    {
+                        tunnel.Dispose();
+                        throw new OpenVpnSessionException("Изменился адаптер TAP.");
+                    }
+                    staticDns = await LaunchTap(new VpnProfiles(catalog), profile, tunnel, exe, excluded, updates, stop);
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception error)
+            {
+                failure = error;
+            }
+            if (failure != null)
+            {
+                await StopWorkTap(profile, updates);
+                updates.Trace("OpenVPN · ошибка запуска · " + RoutingJournal.Error(failure));
+                return;
+            }
+            // Only the policy survives. A new log can have the same PUSH number
+            // as the retired process. Admit it through the normal TAP checks.
+            lock (gate) taps[profile] = new TapPath { Adapter = old.Adapter, Index = old.Index, NextHop = old.NextHop,
+                StaticDns = staticDns, Rules = old.Rules, Dns = old.Dns, PushedDns = old.PushedDns, Revision = -1 };
+            updates.Trace("OpenVPN · повторное включение · ожидание TAP и PUSH");
+        }
+
         // Unbound lookup only. Do not repair routes or change live socket admission here.
         private string OpenVpnRouteSnapshot(IPAddress peer, uint tun)
         {
@@ -149,10 +225,10 @@ namespace Commutator
 
         private void ObserveOpenVpnTransport(uint tun, long now, RoutingUpdates updates)
         {
-            foreach (var pair in taps)
+            foreach (var pair in tapProcesses)
             {
-                var tap = pair.Value;
-                var tunnel = tapProcesses[pair.Key];
+                var tap = taps[pair.Key];
+                var tunnel = pair.Value;
                 bool exited = tap.ExitObservedUtc.HasValue;
                 if (tap.ReportedRestarts != tunnel.RestartCount || (exited && !tap.ExitReported))
                 {
@@ -184,31 +260,64 @@ namespace Commutator
             }
         }
 
-        private string EndpointRouteFailure(bool repair)
+        // A shared endpoint or an endpoint without a selector still belongs to
+        // the common admission check. The first publication remains all-or-nothing.
+        private bool SeparateEndpoint(IPAddress ip, OpenVpnSession.Tunnel tunnel)
+        {
+            int users;
+            return publishedOnce && endpoints.TryGetValue(ip, out users) && users == 1 &&
+                tunnel.Endpoints.ContainsKey(ip);
+        }
+
+        private string EndpointRouteFailure(bool repair, string profile = null)
         {
             lock (gate)
             {
                 if (retired || protection == null) return "сеанс остановлен";
                 if (!protection.IsCurrentAdapter(direct.Index))
                     return "не подтверждён физический адаптер · if=" + direct.Index;
+                var tunnel = profile == null ? null : tapProcesses[profile];
+                bool live = access != null && (tunnel == null || access.Grants.ContainsKey(profile));
+                var peer = tunnel != null && tunnel.PushComplete ? tunnel.CurrentPeer : null;
+                if (peer != null && (!endpoints.ContainsKey(peer) || !tunnel.Endpoints.ContainsKey(peer)))
+                    return "сервер OpenVPN не закреплён";
+                string problem = null;
                 foreach (var ip in endpoints.Keys)
                 {
+                    if (tunnel != null)
+                    {
+                        if (!SeparateEndpoint(ip, tunnel)) continue;
+                    }
+                    else if (tapProcesses.Any(t => taps[t.Key].Dns.Length != 0 && SeparateEndpoint(ip, t.Value)))
+                        continue;
+                    // Only a known, connected peer can make another exclusive /32 optional.
+                    // Transport filters still restrict every remote to the physical adapter.
+                    bool spare = peer != null && !ip.Equals(peer);
                     ManagedRoute route;
-                    if (!TryRoute(ip, direct.Index, 32, out route)) return "нет шлюза для маршрута /32";
+                    if (!TryRoute(ip, direct.Index, 32, out route))
+                    {
+                        if (!spare) problem = problem ?? "нет шлюза для маршрута /32";
+                        continue;
+                    }
                     bool present = system.RouteExists(route);
-                    // WFP pins transport to the physical adapter. An unbound lookup
-                    // is an admission check, not a health probe for a live socket.
-                    if (present && MihomoPublished) continue;
-                    bool repairFailed = !present && repair && !MihomoPublished && !EnsureRoute(route);
+                    if (spare)
+                    {
+                        if (!present) EnsureRoute(route);
+                        continue;
+                    }
+                    // An unbound lookup is an admission check, not a health probe
+                    // for a live socket. Repair only after withdrawing this path.
+                    if (present && live) continue;
+                    bool repairFailed = !present && repair && !live && !EnsureRoute(route);
                     if (!present && repair) present = system.RouteExists(route);
                     var selected = system.BestRoute(ip);
                     if (!repairFailed && present && selected.UsesAdapter(direct.Index, 32)) continue;
                     var engine = tapProcesses.Values.Any(t => t.Endpoints.ContainsKey(ip)) ? "OpenVPN" : "Mihomo";
-                    return engine + " · маршрут /32 " + (repairFailed ? "не восстановлен" : present ? "не выбран" : "отсутствует") +
+                    problem = problem ?? engine + " · маршрут /32 " + (repairFailed ? "не восстановлен" : present ? "не выбран" : "отсутствует") +
                         " · ожидается if=" + direct.Index + " · выбор Windows · код=" + selected.Code +
                         " if=" + selected.Index + " префикс=" + selected.Prefix;
                 }
-                return null;
+                return problem;
             }
         }
 

@@ -398,6 +398,14 @@ namespace Commutator
                 public string name_source = "mihomo";
                 public double stamp;
                 public bool component, system, mismatch;
+
+                // Published rows never change. Keep the encoding on the row so clearing
+                // or trimming history also releases it. Status-only polls never need it.
+                private volatile string encoded;
+                internal string Encode(JavaScriptSerializer json)
+                {
+                    return encoded ?? (encoded = json.Serialize(this));
+                }
             }
 
             private sealed class Problem
@@ -690,7 +698,7 @@ namespace Commutator
                 var items = new List<string>();
                 foreach (var row in rows)
                 {
-                    string item = json.Serialize(row);
+                    string item = row.Encode(json);
                     if ((budget -= Encoding.UTF8.GetByteCount(item) + 1) < 0) break;
                     items.Add(item);
                 }

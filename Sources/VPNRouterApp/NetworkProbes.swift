@@ -33,10 +33,16 @@ struct EchoResult: Equatable {
     var milliseconds: Int
 }
 
-/// nil in a field means that check got no answer.
+/// Keep the endpoint even when the last request timed out.
+struct DomesticEcho: Equatable {
+    var result: EchoResult?
+    var fallback = false
+    var url: URL { fallback ? NetworkProbes.domesticBackup : NetworkProbes.domesticCheck }
+}
+
 struct ConnectionReport: Equatable {
     var cloudflare: EchoResult?
-    var yandex: EchoResult?
+    var domestic: DomesticEcho
     var checkedAt = Date()
 }
 
@@ -44,7 +50,14 @@ enum NetworkProbes {
     /// Shows the address and country foreign sites see.
     static let cloudflareCheck = URL(string: "https://cloudflare.com/cdn-cgi/trace")!
     /// Shows the address Russian sites see; its country comes from `geo`.
-    static let yandexCheck = URL(string: "https://yandex.ru/internet/api/v0/ip")!
+    static let domesticCheck = URL(string: "https://whatismyip.ru/api/ip")!
+    static let domesticBackup = URL(string: "https://curlmyip.ru/ip")!
+
+    static func domesticEcho() async -> DomesticEcho {
+        let primary = await echo(domesticCheck)
+        guard primary?.ip == nil, !Task.isCancelled else { return DomesticEcho(result: primary) }
+        return DomesticEcho(result: await echo(domesticBackup), fallback: true)
+    }
 
     /// How long a server takes to answer, straight from this Mac: TCP to its
     /// port, or ICMP for Hysteria2, which listens on UDP. It says the server
@@ -108,22 +121,28 @@ enum NetworkProbes {
     /// VPN on or off — on a connection of its own, so the local address it
     /// reports names the interface this request took.
     static func echo(_ url: URL) async -> EchoResult? {
-        let session = URLSession(configuration: .ephemeral)
+        guard !Task.isCancelled else { return nil }
+        let trace = url == cloudflareCheck
+        let config = URLSessionConfiguration.ephemeral
+        // Split the eight-second domestic check between its two endpoints.
+        config.timeoutIntervalForResource = trace ? 8 : 4
+        let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: config.timeoutIntervalForResource)
         // Plain-text answers are what these services give command-line clients.
         request.setValue("curl/8", forHTTPHeaderField: "User-Agent")
         let metrics = MetricsCollector()
         let started = ContinuousClock.now
-        guard let (data, _) = try? await session.data(for: request, delegate: metrics) else { return nil }
+        guard let (data, response) = try? await session.data(for: request, delegate: metrics),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         let elapsed = started.duration(to: .now) / .milliseconds(1)
         let body = String(decoding: data, as: UTF8.self)
-        // Cloudflare's trace is "key=value" lines; Yandex answers a bare JSON string.
-        let fields = Dictionary(body.split(separator: "\n").compactMap { line -> (String, String)? in
+        // Only Cloudflare returns key=value lines. Both domestic services return plain text.
+        let fields = trace ? Dictionary(body.split(separator: "\n").compactMap { line -> (String, String)? in
             let parts = line.split(separator: "=", maxSplits: 1)
             return parts.count == 2 ? (String(parts[0]), String(parts[1])) : nil
-        }, uniquingKeysWith: { first, _ in first })
-        let ip = fields["ip"] ?? body.trimmingCharacters(in: CharacterSet(charactersIn: "\" \n"))
+        }, uniquingKeysWith: { first, _ in first }) : [:]
+        let ip = (fields["ip"] ?? body).trimmingCharacters(in: .whitespacesAndNewlines)
         let local = metrics.localAddress.map { $0.split(separator: "%").first.map(String.init) ?? $0 }
         // A loopback answer cannot identify an external IP. Skip geolocation too.
         let parsedIP = IPAddress(ip)

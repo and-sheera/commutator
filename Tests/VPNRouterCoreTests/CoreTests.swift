@@ -39,6 +39,200 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(plan.config.contains("DOMAIN-SUFFIX,work.test,guard-lane-0") && plan.config.contains("IP-CIDR,10.77.0.0/16,guard-lane-0"))
 }
 
+@Test func macIndependentSwitchesKeepTheirPolicy() {
+    let source = RouterSettings(directions: [
+        Direction(id: LegacyIDs.work, name: "Работа", path: .vpn(work)),
+        Direction(id: LegacyIDs.direct, name: "Напрямую", path: .direct),
+        Direction(id: LegacyIDs.personal, name: "Личный", path: .vpn(ai))
+    ], defaultDirection: LegacyIDs.personal)
+    for workOn in [true, false] {
+        for personalOn in [true, false] {
+            var next = source
+            next.directions[0].enabled = workOn
+            next.directions[2].enabled = personalOn
+            let count = (workOn ? 0 : 1) + (personalOn ? 0 : 1)
+            #expect(next.switches(from: source, openVPN: [work])?.count == count)
+            #expect(source.switches(from: next, openVPN: [work])?.count == count)
+            #expect(next.blocksPersonal == !personalOn)
+            #expect(next.dedicatedWork(openVPN: [work])?.enabled == workOn)
+            next.directions[1].enabled = false
+            #expect(next.switches(from: source, openVPN: [work]) == nil)
+        }
+    }
+    var shared = source
+    shared.directions[2].path = .vpn(work)
+    #expect(shared.dedicatedWork(openVPN: [work]) == nil)
+    var changed = source
+    changed.directions[0].rules.append(.init(kind: .domain, value: "corp.test"))
+    #expect(changed.switches(from: source, openVPN: [work]) == nil)
+    changed.directions[2].path = .unset
+    changed.directions[2].enabled = false
+    #expect(!changed.blocksPersonal)
+}
+
+@Test func macSwitchesExcludeSleepAndIgnoreStaleDNS() {
+    var timer = MihomoOpening(now: 1, paused: false)
+    timer.pause(at: 11)
+    timer.pause(at: 50)
+    #expect(timer.pending(at: 3600))
+    timer.resume(at: 3601)
+    #expect(timer.pending(at: 3620))
+    #expect(!timer.pending(at: 3621))
+    let api = MihomoControl(runner: .init { _, _ in
+        throw RouterErrorInfo(.routingFailure, "Unexpected controller call")
+    }, socket: "/fixture.sock")
+    var session = MihomoSession(control: api, device: "utun80", address: "198.19.0.1",
+                                endpoints: [], dns: [], direct: true, vpnDNS: ["utun4": ["10.77.0.1"]],
+                                gates: ["utun4": "lane-0"], checks: ["lane-0", "lane-3"],
+                                initialPush: [:], laneNames: [:], order: [], tunnelByLane: ["lane-3": "personal"],
+                                probe: "fixture.commutator.test")
+    let round = MihomoDNSRound()
+    let stale = round.token
+    session.scheduledDNS["lane-0"] = round
+    #expect(session.pendingDNS("lane-0", token: stale))
+    session.disable("lane-0")
+    #expect(session.allowedDNS.isEmpty)
+    #expect(!session.pendingDNS("lane-0", token: stale))
+    #expect(session.acceptsDNS("lane-3"))
+    session.retryDNS["lane-3"] = Date()
+    #expect(session.retryByTunnel["personal"] != nil)
+    session.disable("lane-3")
+    #expect(session.retryByTunnel.isEmpty)
+    #expect(session.retryDNS.isEmpty)
+    #expect(session.unavailable == Set(["lane-0", "lane-3"]))
+    session.disabled.remove("lane-0")
+    #expect(!session.acceptsDNS("lane-0"))
+    session.closed.remove("utun4")
+    #expect(session.unavailable == Set(["lane-3"]))
+    #expect(!session.pendingDNS("lane-0", token: stale))
+    #expect(session.allowedDNS["utun4"] == ["10.77.0.1"])
+}
+
+@Test func macOverlappingDNSProbesShareOneDeadline() {
+    var round = MihomoDNSRound()
+    let started = round.startSecond()
+    let failedFirst = round.receive(success: false, expired: false)
+    let extra = round.startSecond()
+    let good = round.receive(success: true, expired: false)
+    let timeout = round.receive(success: false, expired: true)
+    #expect(started && !extra)
+    #expect(failedFirst == nil && good == true && timeout == nil)
+
+    var fast = MihomoDNSRound()
+    let failure = fast.receive(success: false, expired: false)
+    let retry = fast.startSecond()
+    #expect(failure == false && !retry)
+    for expired in [true, false] {
+        var both = MihomoDNSRound()
+        _ = both.startSecond()
+        let first = both.receive(success: false, expired: false)
+        let second = both.receive(success: expired, expired: expired)
+        let late = both.receive(success: true, expired: false)
+        #expect(first == nil && second == false && late == nil)
+    }
+}
+
+@Test func macOpenVPNNeedsNewEvidenceAfterEveryWake() {
+    var wake = MihomoWake()
+    wake.begin(["work", "other"])
+    wake.sample("work", incoming: 900)
+    wake.sample("work", incoming: 900)
+    #expect(wake.waiting("work"))
+    wake.begin(["work", "other"])
+    wake.sample("work", incoming: 1500)
+    #expect(wake.waiting("work"))
+    wake.sample("work", incoming: 5)
+    #expect(wake.waiting("work"))
+    wake.sample("work", incoming: 6)
+    #expect(!wake.waiting("work") && wake.waiting("other"))
+    wake.confirm("other")
+    #expect(!wake.waiting("other"))
+}
+
+@Test func macPolicyWaitsForConnectedAndKeepsRequiredDNS() throws {
+    let control = MihomoControl(runner: .init { _, _ in
+        throw RouterErrorInfo(.routingFailure, "Unexpected controller call")
+    }, socket: "/fixture.sock")
+    let push = PushedOptions(dns: ["10.77.0.1"], domains: ["corp.test"])
+    func make(_ enabled: Bool) -> MihomoSession {
+        MihomoSession(control: control, device: "utun80", address: "198.19.0.1", endpoints: [], dns: [], direct: true,
+                      vpnDNS: enabled ? ["utun4": push.dns] : [:], gates: enabled ? ["utun4": "lane-0"] : [:],
+                      checks: enabled ? ["lane-0"] : [], initialPush: ["work": enabled ? push : PushedOptions()],
+                      laneNames: [:], order: [], tunnelByLane: enabled ? ["lane-0": "work"] : [:], probe: "fixture.commutator.test")
+    }
+    var live = make(true)
+    var lane = MihomoLane(domains: push.domains, networks: [], dns: push.dns)
+    lane.kind = "openvpn_adapter"
+    live.workRules = try MihomoWorkRules(lane)
+    let changed = PushedOptions(dns: ["10.77.0.2"])
+    #expect(live.pushAction("work", device: "utun4", received: changed, connected: false) == .wait)
+    #expect(live.pushAction("work", device: "utun4", received: changed, connected: true) == .replace)
+    #expect(live.pushAction("work", device: "utun5", received: push, connected: true) == .replace)
+    #expect(live.pushAction("work", device: "utun4", received: push, connected: true) == .unchanged)
+    let rules = PushedOptions(dns: push.dns, domains: ["other.test"])
+    #expect(live.pushAction("work", device: "utun4", received: rules, connected: true) == .updateWork)
+    let empty = PushedOptions(domains: ["other.test"])
+    let due = Date().addingTimeInterval(5)
+    live.retryDNS["lane-0"] = due
+    #expect(live.missingRequiredDNS("work", received: empty, fallback: []))
+    #expect(!live.missingRequiredDNS("work", received: empty, fallback: push.dns))
+    #expect(!live.missingRequiredDNS("work", received: changed, fallback: []))
+    #expect(live.retryByTunnel["work"] == due)
+    let cold = make(false)
+    #expect(!cold.missingRequiredDNS("work", received: empty, fallback: []))
+    #expect(cold.pushAction("work", device: "utun4", received: empty, connected: true) == .replace)
+}
+
+@Test func macOnlyRestoresOwnedPinsAfterWithdrawal() throws {
+    let network = directPolicy([]).snapshot
+    let ip = "203.0.113.1"
+    let ok = "destination: \(ip)\ngateway: 192.168.1.1\ninterface: en0\n"
+    for foreign in [true, false] {
+        let recorder = Recorder()
+        let runner = recordingRunner(recorder) { count, args in
+            if args.contains("get") {
+                let route = foreign ? "destination: \(ip)\ninterface: utun3\n" : "destination: default\ninterface: en0\n"
+                return .init(status: 0, stdout: count == 6 && !foreign ? ok : route, stderr: "")
+            }
+            if count == 5 && foreign { return .init(status: 1, stdout: "", stderr: "File exists") }
+            return nil
+        }
+        let controller = RouteController(runner: runner)
+        #expect(!controller.mihomoEndpoint(ip, network: network, repair: true))
+        try controller.bindMihomo([], endpoints: [ip], network: network)
+        #expect(!controller.mihomoEndpoint(ip, network: network, repair: false))
+        #expect(controller.mihomoEndpoint(ip, network: network, repair: true) == !foreign)
+        #expect(recorder.commands.map { $0[2] } == ["get", "add", "get", "get", "add", "get"])
+    }
+}
+
+@Test func macOpeningAndManualRemovalAreNotOutages() {
+    let ready = TunnelStatus(phase: .connected, interfaceName: "utun80")
+    var opening = TunnelStatus(phase: .connecting)
+    opening.opening = true
+    let before = RouterStatus(protection: .protected, tunnels: [ai: ready], desiredEnabled: true)
+    var next = RouterStatus(protection: .degraded, tunnels: [work: opening, ai: ready], desiredEnabled: true)
+    #expect(!next.shouldNotify(after: before))
+    var failed = next
+    failed.tunnels[work] = .init(phase: .error)
+    #expect(failed.shouldNotify(after: next))
+    #expect(!before.shouldNotify(after: failed))
+    var recovered = before
+    recovered.tunnels[work] = ready
+    #expect(recovered.shouldNotify(after: failed))
+    #expect(!recovered.shouldNotify(after: next))
+    var verifying = next
+    verifying.tunnels[work] = .init(phase: .reconnecting)
+    verifying.tunnels[work]?.confirmingAfterWake = true
+    #expect(!verifying.shouldNotify(after: before))
+    #expect(!recovered.shouldNotify(after: verifying))
+    #expect(failed.shouldNotify(after: verifying))
+    next.tunnels[ai] = .init(phase: .error)
+    #expect(next.shouldNotify(after: before))
+    next.recoveringAfterSleep = true
+    #expect(!next.shouldNotify(after: before))
+}
+
 @Test func macFixedRoutesKeepTheirAssignments() {
     let source = RouterSettings()
     let expected = [LegacyIDs.work, LegacyIDs.direct, LegacyIDs.personal]
@@ -108,6 +302,11 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(dns?.0 == "lane-0" && dns?.2 == true)
     let timeout = MihomoSession.warning("[UDP] dial lane-3 test --> example.test:443 error: i/o timeout")
     #expect(timeout?.2 == false)
+    let dial = "[TCP] dial guard-lane-0 test --> example.test:443 error: "
+    #expect(MihomoSession.warning(dial + "dns resolve failed: server failure: SERVFAIL")?.2 == true)
+    #expect(MihomoSession.warning(dial + "lookup servfail.test: no such host")?.2 == false)
+    #expect(MihomoSession.warning(dial + "lookup timeout.test: couldn't find ip")?.2 == false)
+    #expect(MihomoSession.warning(dial + "lookup test: i/o timeout\"")?.2 == true)
     #expect(MihomoSession.warning("no lane")?.0 == nil)
 }
 
@@ -182,6 +381,20 @@ private let work = UUID(), direct = UUID(), ai = UUID()
         let plan = try MihomoPlan.compile([tap, direct], physical: "en0", device: "utun80",
                                           generation: 1, probe: "fixture.commutator.test", liveRoutes: live)
         if live { try api.writeWorkRules(MihomoWorkRules(tap)) }
+        try api.configuration(plan).write(to: file)
+        _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
+    }
+    var local = MihomoLane(domains: ["lan"], networks: [], dns: ["192.0.2.53"])
+    local.kind = "local"
+    for directOn in [false, true] {
+        var lanes = [MihomoPlan.blocked(domains: ["work.test"], networks: ["10.77.0.0/16"])]
+        if directOn { lanes.append(MihomoLane(domains: ["public.test"], networks: [], dns: ["192.0.2.53"])) }
+        lanes += [local, MihomoPlan.blocked()]
+        let plan = try MihomoPlan.compile(lanes, physical: "en0", device: "utun80",
+                                          generation: 1, probe: "fixture.commutator.test", idle: true)
+        #expect(plan.direct == directOn && plan.checks.isEmpty)
+        #expect(plan.config.contains("DOMAIN-SUFFIX,work.test,REJECT"))
+        #expect(plan.config.contains("MATCH,REJECT"))
         try api.configuration(plan).write(to: file)
         _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
     }
@@ -1042,15 +1255,22 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     return policy
 }
 
-@Test func routeAddAcceptsAnExistingRoute() throws {
+@Test func routeAddHandlesExistingRouteAccordingToEngine() throws {
     let recorder = Recorder()
-    // A route left behind by a crashed run is already the state we asked for.
+    // Mihomo requires ownership. The original controller accepts an existing route.
     let runner = recordingRunner(recorder) { _, arguments in
         arguments.contains("add") ? .init(status: 1, stdout: "", stderr: "route: writing to routing socket: File exists") : nil
     }
     let controller = RouteController(runner: runner)
+    #if MIHOMO_UNIFIED
+    #expect(throws: RouterErrorInfo.self) {
+        try controller.reconcile(directPolicy(["203.0.113.1", "203.0.113.2"]))
+    }
+    #expect(recorder.commands.count == 1)
+    #else
     try controller.reconcile(directPolicy(["203.0.113.1", "203.0.113.2"]))
     #expect(recorder.commands.count == 2)
+    #endif
 }
 
 @Test func routeRemovalOfAMissingRouteIsNotAFailure() throws {

@@ -22,3 +22,29 @@ Commutator запускает следующие независимые испо
 - Архив Xray-core `v26.9.30` для Windows x64 включает Wintun. [Релиз Xray](https://github.com/XTLS/Xray-core/releases/tag/v26.9.30) · [Условия поставки подписанных DLL Wintun](https://www.wintun.net/#download)
 
 Названия OpenVPN, WireGuard и AmneziaWG принадлежат соответствующим правообладателям и не означают их одобрения Commutator.
+
+## Circle Flags
+
+The desktop connection check uses [Circle Flags](https://github.com/HatScripts/circle-flags/tree/0f94d537e974943ed747e05f9f2c97b4320f85b4) by HatScripts, rasterized into a local PNG sprite sheet.
+
+### MIT License
+
+Copyright (c) 2026 HatScripts
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

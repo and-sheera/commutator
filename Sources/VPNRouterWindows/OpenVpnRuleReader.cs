@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Commutator
@@ -17,6 +18,7 @@ namespace Commutator
         private readonly StringBuilder line = new StringBuilder();
         private long offset;
         private bool continuing, discardLine;
+        private byte[] pushDigest, lastPush;
         private IPAddress routeGateway, peerAddress;
         private readonly List<IPAddress> servers = new List<IPAddress>();
         internal IPAddress[] PushedDns = Array.Empty<IPAddress>();
@@ -27,6 +29,7 @@ namespace Commutator
         internal string LastRestart { get; private set; }
         internal bool PushComplete { get { return Connected && !continuing && received && !incomplete; } }
         private bool incomplete, received, initialized, readable;
+        internal bool LogBusy { get; private set; }
         public bool Connected { get { return initialized && readable; } }
         private bool keepaliveRestart;
         internal bool ReconnectingAfterKeepalive
@@ -71,12 +74,17 @@ namespace Commutator
             // A missing or busy log cannot confirm the last PUSH. Keep the offset
             // so the next normal read sees any restart that happened in between.
             readable = false;
+            LogBusy = false;
             FileStream stream;
             try { stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); }
             catch (FileNotFoundException) { return; }
             catch (IOException error)
             {
-                if (error.HResult == unchecked((int)0x80070020)) return; // ERROR_SHARING_VIOLATION
+                if (error.HResult == unchecked((int)0x80070020)) // ERROR_SHARING_VIOLATION
+                {
+                    LogBusy = true;
+                    return;
+                }
                 throw;
             }
             using (stream)
@@ -114,7 +122,11 @@ namespace Commutator
             const string push = "PUSH: Received control message: 'PUSH_REPLY,";
             if (value.StartsWith(push, StringComparison.Ordinal) && value.EndsWith("'", StringComparison.Ordinal))
             {
-                PushRevision++;
+                // Compare every part, without keeping the raw PUSH (it can
+                // contain an auth-token). A partial PUSH never confirms a link.
+                var bytes = Encoding.UTF8.GetBytes(value);
+                using (var hash = SHA256.Create())
+                    pushDigest = hash.ComputeHash(continuing ? pushDigest.Concat(bytes).ToArray() : bytes);
                 received = true;
                 if (!continuing)
                 {
@@ -149,6 +161,15 @@ namespace Commutator
                     throw new OpenVpnSessionException("Слишком много правил сервера OpenVPN.");
                 }
                 continuing = (bool)pushed["continuation"];
+                if (!continuing)
+                {
+                    if (!initialized || lastPush == null || !lastPush.SequenceEqual(pushDigest))
+                    {
+                        PushRevision++;
+                        initialized = false;
+                    }
+                    lastPush = pushDigest;
+                }
                 var gateway = pushed["route_gateway"] as string;
                 if (gateway != null)
                     routeGateway = TunnelAddress(gateway);
@@ -179,6 +200,8 @@ namespace Commutator
                 RestartObservedUtc = DateTime.UtcNow;
                 RestartCount++;
                 RestartPeer = RemoteAddress;
+                RemoteAddress = null;
+                lastPush = null;
                 // Expose a fixed reason only, never raw OpenVPN output.
                 keepaliveRestart = value.StartsWith("SIGUSR1[soft,ping-restart]", StringComparison.Ordinal);
                 LastRestart = value.Contains("ping-restart") ? "тайм-аут keepalive" :
@@ -202,7 +225,15 @@ namespace Commutator
                 int end = value.IndexOf(':', start);
                 uint address;
                 if (end > start && IPv4Network.TryAddress(value.Substring(start, end - start), out address))
-                    RemoteAddress = new IPv4Network(address, 32).Address;
+                {
+                    var remote = new IPv4Network(address, 32).Address;
+                    if (!remote.Equals(RemoteAddress))
+                    {
+                        lastPush = null;
+                        if (RemoteAddress != null) initialized = received = continuing = false;
+                    }
+                    RemoteAddress = remote;
+                }
             }
             // Return fixed messages only. The log can contain credentials, paths and server-supplied text.
             else if (value.StartsWith("OPTIONS ERROR: failed to negotiate cipher", StringComparison.OrdinalIgnoreCase) ||

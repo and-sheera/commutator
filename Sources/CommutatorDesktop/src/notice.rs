@@ -61,6 +61,9 @@ impl From<&Snapshot> for Status {
                 if route.enabled
                     && let Some(tunnel) = &route.tunnel
                     && tunnel.phase != TunnelPhase::Connected
+                    && !(state.phase == Phase::Degraded
+                        && state.protection_mode() == super::ProtectionMode::MihomoIndependent
+                        && tunnel.opening_direction())
                 {
                     outages.push(Outage {
                         id: route.id.clone(),
@@ -71,7 +74,12 @@ impl From<&Snapshot> for Status {
             }
         }
         Self {
-            phase: Some(state.phase),
+            // Like common startup, preserve the last confirmed state for the next banner.
+            phase: Some(if state.opening_direction() {
+                Phase::Starting
+            } else {
+                state.phase
+            }),
             recovering: state.recovering_after_sleep(),
             minimal: state.protection_mode() == super::ProtectionMode::Minimal,
             outages,
@@ -233,7 +241,8 @@ impl Shell {
         }
     }
 
-    pub(super) fn observe_status(&self, tray: &Tray, status: Status) {
+    pub(super) fn observe_status(&self, tray: &Tray, snapshot: Option<&Snapshot>) {
+        let status = snapshot.map(Status::from).unwrap_or_default();
         tray.set_consequence(status.tip().into());
         let mut last = self.last_status.borrow_mut();
         // A failed startup poll is not a routing snapshot.
@@ -242,6 +251,21 @@ impl Shell {
         }
         if let Some(old) = last.as_ref() {
             if old == &status {
+                return;
+            }
+            // Removing a failed direction ends its alert, not its outage.
+            // Remember the new baseline so a subsequent failure still fires.
+            if snapshot.is_some_and(|s| {
+                s.idle_headline().is_some()
+                    || (s.phase == Phase::Protected
+                        && !old.outages.is_empty()
+                        && old
+                            .outages
+                            .iter()
+                            .all(|o| s.routes.iter().any(|r| r.id == o.id && !r.enabled)))
+            }) {
+                self.notice.take();
+                *last = Some(status);
                 return;
             }
             // A reconnect may pass through Starting before the service confirms recovery.

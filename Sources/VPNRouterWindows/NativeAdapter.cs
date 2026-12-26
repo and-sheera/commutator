@@ -78,8 +78,7 @@ namespace Commutator
                     writer.WriteLine("# Commutator");
                     foreach (var value in values) writer.WriteLine(value);
                 }
-                if (replace) File.Replace(temp, path, null);
-                else File.Move(temp, path);
+                AtomicFile.Commit(temp, path, replace);
             }
 
             internal void UpdateWorkRules(DirectionRules before, DirectionRules after, Func<string, bool> moved,

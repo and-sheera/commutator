@@ -3,6 +3,8 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use serde_json::Value;
 
 use crate::{Backend, DesktopWindow, Reply, Tray, TrayState, quick};
+#[cfg(target_os = "macos")]
+use slint::ComponentHandle;
 use slint::Model;
 use std::cell::{Cell, RefCell};
 
@@ -14,6 +16,12 @@ thread_local! {
     static RENDER: Cell<Option<Render>> = const { Cell::new(None) };
     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static ACTIONS: RefCell<Vec<quick::Action>> = const { RefCell::new(Vec::new()) };
+    static WINDOW: RefCell<Option<slint::Weak<DesktopWindow>>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn bind(window: &DesktopWindow) {
+    WINDOW.set(Some(window.as_weak()));
 }
 
 type Request = extern "C" fn(*const c_char) -> *mut c_char;
@@ -45,7 +53,8 @@ impl Backend for Bridge {
 #[unsafe(no_mangle)]
 pub extern "C" fn commutator_desktop_run(request: Request, render: Render) -> bool {
     RENDER.set(Some(render));
-    let ok = crate::run(Bridge(request), || None).is_ok();
+    let ok = crate::run(Bridge(request), |_| Ok(())).is_ok();
+    WINDOW.take();
     RENDER.set(None);
     LAST.take();
     ACTIONS.take();
@@ -62,6 +71,11 @@ pub unsafe extern "C" fn commutator_tray_action(input: *const c_char) {
     let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
     if let Ok(action) = serde_json::from_slice(bytes) {
         ACTIONS.with_borrow_mut(|queue| queue.push(action));
+        WINDOW.with_borrow(|target| {
+            if let Some(w) = target {
+                let _ = w.upgrade_in_event_loop(|window| window.invoke_desktop_changed());
+            }
+        });
     }
 }
 
@@ -76,12 +90,22 @@ pub(crate) fn snapshot(w: &DesktopWindow, t: &Tray) -> Value {
     };
     let directions = t.get_directions().iter().map(|row| serde_json::json!({
         "id":row.id.as_str(), "name":row.name.as_str(), "detail":row.detail.as_str(),
+        "effect": if !row.enabled {
+            "Включить направление"
+        } else if w.get_independent_switches() && row.dedicated_work {
+            "OpenVPN остановится. Доступ к рабочим сайтам и сетям будет закрыт."
+        } else if w.get_independent_switches() && row.id == w.get_live_fallback() {
+            "После выключения остальной трафик будет заблокирован."
+        } else {
+            "Выключить направление"
+        },
         "warning":row.warning.as_str(), "enabled":row.enabled, "usable":!row.vpn.is_empty() && !row.fix_profile,
         "direct":row.vpn == "direct", "fallback":row.id == w.get_live_fallback(), "failed":row.show_log || row.fix_profile
     })).collect::<Vec<_>>();
     serde_json::json!({
         "visible":w.get_tray_visible(), "state":state, "status":t.get_status().as_str(),
-        "summary":w.get_summary().as_str(), "online":t.get_online(), "running":t.get_running(),
+        "startup":w.get_startup(), "headline":w.get_banner_headline().as_str(),
+        "summary":w.get_banner_summary().as_str(), "online":t.get_online(), "running":t.get_running(),
         "canToggle": t.get_can_toggle(), "canEdit":t.get_can_toggle_directions(),
         "directions":directions, "addVPN":t.get_add_vpn(), "error":t.get_error().as_str(),
         "update":t.get_update().as_str(), "modal":t.get_modal_open(),

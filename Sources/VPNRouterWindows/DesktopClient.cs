@@ -143,21 +143,23 @@ namespace Commutator
             }
         }
 
-        // Each request gets its own thread and the reply carries the request's number, so a file dialog
-        // or a slow site check does not hold up polls of the routing state.
-        internal static void Serve(TextReader input, Action<string> write, Func<string, string> reply)
+        // Polls never open dialogs or use the clipboard. Reuse pool threads for them,
+        // leaving STA commands independent even while a file dialog is open.
+        internal static void Serve(TextReader input, Action<string> write, Func<Request, string> reply)
         {
             string line;
             while ((line = input.ReadLine()) != null)
             {
-                string request = line;
-                var worker = new Thread(() =>
+                var request = ParseRequest(line);
+                ThreadStart respond = () =>
                 {
                     try { write(reply(request)); }
                     catch (IOException) { }
                     catch (ObjectDisposedException) { }
-                }) { IsBackground = true };
-                // Dialogs and clipboard calls need STA, and service calls leave the tray's pump free.
+                };
+                if (request != null && request.op == "poll" && ThreadPool.QueueUserWorkItem(_ => respond()))
+                    continue;
+                var worker = new Thread(respond) { IsBackground = true };
                 worker.SetApartmentState(ApartmentState.STA);
                 worker.Start();
             }
@@ -169,14 +171,21 @@ namespace Commutator
             return new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
         }
 
-        internal string Reply(string line)
+        private static Request ParseRequest(string line)
+        {
+            try { return Json().Deserialize<Request>(line); }
+            catch (Exception) { return null; }
+        }
+
+        internal string Reply(string line) { return Reply(ParseRequest(line)); }
+
+        private string Reply(Request request)
         {
             var json = Json();
-            Request request = null;
             ClientReply response;
             try
             {
-                request = json.Deserialize<Request>(line);
+                if (request == null) throw new ArgumentException();
                 response = Dispatch(request);
             }
             catch (UnauthorizedAccessException)
@@ -792,6 +801,8 @@ namespace Commutator
             {
                 case "Guarded": return new { phase = "connecting", traffic = "подключение · трафик заблокирован" };
                 case "Pending": return new { phase = "connecting", pending_routes = true, traffic = "неподтверждённые маршруты заблокированы" };
+                case "Recovering": return new { phase = "reconnecting", traffic = "Восстановление соединения" };
+                case "Opening": return new { phase = "connecting", opening = true };
                 case "Connecting": return new { phase = "connecting", traffic = "применение настроек · путь не подтверждён" };
                 case "Ready":
                     if (state.Detail == RoutingController.NoIPv6GatewayCode)
@@ -1229,6 +1240,7 @@ namespace Commutator
                 pinging = pings.Running(),
                 ping_batch = pings.Batch(),
                 fallback = saved.Fallback,
+                fallback_blocked = states.ContainsKey("@blocked-fallback"),
                 fixed_routes = true,
                 fallback_warning = missingGateway ? RoutingController.NoIPv6GatewayText : "",
                 profiles = catalog,
