@@ -91,10 +91,6 @@ fn networks(values: &[String]) -> Result<Vec<Network>, String> {
 
 fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
     Ok(match operation {
-        #[cfg(feature = "alias-pool")]
-        "fakeip_open" | "fakeip_answer" | "fakeip_packet" => {
-            dns::fakeip::bridge::call(operation, value).ok_or(MALFORMED)?
-        }
         "defaults" => json!(settings::defaults()),
         "parse_rules" => json!(rules::parse(&input::<Text>(value)?.text)?),
         "check_site" => {

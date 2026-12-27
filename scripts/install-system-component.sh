@@ -32,11 +32,8 @@ done
 if [[ -x "$CONTENTS/Resources/VPNTools/mihomo" ]]; then
     /usr/bin/install -o root -g wheel -m 0755 "$CONTENTS/Resources/VPNTools/mihomo" "$TARGET_TOOLS/mihomo"
 fi
-if [[ -x "$CONTENTS/Resources/VPNTools/sing-box" ]]; then
-    /usr/bin/install -o root -g wheel -m 0755 "$CONTENTS/Resources/VPNTools/sing-box" "$TARGET_TOOLS/sing-box"
-else
-    /bin/rm -f -- "$TARGET_TOOLS/sing-box"
-fi
+# Remove the retired engine left by earlier local installations.
+/bin/rm -f -- "$TARGET_TOOLS/sing-box"
 /usr/bin/install -o root -g wheel -m 0644 "$CONTENTS/Resources/com.vpnrouter.daemon.legacy.plist" "$PLIST"
 /bin/launchctl bootstrap system "$PLIST"
 /bin/launchctl enable system/com.vpnrouter.daemon

@@ -10,7 +10,7 @@ public struct RuleSet: Sendable {
     /// Rank is the route's place in the list: the lowest one matching wins,
     /// however much longer another route's match is.
     private let suffixes: Set<String>
-    #if SINGBOX_NATIVE || MIHOMO_UNIFIED
+    #if MIHOMO_UNIFIED
     public let domainsByDirection: [UUID: [String]]
     private let localDomains: [String]
 
@@ -48,7 +48,7 @@ public struct RuleSet: Sendable {
                 networks.append((cidr, rank))
             }
         }
-        #if SINGBOX_NATIVE || MIHOMO_UNIFIED
+        #if MIHOMO_UNIFIED
         localDomains = try EngineLane.localDomains()
         domainsByDirection = Dictionary(grouping: domains, by: { lists[$0.1].0 })
             .mapValues { Set($0.map(\.0)).sorted() }

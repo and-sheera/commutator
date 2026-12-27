@@ -7993,7 +7993,7 @@ mod tests {
     }
 
     #[test]
-    fn log_tab_sing_box_channel_and_resolver_failures() {
+    fn log_tab_engine_channel_and_resolver_failures() {
         let harness = Harness::new(state(true, json!([])));
         let window = &harness.window;
         window.set_page(4);
@@ -8003,7 +8003,7 @@ mod tests {
                 "10:00:00 UTC EngineLeaseMissing interface=30 code=0".into(),
                 "10:00:01 UTC EngineQueryRejected interface=30 code=0".into(),
                 "10:00:02 UTC ResolverMismatch interface=30 code=0".into(),
-                "10:00:03 UTC Сеанс 1 · Ошибка адаптера sing-box · обмен FakeIP · TimeoutException"
+                "10:00:03 UTC Сеанс 1 · Ошибка адаптера Mihomo · обмен FakeIP · TimeoutException"
                     .into(),
             ],
         );
@@ -8199,7 +8199,7 @@ mod tests {
                 "10:00:00 UTC Сеанс 1 · Запуск · подготовка TAP · этап=19 мс".into(),
                 "10:00:01 UTC Сеанс 2 · Запуск · подготовка FakeIP · этап=97 мс".into(),
                 "10:00:02 UTC Сеанс 2 · Запуск · все направления готовы · от начала включения=301 мс".into(),
-                "10:00:03 UTC Сеанс 2 · Сквозная проверка DNS · нет подтверждения от Windows или sing-box".into(),
+                "10:00:03 UTC Сеанс 2 · Сквозная проверка DNS · нет подтверждения от Windows или Mihomo".into(),
                 "10:00:04 UTC DnsStats interface=71 queries=45 averageMs=83 retries=0 timeouts=0 busy=0 lastFailure=2 peakQueued=0 waits=0 engineQueries=8 fakeIssued=75 fakeRefused=3 fakeNoData=4 fakeWaits=6 fakeMaxWaitMs=80 fakeFailure=queue fakeRecovered=2".into(),
             ],
         );
@@ -8338,13 +8338,13 @@ mod tests {
         let harness = Harness::new(state(true, json!([])));
         harness.window.set_page(4);
         let lines = [
-            "22:01:01 UTC FakeIpStats generation=1 state=ready issued=3 refused=0 tcp=2 engine=sing-box-1.14.9 nativeDns=1 unifiedTun=1 ipv4Only=1",
-            "22:01:02 UTC FakeIpStats generation=2 state=failed issued=4 refused=1 tcp=2 engine=sing-box-1.14.9 nativeDns=1",
+            "22:01:01 UTC FakeIpStats generation=1 state=ready issued=3 refused=0 tcp=2 engine=mihomo-1.19.35 nativeDns=1 unifiedTun=1",
+            "22:01:02 UTC FakeIpStats generation=2 state=failed issued=4 refused=1 tcp=2 engine=mihomo-1.19.35 nativeDns=1 ipv4Only=1",
             "22:01:03 UTC FakeIpStats generation=3 state=ready issued=6 refused=0 tcp=3 engine=mihomo-1.19.35 nativeDns=1 unifiedTun=1 ipv4Only=1",
         ].map(String::from);
         with_log(&harness, &lines);
         let events = harness.window.get_log_events().iter().collect::<Vec<_>>();
-        assert!(events[0].title.contains("единый TUN IPv4"));
+        assert!(events[0].title.contains("встроенный DNS"));
         assert!(events[1].title.contains("встроенный DNS"));
         assert!(events[2].title.contains("Mihomo 1.19.35 · единый TUN IPv4"));
         assert_eq!(events[1].level, LogLevel::Error);

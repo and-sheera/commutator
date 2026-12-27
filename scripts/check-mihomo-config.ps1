@@ -9,7 +9,7 @@ if (Get-ChildItem Env: | Where-Object Name -Match '^(CLASH_|MIHOMO_)') {
 # Load from the output directory so the service resolves its own packaged Rust DLL.
 $assembly = [Reflection.Assembly]::LoadFile((Resolve-Path -LiteralPath $Application).Path)
 $resources = $assembly.GetManifestResourceNames()
-if ('Commutator.mihomo.exe' -in $resources -or 'Commutator.sing-box.exe' -in $resources) {
+if ($resources -match '\.exe$') {
     throw 'Неверный комплект движка.'
 }
 $null = $assembly.GetType('Commutator.SplitRoutingSession+EngineMonitor', $true)

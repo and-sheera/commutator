@@ -68,18 +68,6 @@ public struct DNSMessage: Sendable {
         return .init(name: asked.name, type: asked.type)
     }
 
-    #if SINGBOX_NATIVE
-    public static func directAnswer(for query: Data, reply: Data? = nil) throws -> Data {
-        let request = Message(message: (reply ?? query).base64EncodedString(),
-                              query: reply == nil ? nil : query.base64EncodedString())
-        let encoded = try CoreCall.run("dns_direct", request, as: String.self)
-        guard let data = Data(base64Encoded: encoded) else {
-            throw RouterErrorInfo(.dnsFailure, "Некорректный прямой ответ DNS")
-        }
-        return data
-    }
-    #endif
-
     /// SERVFAIL for a query we cannot forward, so the client fails fast instead
     /// of hanging until its own timeout. Empty for what is not a query.
     public static func serverFailure(for query: Data) -> Data {

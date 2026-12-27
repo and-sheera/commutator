@@ -165,14 +165,19 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(fresh.begin("app.public.test")?.0 == "direct")
     fresh.updateWork(["public.test"])
     #expect(fresh.accept("198.18.0.4", name: "app.public.test", selected: "direct", marker: true) == nil)
-    try JSONEncoder().encode(NativePoolCursor(boot: boot, next: 7)).write(to: file)
+    // Previous releases persisted only the boot ID and the next subnet.
+    struct LegacyCursor: Encodable {
+        let boot: UUID
+        let next: Int
+    }
+    try JSONEncoder().encode(LegacyCursor(boot: boot, next: 7)).write(to: file)
     let migrated = try openPool()
     #expect(migrated.legacy && migrated.start == 56)
-    try JSONEncoder().encode(NativePoolCursor(boot: boot, next: 8)).write(to: file)
+    try JSONEncoder().encode(LegacyCursor(boot: boot, next: 8)).write(to: file)
     let full = try openPool()
     #expect(full.start == 0 && !full.legacy && !full.restoring)
     for next in [-1, 9] {
-        try JSONEncoder().encode(NativePoolCursor(boot: boot, next: next)).write(to: file)
+        try JSONEncoder().encode(LegacyCursor(boot: boot, next: next)).write(to: file)
         #expect(throws: RouterErrorInfo.self) { try openPool() }
     }
     try Data([0]).write(to: file)
@@ -632,139 +637,6 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(plan.config.contains("DOMAIN-SUFFIX,work.test,lane-0"))
     #expect(!plan.config.contains("DOMAIN-SUFFIX,dev.work.test,lane-1"))
     #expect(plan.config.contains("MATCH,lane-2"))
-}
-#endif
-
-#if SINGBOX_NATIVE
-private func samplePlan() -> NativePlan {
-    let vpn = NativePlan.Lane(domains: ["private.test"], networks: ["10.0.0.0/8"],
-                              interface: "utun3", direct: false, resolver: "10.0.0.2")
-    let direct = NativePlan.Lane(domains: ["direct.test"], networks: [], interface: nil, direct: true, resolver: nil)
-    let down = NativePlan.Lane(domains: ["blocked.test"], networks: [], interface: nil, direct: false, resolver: nil)
-    return NativePlan(physical: "en0", endpoints: ["vpn.private.test"], lanes: [down, vpn, direct], fallback: vpn)
-}
-
-@Test func nativeConfigSeparatesBootstrapFakeIPAndRealLookups() throws {
-    typealias Object = [String: Any]
-    let data = try samplePlan().configuration(tun: "utun80", subnet: "198.19.0", probe: "probe.commutator.test")
-    let config = try #require(JSONSerialization.jsonObject(with: data) as? Object)
-    let dns = try #require(config["dns"] as? Object)
-    let rules = try #require(dns["rules"] as? [Object])
-    #expect(rules[1]["domain"] as? [String] == ["vpn.private.test"])
-    #expect(rules[1]["server"] as? String == "physical")
-    #expect(rules[2]["query_type"] as? [String] == ["AAAA", "HTTPS", "SVCB"])
-    #expect(rules[3]["rcode"] as? String == "SERVFAIL")
-    #expect(rules[4]["server"] as? String == "synthetic")
-    #expect(rules[4]["inbound"] as? String == "system-dns")
-    #expect(rules[5]["server"] as? String == "vpn-1")
-    #expect(rules[5]["inbound"] == nil)
-    #expect(rules[6]["server"] as? String == "physical")
-    #expect(rules[6]["domain_suffix"] as? [String] == ["direct.test"])
-    #expect(rules[6]["disable_cache"] as? Bool == true)
-    #expect(rules[7]["domain_suffix"] as? [String] == ["home.arpa", "internal", "lan", "local", "localhost"])
-    #expect(rules[7]["server"] as? String == "physical")
-    #expect(rules[8]["server"] as? String == "synthetic")
-    let servers = try #require(dns["servers"] as? [Object])
-    #expect(servers[2]["bind_interface"] as? String == "utun3")
-    let route = try #require(config["route"] as? Object)
-    let actions = try #require(route["rules"] as? [Object])
-    #expect(actions[4]["action"] as? String == "reject")
-    #expect(actions[5]["outbound"] as? String == "vpn-1")
-    #expect(actions[6]["outbound"] as? String == "network")
-    #expect(actions.last?["action"] as? String == "reject")
-    if let binary = ProcessInfo.processInfo.environment["COMMUTATOR_CHECK_ENGINE"] {
-        let process = Process()
-        let input = Pipe()
-        process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = ["check", "-c", "stdin"]
-        process.standardInput = input
-        try process.run()
-        try input.fileHandleForWriting.write(contentsOf: data)
-        try input.fileHandleForWriting.close()
-        process.waitUntilExit()
-        #expect(process.terminationStatus == 0)
-    }
-}
-
-@Test func nativePoolIsNotReusedDuringBoot() throws {
-    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: file) }
-    let boot = UUID()
-    for slot in 0..<16 {
-        #expect(try NativePoolCursor.reserve(boot: boot, file: file) == slot)
-    }
-    #expect(throws: RouterErrorInfo.self) { try NativePoolCursor.reserve(boot: boot, file: file) }
-    #expect(try NativePoolCursor.reserve(boot: UUID(), file: file) == 0)
-    try Data([0]).write(to: file)
-    #expect(throws: DecodingError.self) { try NativePoolCursor.reserve(boot: boot, file: file) }
-}
-
-@Test func nativePlanBlocksMissingTunnelDNS() throws {
-    let blocked = EngineLane(domains: ["a.test"], networks: [], interface: "utun3", direct: false, dns: false)
-    let direct = EngineLane(domains: [], networks: [], interface: "en0", direct: true, dns: true)
-    let plan = try EngineLane.compile([blocked, direct])
-    #expect(plan[0].resolver == nil && plan[0].exit4 == nil)
-    #expect(plan[1].resolver == "en0" && plan[1].exit6 == nil)
-}
-
-@Test func nativePoolRejectsBothBroaderAndNarrowerRoutes() throws {
-    try samplePlan().validate(["192.168.0.0/16", "10.0.0.2", "fd00::/8", "198.18.0.1/30"])
-    for value in ["198.19.1.1", "198.19.0.0/24", "198.0.0.0/8"] {
-        #expect(throws: RouterErrorInfo.self) { try samplePlan().validate([value]) }
-    }
-}
-
-@Test func nativeLocalNamesRespectExplicitRulesAndRequireNetworkDNS() throws {
-    let rules = try RuleSet(lists: [(work, domains("corp.internal")), (direct, domains("dev.example.test"))])
-    let table = UpstreamTable()
-    table.update(.init(ruleSet: rules, network: ["192.0.2.53"], lanes: [work: [], direct: ["192.0.2.53"]], rest: []))
-    for name in ["localhost", "box.localhost", "box.local", "box.lan", "box.internal", "box.home.arpa", "dev.example.test"] {
-        #expect(table.servers(for: name) == ["192.0.2.53"])
-    }
-    for name in ["box.corp.internal", "notlocal", "local.example.test"] {
-        #expect(table.servers(for: name).isEmpty)
-    }
-    table.update(.init(ruleSet: rules, network: [], lanes: [:], rest: ["192.0.2.2"]))
-    #expect(table.servers(for: "box.lan").isEmpty)
-}
-
-@Test func nativeRealAddressFollowsDirectionPriorityAndClosesOnFailure() throws {
-    var state = directPolicy([])
-    state.lanes = [.init(interface: "utun3", addresses: ["203.0.113.0/24"]), .init(direct: true)]
-    let address = try #require(IPAddress("203.0.113.42"))
-    #expect(state.peerPath(address, rank: 0) == "en0")
-    #expect(state.peerPath(address, rank: 1) == "utun3")
-    state.lanes[0].interface = nil
-    #expect(state.peerPath(address, rank: 1) == nil)
-    state.defaultInterface = "utun4"
-    state.peerInterfaces["203.0.113.42"] = "en0"
-    #expect(RouteController.routes(for: state).contains { $0.destination == "203.0.113.42/32" && $0.gateway == "192.168.1.1" })
-    state.closePeers()
-    #expect(state.blockedPeers == ["203.0.113.42"])
-    #expect(state.directPeers.isEmpty)
-    #expect(!RouteController.routes(for: state).contains { $0.destination == "203.0.113.42/32" })
-}
-
-@Test func nativeFirewallRestrictsRealAnswersToThePhysicalInterface() throws {
-    var policy = FirewallPolicyInput(physicalInterface: "en0",
-        lanes: [.init(interface: "utun80", addresses: [NativePlan.reserved])], tunnels: ["utun3"])
-    policy.directPeers = ["192.0.2.1"]
-    policy.networkDNS = ["192.0.2.53"]
-    policy.blockedPeers = ["192.0.2.2"]
-    policy.tunnelPeers = ["utun3": ["192.0.2.3"]]
-    let text = try FirewallPolicyRenderer.render(policy)
-    #expect(text.contains("pass out quick on utun3 all no state"))
-    #expect(text.contains("on en0 inet proto { tcp udp } from any to <direct_peers> port != 53 no state"))
-    #expect(text.contains("block drop out quick to <direct_peers>"))
-    #expect(text.contains("block drop out quick to <blocked_peers>"))
-    #expect(!text.contains("user root"))
-    #expect(text.contains("on utun3 inet proto { tcp udp } from any to <vpn_peers0> port != 53 no state"))
-    #expect(text.contains("block drop out quick to <vpn_peers0>"))
-    #expect(text.contains("block drop out quick proto { tcp udp } from any to <network_dns> port 53"))
-    #expect(!text.contains("pass out quick on en0 all"))
-    #expect(text.hasSuffix("block drop out quick all\n"))
-    policy.directPeers = ["0.0.0.0/0"]
-    #expect(throws: RouterErrorInfo.self) { try FirewallPolicyRenderer.render(policy) }
 }
 #endif
 
@@ -1590,11 +1462,7 @@ private func directPolicy(_ addresses: Set<String>) -> PolicyState {
     #expect(table.servers(for: "vpn.corp.example") == ["192.168.1.1", "192.168.1.2"])
     #expect(table.servers(for: "example.com") == ["10.8.0.1"])
     #expect(table.tracksAddresses(for: "www.example.ru"))
-    #if SINGBOX_NATIVE
-    #expect(table.tracksAddresses(for: "example.com"))
-    #else
     #expect(!table.tracksAddresses(for: "example.com"))
-    #endif
 
     // The rest's VPN down: its resolver lives behind the tunnel, so we refuse
     // rather than quietly leak the name to the network's DNS.

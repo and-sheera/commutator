@@ -50,16 +50,6 @@ installer-mihomo: $(TOOLS) test-mihomo
 	./scripts/build-app.sh --mihomo
 	./scripts/build-installer.sh --mihomo
 
-.PHONY: test-sing-box installer-sing-box
-test-sing-box:
-	mkdir -p .build/module-cache
-	zsh scripts/prepare-sing-box-macos.sh
-	$(MODULE_CACHE) COMMUTATOR_CHECK_ENGINE="$(CURDIR)/Build/SingBoxNative/engine/sing-box" zsh scripts/build-routing-core-macos.sh swift test --disable-sandbox -Xswiftc -DSINGBOX_NATIVE
-
-installer-sing-box: $(TOOLS) test-sing-box
-	./scripts/build-app.sh --sing-box
-	./scripts/build-installer.sh --sing-box
-
 # make version V=1.0.7: both places the version lives, plus the build number.
 version:
 	@test -n "$(V)" || { echo "Укажите версию: make version V=1.0.7"; exit 1; }

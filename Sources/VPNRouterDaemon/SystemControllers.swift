@@ -150,31 +150,6 @@ struct PolicyState: Equatable, Sendable {
     /// Every tunnel that is up.
     var tunnels: [String] = []
     var control: Set<String> = []
-    #if SINGBOX_NATIVE
-    var peerInterfaces: [String: String] = [:]
-    var directPeers: Set<String> {
-        Set(peerInterfaces.compactMap { $0.value == snapshot.physicalInterface ? $0.key : nil })
-    }
-
-    mutating func closePeers() {
-        blockedPeers.formUnion(peerInterfaces.keys)
-        peerInterfaces.removeAll()
-    }
-    var blockedPeers: Set<String> = []
-
-    // Compare each name with the network rules independently. The earlier
-    // direction owns the address, even for networks pushed by OpenVPN.
-    func peerPath(_ address: IPAddress, rank: Int) -> String? {
-        for lane in lanes.prefix(rank) {
-            if lane.addresses.contains(where: { value in
-                IPAddress(value) == address || CIDR(value)?.contains(address) == true
-            }) {
-                return lane.direct ? snapshot.physicalInterface : lane.interface
-            }
-        }
-        return snapshot.physicalInterface
-    }
-    #endif
 }
 
 final class PFController {
@@ -260,14 +235,6 @@ final class PFController {
             tunnels: state.tunnels,
             directByDefault: state.directByDefault
         )
-        #if SINGBOX_NATIVE
-        input.networkDNS = state.snapshot.dnsServers
-        input.directPeers = state.directPeers
-        input.blockedPeers = state.blockedPeers
-        for (peer, path) in state.peerInterfaces where path != state.snapshot.physicalInterface {
-            input.tunnelPeers[path, default: []].insert(peer)
-        }
-        #endif
         try load(FirewallPolicyRenderer.render(input))
     }
 
@@ -368,13 +335,6 @@ final class RouteController {
             if let route = Route.physical(address, snapshot: state.snapshot) { desired.insert(route) }
             if let cidr = network(address) { claimed.claim(cidr) }
         }
-        #if SINGBOX_NATIVE
-        // Only peers which beat the static rules can claim a host route here.
-        for address in state.directPeers.sorted() {
-            if let route = Route.physical(address, snapshot: state.snapshot) { desired.insert(route) }
-            if let cidr = network(address) { claimed.claim(cidr) }
-        }
-        #endif
         for lane in state.lanes {
             for address in lane.addresses.sorted() {
                 guard let cidr = network(address), claimed.claim(cidr) else { continue }
@@ -386,14 +346,6 @@ final class RouteController {
                 }
             }
         }
-        #if SINGBOX_NATIVE
-        // Bound sockets also need a scoped route on split VPNs. Never change
-        // the unscoped system default or take ownership of an existing route.
-        for tunnel in state.tunnels {
-            desired.insert(.init(family: .v4, destination: "0.0.0.0/0", gateway: nil,
-                                 interface: tunnel, scope: tunnel))
-        }
-        #endif
         if let interface = state.defaultInterface {
             desired.insert(.init(family: .v4, destination: "0.0.0.0/1", gateway: nil, interface: interface))
             desired.insert(.init(family: .v4, destination: "128.0.0.0/1", gateway: nil, interface: interface))
@@ -412,7 +364,7 @@ final class RouteController {
 
     private func add(_ route: Route) throws {
         var args = ["-n", "add"] + route.familyArguments + ["-net", route.destination]
-        #if SINGBOX_NATIVE || MIHOMO_UNIFIED
+        #if MIHOMO_UNIFIED
         if let scope = route.scope { args += ["-ifscope", scope] }
         #endif
         if let gateway = route.gateway { args.append(gateway) }
@@ -425,13 +377,6 @@ final class RouteController {
         if result.status != 0 || result.stderr.contains("File exists") {
             throw RouterErrorInfo(.routingFailure, "Не удалось закрепить маршрут за OpenVPN")
         }
-        #elseif SINGBOX_NATIVE
-        if route.scope != nil || route.destination == NativePlan.reserved {
-            guard result.status == 0 && !result.stderr.contains("File exists") else {
-                throw RouterErrorInfo(.routingFailure, "Не удалось закрепить маршрут FakeIP за интерфейсом")
-            }
-            return
-        }
         #endif
         if result.status == 0 || result.stderr.contains("File exists") { return }
         throw RouterErrorInfo(
@@ -442,7 +387,7 @@ final class RouteController {
 
     private func remove(_ route: Route) {
         var args = ["-n", "delete"] + route.familyArguments + ["-net", route.destination]
-        #if SINGBOX_NATIVE || MIHOMO_UNIFIED
+        #if MIHOMO_UNIFIED
         if let scope = route.scope { args += ["-ifscope", scope] }
         #endif
         _ = try? runner.run("/sbin/route", args)
@@ -454,7 +399,7 @@ struct Route: Hashable {
     let destination: String
     let gateway: String?
     let interface: String?
-    #if SINGBOX_NATIVE || MIHOMO_UNIFIED
+    #if MIHOMO_UNIFIED
     var scope: String? = nil
     #endif
 

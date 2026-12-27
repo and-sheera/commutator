@@ -3,10 +3,6 @@ use std::ffi::{CStr, CString, c_char};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::slice;
 
-#[cfg(feature = "alias-pool")]
-#[path = "virtual_ffi.rs"]
-mod virtual_ffi;
-
 /// Runs one core operation. Both strings are NUL-terminated UTF-8 JSON owned by the caller; the
 /// reply is owned by the core until `commutator_string_free`. Null only for a null operation.
 #[unsafe(no_mangle)]

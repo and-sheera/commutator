@@ -10,15 +10,14 @@ COMPONENT="$WORK/component.plist"
 # A fixed ASCII name: GitHub mangles spaces and Cyrillic in release assets, and
 # releases/latest/download/Commutator.pkg stays a valid link across versions.
 OUTPUT="$ROOT/Build/Commutator.pkg"
+if (( $# > 1 )) || [[ $# == 1 && "${1:-}" != --mihomo ]]; then
+    print -u2 "Использование: $0 [--mihomo]"
+    exit 2
+fi
 if [[ "${1:-}" == --mihomo ]]; then
     APP="$ROOT/Build/MihomoUnified/Commutator.app"
     OUTPUT="$ROOT/Build/MihomoUnified/Commutator-Mihomo-arm64.pkg"
     [[ -x "$APP/Contents/Resources/VPNTools/mihomo" ]] || { print -u2 "Нет Mihomo"; exit 1; }
-fi
-if [[ "${1:-}" == --sing-box ]]; then
-    APP="$ROOT/Build/SingBoxNative/Commutator.app"
-    OUTPUT="$ROOT/Build/SingBoxNative/Commutator-SingBox-arm64.pkg"
-    [[ -x "$APP/Contents/Resources/VPNTools/sing-box" ]] || { print -u2 "Нет sing-box"; exit 1; }
 fi
 
 [[ -d "$APP" ]] || { print -u2 "Нет собранного приложения. Сначала выполните: make app"; exit 1; }
@@ -89,4 +88,4 @@ rm -f -- "$OUTPUT"
     "$OUTPUT"
 
 print "Готово: $OUTPUT ($VERSION)"
-if [[ "${1:-}" != --sing-box && "${1:-}" != --mihomo ]]; then print "Выложить в GitHub Release: make release"; fi
+if [[ "${1:-}" != --mihomo ]]; then print "Выложить в GitHub Release: make release"; fi

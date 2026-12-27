@@ -29,12 +29,6 @@ public struct FirewallPolicyInput: Sendable {
     /// What no lane claims leaves on the physical interface instead of being
     /// dropped.
     public var directByDefault: Bool
-    #if SINGBOX_NATIVE
-    public var directPeers: Set<String> = []
-    public var blockedPeers: Set<String> = []
-    public var tunnelPeers: [String: Set<String>] = [:]
-    public var networkDNS: [String] = []
-    #endif
 
     public init(
         physicalInterface: String,
@@ -71,38 +65,6 @@ public enum FirewallPolicyRenderer {
             "pass out quick to { \(linkLocal.joined(separator: ", ")) } no state",
             "pass out quick on \(physical) proto udp from any port 68 to any port 67 no state",
         ]
-        #if SINGBOX_NATIVE
-        // A real answer goes to the application. Restrict its sockets to the
-        // checked interface and prevent a later default rule from reopening it.
-        func protect(_ name: String, _ values: Set<String>, via device: String? = nil) throws {
-            guard !values.isEmpty else { return }
-            let peers = try validatedAddresses(Array(values))
-            guard peers.allSatisfy({ IPAddress($0)?.family == .v4 }) else {
-                throw RouterErrorInfo(.firewallFailure, "Некорректный адрес направления")
-            }
-            lines.append(table(name, peers))
-            if let device {
-                let interface = try validatedInterface(device)
-                rules.append("pass out quick on \(interface) inet proto { tcp udp } from any to <\(name)> port != 53 no state")
-            }
-            rules.append("block drop out quick to <\(name)>")
-        }
-        try protect("blocked_peers", input.blockedPeers)
-        try protect("direct_peers", input.directPeers, via: physical)
-        // An earlier VPN network wins even over the physical LAN exception.
-        for (index, interface) in input.tunnelPeers.keys.sorted().enumerated() {
-            try protect("vpn_peers\(index)", input.tunnelPeers[interface] ?? [], via: interface)
-        }
-        if !input.networkDNS.isEmpty {
-            let servers = try validatedAddresses(input.networkDNS)
-            guard servers.allSatisfy({ IPAddress($0) != nil }) else {
-                throw RouterErrorInfo(.firewallFailure, "Некорректный DNS обычной сети")
-            }
-            lines.append(table("network_dns", servers))
-            rules.append("pass out quick on \(physical) proto { tcp udp } from any to <network_dns> port 53 no state")
-            rules.append("block drop out quick proto { tcp udp } from any to <network_dns> port 53")
-        }
-        #endif
         rules.append("pass out quick on \(physical) to { <control4>, <control6>, <lan> } no state")
         for (index, lane) in input.lanes.enumerated() {
             let addresses = try validatedAddresses(lane.addresses)

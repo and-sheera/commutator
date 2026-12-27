@@ -1405,7 +1405,7 @@ namespace Commutator
                     wantedRoutes.Add(route);
             };
             // These lower-priority covering rows exist only for bound VPN
-            // sockets. sing-box's four /2s win unbound application lookups.
+            // sockets. More specific TUN routes win unbound application lookups.
             foreach (var path in TunnelAdapters().Where(p => p.Connected && !rejectedAdapters.Contains(p.Index)))
                 foreach (var address in HalfNetworks) want(address, path.Index, 1);
             var hostPaths = new Dictionary<IPAddress, AddressPath>();

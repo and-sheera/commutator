@@ -32,12 +32,7 @@ final class UpstreamTable: @unchecked Sendable {
         let plan = self.plan
         lock.unlock()
         guard let plan else { return false }
-        #if SINGBOX_NATIVE
-        // A direct fallback can become a tunnel while the request is in flight.
-        return true
-        #else
         return plan.ruleSet.classify(domain: domain) != nil
-        #endif
     }
 
     /// An empty list means "refuse": either we are not running yet, or the route
@@ -52,9 +47,6 @@ final class UpstreamTable: @unchecked Sendable {
         case .endpoint?: return plan.network
         case .direction(let id)?: return plan.lanes[id] ?? []
         case nil:
-            #if SINGBOX_NATIVE
-            if plan.ruleSet.isLocalDefault(domain) { return plan.network }
-            #endif
             return plan.rest
         }
     }
@@ -65,11 +57,7 @@ final class DNSProxy: @unchecked Sendable {
     // the system resolver can only ever reach us here. The /etc/resolver files
     // carry whatever this says, so both paths stay on one number.
     static let port: NWEndpoint.Port = 53
-    #if SINGBOX_NATIVE
-    static let listenerPort = NWEndpoint.Port(rawValue: NativePlan.backend)!
-    #else
     static let listenerPort = port
-    #endif
     #if MIHOMO_UNIFIED
     private static let upstreamPort = NWEndpoint.Port(rawValue: MihomoPoolReservation.backend)!
     private var pool: MihomoPoolReservation?
@@ -170,33 +158,9 @@ final class DNSProxy: @unchecked Sendable {
         }
     }
 
-    #if SINGBOX_NATIVE
-    private func localhost(_ name: String, query: Data) -> Data? {
-        guard name == "localhost" || name.hasSuffix(".localhost") else { return nil }
-        return (try? DNSMessage.directAnswer(for: query)) ?? DNSMessage.serverFailure(for: query)
-    }
-    #endif
-
     private func checkedAnswer(_ response: Data, query: Data, name: String, server: String) async -> Data {
-        #if SINGBOX_NATIVE
-        guard upstreams.servers(for: name).contains(server),
-              let question = try? DNSMessage.question(of: query) else { return DNSMessage.serverFailure(for: query) }
-        let answer: Data
-        if question.type == 1 || question.type == 28 {
-            guard let real = try? DNSMessage.directAnswer(for: query, reply: response) else {
-                return DNSMessage.serverFailure(for: query)
-            }
-            answer = real
-        } else {
-            answer = response
-        }
-        guard await didReceiveResponse(answer, name), upstreams.servers(for: name).contains(server)
-        else { return DNSMessage.serverFailure(for: query) }
-        return answer
-        #else
         _ = await didReceiveResponse(response, name)
         return DNSMessage.cappingTTL(response, to: Self.trackedTTL)
-        #endif
     }
 
     #if MIHOMO_UNIFIED
@@ -324,12 +288,6 @@ final class DNSProxy: @unchecked Sendable {
             failUDP(query, to: client)
             return
         }
-        #if SINGBOX_NATIVE
-        if let local = localhost(name, query: query) {
-            client.send(content: local, completion: .contentProcessed { _ in })
-            return
-        }
-        #endif
         #if MIHOMO_UNIFIED
         if enqueue(query, name: name, complete: { reply in
             client.send(content: reply, completion: .contentProcessed { _ in })
@@ -344,9 +302,6 @@ final class DNSProxy: @unchecked Sendable {
         guard let server = servers.first else { failUDP(query, to: client); return }
         #if MIHOMO_UNIFIED
         guard let permit = pool?.permit(name) else { failUDP(query, to: client); return }
-        #endif
-        #if SINGBOX_NATIVE
-        guard upstreams.servers(for: name).contains(server) else { failUDP(query, to: client); return }
         #endif
         let connection = NWConnection(host: NWEndpoint.Host(server), port: Self.upstreamPort, using: .udp)
         let once = Once()
@@ -438,12 +393,6 @@ final class DNSProxy: @unchecked Sendable {
             failTCP(query, to: client)
             return
         }
-        #if SINGBOX_NATIVE
-        if let local = localhost(name, query: query) {
-            client.send(content: Self.framed(local), completion: .contentProcessed { _ in client.cancel() })
-            return
-        }
-        #endif
         #if MIHOMO_UNIFIED
         if enqueue(query, name: name, complete: { reply in
             client.send(content: Self.framed(reply), completion: .contentProcessed { _ in client.cancel() })
@@ -456,9 +405,6 @@ final class DNSProxy: @unchecked Sendable {
         guard let server = servers.first else { failTCP(query, to: client); return }
         #if MIHOMO_UNIFIED
         guard let permit = pool?.permit(name) else { failTCP(query, to: client); return }
-        #endif
-        #if SINGBOX_NATIVE
-        guard upstreams.servers(for: name).contains(server) else { failTCP(query, to: client); return }
         #endif
         let upstream = NWConnection(host: NWEndpoint.Host(server), port: Self.upstreamPort, using: .tcp)
         let once = Once()

@@ -5,16 +5,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Commutator"
 OUTPUT="$ROOT/Build/$APP_NAME.app"
 DAEMON_FLAGS=()
+if (( $# > 1 )) || [[ $# == 1 && "${1:-}" != --mihomo ]]; then
+    print -u2 "Использование: $0 [--mihomo]"
+    exit 2
+fi
 if [[ "${1:-}" == --mihomo ]]; then
     OUTPUT="$ROOT/Build/MihomoUnified/$APP_NAME.app"
     DAEMON_FLAGS=(-Xswiftc -DMIHOMO_UNIFIED)
     export MIHOMO_UNIFIED=1
     /bin/zsh "$ROOT/scripts/prepare-mihomo-macos.sh"
-fi
-if [[ "${1:-}" == --sing-box ]]; then
-    OUTPUT="$ROOT/Build/SingBoxNative/$APP_NAME.app"
-    DAEMON_FLAGS=(-Xswiftc -DSINGBOX_NATIVE)
-    /bin/zsh "$ROOT/scripts/prepare-sing-box-macos.sh"
 fi
 BUNDLE_ID="${BUNDLE_ID:-com.vpnrouter.app}"
 TEAM_ID="${TEAM_ID:-}"
@@ -71,7 +70,7 @@ if [[ -n "$MISSING" ]]; then
     exit 1
 fi
 
-[[ "$OUTPUT" == "$ROOT/Build/$APP_NAME.app" || "$OUTPUT" == "$ROOT/Build/SingBoxNative/$APP_NAME.app" || "$OUTPUT" == "$ROOT/Build/MihomoUnified/$APP_NAME.app" ]] || { print -u2 "Некорректный путь сборки"; exit 1; }
+[[ "$OUTPUT" == "$ROOT/Build/$APP_NAME.app" || "$OUTPUT" == "$ROOT/Build/MihomoUnified/$APP_NAME.app" ]] || { print -u2 "Некорректный путь сборки"; exit 1; }
 rm -rf -- "$OUTPUT"
 mkdir -p "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Frameworks" "$OUTPUT/Contents/Resources/VPNTools" "$OUTPUT/Contents/Library/LaunchDaemons"
 cp "$ROOT/Config/AppInfo.plist" "$OUTPUT/Contents/Info.plist"
@@ -93,13 +92,6 @@ cp "$BIN_DIR/VPNRouterApp" "$BIN_DIR/VPNRouterDaemon" "$OUTPUT/Contents/MacOS/"
 cp "$ROOT/Build/Slint/aarch64-apple-darwin/release/libcommutator_desktop.dylib" "$OUTPUT/Contents/Frameworks/"
 cp "$ROOT/Sources/CommutatorDesktop/LICENSE-Slint.md" "$OUTPUT/Contents/Resources/"
 cp "$TOOLS/openvpn" "$TOOLS/amneziawg-go" "$TOOLS/awg" "$TOOLS/xray" "$OUTPUT/Contents/Resources/VPNTools/"
-if [[ "${1:-}" == --sing-box ]]; then
-    ENGINE="$OUTPUT/Contents/Resources/VPNTools/sing-box"
-    cp "$ROOT/Build/SingBoxNative/engine/sing-box" "$ENGINE"
-    cp "$ROOT/Build/SingBoxNative/engine/LICENSE" "$OUTPUT/Contents/Resources/LICENSE-sing-box"
-    codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$ENGINE"
-    "$ENGINE" version | grep -Fx "sing-box version 1.14.9"
-fi
 if [[ "${1:-}" == --mihomo ]]; then
     ENGINE="$OUTPUT/Contents/Resources/VPNTools/mihomo"
     cp "$ROOT/Build/MihomoUnified/engine/mihomo" "$ENGINE"

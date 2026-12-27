@@ -132,13 +132,9 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 
 В Windows при конфликте общего IP допускается только другой полный ответ A или AAAA от следующего DNS того же направления. Сохраняйте запрет WFP на общий IP, исходный выбор DNS и срок запроса. При отсутствии безопасной замены возвращайте SERVFAIL. Проверки — `ServiceTests.exe --check-shared-ip`, `--check-dns-isolation` и `log_tab_shared_ip_alternative` в Slint.
 
-Модуль `dns::fakeip` общего ядра проверяйте с `--features fakeip` и без него. В службу Windows его не включайте.
+Собирайте установщик Windows с `-Test` и отдельно проверяйте службу через `scripts/build-windows.ps1 -Test` с той же целью Rust. Проверяйте общий запрет при потере TUN, раздельную защиту при отказе VPN, порядок доменов и сетей, UDP и переход через конец пула FakeIP без смены направления.
 
-В экспериментальной сборке sing-box на Mac проверяйте `make test-sing-box`, исчерпание подсетей за загрузку и PF при сбое.
-
-Собирайте установщик Windows с `-Test` и отдельно проверяйте службу через `scripts/build-windows.ps1 -Test` с той же целью Rust. Проверяйте общий запрет при потере TUN, раздельную защиту при отказе VPN, порядок доменов и сетей, UDP и исчерпание пула FakeIP.
-
-При изменении условий открытия доступа Mihomo в Windows проверяйте [общие примеры](Sources/CommutatorRouting/tests/mihomo_guard.json) в ядре и службе. Тест `--check-mihomo-guard` входит в `-TestMihomo`. Полный набор службы запускается через `--check-mihomo`. Для Windows проверяйте маршруты двух TAP через `CheckTunCapture`. В сборку Mihomo не включайте `SINGBOX`, `FAKEIP` или `alias-pool`. Сохраняйте отказ DNS для запоздалого ответа после восстановления того же процесса и проверку повторного отзыва разрешений при ошибке WFP.
+При изменении условий открытия доступа Mihomo в Windows проверяйте [общие примеры](Sources/CommutatorRouting/tests/mihomo_guard.json) в ядре и службе. Тест `--check-mihomo-guard` входит в `-TestMihomo`. Полный набор службы запускается через `--check-mihomo`. Для Windows проверяйте маршруты двух TAP через `CheckTunCapture`. Проверяйте циклическую выдачу FakeIP в планах Windows и Darwin через `scripts/check-mihomo-native.ps1`. При повторной выдаче адреса исключите переход TCP и UDP в другое направление. Сохраняйте отказ DNS для запоздалого ответа после восстановления того же процесса и проверку повторного отзыва разрешений при ошибке WFP.
 
 Состав поставляемого EXE Mihomo проверяйте через `scripts/check-mihomo-config.ps1` в составе `-TestMihomo`. При ошибке закрытия WFP проверяйте блокировку всех зарезервированных адресов серверов, включая уже освобождённые.
 
@@ -173,7 +169,7 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 В сборке для Windows и `make installer-mihomo` для macOS проверяйте операцию `mihomo_plan` Rust через `cargo test --features mihomo-preview`, `scripts/check-mihomo-native.ps1` и `scripts/build-windows.ps1 -TestMihomo -Target x86_64-pc-windows-gnu`. Для Mac добавьте `make test-mihomo`. Не используйте журнал FakeIP прежней сборки. Не подмешивайте DNS другой сети, если отсутствует DNS OpenVPN. Проверяйте полный PUSH от оригинального OpenVPN, привязку DNS и правил к TAP или utun, приоритет доменов и сетей, отзыв доступа при замене интерфейса. В Windows проверяйте частичный запуск с AmneziaWG при отсутствии DNS после рукопожатия, отказ DNS и REJECT для известных правил OpenVPN и окончание наблюдения NCSI вместе с сеансом. Сохраняйте границы импорта профилей и не публикуйте конфигурацию с ключами. Успех синтетической проверки не подтверждает работу VPN, WFP или PF на устройстве.
 
 # Commands
-На Mac проверяйте `make test-sing-box` и собирайте `make installer-sing-box` отдельно от `make installer`. Версию и SHA-256 Darwin задаёт `scripts/prepare-sing-box-macos.sh`. Условия приёмки общих IP и ограничения IPv4 описаны в [схеме маршрутизации](docs/domain-routing.md).
+На Mac проверьте `make test-mihomo` и `make installer-mihomo`. Версию и SHA-256 Darwin задаёт `scripts/prepare-mihomo-macos.sh`. Условия приёмки общих IP и ограничения IPv4 описаны в [схеме маршрутизации](docs/domain-routing.md).
 Для отдельной приёмки macOS на Mac выполните `zsh scripts/build-routing-core-macos.sh swift build` и `make test`. Приложение собирает `make app`, пакет — `make installer`.
 Общее ядро маршрутизации — Rust 1.95+. Запустите `cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore`.
 Windows — [полную автоматическую регрессию](DEVELOP.md#автоматическая-регрессия-windows) ядра, службы, Slint и установщика проводите на одном коммите с одной целью сборки. Запишите версию и SHA-256 проверенного EXE.

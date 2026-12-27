@@ -968,11 +968,8 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                     e.field("udp=")
                 );
                 #[cfg(windows)]
-                if let Some(engine) = match e.field("engine=") {
-                    "sing-box-1.14.9" => Some("sing-box 1.14.9"),
-                    "mihomo-1.19.35" => Some("Mihomo 1.19.35"),
-                    _ => None,
-                } {
+                if e.field("engine=") == "mihomo-1.19.35" {
+                    let engine = "Mihomo 1.19.35";
                     if e.field("nativeDns=") == "1" {
                         title = format!(
                             "FakeIP · {state} · {engine} · {} · выдано ответов {} · отказов {} · замечено TCP {} · UDP не измеряется",
@@ -1268,10 +1265,7 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
                 (Warning, e.body.into())
             }
             "Сеанс"
-                if e.body.contains(
-                    " · Сквозная проверка DNS · Windows и sing-box подтвердили ответ",
-                ) || e
-                    .body
+                if e.body
                     .contains(" · Сквозная проверка DNS · Windows и Mihomo подтвердили ответ")
                     || e.body.contains(" · Запуск · все направления готовы · ")
                     || e.body
