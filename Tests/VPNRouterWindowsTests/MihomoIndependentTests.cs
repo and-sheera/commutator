@@ -226,7 +226,6 @@ namespace Commutator
             if (lines.Count != 9 || !lines.Last().Contains("personal") || failedRound != 11)
                 throw new Exception("First failure on another lane was throttled");
             var reader = new VirtualAdapter(this, null);
-            reader.TestCommit = (a, b) => { };
             reader.TestPool(0, "198.19.0.1/18");
             reader.RecordCheck(updates, 0, 0, false, false);
             reader.TestPool(0, "198.19.0.1/18", 42);
@@ -473,7 +472,6 @@ namespace Commutator
             updates.BeginSession(session);
             session.SetTestRules(updates.Current);
             var reader = new SplitRoutingSession.VirtualAdapter(session, null) {
-                TestCommit = delegate { },
                 TestExchange = q => Task.FromResult(AnswerA(q, "198.19.0.4")),
                 TestIndependentPublish = paths => {
                     if (network.Guard == GuardMode.Off || !updates.Dns.Ready || stop.IsCancellationRequested)
@@ -981,7 +979,6 @@ namespace Commutator
                         session.ReserveEndpoint(workPin);
                         session.ReserveEndpoint(spare);
                         var reader = new SplitRoutingSession.VirtualAdapter(session, null);
-                        reader.TestCommit = delegate { };
                         reader.TestPool(0, "198.19.0.1/18");
                         tunnel = new OpenVpnSession.Tunnel(new OpenVpnRuleReader(log, Array.Empty<IPv4Network>()), 17);
                         tunnel.Endpoints.Add(spare, () => { });

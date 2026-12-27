@@ -651,7 +651,7 @@ namespace Commutator
                 lock (gate)
                 {
                     if (!networkReady || networkRevision != revision || retired || protection == null) return;
-                    if (!reader.Alive || reader.Exhausted) throw new IOException();
+                    if (!reader.Alive || reader.InvalidPool) throw new IOException();
                     if (closedPersonalLane != null && allowed.Contains(personalProfile)) return;
                     if (reader.Work != null && (stopWork || settings.Visible.DisabledWork != null) &&
                         allowed.Contains(reader.Work.Profile)) return;
@@ -832,7 +832,7 @@ namespace Commutator
                         ObserveProbeDrops(updates, stop);
                         ObserveDialDrops(reader.Telemetry, updates, clock.ElapsedMilliseconds, stop);
                         if (!reader.Alive) throw new MihomoStartupPendingException(MihomoStartupPendingException.TunnelLost);
-                        if (reader.Exhausted) throw reader.PoolFailure();
+                        if (reader.InvalidPool) throw reader.PoolFailure();
                         if (!updates.DeferDns && !updates.Dns.Ready) throw new OpenVpnSessionException("Системный DNS остановлен.");
                         bool wake = updates.TakeWakeCheck();
                         long now = clock.ElapsedMilliseconds;

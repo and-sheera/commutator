@@ -418,6 +418,117 @@ fn candidate(
     ))
 }
 
+// A packet contains only its destination IP. Checking for a conflict after
+// Lookup is too late: the reverse mapping has already changed. Allow the
+// engine to allocate a client name only at a slot of its own fixed role.
+// The caller serializes the whole sequence on the private DNS listener.
+#[derive(serde::Deserialize)]
+pub(crate) struct Cycle {
+    capacity: i32,
+    next: i32,
+    wrapped: bool,
+    role: String,
+    answer: Option<i32>,
+}
+
+pub(crate) fn cycle(step: Cycle) -> Result<Value, String> {
+    let Cycle {
+        capacity,
+        mut next,
+        mut wrapped,
+        role,
+        answer,
+    } = step;
+    let role = match role.as_str() {
+        "work" => 0,
+        "personal" => 1,
+        "direct" => 2,
+        _ => return Err(DNS.into()),
+    };
+    if !(3..=131067).contains(&capacity) || !(-1..capacity).contains(&next) {
+        return Err(DNS.into());
+    }
+    let marker = next < 0 || next % 3 != role;
+    if let Some(slot) = answer {
+        if !(0..capacity).contains(&slot) {
+            return Err(DNS.into());
+        }
+        if marker {
+            // A fresh random name always advances the stock allocator.
+            if next >= 0 && slot != next {
+                return Err(DNS.into());
+            }
+            wrapped |= next < 0 || slot + 1 == capacity;
+            next = (slot + 1) % capacity;
+        } else {
+            if slot % 3 != role || (!wrapped && slot > next) {
+                return Err(DNS.into());
+            }
+            if slot == next {
+                // After a wrap, a cache hit on the oldest entry looks like
+                // an allocation. Re-synchronize with a rejected marker.
+                next = if wrapped { -1 } else { (next + 1) % capacity };
+                wrapped |= next == 0;
+            }
+        }
+    }
+    Ok(json!({"next": next, "wrapped": wrapped, "marker": next < 0 || next % 3 != role}))
+}
+
+#[test]
+fn cyclic_slots_never_cross_roles_even_on_a_cache_hit_at_wrap() {
+    for capacity in [11, 2043, 131067] {
+        let run = |next, wrapped, role: &str, answer| {
+            cycle(Cycle {
+                capacity,
+                next,
+                wrapped,
+                role: role.to_owned(),
+                answer,
+            })
+        };
+        let mut next = capacity - 2;
+        let mut wrapped = false;
+        let mut actual = next;
+        for role in ["direct", "work", "personal", "personal", "direct", "work"]
+            .into_iter()
+            .cycle()
+            .take(100)
+        {
+            let expected = match role {
+                "work" => 0,
+                "personal" => 1,
+                _ => 2,
+            };
+            for count in 0..=5 {
+                let marker = run(next, wrapped, role, None).unwrap()["marker"] == true;
+                let slot = actual;
+                if !marker {
+                    assert_eq!(slot % 3, expected);
+                    assert!(
+                        run(next, wrapped, role, Some((slot + 1) % capacity)).is_err()
+                            || (slot + 1) % capacity % 3 == expected
+                    );
+                }
+                // Cache hit on the next entry: the real cursor does not move.
+                if marker || !wrapped || role != "personal" {
+                    actual = (actual + 1) % capacity;
+                }
+                let s = run(next, wrapped, role, Some(slot)).unwrap();
+                next = s["next"].as_i64().unwrap() as i32;
+                wrapped = s["wrapped"].as_bool().unwrap();
+                if !marker {
+                    break;
+                }
+                assert!(count < 5);
+            }
+        }
+        assert!(run(1, true, "work", Some(2)).is_err());
+        assert!(run(0, true, "unknown", None).is_err());
+        assert!(run(0, true, "work", Some(capacity)).is_err());
+    }
+}
+
 // No YAML from a subscription or the UI can cross this boundary.
 #[derive(serde::Deserialize)]
 pub(crate) struct Request {
@@ -682,8 +793,8 @@ pub(crate) fn render(request: Request) -> Result<Value, String> {
             return Err(UNSUPPORTED.into());
         }
         // Keep the legacy order for the remainder of a boot that used the
-        // old allocator. On a clean boot start with the entire /15. After a
-        // crash only the as-yet unused aligned suffix is eligible.
+        // old allocator. A clean boot uses the entire /15. Keep this base
+        // across restarts so each slot retains its role even without cache.db.
         if !legacy_order {
             let start = generation * 8 + block;
             let prefix = 21 - start.trailing_zeros().min(6);
@@ -691,6 +802,14 @@ pub(crate) fn render(request: Request) -> Result<Value, String> {
             let third = start % 32 * 8;
             config["dns"]["fake-ip-range"] = json!(format!("198.{second}.{third}.1/{prefix}"));
         }
+        // The resolver advances past other roles with unique local names.
+        // A stale connection to a skipped slot must stop BEFORE any rule
+        // that could resolve the name or select a physical/VPN exit.
+        config["rules"]
+            .as_array_mut()
+            .ok_or(DNS)?
+            .insert(0, json!("DOMAIN-SUFFIX,slot.commutator.test,REJECT"));
+        config["dns"]["nameserver-policy"]["+.slot.commutator.test"] = json!(["rcode://refused"]);
         config["profile"]["store-fake-ip"] = json!(true);
     }
     let pool = config["dns"]["fake-ip-range"].clone();
@@ -1312,7 +1431,15 @@ mod tests {
             let config: Value = serde_json::from_str(plan["config"].as_str().unwrap()).unwrap();
             assert_eq!(config["profile"]["store-fake-ip"], true);
             assert_eq!(
-                config["rules"][1],
+                config["rules"][0],
+                "DOMAIN-SUFFIX,slot.commutator.test,REJECT"
+            );
+            assert_eq!(
+                config["dns"]["nameserver-policy"]["+.slot.commutator.test"],
+                json!(["rcode://refused"])
+            );
+            assert_eq!(
+                config["rules"][2],
                 "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
             );
             for start in 0u8..64 {

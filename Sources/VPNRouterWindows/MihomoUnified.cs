@@ -26,7 +26,7 @@ namespace Commutator
     {
         internal const string TunnelLost = "Mihomo · потерян процесс или туннель";
         internal const string RouteLost = "Не удалось восстановить маршрут VPN на доступной сети";
-        internal const string PoolFull = "Mihomo · нужен следующий диапазон FakeIP";
+        internal const string PoolInvalid = "Mihomo · нарушен порядок выдачи FakeIP";
         internal const string LostDns = "OpenVPN · пропал DNS работавшего VPN · весь трафик заблокирован";
         internal const string TapConflict = "OpenVPN · повтор без адресов DNS туннелей";
         internal const string EarlyExit = "Mihomo · процесс завершился при запуске";
@@ -540,14 +540,18 @@ namespace Commutator
             private bool hasDirect;
             private IPPrefix[] localSubnets;
             private IPPrefix activePool;
-            private int startBlock, reservedUntil;
+            private int startBlock;
+            private int nextSlot;
+            private bool wrapped;
+            private readonly SemaphoreSlim allocation = new SemaphoreSlim(1, 1);
             private int highest, outstanding, capacity;
             private int queries;
-            private volatile bool exhausted;
+            private volatile bool invalidPool;
             private const string PoolKey = "MihomoPool";
             private const string BlocksKey = "MihomoBlocks";
             private const string CursorKey = "MihomoCursorV2";
-            private const string CheckpointKey = "MihomoCacheV2";
+            private const string CycleKey = "MihomoCycleV3";
+            private const string CheckpointKey = "MihomoCacheV3";
             private bool legacyOrder;
             private string checkpoint;
             private string CachePath { get { return Path.Combine(owner.catalog, "mihomo-fakeip.db"); } }
@@ -556,7 +560,7 @@ namespace Commutator
             {
                 get
                 {
-                    return "FakeIP · начало=" + (startBlock + 1) + "/64 · занято блоков=" + reservedUntil +
+                    return "FakeIP · начало=" + (startBlock + 1) + "/64 · циклическая выдача" +
                         " · адресов=" + highest + "/" + capacity + " · запросов A=" + queries +
                         " · без подтверждения=" + outstanding;
                 }
@@ -606,13 +610,10 @@ namespace Commutator
                     if (string.IsNullOrEmpty(SystemNetwork.BootId())) throw new InvalidDataException();
                     using (var boot = Registry.LocalMachine.OpenSubKey(SystemNetwork.ServiceKey + @"\Boot", true))
                     {
-                        reservedUntil = ReadCursor(boot, out legacyOrder);
-                        startBlock = reservedUntil;
-                        string saved = boot.GetValue(CheckpointKey) as string;
-                        if (saved != null && RestoreCheckpoint(saved, CachePath, reservedUntil, legacyOrder, out startBlock, out highest))
+                        startBlock = ReadCursor(boot, out legacyOrder);
+                        var saved = boot.GetValue(CheckpointKey) as string;
+                        if (saved != null && RestoreCheckpoint(saved, CachePath, startBlock, legacyOrder))
                             checkpoint = saved;
-                        if (startBlock == 64)
-                            throw new OpenVpnSessionException("Все адреса FakeIP этой загрузки Windows зарезервированы.");
                         RoutingDirection first;
                         TapPath tap;
                         if (owner.monitorRoutes.TryGetValue("lane-0", out first) && first != null &&
@@ -642,7 +643,8 @@ namespace Commutator
                         if (checks.Length == 0 || !IPPrefix.TryParse((string)plan["pool"], out activePool))
                             throw new MihomoPlanException("Нет активного VPN с правилами или маршрутом для остального трафика.");
                         capacity = PoolCapacity(startBlock, activePool, legacyOrder);
-                        if (!unifiedPlan.Contains("\"store-fake-ip\":true") || highest >= capacity)
+                        if (!unifiedPlan.Contains("\"store-fake-ip\":true") ||
+                            !unifiedPlan.Contains("\"DOMAIN-SUFFIX,slot.commutator.test,REJECT\""))
                             throw new InvalidDataException();
                         return activePool;
                     }
@@ -661,14 +663,31 @@ namespace Commutator
 
             private static int ReadCursor(RegistryKey boot, out bool legacy)
             {
+                var current = boot.GetValue(CycleKey);
+                if (current != null)
+                {
+                    int value = (int)current;
+                    legacy = value >= 128;
+                    int first = value - (legacy ? 128 : 0);
+                    if (first < 0 || first >= 64) throw new InvalidDataException();
+                    return first;
+                }
+                // During the upgrade use an untouched aligned subrange when
+                // one exists. The new cyclic base then stays fixed for this boot.
                 int old = PoolCursor((int)boot.GetValue(PoolKey, 0), (int)boot.GetValue(BlocksKey, 0));
-                var value = boot.GetValue(CursorKey);
-                if (value == null) { legacy = old != 0; return old; }
-                int raw = (int)value;
-                legacy = raw >= 128;
-                int cursor = raw - (legacy ? 128 : 0);
-                if (old != 64 || cursor < 1 || cursor > 64) throw new InvalidDataException();
-                return cursor;
+                var prior = boot.GetValue(CursorKey);
+                legacy = old != 0;
+                if (prior != null)
+                {
+                    int raw = (int)prior;
+                    legacy = raw >= 128;
+                    if (old != 64) throw new InvalidDataException();
+                    old = raw - (legacy ? 128 : 0);
+                    if (old < 1 || old > 64) throw new InvalidDataException();
+                }
+                if (old < 64) return old;
+                legacy = false;
+                return 0;
             }
 
             private static string Digest(string path)
@@ -682,38 +701,32 @@ namespace Commutator
                 }
             }
 
-            internal static bool RestoreCheckpoint(string saved, string path, int cursor, bool legacy, out int start, out int used)
+            internal static bool RestoreCheckpoint(string saved, string path, int first, bool legacy)
             {
-                start = cursor; used = 0;
-                var parts = saved.Split(':');
-                int first, count;
-                if (parts.Length != 4 || parts[0] != (legacy ? "L" : "A") ||
-                    !int.TryParse(parts[1], out first) || first < 0 || first >= cursor ||
-                    !int.TryParse(parts[2], out count) || count <= 0 || count >= 131067 ||
-                    first + (count + 3) / 2048 + 1 != cursor) return false;
-                try { if (Digest(path) != parts[3]) return false; }
+                try { return saved == (legacy ? "L:" : "A:") + first + ":" + Digest(path); }
                 catch (Exception) { return false; }
-                start = first; used = count;
-                return true;
             }
 
-            // Consume the clean marker before launch. A killed child or service
-            // leaves only the durable boundary, never a reusable stale database.
             private void ClaimCache()
             {
                 using (var boot = Registry.LocalMachine.OpenSubKey(SystemNetwork.ServiceKey + @"\Boot", true))
                 {
                     bool legacy;
-                    if (ReadCursor(boot, out legacy) != reservedUntil || legacy != legacyOrder)
+                    if (ReadCursor(boot, out legacy) != startBlock || legacy != legacyOrder ||
+                        (checkpoint != null && (string)boot.GetValue(CheckpointKey) != checkpoint))
                         throw new InvalidDataException();
-                    if (checkpoint != null && (string)boot.GetValue(CheckpointKey) != checkpoint)
-                        throw new InvalidDataException();
+                    // Consume the checkpoint before launch and fence older builds.
                     boot.DeleteValue(CheckpointKey, false);
+                    boot.DeleteValue("MihomoCacheV2", false);
+                    boot.SetValue(PoolKey, 8, RegistryValueKind.DWord);
+                    boot.SetValue(BlocksKey, 64, RegistryValueKind.DWord);
+                    boot.DeleteValue(CursorKey, false);
+                    boot.SetValue(CycleKey, (legacyOrder ? 128 : 0) + startBlock, RegistryValueKind.DWord);
                     if (checkpoint != null)
                     {
                         var target = Path.Combine(directory, "cache.db");
                         File.Move(CachePath, target);
-                        if (Digest(target) != checkpoint.Split(':')[3]) throw new InvalidDataException();
+                        if (!RestoreCheckpoint(checkpoint, target, startBlock, legacyOrder)) throw new InvalidDataException();
                     }
                     else File.Delete(CachePath);
                 }
@@ -728,34 +741,78 @@ namespace Commutator
 
             private void SaveCache()
             {
-                if (checkpoint != null || highest <= 0 || outstanding != 0 || highest >= capacity || exhausted ||
-                    startBlock + (highest + 3) / 2048 + 1 != reservedUntil) return;
+                if (checkpoint != null || highest <= 0 || outstanding != 0 || invalidPool) return;
                 var path = Path.Combine(directory, "cache.db");
-                string saved = (legacyOrder ? "L:" : "A:") + startBlock + ":" + highest + ":" + Digest(path);
+                string saved = (legacyOrder ? "L:" : "A:") + startBlock + ":" + Digest(path);
                 using (var boot = Registry.LocalMachine.OpenSubKey(SystemNetwork.ServiceKey + @"\Boot", true))
                 {
                     bool legacy;
-                    if (ReadCursor(boot, out legacy) != reservedUntil || legacy != legacyOrder) return;
+                    if (ReadCursor(boot, out legacy) != startBlock || legacy != legacyOrder) return;
                     File.Move(path, CachePath);
                     boot.SetValue(CheckpointKey, saved, RegistryValueKind.String);
                 }
             }
 
-            private void CommitPool(int next)
+            private string Role(string host)
             {
-#if MIHOMO_TEST
-                if (TestCommit != null) { TestCommit(reservedUntil, next); return; }
-#endif
-                using (var boot = Registry.LocalMachine.OpenSubKey(SystemNetwork.ServiceKey + @"\Boot", true))
+                var policy = owner.policy;
+                var lane = policy == null ? null : policy.ForName(host);
+                if (lane == null || lane.Profile == RoutingDirections.Direct) return "direct";
+                if (lane.Id == "work" || lane.Id == "c0de0000-0000-4000-8000-000000000011") return "work";
+                return lane == policy.Fallback || lane.Id == "personal" ||
+                    lane.Id == "c0de0000-0000-4000-8000-000000000013" ? "personal" : "work";
+            }
+
+            private bool Cycle(string role, int? answer)
+            {
+                var step = (Dictionary<string, object>)RoutingCore.Call("mihomo_cycle",
+                    new { capacity, next = nextSlot, wrapped, role, answer });
+                nextSlot = (int)step["next"];
+                wrapped = (bool)step["wrapped"];
+                return (bool)step["marker"];
+            }
+
+            private static byte[] Marker()
+            {
+                return DnsQuestion.AddressQuery(Guid.NewGuid().ToString("N") + ".slot.commutator.test");
+            }
+
+            // Only A queries can allocate. Keep the whole sequence exclusive,
+            // including the rejected slots. TXT and the other families stay independent.
+            private async Task<byte[]> Allocate(string host, byte[] request, CancellationToken stop)
+            {
+                await allocation.WaitAsync(stop).ConfigureAwait(false);
+                try
                 {
-                    bool legacy;
-                    if (ReadCursor(boot, out legacy) != reservedUntil || legacy != legacyOrder ||
-                        next <= reservedUntil || next > 64) throw new InvalidDataException();
-                    // Downgrades cannot interpret the new allocation order.
-                    boot.SetValue(PoolKey, 8, RegistryValueKind.DWord);
-                    boot.SetValue(BlocksKey, 64, RegistryValueKind.DWord);
-                    boot.SetValue(CursorKey, (legacyOrder ? 128 : 0) + next, RegistryValueKind.DWord);
+                    if (stopping || invalidPool) throw new OperationCanceledException();
+                    var role = Role(host);
+                    bool marker = Cycle(role, null);
+                    for (int attempt = 0; attempt < 7; attempt++)
+                    {
+                        var q = marker ? Marker() : request;
+                        var reply = await Exchange(q, stop).ConfigureAwait(false);
+                        var alias = ReadAlias(DnsQuestion.Read(q), q, reply);
+                        if (!activePool.Contains(alias)) throw new InvalidDataException();
+                        int slot = PoolOffset(alias) - 4;
+                        var skip = Cycle(role, slot);
+                        if (!marker)
+                        {
+                            if (role != Role(host) || stopping) throw new InvalidDataException();
+                            return reply;
+                        }
+                        marker = skip;
+                    }
+                    throw new InvalidDataException();
                 }
+                catch
+                {
+                    // A timed-out request can still reach the engine. A new
+                    // request must never race it at an uncertain position.
+                    invalidPool = true;
+                    if (!stopping) lock (owner.gate) { if (owner.unified == this) owner.CloseClients(); }
+                    throw;
+                }
+                finally { allocation.Release(); }
             }
 
             internal async Task<byte[]> Forward(DnsQuestion question, byte[] query, CancellationToken stop)
@@ -773,21 +830,24 @@ namespace Commutator
                 {
                     if (question.Name == "key-offset-fake-ip" || question.Name == "key-cycle-fake-ip")
                         return question.Failure(query);
-                    // Bound possible allocations before I/O, including parallel
-                    // lookups and lost answers. Repeated aliases cost no extra space.
+                    if (question.Name.IndexOf('\\') >= 0) return question.Failure(query);
                     lock (owner.gate)
                     {
-                        if (highest + outstanding >= capacity || exhausted)
-                        {
-                            exhausted = true;
-                            if (owner.unified == this) owner.CloseClients();
-                            return question.Failure(query);
-                        }
+                        if (invalidPool || stopping) return question.Failure(query);
                         queries++;
                         outstanding++;
                     }
                     var canonical = LeaseQuery(question.Name, false, query);
-                    var answer = await Exchange(canonical, stop).ConfigureAwait(false);
+                    byte[] answer;
+                    try
+                    {
+#if MIHOMO_TEST
+                        if (TestAlias != null) answer = await TestAlias(canonical, stop).ConfigureAwait(false);
+                        else
+#endif
+                            answer = await Allocate(question.Name, canonical, stop).ConfigureAwait(false);
+                    }
+                    finally { lock (owner.gate) { outstanding--; } }
                     var alias = ReadAlias(question, canonical, answer);
                     if (!activePool.Contains(alias)) return question.Failure(query);
                     int offset = PoolOffset(alias);
@@ -797,14 +857,6 @@ namespace Commutator
                         if (stopping) return question.Failure(query);
                         if (Work != null) workAliases[alias] = question.Name;
                         highest = Math.Max(highest, offset - 3);
-                        outstanding--;
-                        int next = startBlock + offset / 2048 + 1;
-                        if (next > reservedUntil)
-                        {
-                            if (owner.unified != this) return question.Failure(query);
-                            CommitPool(next);
-                            reservedUntil = next;
-                        }
                     }
                     return answer;
                 }
@@ -813,7 +865,7 @@ namespace Commutator
                 return response;
             }
 
-            internal bool Exhausted { get { return exhausted; } }
+            internal bool InvalidPool { get { return invalidPool; } }
 
             private const string TimeoutReason = "тайм-аут";
             private const string TransportReason = "нет связи с локальным DNS Mihomo";
@@ -983,8 +1035,7 @@ namespace Commutator
 
             internal OpenVpnSessionException PoolFailure()
             {
-                if (reservedUntil < 64) return new MihomoStartupPendingException(MihomoStartupPendingException.PoolFull);
-                return new OpenVpnSessionException("Все адреса FakeIP этой загрузки Windows зарезервированы.");
+                return new MihomoStartupPendingException(MihomoStartupPendingException.PoolInvalid);
             }
 
             internal string AdapterFailure(uint index, bool checkTaps = true)
@@ -1090,7 +1141,7 @@ namespace Commutator
                         if (!owner.networkReady || owner.networkRevision != verifiedRevision) return;
                         if (owner.LostTapDns(updates))
                             throw new OpenVpnSessionException("OpenVPN потерял DNS. Трафик заблокирован.");
-                        if (owner.retired || owner.protection == null || owner.unpublish != null || Exhausted)
+                        if (owner.retired || owner.protection == null || owner.unpublish != null || InvalidPool)
                             throw new IOException();
                         if (!Alive) throw StartupFailure(new IOException());
                         foreach (var tap in owner.taps)
@@ -1123,7 +1174,7 @@ namespace Commutator
         }
 
         // A live engine handles its own VPN connections, even during a long DNS
-        // outage. Changing a full FakeIP range requires a new process.
+        // outage. An unknown DNS cursor requires a protected restart.
         internal sealed class MihomoRestarts
         {
             internal readonly HashSet<IPAddress> ExcludedTapDns = new HashSet<IPAddress>();
@@ -1358,9 +1409,9 @@ namespace Commutator
                 const string noNetwork = "ожидание прежней сети";
                 bool routeFailed = false;
                 var pending = networkReady ? reader.CheckTunnels(updates, verify || tick % 4 == 0, out routeFailed, !published) : noNetwork;
-                if (reader.Exhausted)
+                if (reader.InvalidPool)
                 {
-                    updates.Trace("Mihomo · достигнут предел · " + reader.PoolUsage);
+                    updates.Trace("Mihomo · нарушен порядок выдачи · " + reader.PoolUsage);
                     throw reader.PoolFailure();
                 }
                 if (!verify && pending == null)

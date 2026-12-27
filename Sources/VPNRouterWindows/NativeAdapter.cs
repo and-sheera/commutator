@@ -291,7 +291,7 @@ namespace Commutator
                         if (!process.WaitForExit(5000)) throw new IOException();
                         if (clean && process.ExitCode == 0 && directory != null)
                         {
-                            // A failed checkpoint only retires the used blocks.
+                            // Without a checkpoint the next session starts with an empty cache.
                             try { SaveCache(); }
                             catch (IOException) { }
                             catch (UnauthorizedAccessException) { }

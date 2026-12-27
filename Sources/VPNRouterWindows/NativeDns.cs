@@ -48,14 +48,14 @@ namespace Commutator
                     throw new InvalidDataException();
                 if (checkpoint != null)
                 {
-                    // A clean exit and digest do not prove that the engine actually
-                    // loaded the allocation cursor. Never admit a rewound pool.
-                    var probe = DnsQuestion.AddressQuery(Guid.NewGuid().ToString("N") + ".commutator.test");
+                    // Re-synchronize even if the previous lookup was a cache hit.
+                    var probe = Marker();
                     var reply = Exchange(probe, stop).GetAwaiter().GetResult();
                     var alias = ReadAlias(DnsQuestion.Read(probe), probe, reply);
-                    if (!activePool.Contains(alias) || PoolOffset(alias) != highest + 4)
-                        throw new InvalidDataException();
-                    highest++;
+                    if (!activePool.Contains(alias)) throw new InvalidDataException();
+                    nextSlot = -1;
+                    Cycle("work", PoolOffset(alias) - 4);
+                    highest = PoolOffset(alias) - 3;
                     checkpoint = null;
                 }
                 return true;

@@ -2016,6 +2016,7 @@ extension RouterCoordinator {
         }
         let after = try MihomoWorkRules(lane)
         try live.control.replaceWorkRules(before, with: after)
+        mihomoPool?.updateWork(after.domains)
         if before.domains != after.domains {
             try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
         }
@@ -2257,8 +2258,16 @@ extension RouterCoordinator {
         var lanes = [MihomoLane]()
         var labels = [String]()
         var owners = [String?]()
+        var roles = [(Set<String>, String)]()
         func append(_ lane: MihomoLane, _ direction: Direction?, label: String) {
             lanes.append(lane)
+            let role: String
+            if lane.kind == "blocked" { role = "blocked" }
+            else if lane.kind == "direct" || lane.kind == "local" { role = "direct" }
+            else if direction?.id == LegacyIDs.work { role = "work" }
+            else if direction?.id == LegacyIDs.personal || direction?.id == fallback?.id { role = "personal" }
+            else { role = "work" }
+            roles.append((Set(lane.domains.map { $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }), role))
             labels.append(direction?.name ?? label)
             owners.append(direction.flatMap { self.plan(for: $0)?.id })
         }
@@ -2315,11 +2324,13 @@ extension RouterCoordinator {
         control = api
         let cache = URL(fileURLWithPath: api.socket).deletingLastPathComponent().appendingPathComponent("cache.db")
         let pool = try MihomoPoolReservation(boot: boot, file: file, cache: cache)
+        pool.configure(roles)
         mihomoPool = pool
         let plan = try MihomoPlan.compile(lanes, physical: network.physicalInterface, device: device,
                                           generation: pool.start / 8, block: pool.start % 8, legacyOrder: pool.legacy,
                                           port: MihomoPoolReservation.backend, probe: probe, liveRoutes: workRules != nil, idle: idle)
-        guard (!plan.checks.isEmpty || idle), plan.config.contains(#""store-fake-ip":true"#) else { throw failure }
+        guard (!plan.checks.isEmpty || idle), plan.config.contains(#""store-fake-ip":true"#),
+              plan.config.contains(#""DOMAIN-SUFFIX,slot.commutator.test,REJECT""#) else { throw failure }
         let endpoints = plan.servers + tapEndpoints
         var vpnDNS = [String: [String]]()
         for lane in lanes where lane.kind == "openvpn_adapter" { vpnDNS[lane.adapter] = lane.dns }
@@ -2359,7 +2370,7 @@ extension RouterCoordinator {
                 let local = try runner.run("/usr/bin/dig", ["@127.0.0.1", "-p", String(MihomoPoolReservation.backend), "+short", "+tries=1", "+time=1", probe, "A"])
                 if local.status == 0, local.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "192.0.2.17" {
                     if pool.restoring {
-                        let name = UUID().uuidString.lowercased() + ".commutator.test"
+                        let name = UUID().uuidString.lowercased() + ".slot.commutator.test"
                         let proof = try runner.checked("/usr/bin/dig", ["@127.0.0.1", "-p", String(MihomoPoolReservation.backend),
                                                                          "+short", "+tries=1", "+time=1", name, "A"])
                         guard pool.verifyResume(proof.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) else {
@@ -2462,7 +2473,8 @@ extension RouterCoordinator {
         let name = UUID().uuidString.lowercased() + "." + lane + "." + live.probe
         Task.detached { [weak self, runner] in
             guard ContinuousClock.now < deadline else { return }
-            let answer = try? runner.run("/usr/bin/dig", ["@127.0.0.1", "+tries=1", "+time=2", name, "TXT"])
+            let answer = try? runner.run("/usr/bin/dig", ["@127.0.0.1", "-p", String(MihomoPoolReservation.backend),
+                                                          "+tries=1", "+time=2", name, "TXT"])
             let ok = answer.map { $0.status == 0 && ($0.stdout.contains("status: NOERROR") || $0.stdout.contains("status: NXDOMAIN")) } ?? false
             await self?.checkedDNS(started, lane: lane, id: id, token: token, success: ok, deadline: deadline)
         }

@@ -71,7 +71,7 @@ namespace Commutator
             var pending = error as MihomoStartupPendingException;
             if (pending != null && (pending.Reason == MihomoStartupPendingException.TunnelLost ||
                 pending.Reason == MihomoStartupPendingException.RouteLost ||
-                pending.Reason == MihomoStartupPendingException.PoolFull ||
+                pending.Reason == MihomoStartupPendingException.PoolInvalid ||
                 pending.Reason == MihomoStartupPendingException.TapConflict ||
                 pending.Reason == MihomoStartupPendingException.LostDns ||
                 pending.Reason == MihomoStartupPendingException.EarlyExit ||

@@ -64,6 +64,7 @@ $dns = $plan.dns
 $work = @($plan.proxies | Where-Object name -eq 'lane-0')
 if (!$plan.tun.enable -or !$dns.enable -or $plan.ipv6 -or !$plan.profile.'store-fake-ip' -or
     $dns.'use-system-hosts' -or $dns.fallback.Count -or $dns.'enhanced-mode' -ne 'fake-ip' -or
+    $plan.rules[0] -ne 'DOMAIN-SUFFIX,slot.commutator.test,REJECT' -or
     $dns.'fake-ip-range' -ne '198.18.0.1/15' -or $dns.listen -ne '127.0.0.1:56001' -or
     $dns.'nameserver-policy'.'+.work.test'[0] -ne 'udp://10.55.0.53:53#guard-lane-0' -or
     $dns.'nameserver-policy'.'+.lane-0.cmip-test.commutator.test'[0] -ne 'udp://10.55.0.53:53#lane-0' -or

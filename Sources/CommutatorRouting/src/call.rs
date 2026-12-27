@@ -171,6 +171,8 @@ fn dispatch(operation: &str, value: Value) -> Result<Value, String> {
         "local_domains" => json!(crate::plan::LOCAL_DOMAINS),
         #[cfg(feature = "mihomo-preview")]
         "mihomo_plan" => crate::plan::mihomo::render(input(value)?)?,
+        #[cfg(feature = "mihomo-preview")]
+        "mihomo_cycle" => crate::plan::mihomo::cycle(input(value)?)?,
         "engine_plan" => json!(crate::plan::compile(input(value)?)?),
         "route_decision" => json!(input::<crate::RouteRequest>(value)?.decide()),
         "address_owner" => {

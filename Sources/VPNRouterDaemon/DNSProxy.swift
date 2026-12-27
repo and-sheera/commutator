@@ -199,10 +199,97 @@ final class DNSProxy: @unchecked Sendable {
         #endif
     }
 
+    #if MIHOMO_UNIFIED
+    // TCP and UDP clients share one allocator. Keep non-A traffic off this
+    // queue; in particular a slow TXT resolver cannot hold up an allocation.
+    private struct Allocation: Sendable {
+        let query: Data
+        let name: String
+        let expiry: DispatchTime
+        let complete: @Sendable (Data) -> Void
+    }
+    private var allocations: [Allocation] = []
+
+    private func enqueue(_ query: Data, name: String, complete: @escaping @Sendable (Data) -> Void) -> Bool {
+        guard let question = try? DNSMessage.question(of: query), question.type == 1 else { return false }
+        guard pool?.active == true, allocations.count < 256, !name.hasSuffix(".commutator.test"),
+              !name.contains("\\"), name != "key-offset-fake-ip", name != "key-cycle-fake-ip" else {
+            complete(DNSMessage.serverFailure(for: query))
+            return true
+        }
+        allocations.append(Allocation(query: query, name: name, expiry: .now() + Self.perServerTimeout, complete: complete))
+        if allocations.count == 1 { nextAllocation() }
+        return true
+    }
+
+    private func nextAllocation() {
+        guard let item = allocations.first else { return }
+        guard DispatchTime.now() < item.expiry, let (role, marker) = pool?.begin(item.name) else {
+            finishAllocation(nil)
+            return
+        }
+        allocate(item, role: role, marker: marker, remaining: 7)
+    }
+
+    private func finishAllocation(_ data: Data?) {
+        let item = allocations.removeFirst()
+        item.complete(data ?? DNSMessage.serverFailure(for: item.query))
+        if !allocations.isEmpty { queue.async { [weak self] in self?.nextAllocation() } }
+    }
+
+    private func allocate(_ item: Allocation, role: String, marker: Bool, remaining: Int) {
+        let request = marker ? (try? MihomoCycle.markerQuery()) : item.query
+        guard remaining > 0, let request, pool?.active == true else {
+            pool?.invalidate()
+            finishAllocation(nil)
+            return
+        }
+        let upstream = NWConnection(host: "127.0.0.1", port: Self.upstreamPort, using: .tcp)
+        let once = Once()
+        let finish: @Sendable (Data?) -> Void = { [weak self] data in
+            guard once.claim() else { return }
+            upstream.stateUpdateHandler = nil
+            upstream.cancel()
+            guard let self else { return }
+            guard let data, let reply = try? DNSMessage.parse(data, answering: request),
+                  reply.addresses.count == 1, let record = reply.addresses.first,
+                  record.name == reply.questions.first?.name, reply.cnames.isEmpty,
+                  let skip = self.pool?.accept(record.address, name: item.name, selected: role, marker: marker) else {
+                self.pool?.invalidate()
+                self.finishAllocation(nil)
+                return
+            }
+            if marker { self.allocate(item, role: role, marker: skip, remaining: remaining - 1) }
+            else { self.finishAllocation(data) }
+        }
+        upstream.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                guard let self else { finish(nil); return }
+                upstream.send(content: Self.framed(request), completion: .contentProcessed { error in
+                    guard error == nil else { finish(nil); return }
+                    self.receiveExactly(2, from: upstream) { header in
+                        guard let header, header.count == 2 else { finish(nil); return }
+                        let count = Int(header[header.startIndex]) << 8 | Int(header[header.index(after: header.startIndex)])
+                        guard count > 0 else { finish(nil); return }
+                        self.receiveExactly(count, from: upstream, completion: finish)
+                    }
+                })
+            case .failed, .cancelled: finish(nil)
+            default: break
+            }
+        }
+        upstream.start(queue: queue)
+        // Queue time is bounded separately. Once a lookup has reached the
+        // engine, let it finish so an older queued client cannot lose sync.
+        queue.asyncAfter(deadline: .now() + Self.perServerTimeout) { finish(nil) }
+    }
+    #endif
+
     private func destinations(_ query: Data, name: String) -> [String] {
         #if MIHOMO_UNIFIED
-        guard let question = try? DNSMessage.question(of: query),
-              pool?.begin(name, type: question.type) == true else { return [] }
+        guard let question = try? DNSMessage.question(of: query), question.type != 1,
+              !name.hasSuffix(".commutator.test"), pool?.active == true else { return [] }
         return ["127.0.0.1"]
         #else
         return upstreams.servers(for: name)
@@ -211,12 +298,7 @@ final class DNSProxy: @unchecked Sendable {
 
     private func validReply(_ parsed: DNSMessage) -> Bool {
         #if MIHOMO_UNIFIED
-        if parsed.questions.first?.type == 1 {
-            guard parsed.addresses.count == 1, let record = parsed.addresses.first,
-                  record.name == parsed.questions.first?.name, parsed.cnames.isEmpty else { return false }
-            return pool?.accept(record.address) == true
-        }
-        return pool?.accept(nil) == true
+        return parsed.questions.first?.type != 1 && pool?.active == true
         #else
         return true
         #endif
@@ -232,6 +314,11 @@ final class DNSProxy: @unchecked Sendable {
             client.send(content: local, completion: .contentProcessed { _ in })
             return
         }
+        #endif
+        #if MIHOMO_UNIFIED
+        if enqueue(query, name: name, complete: { reply in
+            client.send(content: reply, completion: .contentProcessed { _ in })
+        }) { return }
         #endif
         startUDPForward(query, name: name, servers: destinations(query, name: name)[...], client: client)
     }
@@ -328,6 +415,11 @@ final class DNSProxy: @unchecked Sendable {
             client.send(content: Self.framed(local), completion: .contentProcessed { _ in client.cancel() })
             return
         }
+        #endif
+        #if MIHOMO_UNIFIED
+        if enqueue(query, name: name, complete: { reply in
+            client.send(content: Self.framed(reply), completion: .contentProcessed { _ in client.cancel() })
+        }) { return }
         #endif
         startTCPForward(query, name: name, servers: destinations(query, name: name)[...], client: client)
     }

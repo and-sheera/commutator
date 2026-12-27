@@ -1348,12 +1348,6 @@ namespace Commutator
         {
             using (var trial = new MihomoTrial())
             {
-                int cursor = 0, writes = 0;
-                trial.Reader.TestCommit = (previous, next) => {
-                    if (previous != cursor || next != 1) throw new Exception("Duplicate FakeIP reservation.");
-                    cursor = next;
-                    writes++;
-                };
                 var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 trial.Exchange = async packet => {
                     await release.Task;
@@ -1370,7 +1364,6 @@ namespace Commutator
                 if (!Task.WaitAll(replies, 3000)) throw new TimeoutException("Pending DNS clients did not complete.");
                 for (int i = 0; i < replies.Length; i++)
                     CheckAnswer(queries[i], replies[i].Result, "198.19.0.4");
-                Equal("1", writes.ToString());
             }
         }
 
@@ -1443,18 +1436,27 @@ namespace Commutator
         {
             using (var trial = new MihomoTrial())
             {
-                // One address remains. Two requests must not race past the block boundary.
-                trial.Reader.TestPool(63, "198.18.248.1/21", 2042);
-                var query = DnsQuestion.AddressQuery(RoutingTrial.Work);
-                var delayed = new TaskCompletionSource<byte[]>();
+                trial.Reader.TestCycle(10);
+                var query = DnsQuestion.AddressQuery(RoutingTrial.Personal);
+                var delayed = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
                 trial.Exchange = packet => delayed.Task;
                 var last = trial.Ask(query);
-                var extra = trial.Ask(DnsQuestion.AddressQuery(RoutingTrial.Personal));
-                if (!extra.IsCompleted || (extra.Result[3] & 15) != 2 || trial.Calls != 1 ||
-                    !trial.Reader.Exhausted || trial.Session.MihomoPublished || trial.Network.Guard == GuardMode.Off)
-                    throw new Exception("Pool exhaustion left access open or sent a second request.");
-                delayed.SetResult(AnswerA(query, "198.18.255.254"));
-                CheckAnswer(query, last.Result, null);
+                var work = DnsQuestion.AddressQuery(RoutingTrial.Work);
+                var extra = trial.Ask(work);
+                if (extra.IsCompleted || trial.Calls != 1) throw new Exception("Two clients raced the last slot.");
+                trial.Exchange = packet => Task.FromResult(AnswerA(packet, "198.18.0.4"));
+                delayed.SetResult(AnswerA(query, "198.18.0.14"));
+                CheckAnswer(query, last.Result, "198.18.0.14");
+                CheckAnswer(work, extra.Result, "198.18.0.4");
+                if (!trial.Session.MihomoPublished || trial.Reader.InvalidPool) throw new Exception("Wrap stopped clients.");
+            }
+            using (var trial = new MihomoTrial())
+            {
+                trial.Reader.TestCycle(10);
+                trial.Exchange = packet => { throw new TimeoutException(); };
+                trial.Expect(RoutingTrial.Work, null);
+                if (!trial.Reader.InvalidPool || trial.Session.MihomoPublished)
+                    throw new Exception("Timeout while skipping a slot allowed another allocation.");
             }
         }
 
@@ -2496,11 +2498,9 @@ namespace Commutator
             {
                 byte[] request = null;
                 var first = new SplitRoutingSession.VirtualAdapter(old.Session, null) {
-                    TestCommit = delegate { },
                     TestExchange = packet => { request = packet; invoked.TrySetResult(true); return delayed.Task; }
                 };
                 var second = new SplitRoutingSession.VirtualAdapter(next.Session, null) {
-                    TestCommit = delegate { },
                     TestExchange = packet => Task.FromResult(AnswerA(packet, "198.19.64.4"))
                 };
                 first.TestPool(0, "198.19.0.1/18");
@@ -5417,16 +5417,15 @@ namespace Commutator
 
         private static void ProtectsServiceRestart()
         {
-            // Windows retains the FakeIP allocation cursor for this boot, not
-            // the old process's host permissions. Use an in-memory cursor.
+            // The old DNS grant must die even if a replacement engine starts
+            // at the same address. An incompatible slot must never be published.
             using (var trial = new OperatorTrial())
             {
                 var network = trial.Network;
                 var listener = new TestDns();
                 var dns = new RoutingDns(listener, listener.Open);
-                int cursor = 0, grants = 0, revoked = 0;
-                bool failWrite = false;
-                string alias = "198.19.0.4";
+                int grants = 0, revoked = 0;
+                string alias = "198.18.0.6";
                 var query = DnsQuestion.AddressQuery(RoutingTrial.Work);
                 var question = DnsQuestion.Read(query);
                 trial.Run = async (updates, stop, report) =>
@@ -5440,14 +5439,9 @@ namespace Commutator
                     try
                     {
                         var reader = new SplitRoutingSession.VirtualAdapter(session, null) {
-                            TestCommit = (previous, next) => {
-                                if (failWrite || previous != cursor) throw new IOException();
-                                cursor = next;
-                            },
                             TestExchange = packet => Task.FromResult(AnswerA(packet, alias))
                         };
-                        int block = SplitRoutingSession.PoolCursor((cursor + 7) / 8, cursor);
-                        reader.TestPool(block, block == 0 ? "198.19.0.1/18" : "198.19.8.1/21");
+                        reader.TestCycle(2);
                         if (updates.DeferDns)
                         {
                             RoutingController.PrepareDns(updates);
@@ -5473,20 +5467,15 @@ namespace Commutator
                 var old = dns.Current;
                 Func<RoutingDns.Binding, byte[]> resolve = path => dns.ResolveAsync(path, query, false).Result;
                 Equal(alias, question.ValidateResponse(query, resolve(old)).Single().ToString());
-                if (cursor != 1 || grants != 1 || revoked != 0) throw new Exception("Missing initial reservation.");
+                if (grants != 1 || revoked != 0) throw new Exception("Missing initial reservation.");
                 var replacement = trial.Restart(dns: dns);
                 if (!replacement.ResumeIfWanted().Result || grants != 2 || revoked != 1 || old == dns.Current)
                     throw new Exception("Service did not replace client access.");
                 var failure = question.Failure(query);
-                if (!resolve(old).SequenceEqual(failure) || !resolve(dns.Current).SequenceEqual(failure) || cursor != 1)
-                    throw new Exception("A stale binding or alias survived service restart.");
-                alias = "198.19.8.4";
-                failWrite = true;
-                if (!resolve(dns.Current).SequenceEqual(failure) || cursor != 1)
-                    throw new Exception("DNS handed out an unreserved alias.");
-                failWrite = false;
+                if (!resolve(old).SequenceEqual(failure)) throw new Exception("Stale DNS binding survived.");
                 Equal(alias, question.ValidateResponse(query, resolve(dns.Current)).Single().ToString());
-                if (cursor != 2) throw new Exception("New FakeIP block was not reserved.");
+                alias = "198.18.0.4";
+                if (!resolve(dns.Current).SequenceEqual(failure)) throw new Exception("Unexpected slot admitted.");
                 replacement.Dispatch(new[] { "directions.stop" }, Alice);
                 WaitUntil(() => network.Guard == GuardMode.Off);
                 if (revoked != grants || dns.Owned || listener.Closes != 2)

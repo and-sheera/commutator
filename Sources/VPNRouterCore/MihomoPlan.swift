@@ -17,6 +17,33 @@ public struct MihomoLane: Encodable, Sendable {
     }
 }
 
+public struct MihomoCycle: Decodable, Sendable {
+    public let next: Int
+    public let wrapped: Bool
+    public let marker: Bool
+
+    private struct Step: Encodable {
+        let capacity: Int
+        let next: Int
+        let wrapped: Bool
+        let role: String
+        let answer: Int?
+    }
+
+    public static func step(capacity: Int, next: Int, wrapped: Bool, role: String, answer: Int?) throws -> Self {
+        let step = Step(capacity: capacity, next: next, wrapped: wrapped, role: role, answer: answer)
+        return try CoreCall.run("mihomo_cycle", step, as: Self.self)
+    }
+
+    public static func markerQuery() throws -> Data {
+        struct Query: Encodable { let name: String; let id: UInt16 }
+        let query = Query(name: UUID().uuidString.lowercased() + ".slot.commutator.test", id: UInt16.random(in: .min ... .max))
+        let encoded = try CoreCall.run("dns_query", query, as: String.self)
+        guard let data = Data(base64Encoded: encoded) else { throw RouterErrorInfo(.dnsFailure, "Ошибка запроса FakeIP") }
+        return data
+    }
+}
+
 public struct MihomoPlan: Decodable, Sendable {
     public let config: String
     public let servers: [String]

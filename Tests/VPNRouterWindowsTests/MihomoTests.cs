@@ -330,7 +330,7 @@ namespace Commutator
                 var config = Path.Combine(folder, "test.json");
                 var path = Path.Combine(folder, "cache.db");
                 using (var verified = SplitRoutingSession.VirtualAdapter.OpenMihomo(AppDomain.CurrentDomain.BaseDirectory))
-                for (int i = 0; i < starts; ++i)
+                for (int i = -1; i < starts; ++i)
                 {
                     var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
                     listener.Start();
@@ -338,10 +338,10 @@ namespace Commutator
                     listener.Stop();
                     File.WriteAllText(config, @"{""rules"":[""MATCH,REJECT""],""profile"":{""store-fake-ip"":true},
                         ""dns"":{""enable"":true,""listen"":""127.0.0.1:" + port + @""",""enhanced-mode"":""fake-ip"",
-                        ""fake-ip-range"":""198.18.0.1/15"",""nameserver"":[""rcode://refused""],
+                        ""fake-ip-range"":""198.18.0.1/" + (i < 0 ? 28 : 15) + @""",""nameserver"":[""rcode://refused""],
                         ""default-nameserver"":[""udp://127.0.0.1:9#REJECT""]}}");
                     using (var process = VpnProcess.Start(verified.Name, "-d . -f test.json", folder))
-                    using (var limit = new CancellationTokenSource(7000))
+                    using (var limit = new CancellationTokenSource(i < 0 ? 30000 : 10000))
                     {
                         Func<string, string> ask = name => {
                             var q = DnsQuestion.AddressQuery(name);
@@ -364,25 +364,49 @@ namespace Commutator
                                 }
                             }
                         };
-                        if (ask("n" + i + ".test") != "198.18.0." + (4+i) || ask("n0.test") != "198.18.0.4")
+                        if (i < 0)
+                        {
+                            if (ask("warmup.slot.commutator.test") != "198.18.0.4") throw new Exception("Fresh pool expected");
+                            using (var trial = new MihomoTrial())
+                            {
+                                trial.Reader.TestCycle(1, port);
+                                var names = new[] { "work.test", "personal.test", "direct.test" };
+                                var seen = new Dictionary<int, int>();
+                                for (int j = 0; j < 42; ++j)
+                                {
+                                    int role = (j * 2) % 3;
+                                    var query = DnsQuestion.AddressQuery("n" + j + "." + names[role]);
+                                    var reply = trial.Ask(query, j % 2 == 0).GetAwaiter().GetResult();
+                                    var address = DnsQuestion.Read(query).ValidateResponse(query, reply).Single();
+                                    int slot = address.GetAddressBytes()[3] - 4;
+                                    if (slot < 0 || slot >= 11 || slot % 3 != role ||
+                                        (seen.ContainsKey(slot) && seen[slot] != role))
+                                        throw new Exception("Cross-direction reuse on the stock engine.");
+                                    seen[slot] = role;
+                                }
+                                if (!trial.Session.MihomoPublished || seen.Count < 3) throw new Exception("Cycle stopped the session.");
+                                Console.WriteLine("Stock /28: 42 TCP/UDP client lookups, no cross-direction assignments.");
+                            }
+                        }
+                        else if (ask("n" + i + ".test") != "198.18.0." + (4+i) || ask("n0.test") != "198.18.0.4")
                             throw new Exception("Stock cache lost an address or recycled it on launch " + i);
                         process.SignalStop();
                         if (!process.WaitForExit(2500) || process.ExitCode != 0) throw new Exception("Mihomo did not stop cleanly");
                     }
+                    if (i < 0) { File.Delete(path); continue; }
                     string digest;
                     using (var sha = System.Security.Cryptography.SHA256.Create())
                         digest = Convert.ToBase64String(sha.ComputeHash(File.ReadAllBytes(path)));
-                    int first, used;
-                    var marker = "A:0:" + (i + 1) + ":" + digest;
-                    if (!SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 1, false, out first, out used) ||
-                        first != 0 || used != i+1 ||
-                        SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 2, false, out first, out used))
+                    var marker = "A:0:" + digest;
+                    if (!SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 0, false) ||
+                        SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 1, false) ||
+                        SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 0, true))
                         throw new Exception("Invalid cache boundary");
                     if (i + 1 == starts)
                     {
                         File.AppendAllText(path, "corruption");
-                        if (SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 1, false, out first, out used) ||
-                            first != 1 || used != 0) throw new Exception("Damaged cache accepted");
+                        if (SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 0, false))
+                            throw new Exception("Damaged cache accepted");
                     }
                 }
             }
@@ -572,7 +596,7 @@ namespace Commutator
                 if (!checkpoint.Contains("проверок=2 неудачных=0 повторов DNS=2 блокировок после подключения=0") ||
                     !checkpoint.Contains("успешных проверок с повтором=2") ||
                     !checkpoint.Contains("последняя=300 средняя=200 максимум=300") ||
-                    !checkpoint.Contains("начало=1/64 · занято блоков=0") || names.Count != 2)
+                    !checkpoint.Contains("начало=1/64 · циклическая выдача") || names.Count != 2)
                     throw new Exception("Wrong cumulative probe statistics: " + checkpoint);
                 var day = new RoutingJournal(72);
                 logging.Probe = day.Add;
@@ -800,7 +824,6 @@ namespace Commutator
                 var reader = new SplitRoutingSession.VirtualAdapter(session, null) {
                     TestExchange = q => { forwarded++; return Task.FromResult(AnswerA(q, "198.19.0.4")); }
                 };
-                reader.TestCommit = (previous, next) => { };
                 reader.TestPool(0, "198.19.0.1/18");
                 reader.TestAccess();
                 Func<string, int> resolve = host =>
@@ -809,7 +832,7 @@ namespace Commutator
                     return reader.Forward(DnsQuestion.Read(q), q, CancellationToken.None).Result[3] & 15;
                 };
                 if (resolve("printer.lan") != 2 || resolve("app.localhost") != 0 || forwarded != 0 ||
-                    resolve("mail.corp.lan") != 0 || forwarded != 1 || reader.Exhausted)
+                    resolve("mail.corp.lan") != 0 || forwarded != 1 || reader.InvalidPool)
                     throw new Exception("Missing physical DNS leaked a local name or shadowed a VPN rule");
             }
             using (var trial = new RoutingTrial())

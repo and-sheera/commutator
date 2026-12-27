@@ -229,17 +229,28 @@ namespace Commutator
                 owner.taps.Add(profile, tap);
             }
 
-            internal Action<int, int> TestCommit;
-
+            internal Func<byte[], CancellationToken, Task<byte[]>> TestAlias;
             internal void TestAccess() { owner.access = new ClientAccess(this); }
 
+            // Legacy packet fixtures supply an already allocated address, often
+            // deliberately out of order. Exercise the allocator in TestCycle.
             internal void TestPool(int block, string pool, int used = 0, bool legacy = true)
             {
                 if (!IPPrefix.TryParse(pool, out activePool)) throw new Exception();
                 capacity = PoolCapacity(block, activePool, legacy);
-                startBlock = reservedUntil = block;
+                startBlock = block;
                 highest = used;
-                CommitPool(block);
+                TestAlias = (q, stop) => Exchange(q, stop);
+            }
+
+            internal void TestCycle(int next, int port = 0)
+            {
+                TestAlias = null;
+                if (!IPPrefix.TryParse("198.18.0.1/28", out activePool)) throw new Exception();
+                capacity = 11;
+                nextSlot = next;
+                dnsPort = port;
+                if (port != 0) TestExchange = null;
             }
         }
     }
@@ -331,123 +342,50 @@ namespace Commutator
             }
         }
 
-        private static void CheckPoolProgress(RoutingUpdates updates)
+        private static void CheckPoolProgress()
         {
-            var session = updates.Session;
-            int boundary = 0;
-            var full = new SplitRoutingSession.VirtualAdapter(session, null) {
-                TestCommit = (previous, next) => {
-                    if (previous != boundary || next < previous) throw new Exception("Stale /15 boundary");
-                    boundary = next;
-                },
-                TestExchange = q => Task.FromResult(AnswerA(q, "198.18.255.255"))
-            };
-            full.TestPool(0, "198.18.0.1/15", legacy: false);
-            if (!full.OpenClients(updates, updates.Current, CancellationToken.None, () => () => { }))
-                throw new Exception("Cannot publish /15");
-            var client = DnsQuestion.AddressQuery("cache.test");
-            Func<int> ask = () => updates.Dns.ResolveAsync(updates.Dns.Current, client, false).Result[3] & 15;
-            if (ask() != 0 || boundary != 32) throw new Exception("First half not reserved");
-            full.TestExchange = q => Task.FromResult(AnswerA(q, "198.19.0.0"));
-            if (ask() != 0 || boundary != 33) throw new Exception("Second half not reserved");
-            full.TestExchange = q => Task.FromResult(AnswerA(q, "198.19.255.254"));
-            if (ask() != 0 || boundary != 64 || ask() != 2 || !full.Exhausted)
-                throw new Exception("Wrapped /15");
-            int cursor = SplitRoutingSession.PoolCursor(7, 0), writes = 0;
-            bool fail = false;
-            var reader = new SplitRoutingSession.VirtualAdapter(session, null) {
-                TestCommit = (previous, next) => {
-                    if (previous != cursor || next < previous) throw new Exception("Stale cursor");
-                    if (next == previous) return;
-                    if (fail) throw new IOException();
-                    cursor = next;
-                    writes++;
-                }
-            };
-            reader.TestPool(56, "198.18.192.1/18");
-            reader.TestExchange = q => Task.FromResult(AnswerA(q, "198.18.192.4"));
-            if (writes != 0 || !reader.OpenClients(updates, updates.Current, CancellationToken.None, () => () => { }))
-                throw new Exception("Empty session spent FakeIP space");
-            var query = DnsQuestion.AddressQuery("progress.test");
-            Func<int> resolve = () => updates.Dns.ResolveAsync(updates.Dns.Current, query, false).Result[3] & 15;
-            fail = true;
-            if (resolve() != 2 || cursor != 56) throw new Exception("Unrecorded address escaped after write failure");
-            fail = false;
-            for (int i = 0; i < 50; i++)
-                if (resolve() != 0 || cursor != 57 || writes != 1) throw new Exception("Repeated alias spent a block");
-            var delayed = new TaskCompletionSource<byte[]>();
-            reader.TestExchange = q => delayed.Task;
-            var earlier = updates.Dns.ResolveAsync(updates.Dns.Current, query, false);
-            reader.TestExchange = q => Task.FromResult(AnswerA(q, "198.18.200.0"));
-            if (earlier.IsCompleted || resolve() != 0 || cursor != 58 || writes != 2)
-                throw new Exception("Next block not durable before DNS reply");
-            delayed.SetResult(AnswerA(query, "198.18.199.255"));
-            if ((earlier.Result[3] & 15) != 0 || cursor != 58 || writes != 2)
-                throw new Exception("Late answer moved the cursor backwards");
-            session.CloseClients();
-            reader = new SplitRoutingSession.VirtualAdapter(session, null) { TestCommit = reader.TestCommit };
-            reader.TestPool(SplitRoutingSession.PoolCursor(8, cursor), "198.18.208.1/20");
-            reader.TestExchange = q => Task.FromResult(AnswerA(q, "198.18.200.4"));
-            if (!reader.OpenClients(updates, updates.Current, CancellationToken.None, () => () => { }))
-                throw new Exception("Cannot resume after an update");
-            if (resolve() != 2 || cursor != 58) throw new Exception("Old pool accepted after update");
-            reader.TestExchange = q => Task.FromResult(AnswerA(q, "198.18.208.4"));
-            if (resolve() != 0 || cursor != 59) throw new Exception("New pool unusable after update");
-            reader.TestExchange = q => Task.FromResult(AnswerA(q, "198.18.223.254"));
-            if (resolve() != 0 || cursor != 60 || resolve() != 2 || !reader.Exhausted || session.DnsPathsReady ||
-                RoutingJournal.Error(reader.PoolFailure()) != MihomoStartupPendingException.PoolFull)
-                throw new Exception("Did not request a guarded restart with the next free block");
-        }
-
-        private static void CheckGuardPoolLimit(RoutingUpdates updates)
-        {
-            var session = updates.Session;
-            int calls = 0, revoked = 0, cursor = 63;
-            var reader = new SplitRoutingSession.VirtualAdapter(session, null) {
-                TestCommit = (previous, next) => {
-                    if (previous != cursor || next > 64) throw new Exception("Wrong cursor");
-                    cursor = next;
-                },
-                TestExchange = q => { calls++; return Task.FromResult(AnswerA(q, "198.18.255.254")); }
-            };
-            reader.TestPool(63, "198.18.248.1/21", 2042);
-            if (cursor != 63) throw new Exception("Startup consumed the last block");
-            if (!reader.OpenClients(updates, updates.Current, CancellationToken.None, () => () => revoked++))
-                throw new Exception("Cannot test live pool");
-            var query = DnsQuestion.AddressQuery("pool.test");
-            foreach (byte type in new byte[] { 28, 64, 65 })
+            using (var trial = new MihomoTrial())
             {
-                var request = DnsQuestion.AddressQuery("pool.test");
-                request[request.Length - 3] = type;
-                var reply = updates.Dns.ResolveAsync(updates.Dns.Current, request, false).Result;
-                if (calls != 0 || !reply.SequenceEqual(DnsQuestion.Read(request).NoData(request)))
-                    throw new Exception("IPv6 or service hints escaped the guarded DNS entry");
+                // In a /28 the last address belongs to Personal. Direct has to
+                // skip it, wrap and skip Work and Personal at the beginning.
+                trial.Reader.TestCycle(10);
+                int cursor = 10;
+                var owners = new Dictionary<int, string>();
+                trial.Exchange = packet => {
+                    var host = DnsQuestion.Read(packet).Name;
+                    int slot = cursor;
+                    cursor = (cursor + 1) % 11;
+                    if (!host.EndsWith(".slot.commutator.test", StringComparison.Ordinal))
+                    {
+                        string previous;
+                        if (owners.TryGetValue(slot, out previous) && previous != host)
+                            throw new Exception("Different directions shared a FakeIP");
+                        owners[slot] = host;
+                    }
+                    return Task.FromResult(AnswerA(packet, "198.18.0." + (4 + slot)));
+                };
+                for (int i = 0; i < 40; ++i)
+                {
+                    var names = new[] { RoutingTrial.Work, RoutingTrial.Personal, RoutingTrial.Direct };
+                    int role = (i + 2) % 3;
+                    var query = DnsQuestion.AddressQuery(names[role]);
+                    var reply = trial.Ask(query, i % 2 == 0).Result;
+                    var address = DnsQuestion.Read(query).ValidateResponse(query, reply).Single();
+                    if ((address.GetAddressBytes()[3] - 4) % 3 != role || trial.Reader.InvalidPool)
+                        throw new Exception("Wrong direction after wrap");
+                }
+                if (trial.Calls < 44 || !trial.Session.MihomoPublished)
+                    throw new Exception("Mihomo did not stay live across wrap");
+                trial.Expect("untrusted.slot.commutator.test", null);
             }
-            Func<int> resolve = () => updates.Dns.ResolveAsync(updates.Dns.Current, query, false).Result[3] & 15;
-            if (resolve() != 0 || cursor != 64 || reader.Exhausted || revoked != 0 ||
-                resolve() != 2 || !reader.Exhausted || calls != 1 || revoked != 1 || session.DnsPathsReady ||
-                (updates.Dns.ResolveAsync(updates.Dns.Current, DnsQuestion.AddressQuery("localhost"), false).Result[3] & 15) != 2)
-                throw new Exception("FakeIP exhausted without immediate revocation");
-            if (reader.PoolFailure() is VpnEndpointPendingException ||
-                !reader.PoolUsage.Contains("адресов=2043/2043 · запросов A=1"))
-                throw new Exception("A refused request counted as a FakeIP allocation");
-
-            // A timed-out lookup may have allocated an address. The last slot
-            // must also stay reserved while another DNS exchange is in flight.
-            var delayed = new TaskCompletionSource<byte[]>();
-            calls = 0;
-            reader = new SplitRoutingSession.VirtualAdapter(session, null) {
-                TestCommit = (previous, next) => { if (next != previous) throw new Exception("Late commit"); },
-                TestExchange = q => { if (++calls == 1) throw new TimeoutException(); return delayed.Task; }
-            };
-            reader.TestPool(63, "198.18.248.1/21", 2041);
-            if (!reader.OpenClients(updates, updates.Current, CancellationToken.None, () => () => revoked++) || resolve() != 2)
-                throw new Exception("Missing DNS timeout");
-            var pending = updates.Dns.ResolveAsync(updates.Dns.Current, query, false);
-            if (pending.IsCompleted || resolve() != 2 || calls != 2 || revoked != 2)
-                throw new Exception("Concurrent queries exceeded the pool");
-            delayed.SetResult(AnswerA(query, "198.18.255.254"));
-            if ((pending.Result[3] & 15) != 2) throw new Exception("Late alias escaped after withdrawal");
+            using (var trial = new MihomoTrial())
+            {
+                trial.Reader.TestCycle(0);
+                trial.Exchange = q => Task.FromResult(AnswerA(q, "198.18.0.5"));
+                trial.Expect(RoutingTrial.Work, null);
+                if (!trial.Reader.InvalidPool || trial.Session.MihomoPublished)
+                    throw new Exception("Mismatched direction left the client grant open");
+            }
         }
 
         private enum DuringProbe { Edit, NetworkLoss, Disable, SuspendOffline, StopOffline, WithdrawalFailure }
@@ -552,8 +490,7 @@ namespace Commutator
                         throw new Exception("Old probe reopened clients");
                     if (trial.Network.Guard == GuardMode.Off) throw new Exception("Early guard removal");
                     if (action != DuringProbe.Edit) return;
-                    CheckPoolProgress(updates);
-                    CheckGuardPoolLimit(updates);
+                    CheckPoolProgress();
                     if (!reader.OpenClients(updates, updates.Current, CancellationToken.None,
                         () => () => { throw new OpenVpnSessionException("synthetic WFP failure"); }))
                         throw new Exception("Cannot republish");
@@ -1294,7 +1231,6 @@ namespace Commutator
                         new[] { IPAddress.Parse("192.0.2.53") }, updates.Diagnostics, trial.Network);
                     updates.BeginSession(session);
                     var reader = new SplitRoutingSession.VirtualAdapter(session, null);
-                    reader.TestCommit = (previous, next) => { };
                     reader.TestPool(0, "198.19.0.1/18");
                     if (trial.Network.DnsDeferred != recovery || !updates.TryCommitMihomo(session, updates.Current, stop, () => { }, pool: true))
                         throw new Exception("Unexpected DNS interception at engine launch");

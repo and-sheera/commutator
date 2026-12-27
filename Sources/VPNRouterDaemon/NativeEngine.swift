@@ -88,21 +88,17 @@ struct NativePoolCursor: Codable {
 }
 
 #if MIHOMO_UNIFIED
-// DNS replies and engine teardown run on different queues. Persist the end
-// of the last exposed /21 before delivering its first address to a client.
+// Only the DNS queue advances the cursor. The coordinator can revoke the
+// session concurrently and must never commit a cache with an uncertain write.
 final class MihomoPoolReservation: @unchecked Sendable {
     static let backend: UInt16 = 1053
-    struct Checkpoint: Codable {
-        let start: Int
-        let used: Int
-        let digest: Data
-    }
     private struct Cursor: Codable {
         let boot: UUID
-        let next: Int  // fence for versions that only know /18 generations
+        let next: Int
         let blocks: Int?
         let legacy: Bool?
-        let clean: Checkpoint?
+        let cycle: Int?
+        let digest: Data?
     }
 
     private let lock = NSLock()
@@ -111,12 +107,13 @@ final class MihomoPoolReservation: @unchecked Sendable {
     private let boot: UUID
     private let file: URL
     private let cache: URL
-    private var reserved: Int
-    private var highest: Int
-    private var pending = 0
+    private var lanes: [(Set<String>, String)] = []
+    private var next = 0
+    private var wrapped = false
     private var stopped = false
     private var needsProof = false
-    private var exhausted = false
+    private var invalidPool = false
+    private var inFlight = false
     private var capacity: Int {
         let alignment = min(start.trailingZeroBitCount, legacy ? 3 : 6)
         return (2048 << alignment) - 5
@@ -134,52 +131,44 @@ final class MihomoPoolReservation: @unchecked Sendable {
         self.boot = boot
         self.file = file
         self.cache = cache
-        var next = 0
+        var first = 0
         var old = false
-        var saved: Checkpoint?
+        var saved: Data?
         do {
             let state = try JSONDecoder().decode(Cursor.self, from: Data(contentsOf: file))
             if state.boot == boot {
                 guard (0...8).contains(state.next) else { throw Self.invalid }
-                if let blocks = state.blocks {
+                if let cycle = state.cycle {
+                    guard (0..<64).contains(cycle), state.next == 8,
+                          let order = state.legacy, state.blocks == nil else { throw Self.invalid }
+                    first = cycle
+                    old = order
+                    saved = state.digest
+                } else if let blocks = state.blocks {
                     guard (1...64).contains(blocks), state.next == 8,
                           let order = state.legacy else { throw Self.invalid }
-                    next = blocks
-                    old = order
-                    saved = state.clean
+                    first = blocks % 64
+                    old = first != 0 && order
                 } else {
-                    next = state.next * 8
-                    old = next != 0
+                    first = (state.next * 8) % 64
+                    old = first != 0
                 }
             }
         } catch CocoaError.fileReadNoSuchFile {
-            // The first installation has no cursor.
+            // First installation.
         } catch is DecodingError { throw Self.invalid }
         legacy = old
-        reserved = next
-        if let saved, (0..<next).contains(saved.start), (1..<131067).contains(saved.used),
-           saved.start + (saved.used + 3) / 2048 + 1 == next,
-           (try? Self.digest(cache)) == saved.digest {
-            start = saved.start
-            highest = saved.used
+        start = first
+        if let saved, (try? Self.digest(cache)) == saved {
             needsProof = true
-            guard highest < capacity else { throw Self.invalid }
-            // Invalidate before opening cache.db, even for an in-place replacement.
-            try persist(next, clean: nil)
-        } else {
-            guard next < 64 else {
-                throw RouterErrorInfo(.routingFailure, "Исчерпаны диапазоны FakeIP. Перезагрузите Mac.")
-            }
-            start = next
-            highest = 0
-            if FileManager.default.fileExists(atPath: cache.path) {
-                try FileManager.default.removeItem(at: cache)
-            }
+        } else if FileManager.default.fileExists(atPath: cache.path) {
+            try FileManager.default.removeItem(at: cache)
         }
+        try persist(nil)
     }
 
-    private func persist(_ end: Int, clean: Checkpoint?) throws {
-        let cursor = Cursor(boot: boot, next: 8, blocks: end, legacy: legacy, clean: clean)
+    private func persist(_ digest: Data?) throws {
+        let cursor = Cursor(boot: boot, next: 8, blocks: nil, legacy: legacy, cycle: start, digest: digest)
         try JSONEncoder().encode(cursor).write(to: file, options: .atomic)
     }
 
@@ -190,7 +179,7 @@ final class MihomoPoolReservation: @unchecked Sendable {
 
     var needsReplacement: Bool {
         lock.lock(); defer { lock.unlock() }
-        return exhausted
+        return invalidPool
     }
 
     private func offset(_ address: String) -> Int? {
@@ -203,35 +192,70 @@ final class MihomoPoolReservation: @unchecked Sendable {
 
     func verifyResume(_ address: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard !stopped, needsProof, offset(address) == highest + 4 else { return false }
-        highest += 1
+        guard !stopped, needsProof, let offset = offset(address) else { return false }
+        guard let step = try? MihomoCycle.step(capacity: capacity, next: -1, wrapped: true,
+                                              role: "work", answer: offset - 4) else { return false }
+        next = step.next
+        wrapped = step.wrapped
         needsProof = false
         return true
     }
 
-    func begin(_ name: String, type: UInt16) -> Bool {
+    func configure(_ rules: [(Set<String>, String)]) {
         lock.lock(); defer { lock.unlock() }
-        guard !stopped, !needsProof, !exhausted, name != "key-offset-fake-ip", name != "key-cycle-fake-ip" else { return false }
-        if type == 1 {
-            guard highest + pending < capacity else { exhausted = true; return false }
-            pending += 1
-        }
-        return true
+        lanes = rules
     }
 
-    func accept(_ address: String?) -> Bool {
+    func updateWork(_ domains: Set<String>) {
         lock.lock(); defer { lock.unlock() }
-        guard !stopped else { return false }
-        guard let address else { return true }
-        guard pending > 0, let offset = offset(address) else { return false }
-        let end = start + offset / 2048 + 1
-        if end > reserved {
-            do { try persist(end, clean: nil) } catch { return false }
-            reserved = end
+        if !lanes.isEmpty { lanes[0].0 = domains }
+    }
+
+    private func role(_ name: String) -> String? {
+        for (domains, role) in lanes.dropLast() {
+            var suffix = name[...]
+            while !suffix.isEmpty {
+                if domains.contains(String(suffix)) { return role }
+                guard let dot = suffix.firstIndex(of: ".") else { break }
+                suffix = suffix[suffix.index(after: dot)...]
+            }
         }
-        highest = max(highest, offset - 3)
-        pending -= 1
-        return true
+        return lanes.last?.1
+    }
+
+    var active: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !stopped && !invalidPool && !needsProof
+    }
+
+    func begin(_ name: String) -> (String, Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, !needsProof, !invalidPool, !inFlight,
+              let selected = role(name), selected != "blocked",
+              let step = try? MihomoCycle.step(capacity: capacity, next: next, wrapped: wrapped,
+                                               role: selected, answer: nil) else { return nil }
+        inFlight = true
+        return (selected, step.marker)
+    }
+
+    func accept(_ address: String, name: String, selected: String, marker: Bool) -> Bool? {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, !invalidPool, inFlight else { return nil }
+        guard role(name) == selected, let offset = offset(address),
+              let step = try? MihomoCycle.step(capacity: capacity, next: next, wrapped: wrapped,
+                                               role: selected, answer: offset - 4) else {
+            invalidPool = true
+            return nil
+        }
+        next = step.next
+        wrapped = step.wrapped
+        inFlight = marker
+        return step.marker
+    }
+
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        invalidPool = true
     }
 
     func stop() {
@@ -241,10 +265,8 @@ final class MihomoPoolReservation: @unchecked Sendable {
 
     func saveAfterCleanExit() throws {
         lock.lock(); defer { lock.unlock() }
-        guard stopped, !needsProof, !exhausted, pending == 0, highest > 0, highest < capacity,
-              start + (highest + 3) / 2048 + 1 == reserved else { return }
-        let checkpoint = Checkpoint(start: start, used: highest, digest: try Self.digest(cache))
-        try persist(reserved, clean: checkpoint)
+        guard stopped, !needsProof, !invalidPool, !inFlight else { return }
+        try persist(Self.digest(cache))
     }
 }
 #endif
