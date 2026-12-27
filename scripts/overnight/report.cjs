@@ -59,7 +59,8 @@ function check(a){
   if(s.outages.length)flags.push('Выходов из готовности по снимкам — '+s.outages.length+'. Незавершённых эпизодов — '+s.outages.filter(o=>!o.to).length+'.');
   if(s.delta?.failed)flags.push('Служба зафиксировала сбои DNS ('+s.delta.failed+'). Счётчики относятся ко всему компьютеру.');
   if(s.resets)flags.push('Обнаружен сброс счётчиков. Суммы DNS за период неполны.');
-  if(s.gaps||s.procGaps||s.faults||s.states!==s.samples||s.samples<Math.floor(s.duration/10)-1)
+  if(s.gaps)notes.push('Самый длинный интервал между замерами составил '+fmt(s.longestMs/1000)+' с при обычном шаге 10 с.');
+  if(s.procGaps||s.faults||s.states!==s.samples||s.samples<Math.floor(s.duration/10)-1)
     flags.push('Есть пропуски телеметрии или ошибки наблюдения. Проверьте журнал событий.');
   if(h.skipped||(m.end&&h.total<m.planned))flags.push('Выполнены не все запланированные переходы.');
   if(m.sites.some(q=>!q.enabled))flags.push('Часть адресов исключена предварительной проверкой правил.');
@@ -94,7 +95,7 @@ function check(a){
   }
   if(!h.mismatch&&h.known)notes.push('В '+h.known+' сопоставленных переходах выход совпал с ожидаемым. Без сопоставления — '+h.unknown+'. Это выборочная проверка, она не исключает утечек между замерами.');
   const corrected=a.rows.filter(r=>r.via===r.lane&&r.plan&&r.plan!==r.lane);
-  if(corrected.length)notes.push('В '+corrected.length+' случаях предварительный выбор по имени отличался от задания, но наблюдаемый выход совпал. Правила сети могут изменить выбор после DNS.');
+  if(corrected.length)notes.push('Число переходов, где предварительный выбор по имени отличался от задания, а наблюдаемый выход совпал, — '+corrected.length+'. Правила сети могут изменить выбор после DNS.');
   if(!s.outages.length&&s.states)notes.push('В '+s.states+' снимках все три направления были готовы. Вынужденные отключения и восстановление после потери сети в сценарий не входят.');
   if(!s.changes)notes.push('Смены имени у одного FakeIP в выборке не замечено. Полный оборот пула не подтверждён.');
   if(m.mode==='pilot')notes.push('Короткий прогон проверяет сценарий и сбор показателей. Для оценки долговременного роста памяти нужны данные всей ночи.');

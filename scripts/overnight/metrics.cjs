@@ -54,9 +54,10 @@ function stats(vs){
 function sampleStats(samples,meta){
   const processes=[],outages=[],last=new Map(),down=new Map(),stateKeys=['protection',...lanes];
   const delta={dns:0,failed:0,denied:0,timeouts:0,stale:0,a:0};
-  let prev=null,intervals=0,resets=0,gaps=0,procGaps=0;
+  let prev=null,intervals=0,resets=0,gaps=0,procGaps=0,longestMs=0;
   let lastTime=meta.start;
   for(const s of samples){
+    longestMs=Math.max(longestMs,s.time-lastTime);
     if(s.time-lastTime>16000)gaps++;
     lastTime=s.time;
     if(!s.processes?.length || s.procError)procGaps++;
@@ -111,7 +112,7 @@ function sampleStats(samples,meta){
     const diff=k=>points.length<2?null:sum(points.slice(1).map((p,i)=>Math.max(0,p[k]-points[i][k])));
     engine[lane]={active:max(points.map(v=>v.active)),seen:diff('seen'),warnings:diff('fail'),points:points.length};
   }
-  return {processes,processSummary,outages,delta:intervals?delta:null,resets,gaps,procGaps,engine};
+  return {processes,processSummary,outages,delta:intervals?delta:null,resets,gaps,longestMs,procGaps,engine};
 }
 function analyze(meta,visits,samples,flows,events){
   const byId=group(flows,f=>f.id),plans=new Map(meta.sites.map(s=>[s.id,s.plan]));
