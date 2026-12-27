@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import VPNRouterCore
 
@@ -65,6 +66,23 @@ private struct AppCommands: Commands {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
+    private var dockSubscription: AnyCancellable?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Keep the Dock live when both the window and the menu item are hidden.
+        // Deliver after the model has published the entire service update.
+        DockProtection.update(model.menuProtection)
+        dockSubscription = model.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .compactMap { [weak self] _ in self?.model.menuProtection }
+            .removeDuplicates()
+            .sink { DockProtection.update($0) }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        dockSubscription = nil
+        DockProtection.reset()
+    }
 
     /// Closing the window keeps VPN running and the menu bar icon in place.
     /// Without this SwiftUI quits on close and re-asks after every «Отмена».
@@ -113,22 +131,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+private extension AppModel {
+    var menuReady: Bool { desktopServiceReady || XPCClient.isDemo }
+    var menuProtection: ProtectionState {
+        if initialLoad != .finished { return .starting }
+        return menuReady ? status.protection : .error
+    }
+}
+
 private struct MenuBarLabel: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        let state = model.status.protection
-        // A plain symbol at the size the menu bar picks: one sized by hand came
-        // out taller than the bar, cut off and blurry on a 1x display. The bar's
-        // own symbols have no side margins and a larger switch instead.
-        Group {
-            if let lever = state.leverColor {
-                Image(state.menuBarSymbol).symbolRenderingMode(.palette).foregroundStyle(lever, .primary)
-            } else {
-                Image(state.menuBarSymbol)
-            }
-        }
-        .accessibilityLabel(model.initialLoad == .finished ? "Коммутатор: \(state.russianTitle)" : "Запуск Коммутатора")
+        let state = model.menuProtection
+        Image(nsImage: state.shieldTemplate())
+            .renderingMode(.template)
+            .accessibilityLabel(model.initialLoad == .finished ? "Коммутатор: \(state.russianTitle)" : "Запуск Коммутатора")
     }
 }
 
@@ -136,28 +154,6 @@ extension OpenVPNRemote {
     /// «vpn.corp.com:1194 · UDP»
     var title: String {
         host + (port.map { ":\($0)" } ?? "") + (proto.map { " · \($0.uppercased())" } ?? "")
-    }
-}
-
-extension ProtectionState {
-    /// The menu bar's «Коммутатор» symbol from Config/Symbols.xcassets.
-    var menuBarSymbol: String {
-        switch self {
-        case .off, .starting: "kommutator.bar.off"
-        case .protected, .degraded: "kommutator.bar.on"
-        case .error: "kommutator.bar.error"
-        }
-    }
-
-    /// Off and connecting stay a plain template that follows the menu bar's theme;
-    /// once up, the lever takes the state's colour over a base in the bar's text colour.
-    var leverColor: Color? {
-        switch self {
-        case .off, .starting: nil
-        case .protected: .green
-        case .degraded: .yellow
-        case .error: .red
-        }
     }
 }
 
@@ -259,11 +255,11 @@ private struct MenuContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            let ready = model.desktopServiceReady
+            let ready = model.menuReady
             let loading = model.initialLoad != .finished
             let progress = model.initialLoad == .slow ? "Служба отвечает дольше обычного" : "Подключаемся к службе…"
             MenuStatusBanner(
-                protection: ready ? model.status.protection : (loading ? .starting : .error),
+                protection: model.menuProtection,
                 headline: ready ? menuHeadline : (loading ? "Запуск Коммутатора" : "Служба недоступна"),
                 summary: ready ? menuSummary : (loading ? progress : "Состояние защиты неизвестно."),
                 startup: loading

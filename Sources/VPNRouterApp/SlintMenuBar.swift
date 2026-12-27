@@ -23,7 +23,9 @@ private struct PanelSnapshot: Decodable {
     let directions: [Direction]
 
     var protection: ProtectionState {
-        state == "transition" ? .starting : ProtectionState(rawValue: state) ?? .error
+        if startup { return .starting }
+        guard online else { return .error }
+        return state == "transition" ? .starting : ProtectionState(rawValue: state) ?? .error
     }
 }
 
@@ -42,7 +44,10 @@ private final class SlintMenuBar: NSObject, ObservableObject {
     private let popover = NSPopover()
 
     func render(_ data: Data) {
-        guard let next = try? JSONDecoder().decode(PanelSnapshot.self, from: data), next.visible,
+        let decoded = try? JSONDecoder().decode(PanelSnapshot.self, from: data)
+        // Hiding the menu item must not leave the Dock showing an old connection.
+        DockProtection.update(decoded?.protection ?? .error)
+        guard let next = decoded, next.visible,
               !next.startup || (UserDefaults.standard.object(forKey: "showsMenuBarExtra") as? Bool ?? true) else {
             // Never leave an old green status visible after a malformed snapshot.
             popover.performClose(nil)
@@ -51,7 +56,7 @@ private final class SlintMenuBar: NSObject, ObservableObject {
             snapshot = nil
             return
         }
-        let changed = next.state != snapshot?.state
+        let changed = next.protection != snapshot?.protection
         snapshot = next
         if item == nil {
             item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -63,14 +68,7 @@ private final class SlintMenuBar: NSObject, ObservableObject {
         button.toolTip = "Коммутатор · \(status)"
         button.setAccessibilityLabel("Коммутатор, \(status)")
         guard changed || button.image == nil else { return }
-        let symbol = NSImage(named: NSImage.Name(next.protection.menuBarSymbol))
-            ?? NSImage(systemSymbolName: "network", accessibilityDescription: next.status)
-        if let lever = next.protection.leverColor {
-            let palette = NSImage.SymbolConfiguration(paletteColors: [NSColor(lever), .labelColor])
-            button.image = symbol?.withSymbolConfiguration(palette) ?? symbol
-        } else {
-            button.image = symbol
-        }
+        button.image = next.protection.shieldTemplate()
     }
 
     @objc private func togglePanel() {
@@ -105,7 +103,7 @@ private struct QuickPanel: View {
     var body: some View {
         if let state = menu.snapshot {
             VStack(spacing: 0) {
-                MenuStatusBanner(protection: state.startup ? .starting : state.protection,
+                MenuStatusBanner(protection: state.protection,
                                  headline: state.headline, summary: state.summary, startup: state.startup) {
                     if state.online && !state.startup && (!state.addVPN || state.running) {
                         Toggle("VPN", isOn: Binding(get: { state.running }, set: {

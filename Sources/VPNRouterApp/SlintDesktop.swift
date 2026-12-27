@@ -33,6 +33,7 @@ enum SlintDesktop {
         defer {
             NotificationCenter.default.removeObserver(colors)
             appearance.invalidate()
+            DockProtection.reset()
         }
         sendAccent()
         if !commutator_desktop_run(desktopRequest, renderMenuBar) {

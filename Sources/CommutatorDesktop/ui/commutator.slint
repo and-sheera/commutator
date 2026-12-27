@@ -2,7 +2,7 @@ import { LogLevel, Symbols, Ink, Metrics, IconDisc, OrbitArtwork, PrimaryButton,
 export { Ink, LogLevel } from "common.slint";
 import { HelpCenter, HelpArticle } from "help.slint";
 export { HelpArticle } from "help.slint";
-import { AboutSlint, Button, ComboBox, LineEdit, Palette, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
+import { AboutSlint, Button, ComboBox, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 
 export enum ProfileState { unknown, off, connected, connecting, reconnecting, checking, blocked, failed, dns, direct, mixed }
 
@@ -325,7 +325,7 @@ component SwitchRow inherits HorizontalLayout {
 
 
 // The check mark or the warning sign of a check, as the SwiftUI window draws them.
-component StatusMark inherits Image {
+component SiteStatusMark inherits Image {
     in property <bool> ok;
 
     width: Metrics.status-size;
@@ -1424,27 +1424,37 @@ component ModalContent inherits ScrollView {
 export enum TrayState { off, transition, protected, degraded, error }
 export enum DialogKind { message, notes, update, uninstall }
 
-// Same geometry as the tray SVGs, with foreground contrast for the current surface.
+export struct StatusMark { shield: string, glyph: string, tone: color, ink: color }
+
+global StatusSymbols {
+    public pure function mark(phase: TrayState, night: bool, win: bool) -> StatusMark {
+        let palette = Ink.status-colors(night, win);
+        return {
+            shield: "M8 .7Q11 2.2 15.3 2.6V7Q15.3 12.6 8 15.4Q.7 12.6.7 7V2.6Q5 2.2 8 .7Z",
+            glyph: phase == TrayState.protected ? "M4.6 7.5l2.5 2.6 4.7-5"
+                : phase == TrayState.off ? "M4.9 7.7h6.2"
+                : phase == TrayState.degraded ? "M8 4.7v3.7M8 11.1v.05"
+                : phase == TrayState.error ? "M5.35 5.1l5.3 5.3M5.35 10.4l5.3-5.3"
+                : "M4.75 7.7h.02M8 7.7h.02M11.25 7.7h.02",
+            tone: phase == TrayState.protected ? palette.success : phase == TrayState.degraded ? palette.warning
+                : phase == TrayState.error ? palette.error : phase == TrayState.transition ? palette.direct : palette.muted,
+            ink: palette.card,
+        };
+    }
+}
+
 component ProtectionMark inherits Rectangle {
     in property <TrayState> state;
-    pure function tone(value: TrayState) -> color {
-        return value == TrayState.protected ? Ink.success : value == TrayState.degraded ? Ink.warning
-            : value == TrayState.error ? Ink.error : value == TrayState.transition ? Ink.direct : Ink.muted;
+    private property <StatusMark> mark: StatusSymbols.mark(state, Ink.dark, Ink.windows);
+    Path {
+        width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
+        commands: root.mark.shield; fill: root.mark.tone;
     }
     Path {
         width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
-        commands: "M8 .7Q11 2.2 15.3 2.6V7Q15.3 12.6 8 15.4Q.7 12.6.7 7V2.6Q5 2.2 8 .7Z";
-        fill: root.tone(root.state);
-    }
-    Path {
-        width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
-        stroke: Ink.card; stroke-width: parent.width * 0.13;
+        stroke: root.mark.ink; stroke-width: parent.width * 0.13;
         stroke-line-cap: round; stroke-line-join: round;
-        commands: root.state == TrayState.protected ? "M4.6 7.5l2.5 2.6 4.7-5"
-            : root.state == TrayState.off ? "M4.9 7.7h6.2"
-            : root.state == TrayState.degraded ? "M8 4.7v3.7M8 11.1v.05"
-            : root.state == TrayState.error ? "M5.35 5.1l5.3 5.3M5.35 10.4l5.3-5.3"
-            : "M4.75 7.7h.02M8 7.7h.02M11.25 7.7h.02";
+        commands: root.mark.glyph;
     }
 }
 
@@ -1713,9 +1723,11 @@ export component Tray inherits SystemTrayIcon {
     callback exit-app();
     in property <bool> macos;
     in property <bool> modal-open;
-    pure callback menu-symbol(TrayState, color) -> image;
-    pure callback tray-icon(TrayState) -> image;
-    icon: macos ? menu-symbol(state, Palette.foreground) : tray-icon(state);
+    in property <bool> shell-dark: Ink.dark;
+    out property <StatusMark> mark: StatusSymbols.mark(state, shell-dark, true);
+    pure callback tray-icon(StatusMark) -> image;
+    out property <image> status-icon: tray-icon(mark);
+    icon: status-icon;
     in property <string> consequence;
     out property <string> tip: "Коммутатор: " + status + (macos || consequence == "" ? "" : " · " + consequence);
     tooltip: tip;
@@ -2789,7 +2801,7 @@ export component DesktopWindow inherits Window {
                                     accessible-role: image; accessible-label: "Направление по правилам";
                                     Tooltip { text: @markdown("\{root.site-line}"); }
                                 }
-                                if !root.site-preliminary: StatusMark {
+                                if !root.site-preliminary: SiteStatusMark {
                                     ok: root.site-ok;
                                     accessible-label: root.site-ok ? "Ответ получен" : root.site-connected
                                         ? "Соединение установлено, путь не подтверждён" : "Ответа нет";

@@ -2286,6 +2286,26 @@ impl Shell {
         }
     }
 
+    // The command worker can disconnect before it has a chance to send an
+    // unavailable reply. In either case retire the last confirmed shield.
+    fn show_offline(&self, window: &DesktopWindow, error: Option<String>) {
+        window.set_online(false);
+        self.monitor.borrow_mut().receive(window, None, false);
+        window.set_routing_transition(false);
+        window.set_status("Служба недоступна".into());
+        window.set_headline(window.get_status());
+        window
+            .set_summary("Состояние защиты неизвестно до восстановления связи со службой.".into());
+        window.set_icon_state(TrayState::Error);
+        window.set_error(
+            error
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "Нет связи со службой Коммутатора.".into())
+                .into(),
+        );
+        window.set_error_dismissable(false);
+    }
+
     /// The tray menu, from what the window shows.
     fn sync_tray(&self, window: &DesktopWindow, tray: &Tray) {
         macro_rules! sync {
@@ -2677,25 +2697,8 @@ impl Shell {
         }
         if reply.unavailable {
             self.observe_status(tray, None);
-            window.set_online(false);
-            self.monitor.borrow_mut().receive(window, None, false);
-            window.set_routing_transition(false);
-            window.set_status("Служба недоступна".into());
-            window.set_headline(window.get_status());
-            window.set_summary(
-                "Состояние защиты неизвестно до восстановления связи со службой.".into(),
-            );
+            self.show_offline(window, reply.error);
             tray.set_status(window.get_status());
-            window.set_icon_state(TrayState::Error);
-            // Not the user's to close: it says why nothing works, and goes once the service is back.
-            window.set_error(
-                reply
-                    .error
-                    .filter(|error| !error.is_empty())
-                    .unwrap_or_else(|| "Нет связи со службой Коммутатора.".into())
-                    .into(),
-            );
-            window.set_error_dismissable(false);
         } else if window.get_online() {
             // Polls run unasked, so they never clear an error the user has yet to read.
             if operation != "poll" {
@@ -2857,42 +2860,24 @@ impl Shell {
     }
 }
 
-// SystemTrayIcon takes a single image. Tint the two Regular-S layers as SwiftUI does.
-fn menu_symbol(state: TrayState, foreground: slint::Color) -> slint::Image {
-    let base = format!(
-        "#{:02x}{:02x}{:02x}",
-        foreground.red(),
-        foreground.green(),
-        foreground.blue()
-    );
-    let (symbol, lever) = match state {
-        TrayState::Off | TrayState::Transition => {
-            (include_str!("../ui/bar-off.svg"), base.as_str())
-        }
-        TrayState::Protected => (include_str!("../ui/bar-on.svg"), "#248a3d"),
-        TrayState::Degraded => (include_str!("../ui/bar-on.svg"), "#e6a100"),
-        TrayState::Error => (include_str!("../ui/bar-error.svg"), "#e43138"),
-    };
-    let svg = symbol
-        .replace("#777777", lever)
-        .replace("currentColor", &base);
-    slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded menu symbol")
-}
-
-fn status_mark(state: TrayState) -> &'static str {
-    match state {
-        TrayState::Off => include_str!("../ui/tray-off.svg"),
-        TrayState::Transition => include_str!("../ui/tray-transition.svg"),
-        TrayState::Protected => include_str!("../ui/tray-on.svg"),
-        TrayState::Degraded => include_str!("../ui/tray-degraded.svg"),
-        TrayState::Error => include_str!("../ui/tray-unavailable.svg"),
-    }
+// Reuse the window's paths and palette. A thin contrasting rim separates the
+// shield from the artwork, even on a taskbar with a different theme.
+fn status_mark(mark: &StatusMark) -> String {
+    let rgb = |c: slint::Color| format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue());
+    format!(
+        r#"<path d="{shield}" fill="{tone}" stroke="{ink}" stroke-width="1.2" stroke-linejoin="round"/>
+           <path d="{glyph}" fill="none" stroke="{ink}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        shield = mark.shield,
+        glyph = mark.glyph,
+        tone = rgb(mark.tone),
+        ink = rgb(mark.ink),
+    )
 }
 
 // Explorer draws the mark over the pinned application's own icon.
 #[cfg(any(windows, test))]
-fn taskbar_badge(state: TrayState) -> slint::Image {
-    let mark = status_mark(state);
+fn taskbar_badge(mark: &StatusMark) -> slint::Image {
+    let mark = status_mark(mark);
     let svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 16 16">{mark}</svg>"#
     );
@@ -2900,14 +2885,14 @@ fn taskbar_badge(state: TrayState) -> slint::Image {
 }
 
 // Slint takes one image, and its embedded SVG loader cannot resolve relative file paths.
-fn tray_icon(state: TrayState) -> slint::Image {
+fn tray_icon(mark: StatusMark) -> slint::Image {
     use base64::prelude::*;
-    let mark = status_mark(state);
+    let mark = status_mark(&mark);
     let art = BASE64_STANDARD.encode(include_bytes!("../../../Config/AppIcon.png"));
     let svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 16 16">
             <image xlink:href="data:image/png;base64,{art}" x="-1.7" y="-1.7" width="17.4" height="17.4"/>
-            <g transform="translate(5.5 5.5) scale(.66)">{mark}</g>
+            <g transform="translate(4.5 4.5) scale(.71875)">{mark}</g>
         </svg>"#
     );
     slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded status icon")
@@ -2916,7 +2901,6 @@ fn tray_icon(state: TrayState) -> slint::Image {
 /// Connects the tray menu. Its commands go out at once, like the window's.
 fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Commands) {
     let weak = window.as_weak();
-    tray.on_menu_symbol(menu_symbol);
     tray.on_tray_icon(tray_icon);
     tray.set_macos(cfg!(target_os = "macos"));
     let icon = tray.as_weak();
@@ -3132,12 +3116,15 @@ impl Commands {
             drop(pending);
             self.show(window);
         } else {
+            self.epoch.set(number);
             self.in_flight.borrow_mut().clear();
             self.shell.show_vpns(window, &[]);
             self.show(window);
-            window.set_online(false);
-            window.set_error("Не удалось связаться с клиентом службы.".into());
-            window.set_error_dismissable(false);
+            self.shell.show_offline(
+                window,
+                Some("Не удалось связаться с клиентом службы.".into()),
+            );
+            window.invoke_desktop_changed();
         }
     }
 
@@ -3758,7 +3745,7 @@ pub fn run<T>(
     #[cfg(windows)]
     let flyout = quick::windows::Flyout::new(&window, &tray)?;
     #[cfg(windows)]
-    let mut taskbar = taskbar::Overlay::default();
+    let mut taskbar = taskbar::Overlay::new(&window, &tray);
 
     let weak = window.as_weak();
     let weak_tray = tray.as_weak();
@@ -3795,7 +3782,7 @@ pub fn run<T>(
             #[cfg(windows)]
             flyout.sync(&window, &tray);
             #[cfg(windows)]
-            taskbar.sync(&window);
+            taskbar.sync(&window, &tray);
             #[cfg(target_os = "macos")]
             macos::sync(&window, &tray);
         }
@@ -3803,6 +3790,8 @@ pub fn run<T>(
     #[cfg(target_os = "macos")]
     macos::bind(&window);
     window.show()?;
+    #[cfg(windows)]
+    window.invoke_sync_desktop();
     #[cfg(not(target_os = "macos"))]
     tray.show()?;
     #[cfg(windows)]
@@ -9133,48 +9122,90 @@ mod tests {
                         .get_tip()
                         .contains(harness.window.get_status().as_str())
                 );
-                let icon = harness.tray.invoke_tray_icon(expected).to_rgba8().unwrap();
+                assert_eq!(harness.window.get_icon_state(), expected);
                 assert_eq!(harness.window.get_app_icon(), caption);
-                let taskbar = taskbar_badge(harness.window.get_icon_state())
-                    .to_rgba8()
-                    .unwrap();
-                let color = match expected {
-                    TrayState::Off => [0x74, 0x80, 0x94],
-                    TrayState::Transition => [0x14, 0x79, 0xda],
-                    TrayState::Protected => [0x38, 0xd5, 0xb3],
-                    TrayState::Degraded => [0xee, 0xa3, 0x13],
-                    TrayState::Error => [0xd6, 0x39, 0x42],
-                };
-                for (image, top) in [(&taskbar, 0), (&icon, 24)] {
-                    assert_eq!((image.width(), image.height()), (48, 48));
-                    let marked = image
-                        .as_bytes()
-                        .chunks_exact(4)
-                        .enumerate()
-                        .filter(|(i, p)| {
-                            i % 48 >= 24 && (top..top + 24).contains(&(i / 48)) && p[..3] == color
-                        })
-                        .count();
-                    assert!(marked > 100, "{phase}, top={top}, marked={marked}");
-                }
-                assert!(
-                    icon.as_bytes()
-                        .chunks_exact(4)
-                        .take(48 * 14)
-                        .filter(|p| p[3] > 128)
-                        .count()
-                        > 200
-                );
-                let symbol = harness
-                    .tray
-                    .invoke_menu_symbol(expected, slint::Color::from_rgb_u8(32, 32, 32));
-                assert_eq!((symbol.size().width, symbol.size().height), (54, 54));
             }
         }
         harness.reply("poll", json!({"state": state(true, json!([]))}));
         harness.reply("poll", json!({"unavailable": true}));
         assert_eq!(harness.tray.get_state(), TrayState::Error);
         assert_eq!(harness.window.get_icon_state(), TrayState::Error);
+    }
+
+    #[test]
+    fn tray_icon_clears_protection_if_the_command_worker_disappears() {
+        let mut snapshot = state(true, json!([]));
+        snapshot["phase"] = json!("protected");
+        let harness = Harness::new(snapshot);
+        assert_eq!(harness.tray.get_state(), TrayState::Protected);
+        let updates = Rc::new(Cell::new(0));
+        let count = updates.clone();
+        harness
+            .window
+            .on_desktop_changed(move || count.set(count.get() + 1));
+        harness.commands.poll_sent();
+        drop(harness.sent);
+        harness
+            .commands
+            .send(&harness.window, json!({"op":"snapshot"}));
+        assert!(updates.get() > 0);
+        assert!(!harness.commands.poll_is_current());
+        harness.shell.sync_tray(&harness.window, &harness.tray);
+        assert_eq!(harness.window.get_icon_state(), TrayState::Error);
+        assert_eq!(harness.tray.get_state(), TrayState::Error);
+        assert!(harness.tray.get_tip().contains("Служба недоступна"));
+    }
+
+    #[test]
+    fn tray_icon_and_taskbar_follow_explorer_theme_without_a_new_snapshot() {
+        let harness = Harness::new(state(false, json!([])));
+        let tray = &harness.tray;
+        let ink = harness.window.global::<Ink>();
+        ink.set_windows(true);
+        for (phase, light, dark) in [
+            ("off", 0x585f69, 0xb3b9c3),
+            ("starting", 0x346ca2, 0x86c1fc),
+            ("protected", 0x0a7751, 0x63dbae),
+            ("degraded", 0x995000, 0xffbd6d),
+            ("error", 0xbf313c, 0xff8c90),
+        ] {
+            let mut snapshot = state(true, json!([]));
+            snapshot["phase"] = json!(phase);
+            harness.reply("poll", json!({"state": snapshot}));
+            for night in [false, true, false] {
+                ink.set_dark(!night);
+                tray.set_shell_dark(night);
+                let mark = tray.get_mark();
+                let tone = if night { dark } else { light };
+                let glyph = if night { 0x292c31 } else { 0xffffff };
+                let icon = tray.get_status_icon().to_rgba8().unwrap();
+                let badge = taskbar_badge(&mark).to_rgba8().unwrap();
+                for image in [&icon, &badge] {
+                    assert_eq!((image.width(), image.height()), (48, 48));
+                    let count = |rgb| {
+                        image
+                            .as_bytes()
+                            .chunks_exact(4)
+                            .filter(|p| {
+                                u32::from_be_bytes([0, p[0], p[1], p[2]]) == rgb && p[3] == 255
+                            })
+                            .count()
+                    };
+                    assert!(count(tone) > 250, "{phase} dark={night}");
+                    assert!(count(glyph) > 40, "{phase} dark={night}");
+                }
+                // The tray retains the logo. Explorer supplies its own underneath the badge.
+                assert!(
+                    icon.as_bytes()
+                        .chunks_exact(4)
+                        .take(48 * 12)
+                        .filter(|p| p[3] > 128)
+                        .count()
+                        > 200
+                );
+                assert_eq!(badge.as_bytes()[3], 0);
+            }
+        }
     }
 
     #[test]

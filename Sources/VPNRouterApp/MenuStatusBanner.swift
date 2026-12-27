@@ -37,33 +37,16 @@ struct MenuStatusBanner<Control: View>: View {
     let startup: Bool
     @ViewBuilder let control: Control
 
-    // Same silhouette and five glyphs as the main window, including at small sizes.
-    private var mark: (symbol: String, tint: Color) {
-        switch protection {
-        case .protected: ("checkmark", palette.success)
-        case .degraded: ("exclamationmark", palette.warning)
-        case .starting: ("ellipsis", palette.direct)
-        case .error: ("xmark", palette.error)
-        case .off: ("minus", palette.muted)
-        }
-    }
-
     var body: some View {
-        let tone = startup ? palette.accent : mark.tint
+        let tone = startup ? palette.accent : protection.tint(in: palette)
         HStack(spacing: 10) {
             Group {
                 if startup {
                     ProgressView().controlSize(.small)
                 } else {
-                    Image(systemName: "shield.fill")
-                        .font(.system(size: 26))
-                        .foregroundStyle(mark.tint)
-                        .overlay {
-                            Image(systemName: mark.symbol)
-                                .font(.system(size: 13, weight: .heavy))
-                                .foregroundStyle(palette.card)
-                                .offset(y: -1)
-                        }
+                    Image(nsImage: protection.shieldTemplate(size: 26))
+                        .renderingMode(.template)
+                        .foregroundStyle(tone)
                 }
             }
             .frame(width: 38, height: 38)

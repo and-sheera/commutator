@@ -2,16 +2,32 @@ import { Palette, ScrollView } from "std-widgets.slint";
 
 export enum LogLevel { info, success, warning, error }
 
+struct StatusColors {
+    card: color, muted: color, success: color, direct: color, warning: color, error: color,
+}
+
 export global Ink {
+    // Explorer can use the opposite theme from the app.
+    public pure function status-colors(night: bool, win: bool) -> StatusColors {
+        return {
+            card: night ? (win ? #292c31 : #2e2e31) : white,
+            muted: night ? #b3b9c3 : win ? #585f69 : #626268,
+            success: night ? #63dbae : #0a7751,
+            direct: night ? #86c1fc : #346ca2,
+            warning: night ? #ffbd6d : #995000,
+            error: night ? #ff8c90 : #bf313c,
+        };
+    }
+    private property <StatusColors> colors: status-colors(dark, windows);
     out property <[color]> vpn-colors: [#2581dd, #af52de, #009e87, #da4771, #6570cf, #8b9b31];
     out property <color> shadow: dark ? #00000065 : #14213d30;
     out property <color> scrim: dark ? #070b148c : #16274352;
     in property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     in-out property <bool> windows;
     out property <color> canvas: windows ? (dark ? #1f2125 : #f8f9fb) : (dark ? #242426 : #fafafa);
-    out property <color> card: dark ? (windows ? #292c31 : #2e2e31) : white;
+    out property <color> card: colors.card;
     out property <color> line: dark ? #ffffff1a : windows ? #dfe3e8 : #dcdde1;
-    out property <color> muted: dark ? #b3b9c3 : windows ? #585f69 : #626268;
+    out property <color> muted: colors.muted;
     out property <color> title: dark ? #f2f4f6 : windows ? #1d2126 : #1d1d1f;
 
     // Keep the system hue, including graphite, but use separate lightness for text and fills.
@@ -24,12 +40,12 @@ export global Ink {
     out property <color> action: tone(windows ? (dark ? 0.78 : 0.53) : (dark ? 0.64 : 0.56));
     out property <color> on-action: dark && windows ? #11151b : white;
     out property <color> selected: action.mix(card, dark ? 0.18 : 0.10);
-    out property <color> success: dark ? #63dbae : #0a7751;
+    out property <color> success: colors.success;
     out property <color> work: dark ? #68d6c6 : #137874;
-    out property <color> direct: dark ? #86c1fc : #346ca2;
+    out property <color> direct: colors.direct;
     out property <color> personal: dark ? #c4a4fd : #7954ac;
-    out property <color> warning: dark ? #ffbd6d : #995000;
-    out property <color> error: dark ? #ff8c90 : #bf313c;
+    out property <color> warning: colors.warning;
+    out property <color> error: colors.error;
     // The two series must remain distinct even if the user picks a teal accent.
     out property <color> download: dark ? #83bfff : #1666b6;
     out property <color> upload: dark ? #68d6c6 : #087875;
