@@ -428,6 +428,10 @@ pub(crate) struct Request {
     #[serde(default)]
     block: u8,
     #[serde(default)]
+    stable_pool: bool,
+    #[serde(default)]
+    legacy_order: bool,
+    #[serde(default)]
     independent: bool,
     #[serde(default)]
     live_routes: bool,
@@ -464,6 +468,8 @@ pub(crate) fn render(request: Request) -> Result<Value, String> {
         port,
         generation,
         block,
+        stable_pool,
+        legacy_order,
         independent,
         live_routes,
         idle,
@@ -670,6 +676,22 @@ pub(crate) fn render(request: Request) -> Result<Value, String> {
                     .collect::<Vec<_>>()
             );
         }
+    }
+    if stable_pool {
+        if !independent {
+            return Err(UNSUPPORTED.into());
+        }
+        // Keep the legacy order for the remainder of a boot that used the
+        // old allocator. On a clean boot start with the entire /15. After a
+        // crash only the as-yet unused aligned suffix is eligible.
+        if !legacy_order {
+            let start = generation * 8 + block;
+            let prefix = 21 - start.trailing_zeros().min(6);
+            let second = 18 + start / 32;
+            let third = start % 32 * 8;
+            config["dns"]["fake-ip-range"] = json!(format!("198.{second}.{third}.1/{prefix}"));
+        }
+        config["profile"]["store-fake-ip"] = json!(true);
     }
     let pool = config["dns"]["fake-ip-range"].clone();
     let rendered = if live_routes {
@@ -1275,6 +1297,45 @@ mod tests {
                     assert_eq!(rules[first + 1], format!("{selector},REJECT"), "{case}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stable_pool_is_shared_by_darwin_and_windows() {
+        for device in ["utun80", "cmip-test"] {
+            let mut input = json!({"lanes":[{"domains":[],"networks":[],"dns":[],
+                "kind":"wireguard","source":WG}],"device":device,"physical":"en0",
+                "probe":"probe.commutator.test","port":53,"independent":true,
+                "generation":0,"stable_pool":true});
+            let plan = render(serde_json::from_value(input.clone()).unwrap()).unwrap();
+            assert_eq!(plan["pool"], "198.18.0.1/15");
+            let config: Value = serde_json::from_str(plan["config"].as_str().unwrap()).unwrap();
+            assert_eq!(config["profile"]["store-fake-ip"], true);
+            assert_eq!(
+                config["rules"][1],
+                "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
+            );
+            for start in 0u8..64 {
+                input["generation"] = json!(start / 8);
+                input["block"] = json!(start % 8);
+                let next = render(serde_json::from_value(input.clone()).unwrap()).unwrap();
+                let pool = next["pool"].as_str().unwrap();
+                let (base, prefix) = pool.split_once('/').unwrap();
+                let n = 1u32 << (32 - prefix.parse::<u32>().unwrap());
+                let off = u32::from(base.parse::<Ipv4Addr>().unwrap())
+                    - u32::from(Ipv4Addr::new(198, 18, 0, 1));
+                assert_eq!(off, start as u32 * 2048);
+                assert_eq!(off % n, 0);
+                assert!(off + n <= 131072);
+            }
+            input["legacy_order"] = json!(true);
+            input["generation"] = json!(7);
+            assert_eq!(
+                render(serde_json::from_value(input.clone()).unwrap()).unwrap()["pool"],
+                "198.18.248.1/21"
+            );
+            input["generation"] = json!(8);
+            assert!(render(serde_json::from_value(input).unwrap()).is_err());
         }
     }
 

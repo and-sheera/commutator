@@ -210,7 +210,9 @@ final class PFController {
               tun.map({ $0.range(of: "^utun[0-9]+$", options: .regularExpression) != nil }) ?? true else {
             throw RouterErrorInfo(.firewallFailure, "Некорректный интерфейс или адрес Mihomo")
         }
-        var lines = ["pass quick on lo0 all",
+        var lines = [
+                     "block drop out quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port \(MihomoPoolReservation.backend) user != root",
+                     "pass quick on lo0 all",
                      "pass out quick on \(physical) inet proto udp from any port 68 to any port 67"]
         for ip in Set(endpoints) {
             lines.append("pass out quick on \(physical) inet proto { tcp udp } from any to \(ip) user root no state")

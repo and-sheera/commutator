@@ -321,6 +321,75 @@ namespace Commutator
             Console.WriteLine("Mihomo monitor: installed engine, hash, lock, peer PID, shared IP, UDP, mismatch, privacy and reset passed.");
         }
 
+        internal static void CheckStockCache(int starts)
+        {
+            var folder = Path.Combine(Path.GetTempPath(), "commutator-cache-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                var config = Path.Combine(folder, "test.json");
+                var path = Path.Combine(folder, "cache.db");
+                using (var verified = SplitRoutingSession.VirtualAdapter.OpenMihomo(AppDomain.CurrentDomain.BaseDirectory))
+                for (int i = 0; i < starts; ++i)
+                {
+                    var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+                    listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    listener.Stop();
+                    File.WriteAllText(config, @"{""rules"":[""MATCH,REJECT""],""profile"":{""store-fake-ip"":true},
+                        ""dns"":{""enable"":true,""listen"":""127.0.0.1:" + port + @""",""enhanced-mode"":""fake-ip"",
+                        ""fake-ip-range"":""198.18.0.1/15"",""nameserver"":[""rcode://refused""],
+                        ""default-nameserver"":[""udp://127.0.0.1:9#REJECT""]}}");
+                    using (var process = VpnProcess.Start(verified.Name, "-d . -f test.json", folder))
+                    using (var limit = new CancellationTokenSource(7000))
+                    {
+                        Func<string, string> ask = name => {
+                            var q = DnsQuestion.AddressQuery(name);
+                            while (true)
+                            {
+                                limit.Token.ThrowIfCancellationRequested();
+                                using (var client = new System.Net.Sockets.TcpClient())
+                                using (limit.Token.Register(client.Close))
+                                {
+                                    try { client.Connect(IPAddress.Loopback, port); }
+                                    catch (System.Net.Sockets.SocketException)
+                                    {
+                                        if (process.WaitForExit(20)) throw;
+                                        continue;
+                                    }
+                                    var stream = client.GetStream();
+                                    SplitDnsProxy.WriteFrameAsync(stream, q, limit.Token).Wait();
+                                    var packet = SplitDnsProxy.ReadFrameAsync(stream, limit.Token).Result;
+                                    return DnsQuestion.Read(q).ValidateResponse(q, packet).Single().ToString();
+                                }
+                            }
+                        };
+                        if (ask("n" + i + ".test") != "198.18.0." + (4+i) || ask("n0.test") != "198.18.0.4")
+                            throw new Exception("Stock cache lost an address or recycled it on launch " + i);
+                        process.SignalStop();
+                        if (!process.WaitForExit(2500) || process.ExitCode != 0) throw new Exception("Mihomo did not stop cleanly");
+                    }
+                    string digest;
+                    using (var sha = System.Security.Cryptography.SHA256.Create())
+                        digest = Convert.ToBase64String(sha.ComputeHash(File.ReadAllBytes(path)));
+                    int first, used;
+                    var marker = "A:0:" + (i + 1) + ":" + digest;
+                    if (!SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 1, false, out first, out used) ||
+                        first != 0 || used != i+1 ||
+                        SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 2, false, out first, out used))
+                        throw new Exception("Invalid cache boundary");
+                    if (i + 1 == starts)
+                    {
+                        File.AppendAllText(path, "corruption");
+                        if (SplitRoutingSession.VirtualAdapter.RestoreCheckpoint(marker, path, 1, false, out first, out used) ||
+                            first != 1 || used != 0) throw new Exception("Damaged cache accepted");
+                    }
+                }
+            }
+            finally { Directory.Delete(folder, true); }
+            Console.WriteLine("Stock Mihomo: {0} starts, stable aliases, monotonic cursor and corruption fallback passed.", starts);
+        }
+
         private static void CheckUnifiedBlockedStatus()
         {
             using (var trial = new RoutingTrial())

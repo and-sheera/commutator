@@ -45,7 +45,8 @@ fn main() {
         json!({"kind":"local","domains":["lan","home.arpa"],"networks":[],"dns":[]}),
     );
     let request = json!({"physical":"test-uplink","device":if generation==0{"cmip-test"}else{"utun80"},
-        "port":53001,"generation":generation,"independent":generation == 1,
+        "port":53001,"generation":if generation==2{0}else{generation},
+        "independent":generation != 0,"stable_pool":generation == 2,
         "probe":"fixture.commutator.test","lanes":lanes});
     let reply: Value = serde_json::from_str(&commutator_routing::call(
         "mihomo_plan",

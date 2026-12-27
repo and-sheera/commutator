@@ -20,7 +20,7 @@ namespace Commutator
             internal static IPAddress TunAddress(IPPrefix pool)
             {
                 var bytes = pool.Address.GetAddressBytes();
-                if (bytes.Length != 4 || pool.Prefix < 18 || pool.Prefix > 21) throw new InvalidDataException();
+                if (bytes.Length != 4 || pool.Prefix < 15 || pool.Prefix > 21) throw new InvalidDataException();
                 bytes[3] = 1;
                 return new IPAddress(bytes);
             }
@@ -46,6 +46,18 @@ namespace Commutator
                 stop.ThrowIfCancellationRequested();
                 if (!ReadAlias(DnsQuestion.Read(query), query, answer).Equals(IPAddress.Parse(ProbeAddress)))
                     throw new InvalidDataException();
+                if (checkpoint != null)
+                {
+                    // A clean exit and digest do not prove that the engine actually
+                    // loaded the allocation cursor. Never admit a rewound pool.
+                    var probe = DnsQuestion.AddressQuery(Guid.NewGuid().ToString("N") + ".commutator.test");
+                    var reply = Exchange(probe, stop).GetAwaiter().GetResult();
+                    var alias = ReadAlias(DnsQuestion.Read(probe), probe, reply);
+                    if (!activePool.Contains(alias) || PoolOffset(alias) != highest + 4)
+                        throw new InvalidDataException();
+                    highest++;
+                    checkpoint = null;
+                }
                 return true;
             }
 

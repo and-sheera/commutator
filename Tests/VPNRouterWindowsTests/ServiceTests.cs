@@ -63,12 +63,18 @@ namespace Commutator
                 return 0;
             }
 #if MIHOMO_TEST
+            if (args.SequenceEqual(new[] { "--check-stock-cache" }))
+            {
+                CheckStockCache(80);
+                return 0;
+            }
             if (args.SequenceEqual(new[] { "--check-mihomo-guard" }) || args.SequenceEqual(new[] { "--check-mihomo" }))
             {
                 CheckMihomoGuard();
                 CheckMihomoTransitions();
                 if (args[0] == "--check-mihomo")
                 {
+                    CheckStockCache(3);
                     ChecksFixedOrderAndSavedDirections(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
                     Console.WriteLine("OK: all six fixed route orders preserve assignments and the active plan.");
                     CheckUnifiedMihomoPlan();

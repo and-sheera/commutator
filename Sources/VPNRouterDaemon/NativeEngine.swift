@@ -1,5 +1,6 @@
 #if SINGBOX_NATIVE || MIHOMO_UNIFIED
 import Darwin
+import CryptoKit
 import Foundation
 import VPNRouterCore
 
@@ -87,32 +88,163 @@ struct NativePoolCursor: Codable {
 }
 
 #if MIHOMO_UNIFIED
-// RouterCoordinator serializes reserve/cancel. A daemon crash leaves the slot consumed.
-struct MihomoPoolReservation {
-    let slot: Int
+// DNS replies and engine teardown run on different queues. Persist the end
+// of the last exposed /21 before delivering its first address to a client.
+final class MihomoPoolReservation: @unchecked Sendable {
+    static let backend: UInt16 = 1053
+    struct Checkpoint: Codable {
+        let start: Int
+        let used: Int
+        let digest: Data
+    }
+    private struct Cursor: Codable {
+        let boot: UUID
+        let next: Int  // fence for versions that only know /18 generations
+        let blocks: Int?
+        let legacy: Bool?
+        let clean: Checkpoint?
+    }
+
+    private let lock = NSLock()
+    let start: Int
+    let legacy: Bool
     private let boot: UUID
     private let file: URL
-    private var returnable: Bool
+    private let cache: URL
+    private var reserved: Int
+    private var highest: Int
+    private var pending = 0
+    private var stopped = false
+    private var needsProof = false
+    private var exhausted = false
+    private var capacity: Int {
+        let alignment = min(start.trailingZeroBitCount, legacy ? 3 : 6)
+        return (2048 << alignment) - 5
+    }
+    private static let invalid = RouterErrorInfo(.routingFailure, "Повреждён счётчик диапазонов FakeIP")
 
-    init(boot: UUID, file: URL, replacing: Bool) throws {
+    private static func digest(_ url: URL) throws -> Data {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? Int, (4096...268435456).contains(size) else { throw invalid }
+        return Data(SHA256.hash(data: try Data(contentsOf: url, options: .mappedIfSafe)))
+    }
+
+    init(boot: UUID, file: URL, cache: URL) throws {
         self.boot = boot
         self.file = file
-        returnable = !replacing
+        self.cache = cache
+        var next = 0
+        var old = false
+        var saved: Checkpoint?
         do {
-            slot = try NativePoolCursor.reserve(boot: boot, file: file, limit: 8)
-        } catch is DecodingError {
-            throw RouterErrorInfo(.routingFailure, "Повреждён счётчик диапазонов FakeIP")
+            let state = try JSONDecoder().decode(Cursor.self, from: Data(contentsOf: file))
+            if state.boot == boot {
+                guard (0...8).contains(state.next) else { throw Self.invalid }
+                if let blocks = state.blocks {
+                    guard (1...64).contains(blocks), state.next == 8,
+                          let order = state.legacy else { throw Self.invalid }
+                    next = blocks
+                    old = order
+                    saved = state.clean
+                } else {
+                    next = state.next * 8
+                    old = next != 0
+                }
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            // The first installation has no cursor.
+        } catch is DecodingError { throw Self.invalid }
+        legacy = old
+        reserved = next
+        if let saved, (0..<next).contains(saved.start), (1..<131067).contains(saved.used),
+           saved.start + (saved.used + 3) / 2048 + 1 == next,
+           (try? Self.digest(cache)) == saved.digest {
+            start = saved.start
+            highest = saved.used
+            needsProof = true
+            guard highest < capacity else { throw Self.invalid }
+            // Invalidate before opening cache.db, even for an in-place replacement.
+            try persist(next, clean: nil)
+        } else {
+            guard next < 64 else {
+                throw RouterErrorInfo(.routingFailure, "Исчерпаны диапазоны FakeIP. Перезагрузите Mac.")
+            }
+            start = next
+            highest = 0
+            if FileManager.default.fileExists(atPath: cache.path) {
+                try FileManager.default.removeItem(at: cache)
+            }
         }
     }
 
-    mutating func publish() { returnable = false }
+    private func persist(_ end: Int, clean: Checkpoint?) throws {
+        let cursor = Cursor(boot: boot, next: 8, blocks: end, legacy: legacy, clean: clean)
+        try JSONEncoder().encode(cursor).write(to: file, options: .atomic)
+    }
 
-    mutating func cancel() throws {
-        guard returnable else { return }
-        returnable = false
-        let current = try JSONDecoder().decode(NativePoolCursor.self, from: Data(contentsOf: file))
-        guard current.boot == boot, current.next == slot + 1 else { return }
-        try JSONEncoder().encode(NativePoolCursor(boot: boot, next: slot)).write(to: file, options: .atomic)
+    var restoring: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return needsProof
+    }
+
+    var needsReplacement: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return exhausted
+    }
+
+    private func offset(_ address: String) -> Int? {
+        guard let ip = IPAddress(address), ip.family == .v4, ip.bytes[0] == 198 else { return nil }
+        let second = legacy ? 19 - start / 32 : 18 + start / 32
+        let base = (start % 32) * 2048
+        let value = (Int(ip.bytes[1]) - second) * 65536 + Int(ip.bytes[2]) * 256 + Int(ip.bytes[3]) - base
+        return value >= 4 && value - 3 <= capacity ? value : nil
+    }
+
+    func verifyResume(_ address: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, needsProof, offset(address) == highest + 4 else { return false }
+        highest += 1
+        needsProof = false
+        return true
+    }
+
+    func begin(_ name: String, type: UInt16) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, !needsProof, !exhausted, name != "key-offset-fake-ip", name != "key-cycle-fake-ip" else { return false }
+        if type == 1 {
+            guard highest + pending < capacity else { exhausted = true; return false }
+            pending += 1
+        }
+        return true
+    }
+
+    func accept(_ address: String?) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped else { return false }
+        guard let address else { return true }
+        guard pending > 0, let offset = offset(address) else { return false }
+        let end = start + offset / 2048 + 1
+        if end > reserved {
+            do { try persist(end, clean: nil) } catch { return false }
+            reserved = end
+        }
+        highest = max(highest, offset - 3)
+        pending -= 1
+        return true
+    }
+
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        stopped = true
+    }
+
+    func saveAfterCleanExit() throws {
+        lock.lock(); defer { lock.unlock() }
+        guard stopped, !needsProof, !exhausted, pending == 0, highest > 0, highest < capacity,
+              start + (highest + 3) / 2048 + 1 == reserved else { return }
+        let checkpoint = Checkpoint(start: start, used: highest, digest: try Self.digest(cache))
+        try persist(reserved, clean: checkpoint)
     }
 }
 #endif

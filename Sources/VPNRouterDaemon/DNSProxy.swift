@@ -70,7 +70,17 @@ final class DNSProxy: @unchecked Sendable {
     #else
     static let listenerPort = port
     #endif
+    #if MIHOMO_UNIFIED
+    private static let upstreamPort = NWEndpoint.Port(rawValue: MihomoPoolReservation.backend)!
+    private var pool: MihomoPoolReservation?
+
+    convenience init(pool: MihomoPoolReservation) {
+        self.init(upstreams: UpstreamTable(), didReceiveResponse: { _, _ in true })
+        self.pool = pool
+    }
+    #else
     private static let upstreamPort: NWEndpoint.Port = 53
+    #endif
     // Two servers per class at two seconds each keeps the worst case under the
     // five seconds a client typically waits before giving up on us.
     private static let perServerTimeout: TimeInterval = 2
@@ -189,6 +199,29 @@ final class DNSProxy: @unchecked Sendable {
         #endif
     }
 
+    private func destinations(_ query: Data, name: String) -> [String] {
+        #if MIHOMO_UNIFIED
+        guard let question = try? DNSMessage.question(of: query),
+              pool?.begin(name, type: question.type) == true else { return [] }
+        return ["127.0.0.1"]
+        #else
+        return upstreams.servers(for: name)
+        #endif
+    }
+
+    private func validReply(_ parsed: DNSMessage) -> Bool {
+        #if MIHOMO_UNIFIED
+        if parsed.questions.first?.type == 1 {
+            guard parsed.addresses.count == 1, let record = parsed.addresses.first,
+                  record.name == parsed.questions.first?.name, parsed.cnames.isEmpty else { return false }
+            return pool?.accept(record.address) == true
+        }
+        return pool?.accept(nil) == true
+        #else
+        return true
+        #endif
+    }
+
     private func forwardUDP(_ query: Data, to client: NWConnection) {
         guard let name = try? DNSMessage.question(of: query).name else {
             failUDP(query, to: client)
@@ -200,7 +233,7 @@ final class DNSProxy: @unchecked Sendable {
             return
         }
         #endif
-        startUDPForward(query, name: name, servers: upstreams.servers(for: name)[...], client: client)
+        startUDPForward(query, name: name, servers: destinations(query, name: name)[...], client: client)
     }
 
     /// Tries the class's resolvers in order and answers SERVFAIL once they are
@@ -226,8 +259,13 @@ final class DNSProxy: @unchecked Sendable {
                     guard error == nil else { next(); return }
                     connection.receiveMessage { response, _, _, _ in
                         // Only a reply to this very query: another may be forged.
-                        guard let response, (try? DNSMessage.parse(response, answering: query)) != nil, once.claim()
+                        guard let response, let parsed = try? DNSMessage.parse(response, answering: query), once.claim()
                         else { next(); return }
+                        guard self.validReply(parsed) else {
+                            self.failUDP(query, to: client)
+                            connection.cancel()
+                            return
+                        }
                         let deliver = {
                             client.send(content: response, completion: .contentProcessed { _ in })
                             connection.cancel()
@@ -291,7 +329,7 @@ final class DNSProxy: @unchecked Sendable {
             return
         }
         #endif
-        startTCPForward(query, name: name, servers: upstreams.servers(for: name)[...], client: client)
+        startTCPForward(query, name: name, servers: destinations(query, name: name)[...], client: client)
     }
 
     private func startTCPForward(_ query: Data, name: String, servers: ArraySlice<String>, client: NWConnection) {
@@ -321,8 +359,13 @@ final class DNSProxy: @unchecked Sendable {
                     let size = Int(header[header.startIndex]) << 8 | Int(header[header.index(after: header.startIndex)])
                     guard size > 0 else { next(); return }
                     self.receiveExactly(size, from: upstream) { response in
-                        guard let response, (try? DNSMessage.parse(response, answering: query)) != nil, once.claim()
+                        guard let response, let parsed = try? DNSMessage.parse(response, answering: query), once.claim()
                         else { next(); return }
+                        guard self.validReply(parsed) else {
+                            self.failTCP(query, to: client)
+                            upstream.cancel()
+                            return
+                        }
                         let deliver = {
                             client.send(content: Self.framed(response), completion: .contentProcessed { _ in
                                 upstream.cancel()

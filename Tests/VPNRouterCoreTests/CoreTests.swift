@@ -8,41 +8,51 @@ import Testing
 private let work = UUID(), direct = UUID(), ai = UUID()
 
 #if MIHOMO_UNIFIED
-@Test func macMihomoOnlyReturnsUnusedFirstPool() throws {
-    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: file) }
+@Test func macMihomoRestoresOnlyCleanCache() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("pool.json")
+    let cache = dir.appendingPathComponent("cache.db")
     let boot = UUID()
-    func reserve(replacing: Bool = false) throws -> MihomoPoolReservation {
-        try MihomoPoolReservation(boot: boot, file: file, replacing: replacing)
+    func openPool() throws -> MihomoPoolReservation {
+        try MihomoPoolReservation(boot: boot, file: file, cache: cache)
     }
-    for _ in 0..<10 {
-        var failed = try reserve()
-        #expect(failed.slot == 0)
-        try failed.cancel()
+    for i in 0..<80 {
+        let pool = try openPool()
+        #expect(pool.start == 0)
+        if i > 0 {
+            #expect(!pool.verifyResume("198.18.0.4"))
+            #expect(pool.verifyResume("198.18.0.\(4 + i)"))
+        }
+        #expect(pool.begin("first.test", type: 1))
+        #expect(pool.accept("198.18.0.4"))
+        #expect(!pool.begin("key-offset-fake-ip", type: 1))
+        pool.stop()
+        #expect(!pool.accept("198.18.0.5"))
+        try Data(repeating: 1, count: 4096).write(to: cache)
+        try pool.saveAfterCleanExit()
     }
-    var started = try reserve()
-    started.publish()
-    try started.cancel()
-    var replacement = try reserve(replacing: true)
-    #expect(replacement.slot == 1)
-    try replacement.cancel()
-    var stale = try reserve()
-    #expect(stale.slot == 2)
-    var current = try reserve()
-    try stale.cancel()
-    #expect(current.slot == 3)
-    try current.cancel()
-    for slot in 3..<8 {
-        #expect(try reserve().slot == slot)
+    try Data(repeating: 2, count: 4096).write(to: cache)
+    let replaced = try openPool()
+    #expect(replaced.start == 1)
+    #expect(replaced.begin("second.test", type: 1))
+    #expect(!replaced.accept("198.18.0.4"))
+    #expect(replaced.begin("second.test", type: 1))
+    #expect(replaced.accept("198.18.8.4"))
+    replaced.stop()
+    #expect(try openPool().start == 2)
+    let fresh = try MihomoPoolReservation(boot: UUID(), file: file, cache: cache)
+    #expect(fresh.start == 0)
+    try JSONEncoder().encode(NativePoolCursor(boot: boot, next: 7)).write(to: file)
+    let migrated = try openPool()
+    #expect(migrated.legacy && migrated.start == 56)
+    for next in [-1, 8, 9] {
+        try JSONEncoder().encode(NativePoolCursor(boot: boot, next: next)).write(to: file)
+        #expect(throws: RouterErrorInfo.self) { try openPool() }
     }
-    #expect(throws: RouterErrorInfo.self) { try reserve() }
-    #expect(try MihomoPoolReservation(boot: UUID(), file: file, replacing: false).slot == 0)
-    for data in [Data([0]), try JSONEncoder().encode(NativePoolCursor(boot: boot, next: -1)),
-                 try JSONEncoder().encode(NativePoolCursor(boot: boot, next: 9))] {
-        try data.write(to: file)
-        #expect(throws: RouterErrorInfo.self) { try reserve() }
-        #expect(try Data(contentsOf: file) == data)
-    }
+    try Data([0]).write(to: file)
+    #expect(throws: RouterErrorInfo.self) { try openPool() }
 }
 
 @Test func macMihomoConfigIsPrivateBeforeWriting() throws {
@@ -84,7 +94,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     var lane = MihomoLane(domains: push.domains, networks: push.routes, dns: push.dns)
     lane.kind = "openvpn_adapter"
     lane.adapter = "utun4"
-    let plan = try MihomoPlan.compile([lane, lane], physical: "en0", device: "utun80", generation: 1, probe: "fixture.commutator.test")
+    let plan = try MihomoPlan.compile([lane, lane], physical: "en0", device: "utun80", generation: 0, probe: "fixture.commutator.test")
     #expect(!plan.direct && plan.servers.isEmpty && plan.checks == ["lane-0"])
     let gates = try plan.gates(for: [lane, lane])
     #expect(gates == ["utun4": "lane-0"])
@@ -330,6 +340,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
 @Test func macPacketRulesKeepTheOtherExitsWhenWorkCloses() throws {
     let both = try PFController.mihomoRules(physical: "en0", dns: [], tun: "utun80", direct: true,
                                             vpnDNS: ["utun4": ["10.77.0.1"]])
+    #expect(both.hasPrefix("block drop out quick on lo0 inet proto { tcp udp } from any to 127.0.0.1 port 1053 user != root\npass quick on lo0 all"))
     #expect(both.contains("on utun4 inet"))
     let partial = try PFController.mihomoRules(physical: "en0", dns: [], tun: "utun80", direct: true)
     #expect(!partial.contains("utun4"))
@@ -392,7 +403,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     }, socket: socket)
     let rest = MihomoLane(domains: [], networks: [], dns: ["192.0.2.53"])
     let plan = try MihomoPlan.compile([tap, rest], physical: "en0", device: "utun80",
-                                      generation: 1, probe: "fixture.commutator.test", liveRoutes: true)
+                                      generation: 0, probe: "fixture.commutator.test", liveRoutes: true)
     let text = String(decoding: try api.configuration(plan), as: UTF8.self)
     #expect(text.contains(#""external-controller-unix""#))
     #expect(text.contains(#""rule-set:work-domains""#))
@@ -459,14 +470,14 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(keepalives == ["PersistentKeepalive = 25"])
     let publicSites = MihomoLane(domains: ["public.test"], networks: [], dns: ["192.0.2.53"])
     let split = try MihomoPlan.compile([tap, publicSites, personal], physical: "en0", device: "utun80",
-                                       generation: 1, probe: "fixture.commutator.test")
+                                       generation: 0, probe: "fixture.commutator.test")
     #expect(split.config.contains("DOMAIN-SUFFIX,public.test,lane-1"))
     #expect(split.config.contains("MATCH,guard-lane-2"))
     try api.configuration(split).write(to: file)
     _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
     for live in [false, true] {
         let plan = try MihomoPlan.compile([tap, direct], physical: "en0", device: "utun80",
-                                          generation: 1, probe: "fixture.commutator.test", liveRoutes: live)
+                                          generation: 0, probe: "fixture.commutator.test", liveRoutes: live)
         if live { try api.writeWorkRules(MihomoWorkRules(tap)) }
         try api.configuration(plan).write(to: file)
         _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
@@ -478,7 +489,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
         if directOn { lanes.append(MihomoLane(domains: ["public.test"], networks: [], dns: ["192.0.2.53"])) }
         lanes += [local, MihomoPlan.blocked()]
         let plan = try MihomoPlan.compile(lanes, physical: "en0", device: "utun80",
-                                          generation: 1, probe: "fixture.commutator.test", idle: true)
+                                          generation: 0, probe: "fixture.commutator.test", idle: true)
         #expect(plan.direct == directOn && plan.checks.isEmpty)
         #expect(plan.config.contains("DOMAIN-SUFFIX,work.test,REJECT"))
         #expect(plan.config.contains("MATCH,REJECT"))
@@ -492,8 +503,8 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     let second = MihomoLane(domains: ["dev.work.test"], networks: [], dns: ["192.0.2.2"])
     let rest = MihomoLane(domains: [], networks: [], dns: ["192.0.2.3"])
     let plan = try MihomoPlan.compile([first, second, rest], physical: "en0", device: "utun80",
-                                      generation: 1, probe: "fixture.commutator.test")
-    #expect(plan.pool == "198.19.64.1/18")
+                                      generation: 0, probe: "fixture.commutator.test")
+    #expect(plan.pool == "198.18.0.1/15")
     #expect(plan.config.contains("DOMAIN-SUFFIX,work.test,lane-0"))
     #expect(!plan.config.contains("DOMAIN-SUFFIX,dev.work.test,lane-1"))
     #expect(plan.config.contains("MATCH,lane-2"))

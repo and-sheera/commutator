@@ -2311,11 +2311,15 @@ extension RouterCoordinator {
         let idle = lanes.contains { $0.kind == "blocked" } &&
             lanes.allSatisfy { ["blocked", "local", "direct"].contains($0.kind) }
         guard mihomoPool == nil else { throw failure }
-        let pool = try MihomoPoolReservation(boot: boot, file: file, replacing: previous != nil)
+        let api = try MihomoControl.create(runner: runner)
+        control = api
+        let cache = URL(fileURLWithPath: api.socket).deletingLastPathComponent().appendingPathComponent("cache.db")
+        let pool = try MihomoPoolReservation(boot: boot, file: file, cache: cache)
         mihomoPool = pool
         let plan = try MihomoPlan.compile(lanes, physical: network.physicalInterface, device: device,
-                                          generation: pool.slot, probe: probe, liveRoutes: workRules != nil, idle: idle)
-        guard !plan.checks.isEmpty || idle else { throw failure }
+                                          generation: pool.start / 8, block: pool.start % 8, legacyOrder: pool.legacy,
+                                          port: MihomoPoolReservation.backend, probe: probe, liveRoutes: workRules != nil, idle: idle)
+        guard (!plan.checks.isEmpty || idle), plan.config.contains(#""store-fake-ip":true"#) else { throw failure }
         let endpoints = plan.servers + tapEndpoints
         var vpnDNS = [String: [String]]()
         for lane in lanes where lane.kind == "openvpn_adapter" { vpnDNS[lane.adapter] = lane.dns }
@@ -2332,8 +2336,6 @@ extension RouterCoordinator {
             tunnelByLane[exit] = owners[index]
             if !order.contains(labels[index]) { order.append(labels[index]) }
         }
-        let api = try MihomoControl.create(runner: runner)
-        control = api
         if let workRules { try api.writeWorkRules(workRules) }
         let launchPush = pushed
         let instance = engineID
@@ -2354,8 +2356,20 @@ extension RouterCoordinator {
             guard process.isRunning, !tapFailedThisSession else { throw failure }
             let check = try runner.run("/sbin/ifconfig", [device])
             if check.status == 0 && check.stdout.contains("inet \(address) ") {
-                let local = try runner.run("/usr/bin/dig", ["@127.0.0.1", "+short", "+tries=1", "+time=1", probe, "A"])
+                let local = try runner.run("/usr/bin/dig", ["@127.0.0.1", "-p", String(MihomoPoolReservation.backend), "+short", "+tries=1", "+time=1", probe, "A"])
                 if local.status == 0, local.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "192.0.2.17" {
+                    if pool.restoring {
+                        let name = UUID().uuidString.lowercased() + ".commutator.test"
+                        let proof = try runner.checked("/usr/bin/dig", ["@127.0.0.1", "-p", String(MihomoPoolReservation.backend),
+                                                                         "+short", "+tries=1", "+time=1", name, "A"])
+                        guard pool.verifyResume(proof.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                            throw RouterErrorInfo(.dnsFailure, "Mihomo не подтвердил восстановление кеша FakeIP")
+                        }
+                    }
+                    let proxy = DNSProxy(pool: pool)
+                    dnsProxy = proxy
+                    try await proxy.start()
+                    guard generation == started, engineID == instance else { throw CancellationError() }
                     guard !sleeping, try NetworkSnapshot.capture(using: runner).routingIdentity == network.routingIdentity,
                           disconnectedTaps.isDisjoint(with: tapInstances.keys),
                           tapInstances.values.allSatisfy({ tapSupervisor?.hasExited($0) == false }),
@@ -2377,8 +2391,6 @@ extension RouterCoordinator {
                     guard process.isRunning, selected.stdout.split(separator: "\n").contains(where: {
                         $0.trimmingCharacters(in: .whitespaces) == "interface: \(device)"
                     }) else { throw failure }
-                    // Even a partially applied resolver change can expose an alias to clients.
-                    mihomoPool?.publish()
                     try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
                     var live = MihomoSession(control: api, device: device, address: address, endpoints: endpoints,
                                              dns: plan.direct || plan.local ? dns : [], direct: plan.direct,
@@ -2585,6 +2597,11 @@ extension RouterCoordinator {
 
     private func watchMihomo(_ started: Int) async {
         guard generation == started, !sleeping, !startingRuntime, let live = session else { return }
+        if mihomoPool?.needsReplacement == true {
+            markNewPlan(started)
+            resumeMihomo(started)
+            return
+        }
         let gap = Date().timeIntervalSince(live.lastTick)
         session?.lastTick = Date()
         if gap > 8 && !live.paused {
@@ -2683,10 +2700,10 @@ extension RouterCoordinator {
         maintenance?.cancel()
         maintenance = nil
         session = nil
+        mihomoPool?.stop()
+        dnsProxy?.stop()
+        dnsProxy = nil
         defer {
-            // Only reuse an unpublished first launch after its listener has exited.
-            do { try mihomoPool?.cancel() }
-            catch { record("Mihomo · не удалось вернуть неиспользованный диапазон FakeIP") }
             mihomoPool = nil
             if let control {
                 control.clearWorkRules()
@@ -2696,12 +2713,17 @@ extension RouterCoordinator {
         }
         guard let child = mihomo else { return }
         mihomo = nil
-        if child.isRunning {
+        let requestedStop = child.isRunning
+        if requestedStop {
             child.terminate()
             for _ in 0..<50 where child.isRunning { usleep(20_000) }
             if child.isRunning { _ = kill(child.processIdentifier, SIGKILL) }
         }
         child.waitUntilExit()
+        if requestedStop, child.terminationReason == .exit, child.terminationStatus == 0 {
+            do { try mihomoPool?.saveAfterCleanExit() }
+            catch { record("Mihomo · кеш FakeIP не подтверждён, использованные блоки останутся закрыты") }
+        }
     }
 }
 #endif

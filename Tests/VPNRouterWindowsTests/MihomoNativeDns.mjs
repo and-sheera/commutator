@@ -138,7 +138,7 @@ async function measure(first, prefix) {
             const q=Buffer.concat([head,label,Buffer.from([4,116,101,115,116,0,0,1,0,1])]);
             tasks.push(new Promise((resolve,reject)=>{
                 const timer=setTimeout(()=>reject(new Error('Missing local FakeIP reply')),3000);
-                pending.set(id,reused=>{clearTimeout(timer);resolve(reused);});
+                pending.set(id&0xffff,reused=>{clearTimeout(timer);resolve(reused);});
                 socket.send(q,port,host);
             }));
         }
@@ -194,6 +194,8 @@ async function stop() {
 async function checkDarwinDirect() {
     const plan = JSON.parse(fs.readFileSync(darwinFile,'utf8'));
     assert.equal(plan.tun.device, 'utun80');
+    assert.equal(plan.profile['store-fake-ip'],true);
+    assert.equal(plan.dns['fake-ip-range'],'198.18.0.1/15');
     const name = 'local.test';
     const direct = plan.proxies.find(p => p.name === 'lane-3');
     assert.equal(direct.type, 'direct');
@@ -229,7 +231,7 @@ async function checkDarwinDirect() {
     fs.writeFileSync(file, JSON.stringify(plan));
     await start();
     const alias = await ask(name,1);
-    assert.match(alias,/^198\.19\.64\./);
+    assert.equal(alias,'198.18.0.4');
     const client = net.createConnection(plan['socks-port'],host);
     client.setTimeout(5000, () => client.destroy(new Error('Darwin direct TCP timeout')));
     try {
@@ -324,7 +326,8 @@ try {
     await start();
     const fresh=await ask('different.test',1);
     assert.match(fresh,/^198\.19\./);
-    if(fresh===a || fresh===b)console.log('BLOCKER: same pool reissued an old FakeIP after restart');
+    assert(fresh===a || fresh===b);
+    console.log('OK: negative control reproduces address reuse without the journal');
     await stop();
     assert.equal(nextPool, '198.19.64.1/18');
     dns['fake-ip-range']=nextPool;
@@ -336,6 +339,15 @@ try {
     assert.notEqual(moved,b);
     await measure(moved,18);
     console.log('OK: fresh /18 on restart, no earlier addresses issued');
+    await stop();
+    // Measure the allocator independently of persistence so this test does not
+    // need 260,000 synchronous writes. The service stops before the wrap.
+    dns['fake-ip-range']='198.18.0.1/15';
+    fs.writeFileSync(file, JSON.stringify(config));
+    await start();
+    const full=await ask('first.test',1);
+    assert.equal(full,'198.18.0.4');
+    await measure(full,15);
     await stop();
     // Continue inside the last legacy /18. A repeated lookup costs no address.
     for (const [third,prefix] of [[200,21],[208,20],[224,19],[248,21]]) {

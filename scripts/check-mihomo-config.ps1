@@ -49,7 +49,7 @@ Add-Type -AssemblyName System.Web.Extensions
 $fixture = [System.Web.Script.Serialization.JavaScriptSerializer]::new().DeserializeObject(@"
 {
     "physical":"test-uplink", "device":"cmip-test", "port":56001,
-    "independent":true, "generation":0, "probe":"cmip-test.commutator.test",
+    "independent":true, "stable_pool":true, "generation":0, "probe":"cmip-test.commutator.test",
     "lanes":[
         {"kind":"openvpn_adapter","adapter":"Commutator TAP","domains":["work.test"],"networks":["10.55.0.0/16"],"dns":["10.55.0.53"]},
         {"kind":"blocked","domains":["blocked.test"],"networks":[],"dns":[]},
@@ -62,9 +62,9 @@ $Config = $result['config']
 $plan = $Config | ConvertFrom-Json
 $dns = $plan.dns
 $work = @($plan.proxies | Where-Object name -eq 'lane-0')
-if (!$plan.tun.enable -or !$dns.enable -or $plan.ipv6 -or $plan.profile.'store-fake-ip' -or
+if (!$plan.tun.enable -or !$dns.enable -or $plan.ipv6 -or !$plan.profile.'store-fake-ip' -or
     $dns.'use-system-hosts' -or $dns.fallback.Count -or $dns.'enhanced-mode' -ne 'fake-ip' -or
-    $dns.'fake-ip-range' -notmatch '/18$' -or $dns.listen -ne '127.0.0.1:56001' -or
+    $dns.'fake-ip-range' -ne '198.18.0.1/15' -or $dns.listen -ne '127.0.0.1:56001' -or
     $dns.'nameserver-policy'.'+.work.test'[0] -ne 'udp://10.55.0.53:53#guard-lane-0' -or
     $dns.'nameserver-policy'.'+.lane-0.cmip-test.commutator.test'[0] -ne 'udp://10.55.0.53:53#lane-0' -or
     $dns.nameserver[0] -ne 'udp://192.0.2.53:53#lane-2' -or $plan.rules[-1] -ne 'MATCH,REJECT' -or
@@ -81,6 +81,7 @@ try {
     [IO.File]::WriteAllText($file, $Config, [Text.UTF8Encoding]::new($false))
     & $Engine -t -d $dir -f $file -config '""'
     if ($LASTEXITCODE) { throw 'Mihomo отклонил конфигурацию.' }
+    $fixture['stable_pool'] = $false
     $fixture['generation'] = 7
     $fixture['block'] = 7
     $last = $call.Invoke($null, @('mihomo_plan', $fixture))

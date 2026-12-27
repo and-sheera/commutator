@@ -233,10 +233,10 @@ namespace Commutator
 
             internal void TestAccess() { owner.access = new ClientAccess(this); }
 
-            internal void TestPool(int block, string pool, int used = 0)
+            internal void TestPool(int block, string pool, int used = 0, bool legacy = true)
             {
                 if (!IPPrefix.TryParse(pool, out activePool)) throw new Exception();
-                capacity = PoolCapacity(block, activePool);
+                capacity = PoolCapacity(block, activePool, legacy);
                 startBlock = reservedUntil = block;
                 highest = used;
                 CommitPool(block);
@@ -334,6 +334,25 @@ namespace Commutator
         private static void CheckPoolProgress(RoutingUpdates updates)
         {
             var session = updates.Session;
+            int boundary = 0;
+            var full = new SplitRoutingSession.VirtualAdapter(session, null) {
+                TestCommit = (previous, next) => {
+                    if (previous != boundary || next < previous) throw new Exception("Stale /15 boundary");
+                    boundary = next;
+                },
+                TestExchange = q => Task.FromResult(AnswerA(q, "198.18.255.255"))
+            };
+            full.TestPool(0, "198.18.0.1/15", legacy: false);
+            if (!full.OpenClients(updates, updates.Current, CancellationToken.None, () => () => { }))
+                throw new Exception("Cannot publish /15");
+            var client = DnsQuestion.AddressQuery("cache.test");
+            Func<int> ask = () => updates.Dns.ResolveAsync(updates.Dns.Current, client, false).Result[3] & 15;
+            if (ask() != 0 || boundary != 32) throw new Exception("First half not reserved");
+            full.TestExchange = q => Task.FromResult(AnswerA(q, "198.19.0.0"));
+            if (ask() != 0 || boundary != 33) throw new Exception("Second half not reserved");
+            full.TestExchange = q => Task.FromResult(AnswerA(q, "198.19.255.254"));
+            if (ask() != 0 || boundary != 64 || ask() != 2 || !full.Exhausted)
+                throw new Exception("Wrapped /15");
             int cursor = SplitRoutingSession.PoolCursor(7, 0), writes = 0;
             bool fail = false;
             var reader = new SplitRoutingSession.VirtualAdapter(session, null) {

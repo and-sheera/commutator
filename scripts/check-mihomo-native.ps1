@@ -26,11 +26,13 @@ try {
     Write-Output 'OK: native DNS, OpenVPN, WireGuard, AmneziaWG, VLESS, Trojan, direct.'
     $next = $fixture | & $generator 1
     if ($LASTEXITCODE) {throw 'Second generation failed'}
+    $pool = ($next | ConvertFrom-Json).dns.'fake-ip-range'
+    $next = $fixture | & $generator 2
+    if ($LASTEXITCODE) {throw 'Darwin persistent plan failed'}
     $darwin = Join-Path $dir 'darwin.json'
     [IO.File]::WriteAllText($darwin,$next,[Text.UTF8Encoding]::new($false))
     & $engine -t -d $dir -f $darwin
     if ($LASTEXITCODE) {throw 'Darwin plan validation failed'}
-    $pool = ($next | ConvertFrom-Json).dns.'fake-ip-range'
     & node (Join-Path $root 'Tests/VPNRouterWindowsTests/MihomoNativeDns.mjs') $engine $dir $path $pool $darwin
     if ($LASTEXITCODE) {throw 'Loopback check failed'}
 } finally {

@@ -195,7 +195,7 @@ namespace Commutator
                 stop.ThrowIfCancellationRequested();
                 StartupStage = "запуск процесса";
                 // Recheck the link outside sessionGate, then commit only the current plan.
-                if (!updates.ConfirmStartup() || !updates.TryCommitMihomo(owner, owner.configured, stop, () => CommitPool(startBlock), pool: true))
+                if (!updates.ConfirmStartup() || !updates.TryCommitMihomo(owner, owner.configured, stop, ClaimCache, pool: true))
                     throw new OperationCanceledException();
                 updates.Trace(EngineVersion + " · " + PoolUsage + " · DNS-путей VPN=" + checks.Length +
                     " · TAP=" + owner.taps.Count + " · прямой выход=" + (hasDirect ? "да" : "нет"));
@@ -286,8 +286,16 @@ namespace Commutator
                     if (process != null && !process.WaitForExit(0))
                     {
                         process.SignalStop();
-                        if (!process.WaitForExit(750)) process.Terminate();
+                        bool clean = process.WaitForExit(2500);
+                        if (!clean) process.Terminate();
                         if (!process.WaitForExit(5000)) throw new IOException();
+                        if (clean && process.ExitCode == 0 && directory != null)
+                        {
+                            // A failed checkpoint only retires the used blocks.
+                            try { SaveCache(); }
+                            catch (IOException) { }
+                            catch (UnauthorizedAccessException) { }
+                        }
                     }
                 }
                 finally

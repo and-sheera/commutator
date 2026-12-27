@@ -31,7 +31,10 @@ public struct MihomoPlan: Decodable, Sendable {
         let physical: String
         let device: String
         let generation: Int
-        let port = 53
+        let block: Int
+        let legacy_order: Bool
+        let stable_pool = true
+        let port: UInt16
         let independent = true
         let live_routes: Bool
         let idle: Bool
@@ -57,9 +60,11 @@ public struct MihomoPlan: Decodable, Sendable {
     }
 
     public static func compile(_ lanes: [MihomoLane], physical: String, device: String,
-                               generation: Int, probe: String, liveRoutes: Bool = false, idle: Bool = false) throws -> Self {
+                               generation: Int, block: Int = 0, legacyOrder: Bool = false, port: UInt16 = 53,
+                               probe: String, liveRoutes: Bool = false, idle: Bool = false) throws -> Self {
         try CoreCall.run("mihomo_plan", Input(lanes: lanes, physical: physical, device: device,
-                                               generation: generation, live_routes: liveRoutes, idle: idle, probe: probe), as: Self.self)
+                                               generation: generation, block: block, legacy_order: legacyOrder, port: port,
+                                               live_routes: liveRoutes, idle: idle, probe: probe), as: Self.self)
     }
 }
 extension RouterSettings {
