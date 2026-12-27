@@ -1,0 +1,95 @@
+import { MenuStyle } from "../menu-style.slint";
+
+export component MenuBar inherits HorizontalLayout {
+    alignment: start;
+    min-height: 40px;
+}
+
+export component MenuBarItem inherits TouchArea {
+    enabled: entry.enabled;
+    mouse-cursor: self.enabled ? pointer : default;
+    in property <MenuEntry> entry;
+    callback hovered();
+    changed has-hover => { if self.has-hover { self.hovered(); } }
+    HorizontalLayout {
+        padding: 8px;
+        Text { text: root.entry.title; color: MenuStyle.colors.title; vertical-alignment: center; }
+    }
+}
+
+export component MenuFrame inherits Rectangle {
+    background: MenuStyle.colors.card;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: MenuStyle.colors.line;
+    drop-shadow-color: MenuStyle.colors.shadow;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-blur: 16px;
+    min-width: max(MenuStyle.width, rows.min-width);
+    rows := VerticalLayout {
+        padding: 5px;
+        @children
+    }
+}
+
+export component MenuItem inherits Rectangle {
+    in property <MenuEntry> entry;
+    in property <bool> is-current;
+    callback set-current();
+    callback clear-current();
+    callback activate(MenuEntry, length);
+
+    private property <bool> available: entry.enabled && !entry.is-separator;
+    height: entry.is-separator ? 9px : 34px;
+    border-radius: 5px;
+    background: touch.pressed ? MenuStyle.colors.line
+        : is-current ? MenuStyle.colors.hover : transparent;
+    if entry.is-separator: Rectangle {
+        height: 1px;
+        background: MenuStyle.colors.line;
+    }
+    if !entry.is-separator: HorizontalLayout {
+        accessible-role: button;
+        accessible-label: root.entry.title;
+        accessible-enabled: root.available;
+        accessible-action-default => { if root.available { root.activate(root.entry, root.absolute-position.y); } }
+        padding-left: 10px;
+        padding-right: self.padding-left;
+        spacing: 8px;
+        opacity: root.entry.enabled ? 1 : 0.5;
+        Rectangle {
+            width: 16px;
+            Image {
+                width: parent.width; height: self.width;
+                source: root.entry.checked ? @image-url("../check.svg") : root.entry.icon;
+                colorize: MenuStyle.colors.muted;
+            }
+        }
+        Text {
+            text: root.entry.title; color: MenuStyle.colors.title; vertical-alignment: center;
+            font-size: 14px; horizontal-stretch: 1; overflow: elide;
+        }
+        if root.entry.has-sub-menu: Image {
+            width: 11px; height: self.width; y: (parent.height - self.height) / 2;
+            source: @image-url("../arrow.svg"); colorize: MenuStyle.colors.muted;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: self.enabled ? pointer : default;
+        // A release can belong to the button that opened the menu. Only close
+        // the popup after Slint has finished processing a click on this item.
+        private property <bool> confirmed;
+        clicked => { self.confirmed = true; }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.move && !root.is-current { root.set-current(); }
+            if event.kind == PointerEventKind.up && self.confirmed {
+                self.confirmed = false;
+                root.activate(root.entry, self.absolute-position.y);
+            }
+        }
+        changed has-hover => {
+            if !self.has-hover && root.is-current { root.clear-current(); }
+        }
+    }
+}

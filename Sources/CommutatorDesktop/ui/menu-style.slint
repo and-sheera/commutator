@@ -1,0 +1,11 @@
+// Popup menus are themselves a dependency of std-widgets. Keep their colours
+// separate so the menu renderer can use the app theme without a circular import.
+export struct MenuColors { card: color, title: color, muted: color, line: color, hover: color, shadow: color }
+export global MenuStyle {
+    in-out property <MenuColors> colors;
+    out property <length> width: 280px;
+}
+
+export component MenuTheme {
+    in-out property <MenuColors> colors <=> MenuStyle.colors;
+}

@@ -1,4 +1,5 @@
 import { Palette, ScrollView } from "std-widgets.slint";
+import { MenuColors, MenuStyle } from "menu-style.slint";
 
 export enum LogLevel { info, success, warning, error }
 
@@ -27,8 +28,12 @@ export global Ink {
     out property <color> canvas: windows ? (dark ? #1f2125 : #f8f9fb) : (dark ? #242426 : #fafafa);
     out property <color> card: colors.card;
     out property <color> line: dark ? #ffffff1a : windows ? #dfe3e8 : #dcdde1;
+    out property <color> row-hover: dark ? #ffffff10 : #0000000a;
     out property <color> muted: colors.muted;
     out property <color> title: dark ? #f2f4f6 : windows ? #1d2126 : #1d1d1f;
+    out property <MenuColors> menu: {
+        card: card, title: title, muted: muted, line: line, hover: row-hover, shadow: shadow
+    };
 
     // Keep the system hue, including graphite, but use separate lightness for text and fills.
     private property <color> system-accent: Palette.accent-background;
@@ -107,7 +112,7 @@ export global Metrics {
     out property <length> banner-size: 21px;
     out property <length> menu-action-width: 36px;
     // Both Fluent and Cupertino reserve this width even for short menus.
-    out property <length> menu-width: 280px;
+    out property <length> menu-width: MenuStyle.width;
     out property <length> small-inset: 8px;
     out property <length> toolbar-inset: 10px;
     out property <length> page-start: 6px;
@@ -141,13 +146,14 @@ export component Button inherits Rectangle {
     in property <string> text;
     in property <image> icon;
     in property <length> icon-size: Metrics.status-size;
+    in property <length> reserved-width;
     in property <bool> primary;
     in property <bool> enabled: true;
     callback clicked();
     private property <color> label-color: !enabled ? Ink.muted
         : primary ? (Ink.dark ? #11151b : white) : Ink.title;
     private property <color> fill: enabled && primary ? Ink.accent : Ink.card;
-    min-width: content.min-width;
+    min-width: max(root.reserved-width, content.min-width);
     min-height: max(Metrics.button-height, content.min-height + 8px);
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -375,7 +381,9 @@ export component DisclosureHeader inherits ActionArea {
     accessible-expanded: root.open;
     accessible-action-default => { root.open = !root.open; }
     clicked => { root.open = !root.open; }
-    min-height: 22px;
+    max-width: content.preferred-width;
+    min-height: max(28px, content.min-height);
+    vertical-stretch: 0;
     forward-focus: keys;
     keys := FocusScope {
         key-pressed(event) => {
@@ -384,12 +392,16 @@ export component DisclosureHeader inherits ActionArea {
         }
     }
     Rectangle {
-        background: root.pressed ? Ink.line : root.has-hover ? Ink.title.with-alpha(0.055) : transparent;
+        background: root.pressed ? Ink.line : root.has-hover ? Ink.row-hover : transparent;
         border-radius: Metrics.row-radius;
         border-width: keys.has-focus ? 1px : 0px;
         border-color: Ink.accent;
     }
-    HorizontalLayout {
+    content := HorizontalLayout {
+        padding-left: Metrics.related-gap;
+        padding-right: self.padding-left;
+        padding-top: Metrics.compact-gap;
+        padding-bottom: self.padding-top;
         spacing: Metrics.related-gap;
         Image {
             width: Metrics.arrow-size;

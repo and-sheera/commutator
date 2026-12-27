@@ -28,6 +28,8 @@
 
 В Windows сохраняйте порядок «Работа» → «Напрямую» → «Личный» по LegacyIDs в службе и Slint. Проверяйте все перестановки и сохранение прежнего плана в ChecksFixedOrderAndSavedDirections и windows_fixed_routes_keep_rules_in_role_order.
 
+В диалогах Slint проверяйте выравнивание полей и доступность кнопок тестом `sheet_actions_align_with_fields_and_only_enabled_buttons_point`. В Windows проверяйте курсор и нажатие в меню через `popup_menu_points_only_at_available_actions_and_opens_by_click`. В «Журнале» сохраняйте нейтральное выделение строки и различайте типы событий значком и текстом.
+
 В Slint на вкладке «Журнал» копирование отчёта доступно через «…». Проверяйте временное подтверждение копирования тестом `the_log_copies_the_shown_lines_and_says_so_for_a_moment` и выравнивание кнопок в «Общих» без пояснений и с результатом проверки тестом `general_actions_share_a_column_when_details_wrap`.
 
 На странице VPN проверяйте меню «…» двух компактных карточек, отмену удаления выбранного профиля и раскрытие поля сохранённого пароля ключа тестом `compact_vpn_cards_keep_actions_and_saved_key_accessible`.

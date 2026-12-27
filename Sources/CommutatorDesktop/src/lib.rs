@@ -8918,8 +8918,19 @@ mod tests {
         let harness = Harness::new(snapshot);
         let window = &harness.window;
         window.set_page(2);
+        let mut disclosure_width = None;
         for size in [MIN_WINDOW, DEFAULT_WINDOW] {
             harness.resize(size);
+            let disclosure = button(window, "Данные OpenVPN");
+            let width = disclosure.size().width;
+            assert!(width > 0. && width < size.width * 0.5);
+            assert_eq!(width, *disclosure_width.get_or_insert(width));
+            assert_eq!(
+                cursor_over(window, disclosure),
+                i_slint_core::cursor::MouseCursorInner::BuiltIn(
+                    i_slint_core::items::BuiltInMouseCursor::Pointer
+                )
+            );
             assert!(!exists(window, "Профили VPN", AccessibleRole::Text));
             assert!(!exists(window, "Пароль ключа", AccessibleRole::TextInput));
             assert_inside_window(window, button(window, "Действия с профилем «Офис»"));
@@ -11043,6 +11054,12 @@ mod tests {
         w: &DesktopWindow,
         item: ElementHandle,
     ) -> i_slint_core::cursor::MouseCursorInner {
+        let pos = item.absolute_position();
+        let size = item.size();
+        cursor_at(w, pos.x + size.width * 0.5, pos.y + size.height * 0.5)
+    }
+
+    fn cursor_at(w: &DesktopWindow, x: f32, y: f32) -> i_slint_core::cursor::MouseCursorInner {
         use i_slint_backend_testing::testing_backend::TestingWindow;
         use i_slint_core::{InternalToken, window::WindowInner};
 
@@ -11050,16 +11067,79 @@ mod tests {
         let backend = (adapter.internal(InternalToken).unwrap() as &dyn std::any::Any)
             .downcast_ref::<TestingWindow>()
             .unwrap();
-        let pos = item.absolute_position();
-        let size = item.size();
         w.window().dispatch_event(WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(
-                pos.x + size.width * 0.5,
-                pos.y + size.height * 0.5,
-            ),
+            position: slint::LogicalPosition::new(x, y),
         });
         settle();
         backend.mouse_cursor()
+    }
+
+    #[test]
+    fn sheet_actions_align_with_fields_and_only_enabled_buttons_point() {
+        use i_slint_core::{cursor::MouseCursorInner, items::BuiltInMouseCursor};
+        let hand = MouseCursorInner::BuiltIn(BuiltInMouseCursor::Pointer);
+        let h = Harness::new(with_profiles_to_replace());
+        let w = &h.window;
+        let right = |item: &ElementHandle| item.absolute_position().x + item.size().width;
+        for windows in [false, true] {
+            w.set_on_windows(windows);
+            for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+                h.resize(size);
+                w.invoke_show_adding_vpn();
+                settle();
+                let cancel = in_sheet(w, "Отмена", AccessibleRole::Button);
+                let submit = in_sheet(w, "Добавить", AccessibleRole::Button);
+                let field = in_sheet(w, "Ссылка", AccessibleRole::TextInput);
+                assert!((right(&field) - right(&submit)).abs() <= 1.);
+                assert_eq!(cancel.absolute_position().y, submit.absolute_position().y);
+                assert_eq!(cancel.size().height, submit.size().height);
+                assert_eq!(cursor_over(w, cancel), hand);
+                assert_eq!(cursor_over(w, submit), MouseCursorInner::default());
+                let formats = in_sheet(w, "Что подходит", AccessibleRole::Button);
+                assert!(formats.size().width < field.size().width * 0.6);
+                assert_eq!(cursor_over(w, formats.clone()), hand);
+                formats.invoke_accessible_default_action();
+                settle();
+                assert_inside_window(w, in_sheet(w, "Добавить", AccessibleRole::Button));
+                h.press_key(Key::Escape);
+                assert_eq!(w.get_sheet(), Sheet::Closed);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn popup_menu_points_only_at_available_actions_and_opens_by_click() {
+        use i_slint_core::{cursor::MouseCursorInner, items::BuiltInMouseCursor};
+        let h = Harness::new(state(false, json!([])));
+        let w = &h.window;
+        w.set_on_windows(true);
+        w.set_page(4);
+        w.set_show_traffic(true);
+        h.resize(DEFAULT_WINDOW);
+        let trigger = button(w, "Действия диагностики");
+        let pos = trigger.absolute_position();
+        let size = trigger.size();
+        trigger.invoke_accessible_default_action();
+        settle();
+        let x = pos.x - 70.;
+        let y = pos.y + size.height;
+        // The empty history disables clearing. The next item opens the traffic guide.
+        assert_eq!(cursor_at(w, x, y + 20.), MouseCursorInner::default());
+        assert_eq!(
+            cursor_at(w, x, y + 66.),
+            MouseCursorInner::BuiltIn(BuiltInMouseCursor::Pointer)
+        );
+        let position = slint::LogicalPosition::new(x, y + 66.);
+        let button = slint::platform::PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle();
+        assert_eq!(w.get_sheet(), Sheet::Traffic);
+        h.press_key(Key::Escape);
+        assert_eq!(w.get_sheet(), Sheet::Closed);
     }
 
     #[test]

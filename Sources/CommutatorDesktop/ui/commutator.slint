@@ -1,6 +1,7 @@
 import { LogLevel, Symbols, Ink, Metrics, IconDisc, OrbitArtwork, Button, PrimaryButton, Heading, SectionLabel, Hint, SectionBox, Divider, FormPage, ToolAction, ActionArea, MenuTrigger, DisclosureHeader, Limitation } from "common.slint";
 export { Ink, LogLevel } from "common.slint";
 import { HelpCenter, HelpArticle } from "help.slint";
+import { MenuTheme } from "menu-style.slint";
 export { HelpArticle } from "help.slint";
 import { AboutSlint, ComboBox, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 
@@ -590,8 +591,8 @@ component TrafficTable inherits VerticalLayout {
             private property <color> tint: row.marker == -2 ? Ink.warning
                 : row.kind != LaneKind.other ? LaneStyle.tone(row.kind)
                 : row.marker < 0 ? Ink.muted : Ink.vpn-colors[Math.mod(row.marker, Ink.vpn-colors.length)];
-            background: row.id == root.selected ? Ink.selected : hit.has-hover ? Ink.line : transparent;
-            if index > 0: Divider { y: 0px; x: Metrics.small-inset; width: parent.width - 2 * self.x; }
+            background: row.id == root.selected ? Ink.selected : hit.has-hover ? Ink.row-hover : transparent;
+            if index > 0: Divider { y: 0px; width: parent.width; }
             accessible-role: list-item;
             accessible-label: row.destination;
             accessible-item-selected: self.current;
@@ -953,41 +954,31 @@ component LogEvents inherits FocusScope {
                     accessible-expandable: true;
                     accessible-expanded: root.opened == index;
                     accessible-action-default => { root.toggle(index); }
-                    background: root.opened == index || (root.has-focus && root.active == index) ? Ink.selected
-                        : hit.has-hover ? Ink.line : transparent;
-                    if index > 0: Divider { y: 0px; x: Metrics.panel-inset; width: parent.width - 2 * self.x; }
+                    background: root.opened == index || (root.has-focus && root.active == index)
+                        ? (Ink.dark ? #ffffff1a : #00000010) : hit.has-hover ? Ink.row-hover : transparent;
+                    if index > 0: Divider { y: 0px; width: parent.width; }
                     HorizontalLayout {
                         padding-left: Metrics.panel-inset;
                         padding-right: Metrics.panel-inset;
                         spacing: Metrics.control-gap;
                         LogCell { text: item.time; width: Metrics.time-column; font-family: root.font; color: Ink.muted; }
-                        Rectangle {
-                            width: Metrics.level-width; height: 24px;
-                            y: (parent.height - self.height)/2;
-                            Rectangle {
-                                x: 0px;
-                                width: min(parent.width, event-title.preferred-width + 36px);
-                                background: item.level == LogLevel.info ? transparent : row.tone.with-alpha(0.10);
-                                border-radius: Metrics.row-radius;
-                                HorizontalLayout {
-                                    padding-left: Metrics.control-gap;
-                                    padding-right: Metrics.control-gap;
-                                    spacing: Metrics.item-gap;
-                                    Image {
-                                        width: 14px; height: self.width; y: (parent.height - self.height)/2;
-                                        colorize: row.tone;
-                                        source: item.level == LogLevel.success ? @image-url("check.svg")
-                                            : item.level == LogLevel.warning ? @image-url("icons/warning.svg")
-                                            : item.label == "Защита" ? @image-url("icons/lock.svg")
-                                            : item.label == "Запуск" ? @image-url("icons/power.svg")
-                                            : item.label == "VPN" ? Symbols.vpn
-                                            : item.label == "Доступ" ? @image-url("icons/vpn.svg")
-                                            : item.label == "DNS" || item.label == "Сеть" ? @image-url("icons/world.svg")
-                                            : item.label == "Маршруты" ? Symbols.routes : @image-url("icons/info.svg");
-                                    }
-                                    event-title := LogCell { text: item.label; color: row.tone; }
-                                }
+                        HorizontalLayout {
+                            width: Metrics.level-width;
+                            padding-left: Metrics.control-gap;
+                            spacing: Metrics.item-gap;
+                            Image {
+                                width: 14px; height: self.width; y: (parent.height - self.height)/2;
+                                colorize: row.tone;
+                                source: item.level == LogLevel.success ? @image-url("check.svg")
+                                    : item.level == LogLevel.warning ? @image-url("icons/warning.svg")
+                                    : item.label == "Защита" ? @image-url("icons/lock.svg")
+                                    : item.label == "Запуск" ? @image-url("icons/power.svg")
+                                    : item.label == "VPN" ? Symbols.vpn
+                                    : item.label == "Доступ" ? @image-url("icons/vpn.svg")
+                                    : item.label == "DNS" || item.label == "Сеть" ? @image-url("icons/world.svg")
+                                    : item.label == "Маршруты" ? Symbols.routes : @image-url("icons/info.svg");
                             }
+                            LogCell { text: item.label; color: row.tone; horizontal-stretch: 1; }
                         }
                         Text {
                             text: item.summary; color: item.level == LogLevel.error ? Ink.error : Ink.title;
@@ -1409,18 +1400,29 @@ component ModalTitle inherits HorizontalLayout {
 }
 
 // The footer stays outside the viewport, including when a service error wraps to many lines.
-component ModalContent inherits ScrollView {
+component ModalContent inherits Rectangle {
     in property <length> limit;
-    // Cupertino insets the viewport by two pixels on each side.
-    height: min(root.limit, body.preferred-height + 4px);
-    content-width: self.visible-width;
-    content-height: body.height;
-    body := VerticalLayout {
-        width: root.visible-width - 20px;
-        height: self.preferred-height;
-        spacing: Metrics.group-gap;
-        @children
+    // Let the overlay scrollbar use the card margin. Fields and footer actions
+    // then share an edge even when a long message starts scrolling.
+    height: min(root.limit, body.preferred-height + Metrics.compact-gap);
+    ScrollView {
+        x: (self.visible-width - self.width) / 2;
+        width: root.width + Metrics.section-inset;
+        content-width: self.visible-width;
+        content-height: body.height;
+        body := VerticalLayout {
+            x: 0px;
+            width: root.width;
+            height: self.preferred-height;
+            spacing: Metrics.group-gap;
+            @children
+        }
     }
+}
+
+component ModalActions inherits HorizontalLayout {
+    alignment: end;
+    spacing: Metrics.control-gap;
 }
 
 export enum TrayState { off, transition, protected, degraded, error }
@@ -1911,6 +1913,7 @@ export struct Mapping { label: string, target: int, choices: [string] }
 export enum Sheet { closed, transfer, add, login, replace, traffic, about, system, report }
 
 export component DesktopWindow inherits Window {
+    MenuTheme { colors: Ink.menu; }
     title: "Коммутатор";
     in property <TrayState> icon-state: TrayState.transition;
     callback bring-forward();
@@ -3959,7 +3962,7 @@ export component DesktopWindow inherits Window {
                 accessible-label: root.dialog-title;
                 dialog-body := VerticalLayout {
                     padding: Metrics.page-inset;
-                    spacing: root.dialog-kind == DialogKind.message ? Metrics.group-gap : Metrics.wide-gap;
+                    spacing: Metrics.group-gap;
                     if root.dialog-kind != DialogKind.message: ModalTitle {
                         title: root.dialog-title;
                         symbol: root.dialog-kind == DialogKind.uninstall ? @image-url("icons/trash.svg")
@@ -3992,17 +3995,15 @@ export component DesktopWindow inherits Window {
                         Hint { text: root.dialog-text; }
                     }
                     Divider {}
-                    HorizontalLayout {
-                        alignment: end;
-                        spacing: Metrics.control-gap;
+                    ModalActions {
                         for index in root.dialog-buttons.length - 1: PrimaryButton {
                             text: root.dialog-buttons[index];
-                            min-width: 88px;
+                            reserved-width: 88px;
                             primary: index == 0 && !root.dialog-destructive;
                             clicked => { root.dialog-chosen(index); }
                         }
                         cancel := PrimaryButton {
-                            min-width: 88px;
+                            reserved-width: 88px;
                             text: root.dialog-buttons[root.dialog-buttons.length - 1];
                             primary: root.dialog-buttons.length == 1 || root.dialog-destructive;
                             clicked => { root.dialog-chosen(root.dialog-buttons.length - 1); }
@@ -4019,12 +4020,14 @@ export component DesktopWindow inherits Window {
         x: 0;
         y: 0;
         width: root.width;
-        height: root.height;
+        height: root.height + page-body.absolute-position.y;
         sheet-keys := FocusScope {
             Rectangle { background: Ink.scrim; }
             capture-key-pressed(event) => {
                 if event.text == Key.Escape {
-                    if root.help-open || !root.busy { root.sheet = Sheet.closed; }
+                    if root.help-open || root.sheet == Sheet.report || root.sheet == Sheet.transfer || !root.busy {
+                        root.sheet = Sheet.closed;
+                    }
                     return accept;
                 }
                 // «Сохранить и применить» from the keyboard, as ⌘S in ProfileEditor.
@@ -4043,13 +4046,12 @@ export component DesktopWindow inherits Window {
                     padding: Metrics.page-inset;
                     spacing: Metrics.group-gap;
                     if root.sheet == Sheet.transfer: VerticalLayout {
-                        spacing: Metrics.control-gap;
+                        spacing: Metrics.group-gap;
                         ModalTitle { title: root.transfer-title; symbol: @image-url("icons/paste.svg"); }
-                        Hint { text: root.transfer-summary; }
-                        ScrollView {
-                            height: max(72px, min(230px,root.height - 366px));
+                        ModalContent {
+                            limit: root.modal-content-limit - 48px;
+                            Hint { text: root.transfer-summary; }
                             VerticalLayout {
-                                width: parent.width - 16px;
                                 spacing: Metrics.control-gap;
                                 alignment: start;
                                 for part[i] in root.mappings: HorizontalLayout {
@@ -4064,8 +4066,8 @@ export component DesktopWindow inherits Window {
                                 }
                             }
                         }
-                        HorizontalLayout {
-                            alignment: end; spacing: Metrics.control-gap;
+                        Divider {}
+                        ModalActions {
                             Button { text: "Отмена"; clicked => { root.sheet = Sheet.closed; } }
                             PrimaryButton { text: "В черновик"; enabled: root.transfer-ready && root.can-edit; clicked => { root.accept-transfer(); } }
                         }
@@ -4073,6 +4075,7 @@ export component DesktopWindow inherits Window {
                     if root.sheet == Sheet.report: VerticalLayout {
                         spacing: Metrics.group-gap;
                         HorizontalLayout {
+                            spacing: Metrics.group-gap;
                             ModalTitle {
                                 title: root.on-windows ? "Отчёт с IP-адресами" : "Отчёт";
                                 symbol: @image-url("icons/report.svg"); horizontal-stretch: 1;
@@ -4089,12 +4092,14 @@ export component DesktopWindow inherits Window {
                             accessible-label: "Отчёт";
                             accessible-value: root.report-text;
                         }
-                        HorizontalLayout {
-                            spacing: Metrics.control-gap;
+                        Divider {}
+                        ModalActions {
+                            alignment: stretch;
                             Hint { text: "Состав отчёта зависит от поиска и числа выбранных записей."; horizontal-stretch: 1; }
                             Button { text: "Закрыть"; clicked => { root.sheet = Sheet.closed; } }
                             PrimaryButton {
                                 text: root.log-copied ? "Скопировано" : "Скопировать";
+                                reserved-width: 120px;
                                 enabled: !root.copying-log;
                                 clicked => { root.copy-log(false); }
                             }
@@ -4131,8 +4136,7 @@ export component DesktopWindow inherits Window {
                             }
                         }
                         Divider {}
-                        HorizontalLayout {
-                            alignment: end;
+                        ModalActions {
                             PrimaryButton { text: "Закрыть"; clicked => { root.sheet = Sheet.closed; } }
                         }
                     }
@@ -4173,9 +4177,7 @@ export component DesktopWindow inherits Window {
                             }
                         }
                         Divider {}
-                        HorizontalLayout {
-                            spacing: Metrics.control-gap;
-                            alignment: end;
+                        ModalActions {
                             if root.busy: BusySpinner { label: "Добавление"; }
                             Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = Sheet.closed; } }
                             add-link := PrimaryButton {
@@ -4203,8 +4205,8 @@ export component DesktopWindow inherits Window {
                             if root.sheet-error != "": ErrorText { text: root.sheet-error; }
                         }
                         Divider {}
-                        HorizontalLayout {
-                            spacing: Metrics.control-gap;
+                        ModalActions {
+                            alignment: stretch;
                             Button { text: "Выбрать файл…"; enabled: root.can-edit; clicked => { root.sheet-error = ""; root.replace-file(root.replace-id); } }
                             Rectangle { horizontal-stretch: 1; }
                             if root.busy: BusySpinner { label: "Сохранение"; }
@@ -4261,9 +4263,7 @@ export component DesktopWindow inherits Window {
                             if root.sheet-error != "": ErrorText { text: root.sheet-error; }
                         }
                         Divider {}
-                        HorizontalLayout {
-                            spacing: Metrics.control-gap;
-                            alignment: end;
+                        ModalActions {
                             if root.busy: BusySpinner { label: "Сохранение"; }
                             Button { text: "Позже"; enabled: !root.busy; clicked => { root.sheet = Sheet.closed; } }
                             save-login := PrimaryButton {
