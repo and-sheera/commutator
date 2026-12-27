@@ -2139,6 +2139,7 @@ export component DesktopWindow inherits Window {
     }
     in property <bool> traffic-supported;
     in property <bool> watching-traffic;
+    changed watching-traffic => { root.schedule-changed(); }
     in property <bool> traffic-busy;
     out property <bool> can-clear-traffic: show-traffic && !traffic-busy && (!on-windows || online) && traffic-count > 0;
     // «Трафик»: the rows shown, how many the client keeps, the search and sorting, the selected
@@ -2265,6 +2266,7 @@ export component DesktopWindow inherits Window {
     in-out property <string> drop-error;
     in property <bool> pinging-batch;
     in-out property <bool> show-traffic;
+    changed show-traffic => { root.schedule-changed(); }
 
     callback toggle-routing(bool);
     callback toggle-direction(string, bool);

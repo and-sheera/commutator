@@ -319,6 +319,10 @@ private final class DesktopBridge {
     // TunnelLog writes local wall time. Keep its original lines intact and only convert
     // each distinct second once while it is in the rolling buffer.
     private var utcStamps: [String: String] = [:]
+    private var datedRevision: UInt64?
+    private lazy var localClock = logClock(.current)
+    private lazy var utcClock = logClock(.gmt)
+
     private func logClock(_ zone: TimeZone) -> DateFormatter {
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")
@@ -329,12 +333,19 @@ private final class DesktopBridge {
 
     private func log() async -> LogData {
         await model.refreshLog()
-        let local = logClock(.current)
-        let utc = logClock(.gmt)
-        let stamps = Set(model.logLines.map { String($0.prefix(19)) })
-        utcStamps = utcStamps.filter { stamps.contains($0.key) }
-        for stamp in stamps where utcStamps[stamp] == nil {
-            if let date = local.date(from: stamp) { utcStamps[stamp] = utc.string(from: date) }
+        let zone = TimeZone.current
+        if localClock.timeZone != zone {
+            localClock.timeZone = zone
+            utcStamps.removeAll()
+            datedRevision = nil
+        }
+        if datedRevision != model.logRevision {
+            let stamps = Set(model.logLines.map { String($0.prefix(19)) })
+            utcStamps = utcStamps.filter { stamps.contains($0.key) }
+            for stamp in stamps where utcStamps[stamp] == nil {
+                if let date = localClock.date(from: stamp) { utcStamps[stamp] = utcClock.string(from: date) }
+            }
+            datedRevision = model.logRevision
         }
         return LogData(summary: model.diagnostics, system: model.diagnosticsSystem, lines: model.logLines, utc: utcStamps)
     }

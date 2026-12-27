@@ -24,31 +24,44 @@ namespace Commutator
         // client gives up after 1.5 s, so calls to it stay sequential within this client.
         private readonly object pipeGate = new object();
         private readonly object snapshotGate = new object();
-        // «Трафик» as the service last sent it: whether it records, and the rows.
-        private volatile Tuple<bool, object[]> trafficShown = Tuple.Create(false, new object[0]);
-        private volatile bool viewingTraffic;
+        // Only snapshotGate publishes or discards the immutable JSON/rows pair.
+        // The reply itself may still be serializing on another worker.
+        private Tuple<string, object[]> trafficCache;
+        private bool watchingTraffic, viewingTraffic;
+        private long trafficSequence;
+#if MIHOMO_TEST
+        internal object CachedTraffic { get { lock (snapshotGate) return trafficCache; } }
+#endif
+
         private object ReadMonitor(bool sampling, bool traffic)
         {
             try
             {
                 // Older services start sampling even on a traffic read. Check the
                 // recording preference cheaply before asking for any rows.
-                if (!sampling && !trafficShown.Item1)
+                if (!sampling && !watchingTraffic)
                 {
                     ReadTraffic(Send("traffic.status"));
-                    if (!trafficShown.Item1) return null;
+                    if (!watchingTraffic) return null;
                 }
                 // Recording already drives the sampling timer. Both views can
                 // share its response without fetching the same counters twice.
-                var reply = Send(traffic && (!sampling || trafficShown.Item1) ? "monitor.traffic" : "monitor.status");
+                var reply = Send(traffic && (!sampling || watchingTraffic) ? "monitor.traffic" : "monitor.status");
                 if (reply.Length != 4 || reply[0] != "monitor") throw new InvalidDataException();
-                var json = Json();
-                trafficShown = Tuple.Create(reply[1] == "1", json.Deserialize<object[]>(reply[3]));
-                return sampling ? json.DeserializeObject(reply[2]) : null;
+                watchingTraffic = reply[1] == "1";
+                if (!traffic || !watchingTraffic || reply[3] == "[]")
+                    trafficCache = null;
+                else if (trafficCache == null || !String.Equals(trafficCache.Item1, reply[3], StringComparison.Ordinal))
+                {
+                    var rows = Json().Deserialize<object[]>(reply[3]);
+                    trafficCache = rows == null || rows.Length == 0 ? null : Tuple.Create(reply[3], rows);
+                }
+                // Counters can change even when no new connections were recorded.
+                return sampling ? Json().DeserializeObject(reply[2]) : null;
             }
             catch (Exception)
             {
-                trafficShown = Tuple.Create(trafficShown.Item1, new object[0]);
+                trafficCache = null;
                 return null;
             }
         }
@@ -274,11 +287,15 @@ namespace Commutator
                         return new ClientReply { quit = true };
                     break;
                 case "set_traffic":
-                    ReadTraffic(Send("traffic.watch", request.enabled ? "1" : "0"));
-                    break;
                 case "clear_traffic":
-                    ReadTraffic(Send("traffic.clear"));
-                    break;
+                    lock (snapshotGate)
+                    {
+                        trafficSequence = Math.Max(trafficSequence, request.seq);
+                        trafficCache = null;
+                        ReadTraffic(request.op == "clear_traffic" ? Send("traffic.clear") :
+                            Send("traffic.watch", request.enabled ? "1" : "0"));
+                        return new ClientReply { state = Snapshot() };
+                    }
                 case "save_routes":
                     Send(Draft(request).Fields("directions.apply.v2"));
                     break;
@@ -1080,6 +1097,9 @@ namespace Commutator
         {
             if (reply.Length < 2 || reply[0] != "traffic" || (reply.Length - 2) % 13 != 0)
                 throw new InvalidDataException();
+            watchingTraffic = reply[1] == "1";
+            trafficCache = null;
+            if (!watchingTraffic || !viewingTraffic || reply.Length == 2) return;
             int own = Process.GetCurrentProcess().Id;
             var entries = new List<object>();
             for (int i = 2; i < reply.Length; i += 13)
@@ -1108,7 +1128,7 @@ namespace Commutator
                     early = reply[i + 12]
                 });
             }
-            trafficShown = Tuple.Create(reply[1] == "1", entries.ToArray());
+            trafficCache = Tuple.Create((string)null, entries.ToArray());
         }
 
         private object Snapshot(bool refreshChecks = false, Request poll = null)
@@ -1117,9 +1137,13 @@ namespace Commutator
             {
                 // Never attach a previous poll's counters to a command or log-only reply.
                 object monitor = null;
-                if (poll != null)
+                // A queued poll can start after a newer view change or clear command.
+                bool current = poll == null || poll.seq == 0 || poll.seq >= trafficSequence;
+                if (poll != null && current)
                 {
+                    trafficSequence = Math.Max(trafficSequence, poll.seq);
                     viewingTraffic = poll.view_traffic;
+                    if (!viewingTraffic) trafficCache = null;
                     if (poll.view_monitor || poll.view_traffic)
                         monitor = ReadMonitor(poll.view_monitor, poll.view_traffic);
                 }
@@ -1129,7 +1153,7 @@ namespace Commutator
                 if (poll != null && poll.op == "poll" && !poll.view_log && !poll.view_traffic && !poll.view_monitor &&
                     poll.tray_since > 0 && poll.tray_since == snapshotSequence && status.SequenceEqual(snapshotStatus))
                     return null;
-                var state = ReadSnapshot(status, refreshChecks, monitor);
+                var state = ReadSnapshot(status, refreshChecks, monitor, current);
                 snapshotSequence = poll == null ? 0 : poll.seq;
                 snapshotStatus = status;
                 return state;
@@ -1141,11 +1165,12 @@ namespace Commutator
             lock (snapshotGate)
             {
                 snapshotSequence = 0;
+                trafficCache = null;
                 overview.Invalidate();
             }
         }
 
-        private object ReadSnapshot(string[] status, bool refreshChecks, object monitor)
+        private object ReadSnapshot(string[] status, bool refreshChecks, object monitor, bool current)
         {
             RoutingHealth health;
             if (status.Length < 4 || (status.Length - 4) % 3 != 0 || !Enum.TryParse(status[2], out health))
@@ -1195,6 +1220,7 @@ namespace Commutator
                 }
             }
             bool running = status[0] != RoutingController.Off, canToggle = status[0] != RoutingController.Stopping;
+            if (!running || !canToggle) trafficCache = null;
             bool automatic = AutomaticChecks();
             string phase = Phase(health);
             bool stable = !running && phase == "off" && protection.Health == "off" ||
@@ -1236,8 +1262,8 @@ namespace Commutator
                 monitor,
                 engine_monitor = true,
                 traffic_supported = true,
-                watching_traffic = trafficShown.Item1,
-                traffic = viewingTraffic ? trafficShown.Item2 : new object[0],
+                watching_traffic = watchingTraffic,
+                traffic = current && trafficCache != null ? trafficCache.Item2 : Array.Empty<object>(),
                 checks_supported = true,
                 auto_checks = automatic,
                 checked_at = checks.Time,

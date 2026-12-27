@@ -206,19 +206,39 @@ impl TrafficEntry {
     }
 
     fn matches(&self, query: &str) -> bool {
-        [
-            self.destination(),
-            self.address.clone(),
-            self.app.clone(),
-            self.process.clone(),
-            self.fake.clone(),
-            self.planned.clone(),
-            self.detail(),
-            self.rule.clone(),
-            self.via.clone(),
-        ]
-        .iter()
-        .any(|field| field.to_lowercase().contains(query))
+        if query.is_empty() {
+            return true;
+        }
+        // The query is already lowercase. Search the stored fields directly on
+        // every keystroke and only format the special labels when necessary.
+        let contains = |field: &str| {
+            if field.is_ascii() {
+                field
+                    .as_bytes()
+                    .windows(query.len())
+                    .any(|part| part.eq_ignore_ascii_case(query.as_bytes()))
+            } else {
+                field.to_lowercase().contains(query)
+            }
+        };
+        let destination = if self.component && self.port == "53" {
+            contains(&self.destination())
+        } else {
+            contains(self.host())
+        };
+        destination
+            || contains(&self.address)
+            || contains(&self.app)
+            || (self.app != self.process && contains(&self.process))
+            || contains(&self.fake)
+            || contains(&self.planned)
+            || contains(&self.rule)
+            || contains(&self.via)
+            || if query.contains(' ') || !self.proto.is_ascii() {
+                contains(&self.detail())
+            } else {
+                contains(&self.port) || contains(&self.proto)
+            }
     }
 }
 
@@ -233,7 +253,7 @@ pub fn traffic_rows(
 ) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     let mut rows: Vec<_> = (0..entries.len())
-        .filter(|&i| query.is_empty() || entries[i].matches(&query))
+        .filter(|&i| entries[i].matches(&query))
         .collect();
     let key = |entry: &TrafficEntry| match column {
         1 => entry.app.to_lowercase(),
@@ -1010,6 +1030,24 @@ mod tests {
         ] {
             assert_eq!(check_route(route), route);
         }
+    }
+
+    #[test]
+    fn traffic_search_matches_rendered_labels_and_keeps_field_boundaries() {
+        let mut row = entry("Работа");
+        row.name = "Mixed.Host".into();
+        row.proto = "tCp".into();
+        row.port = "443".into();
+        let rows = [row];
+        for needle in ["", "miXEd", "рАБОТа", "TCP 443", "443", "17.253"] {
+            assert_eq!(traffic_rows(&rows, needle, -1, false), vec![0], "{needle}");
+        }
+        assert!(traffic_rows(&rows, "host17", -1, false).is_empty());
+        let [mut dns] = rows;
+        dns.port = "53".into();
+        dns.component = true;
+        assert!(dns.matches("dns «работа»"));
+        assert!(!dns.matches("mixed.host"));
     }
 
     #[test]

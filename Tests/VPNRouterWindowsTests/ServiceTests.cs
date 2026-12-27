@@ -7258,12 +7258,14 @@ namespace Commutator
         {
             var monitor = TestMonitor(IndependentDirections());
             bool recording = false;
+            string fail = null;
             var flow = TestFlow(RoutingTrial.Work, "tcp", "lane-0");
             Observe(monitor, flow);
             var sent = new List<string>();
             var client = new DesktopClient(fields =>
             {
                 sent.Add(string.Join("|", fields));
+                if (fields[0] == fail) throw new IOException("Simulated pipe disconnect");
                 switch (fields[0])
                 {
                     case "subscription.agent": return new[] { "agent", "" };
@@ -7318,17 +7320,52 @@ namespace Commutator
             Equal(Guid.Parse(flow.id).ToString("N"), (string)entry["id"]);
             Equal("tcp|private.work.test|Work|False", string.Join("|", entry["proto"], entry["name"],
                 entry["via"], entry["mismatch"]));
+            object previous = client.CachedTraffic;
             sent.Clear();
             state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
                 client.Reply("{\"op\":\"poll\",\"view_traffic\":true,\"view_monitor\":true}"))["state"];
             if (state["monitor"] == null || sent.Contains("monitor.status") || sent.Count(line => line == "monitor.traffic") != 1)
                 throw new Exception("Recording and monitoring must use one response.");
+            if (previous == null || !ReferenceEquals(previous, client.CachedTraffic))
+                throw new Exception("Unchanged traffic was parsed again when monitoring started.");
             client.Reply("{\"op\":\"set_traffic\",\"enabled\":false}");
+            if (client.CachedTraffic != null) throw new Exception("Stopped recording retained private rows.");
             Equal("traffic.watch|0", sent.Last(line => line.StartsWith("traffic.watch", StringComparison.Ordinal)));
             client.Reply("{\"op\":\"clear_traffic\"}");
             Equal("traffic.clear", sent.Last(line => line.StartsWith("traffic.", StringComparison.Ordinal)));
             if (sent.Contains("monitor.status") || sent.Count(line => line == "monitor.traffic") != 1)
                 throw new Exception("Clearing or stopping recording unexpectedly started monitoring.");
+
+            recording = true;
+            Func<int, Dictionary<string, object>> poll = seq =>
+                (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
+                    client.Reply(json.Serialize(new { op = "poll", seq, view_traffic = true })))["state"];
+            poll(1);
+            previous = client.CachedTraffic;
+            // Same row count, different connection. A cache key based on size is insufficient.
+            monitor.Reset(1, true);
+            Observe(monitor, TestFlow("other.test", "tcp", "lane-0"));
+            var changed = (System.Collections.ArrayList)poll(2)["traffic"];
+            Equal("other.test", (string)((Dictionary<string, object>)changed[0])["name"]);
+            if (ReferenceEquals(previous, client.CachedTraffic))
+                throw new Exception("Changing traffic reused stale rows.");
+            client.Reply("{\"op\":\"snapshot\",\"seq\":4,\"view_log\":true}");
+            if (client.CachedTraffic != null) throw new Exception("Leaving traffic retained private rows.");
+            if (((System.Collections.ArrayList)poll(3)["traffic"]).Count != 0 || client.CachedTraffic != null)
+                throw new Exception("A late traffic poll restored rows after leaving the view.");
+            poll(5);
+            client.Reply("{\"op\":\"clear_traffic\",\"seq\":7}");
+            if (client.CachedTraffic != null || ((System.Collections.ArrayList)poll(6)["traffic"]).Count != 0)
+                throw new Exception("Clearing connections retained traffic.");
+            poll(8);
+            fail = "monitor.traffic";
+            if (((System.Collections.ArrayList)poll(9)["traffic"]).Count != 0 || client.CachedTraffic != null)
+                throw new Exception("A failed history read retained traffic.");
+            fail = null;
+            poll(10);
+            fail = "directions.desktop-status";
+            if (poll(11) != null || client.CachedTraffic != null)
+                throw new Exception("Losing the service retained traffic.");
         }
 
         private static void ReportsDiagnosticStateWithoutPrivateNames(string catalog)

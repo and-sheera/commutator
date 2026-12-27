@@ -89,7 +89,10 @@ final class AppModel: ObservableObject {
     /// An operation's failure, next to the connection it was for.
     @Published private(set) var connectionErrors: [UUID: String] = [:]
     @Published private var dismissedError: String?
-    @Published private(set) var logLines: [String] = []
+    @Published private(set) var logLines: [String] = [] {
+        didSet { logRevision &+= 1 }
+    }
+    private(set) var logRevision: UInt64 = 0
     private var logCursor = 0
     @Published private(set) var report: ConnectionReport?
     @Published private(set) var checking = false
@@ -857,6 +860,7 @@ final class AppModel: ObservableObject {
     }
 
     func updateGeneralSettings() {
+        if !settings.watchTraffic { traffic.stop() }
         do {
             try persistSettings()
             configureLoginItem()
@@ -1510,6 +1514,7 @@ final class AppModel: ObservableObject {
                     observeCheckPath()
                 } catch {
                     syncedToDaemon = false
+                    traffic.stop()
                     finishInitialLoad()
                     observedActiveVPN = false
                     probeTask?.cancel()

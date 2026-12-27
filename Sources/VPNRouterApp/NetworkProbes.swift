@@ -302,9 +302,11 @@ final class TrafficMonitor: ObservableObject {
     private let limit = 1000
     private let lookup: @Sendable ([String]) async -> [String: String]
     private var poller: Task<Void, Never>?
+    private var generation: UInt64 = 0
     private var tunnels: [String: String] = [:]
-    /// PTR names by address, "" while asked or when there is none.
+    /// PTR names by address, "" when there is none.
     private var reverse: [String: String] = [:]
+    private var pendingNames = Set<String>()
     /// Whether what no rule claims had its tunnel when a sample came in.
     private var ready = false
     private var firstSample = true
@@ -314,6 +316,7 @@ final class TrafficMonitor: ObservableObject {
     /// Records while routing is on, since only then is «через что» a question,
     /// and the user has switched recording on.
     func follow(_ status: RouterStatus, directions: [Direction], recording: Bool) {
+        guard recording && status.desiredEnabled else { stop(); return }
         // Remembered rather than replaced: a poll that lands mid-reconnect has
         // no interface name, and forgetting ours then labelled our own flows
         // as some other program's tunnel.
@@ -330,10 +333,20 @@ final class TrafficMonitor: ObservableObject {
         for index in entries.indices where entries[index].via.hasPrefix("Чужой") {
             if let label = tunnels[entries[index].flow.interface] { entries[index].via = label }
         }
-        status.desiredEnabled && recording ? start() : stop()
+        start()
     }
 
-    func clear() { entries.removeAll() }
+    func clear() {
+        discardPending()
+        entries.removeAll()
+    }
+
+    // A clear keeps the running poller's deduplication history, but no earlier
+    // process output, XPC lookup or queued PTR reply may repopulate the list.
+    private func discardPending() {
+        generation &+= 1
+        pendingNames.removeAll()
+    }
 
     private func start() {
         guard poller == nil else { return }
@@ -346,6 +359,7 @@ final class TrafficMonitor: ObservableObject {
         poller = Task.detached { [weak self] in
             var lastSeen: [String: Date] = [:]
             while !Task.isCancelled {
+                guard let generation = await self?.generation, !Task.isCancelled else { return }
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
                 process.arguments = ["-L", "1", "-n", "-x", "-J", "interface,state"]
@@ -355,6 +369,7 @@ final class TrafficMonitor: ObservableObject {
                 guard (try? process.run()) != nil else { return }
                 let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 process.waitUntilExit()
+                guard !Task.isCancelled else { return }
                 var owner = TrafficOwner(app: "?", process: "?", pid: 0)
                 var batch: [(TrafficOwner, ObservedFlow)] = []
                 let now = Date()
@@ -373,15 +388,17 @@ final class TrafficMonitor: ObservableObject {
                     batch.append((owner, flow))
                 }
                 if lastSeen.count > 10_000 { lastSeen = lastSeen.filter { now.timeIntervalSince($0.value) < 300 } }
-                if !batch.isEmpty { await self?.record(batch) }
+                if !batch.isEmpty { await self?.record(batch, generation: generation) }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
     }
 
-    private func stop() {
+    func stop() {
+        guard poller != nil else { return }
         poller?.cancel()
         poller = nil
+        discardPending()
         tunnels.removeAll()
     }
 
@@ -395,7 +412,8 @@ final class TrafficMonitor: ObservableObject {
         return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
-    private func record(_ batch: [(TrafficOwner, ObservedFlow)]) async {
+    private func record(_ batch: [(TrafficOwner, ObservedFlow)], generation: UInt64) async {
+        guard generation == self.generation else { return }
         let now = Date()
         // Seen before the tunnel was up, it was opened before it could take it;
         // seen in the first sample, it was open before recording began.
@@ -413,6 +431,7 @@ final class TrafficMonitor: ObservableObject {
             return TrafficEntry(time: now, owner: owner, flow: flow, via: via, early: via.hasPrefix("Напрямую") ? early : nil)
         }
         let names = await lookup(Array(Set(fresh.map(\.flow.address))))
+        guard generation == self.generation else { return }
         for index in fresh.indices {
             let address = fresh[index].flow.address
             if let name = names[address] {
@@ -431,17 +450,19 @@ final class TrafficMonitor: ObservableObject {
         // ponytail: dropped wholesale at the cap, like the daemon's names.
         if reverse.count > 5000 { reverse.removeAll() }
         for address in Set(fresh.filter { $0.name == nil }.map(\.flow.address)) where reverse[address] == nil {
-            reverse[address] = ""
+            guard pendingNames.insert(address).inserted else { continue }
             DispatchQueue.global().async {
                 let name = HostResolver.name(address)
-                Task { @MainActor [weak self] in self?.named(address, name) }
+                Task { @MainActor [weak self] in self?.named(address, name, generation: generation) }
             }
         }
     }
 
-    private func named(_ address: String, _ name: String?) {
+    private func named(_ address: String, _ name: String?, generation: UInt64) {
+        guard generation == self.generation else { return }
+        pendingNames.remove(address)
+        reverse[address] = name ?? ""
         guard let name else { return }
-        reverse[address] = name
         for index in entries.indices where entries[index].flow.address == address && entries[index].name == nil {
             entries[index].name = name
             entries[index].nameSource = .reverse

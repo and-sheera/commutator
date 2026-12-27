@@ -53,7 +53,7 @@ impl Status {
         changes.next().is_none().then_some(first)
     }
 
-    pub fn from_snapshot(state: &Snapshot, log: &LogData) -> Self {
+    pub fn from_snapshot(state: &Snapshot, log: &mut LogData) -> Self {
         use LogLevel::*;
         let recovering = state.recovering_after_sleep();
         let (heading, level) = match state.phase {
@@ -177,8 +177,8 @@ impl Status {
                 .iter()
                 .map(|r| (r.id.clone(), r.name.clone()))
                 .collect(),
-            utc: log.utc.clone(),
-            startup_dns: log.startup_dns.clone(),
+            utc: std::mem::take(&mut log.utc),
+            startup_dns: std::mem::take(&mut log.startup_dns),
         }
     }
 

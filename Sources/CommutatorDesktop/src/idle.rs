@@ -18,7 +18,12 @@ pub(super) struct Polls {
 impl Polls {
     fn schedule(&self, w: &DesktopWindow) {
         let background = w.get_in_background() || !w.window().is_visible();
-        let live = !w.get_monitor_open() || w.get_monitor_active();
+        let live = w.get_monitor_active()
+            || if w.get_show_traffic() {
+                w.get_watching_traffic() && w.get_running()
+            } else {
+                !w.get_monitor_open()
+            };
         let seconds = if !background && diagnostics_visible(w) && live {
             1
         } else if background
@@ -133,6 +138,21 @@ mod tests {
         settle();
         assert_eq!(polls.timer.interval(), Duration::from_secs(1));
         w.set_show_monitor(false);
+        w.set_show_traffic(true);
+        settle();
+        assert_eq!(polls.timer.interval(), Duration::from_secs(1));
+        w.set_monitoring(false);
+        settle();
+        assert_eq!(polls.timer.interval(), Duration::from_secs(3));
+        w.set_watching_traffic(true);
+        settle();
+        assert_eq!(polls.timer.interval(), Duration::from_secs(1));
+        w.set_watching_traffic(false);
+        settle();
+        assert_eq!(polls.timer.interval(), Duration::from_secs(3));
+        w.set_show_traffic(false);
+        settle();
+        assert_eq!(polls.timer.interval(), Duration::from_secs(1));
         w.set_running(false);
         settle();
         w.set_in_background(true);

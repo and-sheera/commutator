@@ -326,7 +326,7 @@ impl ProfileData {
 }
 
 impl ProfileData {
-    fn into_vpn(self, clock: Clock) -> Vpn {
+    fn as_vpn(&self, clock: Clock) -> Vpn {
         let pushed = self.server_rules.as_ref();
         let server_rules = ServerRules {
             pushed: pushed.is_some(),
@@ -351,27 +351,18 @@ impl ProfileData {
         };
         Vpn {
             server_rules,
-            ..Vpn::from(self)
-        }
-    }
-}
-
-impl From<ProfileData> for Vpn {
-    fn from(vpn: ProfileData) -> Self {
-        Self {
-            id: vpn.id.into(),
-            name: if vpn.unavailable {
-                format!("{} · Недоступен", vpn.name).into()
+            id: self.id.as_str().into(),
+            name: if self.unavailable {
+                format!("{} · Недоступен", self.name).into()
             } else {
-                vpn.name.into()
+                self.name.as_str().into()
             },
-            detail: vpn.detail.into(),
-            editable: vpn.editable,
-            subscription: vpn.subscription,
-            kind: vpn.kind.into(),
-            parent: vpn.parent.into(),
-            default_target: vpn.default_target.into(),
-            server_rules: ServerRules::default(),
+            detail: self.detail.as_str().into(),
+            editable: self.editable,
+            subscription: self.subscription,
+            kind: self.kind.as_str().into(),
+            parent: self.parent.as_str().into(),
+            default_target: self.default_target.as_str().into(),
             ..Vpn::default()
         }
     }
@@ -1135,6 +1126,7 @@ struct Shell {
     keep_draft: Cell<bool>,
     /// The saved VPNs and every choice of a direction, as the client last sent them.
     vpns: RefCell<Vec<ProfileData>>,
+    server_rows_dirty: Cell<bool>,
     choice_data: RefCell<Vec<ProfileData>>,
     pings: RefCell<Pings>,
     clock: Cell<Clock>,
@@ -1379,6 +1371,7 @@ impl Shell {
             after_save: Cell::default(),
             keep_draft: Cell::default(),
             vpns: RefCell::default(),
+            server_rows_dirty: Cell::new(true),
             choice_data: RefCell::default(),
             pings: RefCell::default(),
             clock: Cell::default(),
@@ -1705,11 +1698,14 @@ impl Shell {
         let pings = self.pings.borrow();
         let errors = self.vpn_errors.borrow();
         let batch = pings.ping_batch.as_ref();
+        let profiles = window.get_profiles();
+        let rebuild_servers = self.server_rows_dirty.replace(false);
         let vpns = self
             .vpns
             .borrow()
             .iter()
-            .map(|data| {
+            .enumerate()
+            .map(|(index, data)| {
                 let routes = self.profile_routes(window, &data.id);
                 let names = routes
                     .iter()
@@ -1726,20 +1722,27 @@ impl Shell {
                     || pending
                         .iter()
                         .any(|sent| sent.vpn.as_ref() == Some(&data.id));
-                let servers = data
-                    .servers
-                    .iter()
-                    .map(|server| ServerLine {
-                        name: server.name.clone().into(),
-                        value: format!(
-                            "{} · {}",
-                            server.protocol,
-                            pings.view(server.ping.as_ref()).text
-                        )
-                        .trim_start_matches(" · ")
-                        .into(),
-                    })
-                    .collect::<Vec<_>>();
+                // Subscription counters, busy states and expiry labels can change on each
+                // poll. Only the server list and ping results affect these nested rows.
+                let servers = if !rebuild_servers
+                    && let Some(old) = profiles.row_data(index)
+                    && old.id == data.id.as_str()
+                {
+                    old.servers
+                } else {
+                    model(data.servers.iter().map(|server| {
+                        ServerLine {
+                            name: server.name.as_str().into(),
+                            value: format!(
+                                "{} · {}",
+                                server.protocol,
+                                pings.view(server.ping.as_ref()).text
+                            )
+                            .trim_start_matches(" · ")
+                            .into(),
+                        }
+                    }))
+                };
                 Vpn {
                     users: view::users(&names).into(),
                     route_name: match routes.as_slice() {
@@ -1770,7 +1773,7 @@ impl Shell {
                         .map(|batch| format!("Проверено {} из {}", batch.done, batch.total))
                         .unwrap_or_default()
                         .into(),
-                    servers: model(servers),
+                    servers,
                     sub_status: subscription.status.into(),
                     sub_expiry: subscription.expiry.into(),
                     sub_expiry_soon: subscription.expiry_soon,
@@ -1795,11 +1798,10 @@ impl Shell {
                             &data.error
                         })
                         .into(),
-                    ..data.clone().into_vpn(clock)
+                    ..data.as_vpn(clock)
                 }
             })
             .collect::<Vec<_>>();
-        let profiles = window.get_profiles();
         // A new model destroys the focused editor. Reuse rows only for the same
         // profile IDs, so a different VPN never inherits a typed password.
         if profiles.row_count() != vpns.len()
@@ -1815,7 +1817,7 @@ impl Shell {
                 if old.remotes.iter().eq(new.remotes.iter()) {
                     new.remotes = old.remotes.clone();
                 }
-                if old.servers.iter().eq(new.servers.iter()) {
+                if old.servers != new.servers && old.servers.iter().eq(new.servers.iter()) {
                     new.servers = old.servers.clone();
                 }
                 if old != new {
@@ -2418,6 +2420,7 @@ impl Shell {
             && let Some(profile) = self.vpns.borrow_mut().iter_mut().find(|vpn| vpn.id == *id)
         {
             *profile = updated;
+            self.server_rows_dirty.set(true);
         }
         let exit = match (self.exit_progress.get(), operation) {
             (ExitProgress::AwaitingReply, "set_routing") | (ExitProgress::Stopping, "poll") => {
@@ -2466,7 +2469,7 @@ impl Shell {
                 independent || state.protection_mode() == ProtectionMode::Mihomo,
             );
             window.set_protection_unknown(state.protection_mode() == ProtectionMode::Unknown);
-            if let Some(log) = &reply.log {
+            if let Some(log) = &mut reply.log {
                 let status = log::Status::from_snapshot(&state, log);
                 if *self.log_status.borrow() != status {
                     self.log_filter.take();
@@ -2624,9 +2627,13 @@ impl Shell {
             if window.get_on_windows() && state.running {
                 pings.disable_active_servers(&state.routes, &state.profiles, &state.choices);
             }
-            self.vpns.replace(state.profiles);
+            if *self.vpns.borrow() != state.profiles {
+                self.vpns.replace(state.profiles);
+                self.server_rows_dirty.set(true);
+            }
             if *self.pings.borrow() != pings {
                 self.pings.replace(pings);
+                self.server_rows_dirty.set(true);
             }
             // A subscription can contain hundreds of servers. Their labels only
             // depend on the catalog and the local date of the OpenVPN PUSH.
@@ -2640,8 +2647,7 @@ impl Shell {
                     .choice_data
                     .borrow()
                     .iter()
-                    .cloned()
-                    .map(|vpn| vpn.into_vpn(clock))
+                    .map(|vpn| vpn.as_vpn(clock))
                     .collect::<Vec<_>>();
                 if !window.get_choices().iter().eq(choices.iter().cloned()) {
                     window.set_vpn_choices(model(
@@ -3852,6 +3858,8 @@ fn diagnostic_request(window: &DesktopWindow, operation: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    mod performance;
+
     use super::*;
     use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
     use slint::platform::{Key, WindowEvent};
@@ -5373,6 +5381,26 @@ mod tests {
                 .find(|vpn| vpn.id == id)
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn subscription_server_rows_follow_pings_and_profile_replacements() {
+        let mut snapshot = state(true, json!([]));
+        snapshot["profiles"][0]["servers"] = json!([{"name":"First","protocol":"VLESS","ping":{"key":"s:443","host":"s","port":443}}]);
+        let h = Harness::new(snapshot.clone());
+        let servers = || h.window.get_profiles().row_data(0).unwrap().servers;
+        let first = servers();
+        h.reply("poll", json!({"state":snapshot}));
+        assert!(servers() == first);
+        snapshot["pings"] = json!({"s:443": 17});
+        h.reply("poll", json!({"state":snapshot}));
+        assert_eq!(servers().row_data(0).unwrap().value, "VLESS · 17 мс");
+        snapshot["profiles"][0]["servers"][0]["name"] = json!("Second");
+        h.reply("poll", json!({"state":snapshot}));
+        assert_eq!(servers().row_data(0).unwrap().name, "Second");
+        snapshot["profiles"][0]["servers"] = json!([]);
+        h.reply("poll", json!({"state":snapshot}));
+        assert_eq!(servers().row_count(), 0);
     }
 
     #[test]
