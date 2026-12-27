@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import VPNRouterCore
 
@@ -13,21 +14,23 @@ private extension Color {
 struct PanelPalette {
     let scheme: ColorScheme
     private var dark: Bool { scheme == .dark }
-    var canvas: Color { Color(panelRGB: dark ? 0x101b20 : 0xf2f5f6) }
-    var card: Color { Color(panelRGB: dark ? 0x18282e : 0xffffff) }
-    var title: Color { Color(panelRGB: dark ? 0xedf8fb : 0x11262d) }
-    var muted: Color { Color(panelRGB: dark ? 0xa8bec6 : 0x52666e) }
-    var accent: Color { Color(panelRGB: dark ? 0x7ee3cd : 0x006e62) }
-    var toggle: Color { Color(panelRGB: dark ? 0x169b8b : 0x078477) }
-    var work: Color { Color(panelRGB: dark ? 0x71d9ce : 0x147877) }
-    var direct: Color { Color(panelRGB: dark ? 0x97c5eb : 0x3b739f) }
-    var personal: Color { Color(panelRGB: dark ? 0xc3a2ff : 0x7b5fac) }
-    var warning: Color { Color(panelRGB: dark ? 0xffbd66 : 0xa75403) }
-    var error: Color { Color(panelRGB: dark ? 0xff8c94 : 0xc13845) }
+    var canvas: Color { Color(panelRGB: dark ? 0x242426 : 0xfafafa) }
+    var card: Color { Color(panelRGB: dark ? 0x2e2e31 : 0xffffff) }
+    var title: Color { Color(panelRGB: dark ? 0xf2f4f6 : 0x1d1d1f) }
+    var muted: Color { Color(panelRGB: dark ? 0xb3b9c3 : 0x626268) }
+    var accent: Color { Color(nsColor: .controlAccentColor) }
+    var work: Color { Color(panelRGB: dark ? 0x68d6c6 : 0x137874) }
+    var direct: Color { Color(panelRGB: dark ? 0x86c1fc : 0x346ca2) }
+    var personal: Color { Color(panelRGB: dark ? 0xc4a4fd : 0x7954ac) }
+    var success: Color { Color(panelRGB: dark ? 0x63dbae : 0x0a7751) }
+    var warning: Color { Color(panelRGB: dark ? 0xffbd6d : 0x995000) }
+    var error: Color { Color(panelRGB: dark ? 0xff8c90 : 0xbf313c) }
 }
 
 /// Shared by the native menu extra and the Slint window's AppKit popover.
 struct MenuStatusBanner<Control: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: PanelPalette { PanelPalette(scheme: colorScheme) }
     let protection: ProtectionState
     let headline: String
     let summary: String
@@ -37,15 +40,16 @@ struct MenuStatusBanner<Control: View>: View {
     // Same silhouette and five glyphs as the main window, including at small sizes.
     private var mark: (symbol: String, tint: Color) {
         switch protection {
-        case .protected: ("checkmark", Color(panelRGB: 0x38d5b3))
-        case .degraded: ("exclamationmark", Color(panelRGB: 0xeea313))
-        case .starting: ("ellipsis", Color(panelRGB: 0x1479da))
-        case .error: ("xmark", Color(panelRGB: 0xd63942))
-        case .off: ("minus", Color(panelRGB: 0x748094))
+        case .protected: ("checkmark", palette.success)
+        case .degraded: ("exclamationmark", palette.warning)
+        case .starting: ("ellipsis", palette.direct)
+        case .error: ("xmark", palette.error)
+        case .off: ("minus", palette.muted)
         }
     }
 
     var body: some View {
+        let tone = startup ? palette.accent : mark.tint
         HStack(spacing: 10) {
             Group {
                 if startup {
@@ -57,20 +61,19 @@ struct MenuStatusBanner<Control: View>: View {
                         .overlay {
                             Image(systemName: mark.symbol)
                                 .font(.system(size: 13, weight: .heavy))
-                                .foregroundStyle(protection == .protected || protection == .degraded
-                                                 ? Color(panelRGB: 0x0c3b39) : Color.white)
+                                .foregroundStyle(palette.card)
                                 .offset(y: -1)
                         }
                 }
             }
             .frame(width: 38, height: 38)
-            .background(.white.opacity(0.05), in: Circle())
-            .overlay { Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1) }
+            .background(tone.opacity(colorScheme == .dark ? 0.16 : 0.085), in: Circle())
+            .overlay { Circle().strokeBorder(tone.opacity(0.22), lineWidth: 1) }
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(headline).font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color(panelRGB: 0xf3fffd))
-                Text(summary).font(.callout).foregroundStyle(Color(panelRGB: 0xbbd4db))
+                    .foregroundStyle(palette.title)
+                Text(summary).font(.callout).foregroundStyle(palette.muted)
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -81,18 +84,18 @@ struct MenuStatusBanner<Control: View>: View {
         .padding(.bottom, 24)
         .frame(minHeight: 108)
         .background(alignment: .bottomTrailing) {
-            Image("orbit")
-                .resizable()
+            // The globe is opaque inside. Use luminance so its dots survive tinting.
+            LinearGradient(colors: [.clear, palette.accent, palette.accent], startPoint: .top, endPoint: .bottom)
+                .mask { Image("orbit").resizable().luminanceToAlpha() }
                 .frame(width: 165, height: 35)
-                .mask(LinearGradient(colors: [.clear, .black, .black], startPoint: .top, endPoint: .bottom))
-                .opacity(protection == .off || protection == .error || protection == .degraded ? 0.38 : 1)
+                .opacity(protection == .off || protection == .error ? 0.42 : 1)
                 .accessibilityHidden(true)
         }
-        .background(LinearGradient(colors: [Color(panelRGB: 0x142731), Color(panelRGB: 0x12353f)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing))
-        // The banner stays dark even in light mode. Keep the system spinner and switch legible.
-        .environment(\.colorScheme, .dark)
-        .tint(Color(panelRGB: 0x169b8b))
+        .background(LinearGradient(
+            colors: [palette.accent.opacity(0.04), palette.accent.opacity(colorScheme == .dark ? 0.12 : 0.10)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        ))
+        .background(palette.card)
     }
 }
 

@@ -38,6 +38,7 @@ var
 begin
   Progress := UninstallProgressForm;
   Progress.ProgressBar.Style := npbstMarquee;
+  InitializeAppearance;
   StyleWizardText(Progress.PageNameLabel, True);
   StyleWizardText(Progress.PageDescriptionLabel, False);
   StyleWizardText(Progress.StatusLabel, False);

@@ -15,6 +15,7 @@ use slint::{ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, Time
 
 slint::include_modules!();
 
+mod appearance;
 mod help;
 mod idle;
 mod link;
@@ -29,6 +30,8 @@ mod routes;
 #[cfg(windows)]
 mod taskbar;
 mod view;
+#[cfg(windows)]
+mod windows_accent;
 pub use notice::Notice;
 
 pub use link::Link;
@@ -3648,6 +3651,8 @@ pub fn run<T>(
     listen: impl FnOnce(Box<dyn Fn(Activation) + Send>) -> std::io::Result<T>,
 ) -> Result<(), slint::PlatformError> {
     let window = DesktopWindow::new()?;
+    let ink = window.global::<Ink>();
+    ink.set_orbit(appearance::orbit_mask(ink.get_orbit()));
     if cfg!(windows) {
         window.set_log_size((LOG_SIZES.len() - 1) as i32);
         window.set_report_full(true);
@@ -3671,7 +3676,13 @@ pub fn run<T>(
         window.window().on_winit_window_event(move |_, event| {
             if let Some(window) = weak.upgrade() {
                 match event {
-                    Winit::Focused(true) => window.set_in_background(false),
+                    Winit::Focused(true) => {
+                        appearance::refresh();
+                        window.set_in_background(false);
+                    }
+                    Winit::ThemeChanged(_) => {
+                        let _ = slint::invoke_from_event_loop(appearance::refresh);
+                    }
                     Winit::Resized(_) => {
                         if let Some(minimized) = window
                             .window()
@@ -3794,6 +3805,10 @@ pub fn run<T>(
     window.show()?;
     #[cfg(not(target_os = "macos"))]
     tray.show()?;
+    #[cfg(windows)]
+    let _accent = windows_accent::subscribe();
+    appearance::refresh();
+    let _ = slint::invoke_from_event_loop(appearance::refresh);
     dispatch(&window, &tx, json!({"op":"snapshot"}));
     window.invoke_desktop_changed();
     // On Mac, AppKit owns the only visible tray item. Closing a window still leaves it alive.

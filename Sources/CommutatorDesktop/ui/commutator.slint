@@ -169,7 +169,7 @@ component OrbitCheckBox inherits ToggleControl {
                 : root.pressed ? Ink.action.with-alpha(0.22) : root.hovered ? Ink.line : transparent;
             if root.checked: Image {
                 width: parent.width - 6px; height: self.width;
-                source: @image-url("check.svg"); colorize: white;
+                source: @image-url("check.svg"); colorize: Ink.on-action;
             }
             if root.focused: Rectangle {
                 width: parent.width + 6px; height: self.width; border-radius: 6px;
@@ -185,27 +185,24 @@ component OrbitCheckBox inherits ToggleControl {
 }
 
 component OrbitSwitch inherits ToggleControl {
-    in property <bool> on-dark;
     accessible-role: switch;
     width: Ink.windows ? 38px : 36px;
     height: 20px;
     border-radius: self.height / 2;
     border-width: self.checked ? 0px : 1px;
-    border-color: on-dark ? Ink.rail-muted : Ink.muted;
-    background: self.checked ? (on-dark ? #38d5b3 : Ink.action)
-        : on-dark ? Ink.rail-line : Ink.line;
+    border-color: Ink.muted;
+    background: self.checked ? Ink.action : Ink.line;
     if root.focused: Rectangle {
         width: parent.width + 6px; height: parent.height + 6px;
         border-width: 1px; border-radius: self.height / 2;
-        border-color: root.on-dark ? Ink.rail-text : Ink.accent;
+        border-color: Ink.accent;
     }
     Rectangle {
         height: root.hovered ? 16px : 14px;
         width: root.pressed ? 18px : self.height;
         border-radius: self.height / 2;
         x: root.checked ? parent.width - self.width - 3px : 3px;
-        background: root.checked ? (root.on-dark ? Ink.rail : white)
-            : root.on-dark ? Ink.rail-title : Ink.muted;
+        background: root.checked ? Ink.on-action : Ink.muted;
         animate x { duration: 110ms; easing: ease-out; }
     }
 }
@@ -782,7 +779,7 @@ component DirectionIcon inherits IconDisc {
 }
 
 component DotAccent inherits Rectangle {
-    in property <color> tint: Ink.work;
+    in property <color> tint: Ink.accent;
     height: 24px;
     for strength[index] in [0.12, 0.18, 0.3, 0.5, 0.8]: Rectangle {
         width: 4px; height: self.width; border-radius: self.width / 2;
@@ -854,7 +851,7 @@ component SpeedChart inherits Rectangle {
         x: i * root.step; width: root.step; height: parent.height;
         private property <bool> connected: point.measured && i + 1 < root.samples.length && root.samples[i + 1].measured;
         for up in [false, true]: segment := Rectangle {
-            private property <color> tone: up ? Ink.direct : Ink.accent;
+            private property <color> tone: up ? Ink.upload : Ink.download;
             private property <length> start: 3px + (self.height - 6px) * (1 - (up ? point.up : point.down));
             private property <length> end: 3px + (self.height - 6px) * (1 - (up ? root.samples[i + 1].up : root.samples[i + 1].down));
             if parent.connected: Path {
@@ -1427,13 +1424,28 @@ component ModalContent inherits ScrollView {
 export enum TrayState { off, transition, protected, degraded, error }
 export enum DialogKind { message, notes, update, uninstall }
 
-// Match the five marks used by the Windows tray and taskbar.
-component ProtectionMark inherits Image {
+// Same geometry as the tray SVGs, with foreground contrast for the current surface.
+component ProtectionMark inherits Rectangle {
     in property <TrayState> state;
-    source: state == TrayState.protected ? @image-url("tray-on.svg")
-        : state == TrayState.off ? @image-url("tray-off.svg")
-        : state == TrayState.degraded ? @image-url("tray-degraded.svg")
-        : state == TrayState.error ? @image-url("tray-unavailable.svg") : @image-url("tray-transition.svg");
+    pure function tone(value: TrayState) -> color {
+        return value == TrayState.protected ? Ink.success : value == TrayState.degraded ? Ink.warning
+            : value == TrayState.error ? Ink.error : value == TrayState.transition ? Ink.direct : Ink.muted;
+    }
+    Path {
+        width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
+        commands: "M8 .7Q11 2.2 15.3 2.6V7Q15.3 12.6 8 15.4Q.7 12.6.7 7V2.6Q5 2.2 8 .7Z";
+        fill: root.tone(root.state);
+    }
+    Path {
+        width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
+        stroke: Ink.card; stroke-width: parent.width * 0.13;
+        stroke-line-cap: round; stroke-line-join: round;
+        commands: root.state == TrayState.protected ? "M4.6 7.5l2.5 2.6 4.7-5"
+            : root.state == TrayState.off ? "M4.9 7.7h6.2"
+            : root.state == TrayState.degraded ? "M8 4.7v3.7M8 11.1v.05"
+            : root.state == TrayState.error ? "M5.35 5.1l5.3 5.3M5.35 10.4l5.3-5.3"
+            : "M4.75 7.7h.02M8 7.7h.02M11.25 7.7h.02";
+    }
 }
 
 // The overview and the flyout share a readout. Only the flyout puts a switch here.
@@ -1458,7 +1470,7 @@ component StatusBanner inherits Rectangle {
     background: Ink.banner;
     border-radius: flyout ? 0px : Metrics.banner-radius;
     border-width: flyout ? 0px : 1px;
-    border-color: #2a4951;
+    border-color: Ink.banner-line;
     clip: true;
     // Reserve two lines in the overview and three in the flyout. Longer warnings can still wrap.
     min-height: max(flyout ? 108px : small ? 80px : 92px, copy.preferred-height + (flyout ? 34px : 14px));
@@ -1483,21 +1495,23 @@ component StatusBanner inherits Rectangle {
             height: self.width;
             y: (parent.height - self.height - parent.padding-bottom) / 2;
             border-radius: self.width / 2;
-            background: #ffffff0b;
-            border-width: 1px; border-color: #ffffff24;
+            private property <color> tone: root.startup ? Ink.accent : root.state == TrayState.protected ? Ink.success
+                : root.state == TrayState.degraded ? Ink.warning : root.state == TrayState.error ? Ink.error : Ink.muted;
+            background: Ink.halo(tone);
+            border-width: 1px; border-color: tone.with-alpha(0.22);
             if !root.startup: ProtectionMark {
                 state: root.state; width: parent.width * 0.69; height: self.width;
             }
             if root.startup: Rectangle {
                 width: parent.width * 0.69; height: self.width;
                 border-radius: self.width / 2;
-                background: Ink.rail-text;
+                background: Ink.action;
                 accessible-role: progress-indicator;
                 accessible-label: "Подключение";
                 // Animate the endpoints: the software renderer ignores rotation on paths.
                 arc := Path {
                     width: parent.width * 0.55; height: self.width; viewbox-width: 24; viewbox-height: 24;
-                    stroke: Ink.rail; stroke-width: 2.5px; stroke-line-cap: round;
+                    stroke: Ink.on-action; stroke-width: 2.5px; stroke-line-cap: round;
                     private property <angle> angle: (mod(animation-tick(), 1.2s) / 1.2s) * 360deg;
                     MoveTo { x: 12 + 10 * cos(arc.angle); y: 12 + 10 * sin(arc.angle); }
                     ArcTo {
@@ -1512,21 +1526,21 @@ component StatusBanner inherits Rectangle {
             alignment: center;
             spacing: Metrics.caption-gap;
             Heading {
-                text: root.headline; color: Ink.banner-title;
+                text: root.headline; color: Ink.title;
                 font-size: root.flyout ? Metrics.heading-size : root.small || root.action || root.long-summary ? Metrics.path-size : 20px;
                 wrap: word-wrap;
             }
-            if root.warning != "": Hint { text: root.warning; color: #ffb1b1; }
+            if root.warning != "": Hint { text: root.warning; color: Ink.error; }
             if root.summary != "": Hint {
                 text: root.summary;
-                color: Ink.banner-muted;
+                color: Ink.muted;
                 font-size: root.small ? 12px : Metrics.secondary-size;
             }
         }
         @children
     }
     if diagnostics: InlineAction {
-        label: "Открыть диагностику"; caption: "Диагностика ›"; link: true; tint: Ink.rail-text;
+        label: "Открыть диагностику"; caption: "Диагностика ›"; link: true; tint: Ink.accent;
         width: self.preferred-width; height: 24px;
         x: parent.width - self.width - root.inset;
         y: parent.height - self.height - Metrics.compact-gap;
@@ -1578,12 +1592,12 @@ component LaneLine inherits HorizontalLayout {
     LogCell {
         width: root.rate-width;
         text: root.header ? "↓ Приём" : root.lane.down;
-        color: root.header ? Ink.accent : Ink.title;
+        color: root.header ? Ink.download : Ink.title;
     }
     LogCell {
         width: root.rate-width;
         text: root.header ? "↑ Отправка" : root.lane.up;
-        color: root.header ? Ink.direct : Ink.title;
+        color: root.header ? Ink.upload : Ink.title;
     }
     Rectangle {
         width: root.compact ? 48px : 58px;
@@ -1646,7 +1660,7 @@ component RoutingControl inherits Rectangle {
         Tooltip { text: @markdown("\{root.description}"); }
     }
     title := Heading {
-        text: "VPN"; font-size: Metrics.body-size; color: Ink.rail-title;
+        text: "VPN"; font-size: Metrics.body-size; color: Ink.title;
         x: root.compact ? (parent.width - self.width) / 2 : indicator.x + indicator.width + Metrics.control-gap;
         y: root.compact ? indicator.y + indicator.height + Metrics.tight-gap : indicator.y + (indicator.height - self.height) / 2;
         Tooltip { text: @markdown("\{root.description}"); }
@@ -1655,10 +1669,9 @@ component RoutingControl inherits Rectangle {
         x: title.x; width: parent.width - self.x;
         y: title.y + title.height + Metrics.caption-gap;
         text: root.status;
-        color: root.state == TrayState.error ? #ff9a9f : root.state == TrayState.degraded ? #ffbd66 : Ink.rail-muted;
+        color: root.state == TrayState.error ? Ink.error : root.state == TrayState.degraded ? Ink.warning : Ink.muted;
     }
     if root.configured: SnapshotSwitch {
-        on-dark: true;
         x: root.compact ? (parent.width - self.width) / 2 : parent.width - root.inset - self.width;
         y: root.compact ? parent.height - self.height - Metrics.compact-gap : indicator.y + (indicator.height - self.height) / 2;
         accessible-label: "Маршрутизация VPN";
@@ -1773,7 +1786,6 @@ export component TrayPanel inherits Window {
                     state: root.startup ? TrayState.transition : root.state;
                     summary: root.summary;
                     if root.online && !root.startup && (!root.add-vpn || root.running): SnapshotSwitch {
-                        on-dark: true;
                         y: (parent.height - 24px - self.height) / 2;
                         accessible-label: "Маршрутизация VPN";
                         value: root.running;
@@ -2376,7 +2388,6 @@ export component DesktopWindow inherits Window {
                     height: 38px;
                     alignment: root.collapsed ? center : root.on-windows ? start : end;
                     ToolAction {
-                        on-rail: true;
                         width: root.on-windows ? 42px : 36px;
                         y: (parent.height - self.height) / 2;
                         label: root.collapsed ? "Развернуть разделы" : "Свернуть разделы";
@@ -2406,13 +2417,13 @@ export component DesktopWindow inherits Window {
                         accessible-label: root.pages[index];
                         accessible-action-default => { root.open-page(index); }
                         border-radius: root.on-windows ? 6px : 9px;
-                        border-color: Ink.rail-text;
+                        border-color: Ink.accent;
                         border-width: navigation.has-focus && entry.active ? 1px : 0px;
                         background: entry.active ? Ink.rail-selection
                             : hit.has-hover ? Ink.rail-line : transparent;
                         if root.on-windows && entry.active: Rectangle {
                             x: 0px; width: 3px; height: 16px; y: (parent.height - self.height) / 2;
-                            background: Ink.rail-text; border-radius: 2px;
+                            background: Ink.action; border-radius: 2px;
                         }
                         HorizontalLayout {
                             padding-left: root.on-windows ? 12px : 10px;
@@ -2421,11 +2432,11 @@ export component DesktopWindow inherits Window {
                                 width: Metrics.icon-size; height: self.width;
                                 y: (parent.height - self.height) / 2;
                                 source: Symbols.pages[index];
-                                colorize: entry.active ? Ink.rail-text : Ink.rail-muted;
+                                colorize: entry.active || !root.on-windows ? Ink.accent : Ink.muted;
                             }
                             if !root.collapsed: Text {
                                 text: root.pages[index]; vertical-alignment: center; horizontal-stretch: 1;
-                                color: entry.active ? Ink.rail-text : Ink.rail-title;
+                                color: entry.active && root.on-windows ? Ink.accent : Ink.title;
                                 font-weight: entry.active ? FontWeight.semi-bold : FontWeight.normal;
                             }
                             if root.collapsed: Rectangle { horizontal-stretch: 1; }
@@ -2614,8 +2625,8 @@ export component DesktopWindow inherits Window {
                             diagnose => { root.open-page(4); }
                             if root.connection-failed || root.unconfigured: VerticalLayout {
                                 alignment: center;
-                                if root.connection-failed: PrimaryButton { on-dark: true; text: "Повторить"; enabled: !root.busy && !root.polling; clicked => { root.refresh(); } }
-                                if root.unconfigured: PrimaryButton { on-dark: true; text: "Добавить VPN…"; enabled: root.can-edit; clicked => { root.show-adding-vpn(); } }
+                                if root.connection-failed: PrimaryButton { text: "Повторить"; enabled: !root.busy && !root.polling; clicked => { root.refresh(); } }
+                                if root.unconfigured: PrimaryButton { text: "Добавить VPN…"; enabled: root.can-edit; clicked => { root.show-adding-vpn(); } }
                             }
                         }
                         if root.startup || root.online || root.live-routes.length > 0: HorizontalLayout {
@@ -3620,14 +3631,14 @@ export component DesktopWindow inherits Window {
                                         NetworkMetric {
                                             width: diagnostics.available * 0.21;
                                             compact: diagnostics.short || diagnostics.narrow;
-                                            arrow: "↓"; label: "Приём"; tone: Ink.accent;
+                                            arrow: "↓"; label: "Приём"; tone: Ink.download;
                                             reading: root.download; help: root.rate-down;
                                         }
                                         Rectangle { width: 1px; height: parent.height - 24px; y: 12px; background: Ink.line; }
                                         NetworkMetric {
                                             width: diagnostics.available * 0.21;
                                             compact: diagnostics.short || diagnostics.narrow;
-                                            arrow: "↑"; label: "Отправка"; tone: Ink.direct;
+                                            arrow: "↑"; label: "Отправка"; tone: Ink.upload;
                                             reading: root.upload; help: root.rate-up;
                                         }
                                         Rectangle { width: 1px; height: parent.height - 24px; y: 12px; background: Ink.line; }

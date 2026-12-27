@@ -158,6 +158,9 @@ pub(crate) mod windows {
         ) -> Result<Self, slint::PlatformError> {
             let panel = TrayPanel::new()?;
             panel.set_windows(true);
+            panel
+                .global::<crate::Ink>()
+                .set_orbit(window.global::<crate::Ink>().get_orbit());
             let anchor = Rc::new(Cell::new(None::<Anchor>));
             let (w, t, p) = (window.as_weak(), tray.as_weak(), panel.as_weak());
             let action = Rc::new(move |action| {
@@ -214,6 +217,7 @@ pub(crate) mod windows {
                         t.invoke_open_window();
                         return;
                     }
+                    crate::appearance::refresh();
                     place.place(&p);
                     p.window().with_winit_window(|native| {
                         native.set_skip_taskbar(true);
@@ -229,6 +233,9 @@ pub(crate) mod windows {
                     return EventResult::Propagate;
                 };
                 match event {
+                    WindowEvent::ThemeChanged(_) => {
+                        let _ = slint::invoke_from_event_loop(crate::appearance::refresh);
+                    }
                     WindowEvent::Focused(false) if p.window().is_visible() => {
                         last_dismiss.set(Some(Instant::now()));
                         let _ = p.hide();

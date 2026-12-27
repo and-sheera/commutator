@@ -1,5 +1,7 @@
 # Project
 
+При изменении оформления Slint проверяйте обе темы, смену системного акцента и контраст тестами `appearance::tests` и `windows_accent`. Сохраняйте независимые от акцента цвета состояний, направлений и графика. Сверяйте панель SwiftUI с `Ink`. Для мастера Windows проверяйте `Test-InstallerWizard.ps1` в обеих темах.
+
 Для простоя Slint проверяйте объединение изменений трея тестом `idle_tray_has_no_periodic_sync_and_coalesces_local_changes`, частоту опросов и возврат из трея при запоздалом ответе тестом `idle_polling_follows_visibility_and_refreshes_after_a_late_tray_reply`. В Windows проверяйте повторный запуск тестом `notice_reuses_the_existing_instance` и таймер сбора соединений через `ServiceTests.exe --check-traffic`.
 
 При оптимизации диагностики Slint проверяйте повтор замера, смену вкладки и выбор соединения тестами `diagnostic_monitor_reuses_unchanged_models` и `traffic_selection_keeps_the_table_and_updates_details`. В Windows проверяйте повторную выдачу, пополнение и очистку истории через `ServiceTests.exe --check-traffic`.

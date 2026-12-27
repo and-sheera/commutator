@@ -285,6 +285,9 @@ exit $result
     $env:COMMUTATOR_WIZARD_TEST_EVIDENCE = $resultFile
     $uninstaller = Join-Path $stage 'Uninstall\unins000.exe'
     Test-Finish 0
+    if (Select-String -LiteralPath $log -Pattern 'Wizard (accent|illustration) unavailable:' -Quiet) {
+        throw 'The wizard failed to load the system colour or its orbit background.'
+    }
     $pair = @($uninstaller, [IO.Path]::ChangeExtension($uninstaller, '.dat'))
     $before = (Get-FileHash -LiteralPath $pair).Hash
     Test-Finish 3010
@@ -303,6 +306,9 @@ exit $result
     [IO.File]::WriteAllText($settings, $currentArgs)
     Test-RemovalPage Settings 0 'cancel'
     Test-RemovalPage Settings 32 'Коммутатор ещё открыт'
+    if (Select-String -LiteralPath $log -SimpleMatch 'Wizard accent unavailable:' -Quiet) {
+        throw 'The uninstaller failed to load the system colour.'
+    }
     Test-RemovalPage General 1 'Удаление прервано'
     Test-RemovalPage Settings 145 'Остались файлы'
     Test-RemovalPage Settings 0 'Коммутатор удалён'

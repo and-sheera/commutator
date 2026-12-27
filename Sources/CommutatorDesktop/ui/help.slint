@@ -60,7 +60,7 @@ component TopicRow inherits Rectangle {
 component Welcome inherits Rectangle {
     min-height: max(92px, copy.preferred-height + 24px);
     border-radius: Metrics.banner-radius;
-    border-color: #2a4951; border-width: 1px;
+    border-color: Ink.banner-line; border-width: 1px;
     background: Ink.banner;
     clip: true;
     OrbitArtwork {
@@ -72,8 +72,8 @@ component Welcome inherits Rectangle {
     copy := VerticalLayout {
         x: Metrics.section-inset; width: min(350px, parent.width * 0.54);
         alignment: center; spacing: Metrics.related-gap;
-        Heading { text: "Как устроен Коммутатор"; color: Ink.banner-title; font-size: root.width < 620px ? Metrics.dialog-title-size : Metrics.page-title-size; }
-        Hint { color: Ink.banner-muted; text: "Как подключить VPN, настроить маршруты\nи проверить, куда идёт трафик."; }
+        Heading { text: "Как устроен Коммутатор"; color: Ink.title; font-size: root.width < 620px ? Metrics.dialog-title-size : Metrics.page-title-size; }
+        Hint { color: Ink.muted; text: "Как подключить VPN, настроить маршруты\nи проверить, куда идёт трафик."; }
     }
 }
 

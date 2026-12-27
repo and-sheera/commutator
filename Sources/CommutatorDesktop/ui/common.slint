@@ -8,31 +8,39 @@ export global Ink {
     out property <color> scrim: dark ? #070b148c : #16274352;
     in property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     in-out property <bool> windows;
-    out property <color> canvas: dark ? #101b20 : #f2f5f6;
-    out property <color> card: dark ? #18282e : white;
-    out property <color> line: dark ? #ffffff18 : #17384324;
-    out property <color> muted: dark ? #a8bec6 : #52666e;
-    out property <color> title: dark ? #edf8fb : #11262d;
-    out property <color> accent: dark ? #7ee3cd : #006e62;
-    out property <color> selected: dark ? #1d4049 : #def1ef;
-    out property <color> action: dark ? #169b8b : #078477;
-    out property <color> success: dark ? #59dbac : #00745d;
-    out property <color> work: dark ? #71d9ce : #147877;
-    out property <color> direct: dark ? #97c5eb : #3b739f;
-    out property <color> personal: dark ? #c3a2ff : #7b5fac;
-    out property <color> warning: dark ? #ffbd66 : #a75403;
-    out property <color> error: dark ? #ff8c94 : #c13845;
+    out property <color> canvas: windows ? (dark ? #1f2125 : #f8f9fb) : (dark ? #242426 : #fafafa);
+    out property <color> card: dark ? (windows ? #292c31 : #2e2e31) : white;
+    out property <color> line: dark ? #ffffff1a : windows ? #dfe3e8 : #dcdde1;
+    out property <color> muted: dark ? #b3b9c3 : windows ? #585f69 : #626268;
+    out property <color> title: dark ? #f2f4f6 : windows ? #1d2126 : #1d1d1f;
 
-    // Navigation and connection summaries have dark surfaces in both themes.
-    out property <color> rail: dark ? #0b161d : #12262f;
-    out property <color> rail-selection: dark ? #193d43 : #1d4049;
-    out property <color> rail-text: #76ead2;
-    out property <color> rail-title: #dce8ec;
-    out property <color> rail-muted: #a0b7bf;
-    out property <color> rail-line: #a0b7bf3d;
-    out property <brush> banner: @linear-gradient(110deg, #142731, #12353f);
-    out property <color> banner-title: #f3fffd;
-    out property <color> banner-muted: #bbd4db;
+    // Keep the system hue, including graphite, but use separate lightness for text and fills.
+    private property <color> system-accent: Palette.accent-background;
+    pure function tone(lightness: float) -> color {
+        let lch = system-accent.to-oklch();
+        return oklch(lightness, min(lch.chroma, 0.17), lch.hue);
+    }
+    out property <color> accent: tone(dark ? 0.83 : 0.47);
+    out property <color> action: tone(windows ? (dark ? 0.78 : 0.53) : (dark ? 0.64 : 0.56));
+    out property <color> on-action: dark && windows ? #11151b : white;
+    out property <color> selected: action.mix(card, dark ? 0.18 : 0.10);
+    out property <color> success: dark ? #63dbae : #0a7751;
+    out property <color> work: dark ? #68d6c6 : #137874;
+    out property <color> direct: dark ? #86c1fc : #346ca2;
+    out property <color> personal: dark ? #c4a4fd : #7954ac;
+    out property <color> warning: dark ? #ffbd6d : #995000;
+    out property <color> error: dark ? #ff8c90 : #bf313c;
+    // The two series must remain distinct even if the user picks a teal accent.
+    out property <color> download: dark ? #83bfff : #1666b6;
+    out property <color> upload: dark ? #68d6c6 : #087875;
+
+    out property <color> rail: windows ? (dark ? #191b1f : #edf0f4) : (dark ? #1d1d1f : #f0f0f2);
+    out property <color> rail-selection: action.mix(rail, dark ? 0.19 : windows ? 0.12 : 0.14);
+    out property <color> rail-line: title.with-alpha(dark ? 0.11 : 0.075);
+    out property <brush> banner: @linear-gradient(107deg,
+        action.mix(card, 0.04), action.mix(card, dark ? 0.12 : 0.10));
+    out property <color> banner-line: action.with-alpha(dark ? 0.27 : 0.23);
+    in-out property <image> orbit: @image-url("../../../Config/Symbols.xcassets/orbit.imageset/orbit.png");
     public pure function halo(tint: color) -> color {
         return tint.with-alpha(dark ? 0.16 : 0.085);
     }
@@ -114,23 +122,20 @@ export component ActionArea inherits TouchArea {
 export component PrimaryButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: true;
-    in property <bool> on-dark;
     in property <bool> enabled: true;
     callback clicked();
-    private property <bool> bright: on-dark || Ink.dark;
-    private property <color> label-color: !enabled ? (on-dark ? Ink.rail-muted : Ink.muted)
-        : primary ? (bright ? Ink.rail : white) : on-dark ? Ink.rail-title : Ink.title;
-    private property <color> fill: enabled && primary ? (bright ? Ink.rail-text : Ink.accent)
-        : on-dark ? Ink.rail-selection : Ink.card;
+    private property <color> label-color: !enabled ? Ink.muted
+        : primary ? (Ink.dark ? #11151b : white) : Ink.title;
+    private property <color> fill: enabled && primary ? Ink.accent : Ink.card;
     min-width: content.min-width;
     min-height: max(Ink.windows ? 32px : 28px, content.min-height + 8px);
     horizontal-stretch: 0;
     vertical-stretch: 0;
     border-radius: Ink.windows ? Metrics.row-radius : Metrics.navigation-radius;
     border-width: primary && enabled ? 0px : 1px;
-    border-color: on-dark ? Ink.rail-line : Ink.line;
+    border-color: Ink.line;
     // mix() weights the first colour. Keep the label legible on both light and dark surfaces.
-    private property <color> interaction-tint: primary && !bright ? black : label-color;
+    private property <color> interaction-tint: primary && !Ink.dark ? black : label-color;
     background: !enabled ? fill : hit.pressed ? fill.mix(interaction-tint, 0.84)
         : hit.has-hover ? fill.mix(interaction-tint, 0.92) : fill;
     opacity: enabled ? 1 : 0.65;
@@ -149,7 +154,7 @@ export component PrimaryButton inherits Rectangle {
     if keys.has-focus: Rectangle {
         width: parent.width + 4px; height: parent.height + 4px;
         border-width: 1px; border-radius: root.border-radius + 2px;
-        border-color: root.on-dark ? Ink.rail-text : Ink.accent;
+        border-color: Ink.accent;
     }
     content := HorizontalLayout {
         padding-left: 12px; padding-right: self.padding-left;
@@ -206,9 +211,22 @@ export component Divider inherits Rectangle {
 }
 
 // The same transparent globe is used by the macOS menu panel.
-export component OrbitArtwork inherits Image {
-    source: @image-url("../../../Config/Symbols.xcassets/orbit.imageset/orbit.png");
-    image-fit: fill;
+export component OrbitArtwork inherits Rectangle {
+    Image {
+        width: 100%; height: 100%;
+        source: Ink.orbit;
+        image-fit: fill;
+        colorize: Ink.action;
+        opacity: Ink.dark ? 1 : 0.80;
+    }
+    // The four points of light stay white over the tinted orbit.
+    for node in [{x: 0.501, y: 0.292}, {x: 0.756, y: 0.44}, {x: 0.835, y: 0.42}, {x: 0.574, y: 0.775}]: Rectangle {
+        width: min(6px, parent.width * 0.016); height: self.width;
+        x: node.x * parent.width - self.width / 2;
+        y: node.y * parent.height - self.height / 2;
+        border-width: 1px; border-color: Ink.action; border-radius: self.width / 2;
+        background: white;
+    }
     animate opacity { duration: 180ms; }
 }
 
@@ -246,12 +264,11 @@ export component ToolAction inherits Rectangle {
     in property <bool> badge;
     in property <bool> dismiss;
     in property <bool> boxed;
-    in property <bool> on-rail;
     in property <image> symbol;
     in property <string> label;
     in property <string> caption;
     in property <bool> available: true;
-    in property <color> tint: on-rail ? Ink.rail-title : Ink.title;
+    in property <color> tint: Ink.title;
     in property <color> icon-tint: tint;
     callback clicked();
     min-width: 32px;
@@ -260,10 +277,10 @@ export component ToolAction inherits Rectangle {
     height: 32px;
     border-radius: badge ? self.height / 2 : Ink.windows ? 4px : 8px;
     background: badge || boxed ? tint.with-alpha(hit.pressed ? 0.18 : hit.has-hover ? 0.13 : 0.07)
-        : hit.pressed || hit.has-hover ? (on-rail ? Ink.rail-title : Ink.title).with-alpha(hit.pressed ? 0.11 : 0.055)
+        : hit.pressed || hit.has-hover ? Ink.title.with-alpha(hit.pressed ? 0.11 : 0.055)
         : transparent;
     border-width: focus.has-focus || boxed ? 1px : 0px;
-    border-color: focus.has-focus ? (on-rail ? Ink.rail-text : Ink.accent) : tint.with-alpha(0.24);
+    border-color: focus.has-focus ? Ink.accent : tint.with-alpha(0.24);
     opacity: available ? 1 : 0.45;
     accessible-role: button;
     accessible-label: label;
@@ -284,7 +301,7 @@ export component ToolAction inherits Rectangle {
         }
         if root.caption != "": Text {
             text: root.caption;
-            color: !root.on-rail && (root.boxed || root.badge || hit.pressed) ? Ink.title : root.tint;
+            color: root.boxed || root.badge || hit.pressed ? Ink.title : root.tint;
             font-size: Metrics.secondary-size; overflow: elide; vertical-alignment: center;
         }
         if root.badge && root.dismiss: Text {

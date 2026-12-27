@@ -142,6 +142,43 @@ function New-WizardImage([Drawing.Image]$Icon, [int]$Width, [int]$Height, [singl
     $canvas
 }
 
+function Write-WizardMask([string]$Theme, [string]$Surface, [single]$Gain) {
+    # Turn the existing orbit into a neutral overlay. Its transparent areas
+    # reveal the user's accent at run time, with no change to the logo.
+    $source = [Drawing.Bitmap]::FromFile((Join-Path $root "Sources\VPNRouterWindowsInstaller\Flow-$Theme.png"))
+    try {
+        $canvas = New-Canvas $source.Width $source.Height
+        $graphics = Open-Graphics $canvas
+        try {
+            $background = [Drawing.ColorTranslator]::FromHtml($Surface)
+            $base = $source.GetPixel(0, 0)
+            $matrix = [Drawing.Imaging.ColorMatrix]::new()
+            $matrix.Matrix00 = $matrix.Matrix11 = $matrix.Matrix22 = $matrix.Matrix33 = 0
+            $matrix.Matrix40 = $background.R / 255
+            $matrix.Matrix41 = $background.G / 255
+            $matrix.Matrix42 = $background.B / 255
+            # Opacity is one at the background luminance, dropping towards
+            # black on the light image and towards white on the dark image.
+            $matrix.Matrix03 = 0.30 * $Gain
+            $matrix.Matrix13 = 0.59 * $Gain
+            $matrix.Matrix23 = 0.11 * $Gain
+            $matrix.Matrix43 = 1 - ($matrix.Matrix03 * $base.R + $matrix.Matrix13 * $base.G + $matrix.Matrix23 * $base.B) / 255
+            Add-Image $graphics $source ([Drawing.RectangleF]::new(0, 0, $source.Width, $source.Height)) $matrix
+            if ($Theme -eq 'dark') {
+                # Preserve the white centres of luminous nodes above the accent.
+                $matrix.Matrix40 = $matrix.Matrix41 = $matrix.Matrix42 = 1
+                $matrix.Matrix03 = 4
+                $matrix.Matrix13 = $matrix.Matrix23 = 0
+                $matrix.Matrix43 = -3
+                Add-Image $graphics $source ([Drawing.RectangleF]::new(0, 0, $source.Width, $source.Height)) $matrix
+            }
+            Set-ContentIfChanged (Join-Path $OutputDirectory "Orbit-$Theme.png") (Get-PngBytes $canvas)
+        }
+        finally { $graphics.Dispose(); $canvas.Dispose() }
+    }
+    finally { $source.Dispose() }
+}
+
 $artwork = [Drawing.Bitmap]::FromFile((Join-Path $root 'Config\IconArtwork.png'))
 try {
     if ($artwork.Width -ne $artwork.Height) { throw 'Config\IconArtwork.png должен быть квадратным.' }
@@ -209,6 +246,9 @@ try {
     }
 }
 finally { $artwork.Dispose() }
+
+Write-WizardMask 'light' '#f8f9fb' 1.7
+Write-WizardMask 'dark' '#1f2125' -1.35
 
 $appInfo = [xml][IO.File]::ReadAllText((Join-Path $root 'Config\AppInfo.plist'))
 $publisher = 'Андрей Ширнин'

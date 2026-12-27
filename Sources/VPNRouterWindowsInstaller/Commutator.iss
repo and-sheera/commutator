@@ -53,15 +53,12 @@ CloseApplications=no
 RestartApplications=no
 #ifdef WizardTestDark
 WizardStyle=modern dark
-WizardBackColor=#101b20
-WizardBackImageFile=Flow-dark.png
+WizardBackColor=#1f2125
 WizardImageFile={#BrandingDir}\WizardDark-*.png
 #else
 WizardStyle=modern dynamic
-WizardBackColor=#f2f5f6
-WizardBackColorDynamicDark=#101b20
-WizardBackImageFile=Flow-light.png
-WizardBackImageFileDynamicDark=Flow-dark.png
+WizardBackColor=#f8f9fb
+WizardBackColorDynamicDark=#1f2125
 WizardImageFile={#BrandingDir}\WizardLight-*.png
 WizardImageFileDynamicDark={#BrandingDir}\WizardDark-*.png
 WizardImageBackColorDynamicDark=none
@@ -115,6 +112,7 @@ Type: dirifempty; Name: "{commonpf64}\Commutator Maintenance"
 #endif
 
 [Files]
+Source: "{#BrandingDir}\Orbit-*.png"; Flags: dontcopy noencryption
 Source: "{#PayloadDir}\*"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "{#BrandingDir}\WizardLight-430.png"; DestDir: "{#RemovalDir}"; Check: NeedsUninstaller; Flags: ignoreversion
 Source: "{#BrandingDir}\WizardDark-430.png"; DestDir: "{#RemovalDir}"; Check: NeedsUninstaller; Flags: ignoreversion
@@ -215,29 +213,11 @@ begin
   Result := not Updating and not RestartAfterSetup;
 end;
 
-// Leave native control states, keyboard focus and high-contrast colours to Inno.
-procedure StyleWizardText(Text: TNewStaticText; Accent: Boolean);
-var
-  I: Integer;
-begin
-  if HighContrastActive then Exit;
-  for I := 1 to ParamCount do
-    if CompareText(ParamStr(I), '/NOSTYLE') = 0 then Exit;
-  Text.StyleElements := Text.StyleElements - [seFont];
-  if IsDarkInstallMode then
-  begin
-    if Accent then Text.Font.Color := StrToColor('#7ee3cd')
-    else Text.Font.Color := StrToColor('#edf8fb');
-  end
-  else
-  begin
-    if Accent then Text.Font.Color := StrToColor('#087968')
-    else Text.Font.Color := StrToColor('#11262d');
-  end;
-end;
+#include "Appearance.iss"
 
 procedure InitializeWizard;
 begin
+  InitializeAppearance;
   StyleWizardText(WizardForm.PageNameLabel, True);
   StyleWizardText(WizardForm.PageDescriptionLabel, False);
   StyleWizardText(WizardForm.ReadyLabel, False);

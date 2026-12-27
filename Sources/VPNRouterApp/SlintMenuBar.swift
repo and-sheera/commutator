@@ -199,7 +199,6 @@ private struct QuickPanel: View {
                     menu.send(.init(op: "direction", id: row.id, enabled: $0))
                 }))
                 .labelsHidden().disabled(!row.usable || !state.canEdit)
-                .tint(palette.toggle)
                 .help(row.effect)
             }
         }

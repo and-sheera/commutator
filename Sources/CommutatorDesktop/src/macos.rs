@@ -26,6 +26,15 @@ pub(crate) fn bind(window: &DesktopWindow) {
 
 type Request = extern "C" fn(*const c_char) -> *mut c_char;
 
+#[unsafe(no_mangle)]
+pub extern "C" fn commutator_desktop_accent(rgb: u32) {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    crate::appearance::remember(Some(slint::Color::from_rgb_u8(r, g, b)));
+    if WINDOW.with_borrow(Option::is_some) {
+        crate::appearance::refresh();
+    }
+}
+
 unsafe extern "C" {
     fn free(memory: *mut c_void);
 }
@@ -55,6 +64,7 @@ pub extern "C" fn commutator_desktop_run(request: Request, render: Render) -> bo
     RENDER.set(Some(render));
     let ok = crate::run(Bridge(request), |_| Ok(())).is_ok();
     WINDOW.take();
+    crate::appearance::remember(None);
     RENDER.set(None);
     LAST.take();
     ACTIONS.take();

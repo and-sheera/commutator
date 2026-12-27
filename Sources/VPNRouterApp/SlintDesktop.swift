@@ -20,10 +20,36 @@ enum SlintDesktop {
             return
         }
         bridge = DesktopBridge()
+        // Slint receives a fixed RGB value. Resolve it again both when the user
+        // changes the accent and when the same dynamic color changes appearance.
+        let colors = NotificationCenter.default.addObserver(
+            forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in sendAccent() }
+        }
+        let appearance = NSApplication.shared.observe(\.effectiveAppearance) { _, _ in
+            Task { @MainActor in sendAccent() }
+        }
+        defer {
+            NotificationCenter.default.removeObserver(colors)
+            appearance.invalidate()
+        }
+        sendAccent()
         if !commutator_desktop_run(desktopRequest, renderMenuBar) {
             let alert = NSAlert()
             alert.messageText = "Не удалось открыть окно Коммутатора"
             alert.runModal()
+        }
+    }
+
+    private static func sendAccent() {
+        NSApplication.shared.effectiveAppearance.performAsCurrentDrawingAppearance {
+            guard let color = NSColor.controlAccentColor.usingColorSpace(.sRGB) else { return }
+            func byte(_ value: CGFloat) -> UInt32 {
+                UInt32((min(1, max(0, value)) * 255).rounded())
+            }
+            let rgb = byte(color.redComponent) << 16 | byte(color.greenComponent) << 8 | byte(color.blueComponent)
+            commutator_desktop_accent(rgb)
         }
     }
 }
