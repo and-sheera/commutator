@@ -15,5 +15,6 @@ gzip -dc "$ARCHIVE" > mihomo.tmp
 chmod 755 mihomo.tmp
 mv mihomo.tmp mihomo
 curl -fsSL "https://raw.githubusercontent.com/MetaCubeX/mihomo/v$VERSION/LICENSE" -o LICENSE
-echo "94b302949b12263ca978564aeaf94b8c8002abd3e4270b15ab5adf914b54a606  LICENSE" | shasum -a 256 -c -
+# Pin the raw file at the release tag. The Windows copy has three extra trailing LFs.
+echo "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  LICENSE" | shasum -a 256 -c -
 ./mihomo -v | grep -Fi "v$VERSION"
