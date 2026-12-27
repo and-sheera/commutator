@@ -44,7 +44,8 @@ function schedule(mode,items){
     let t=base;
     for(const boundary of [.5,.75,5/6,1]){
       const end=base+Math.round(boundary*cycle);
-      while(t<end){
+      // Avoid manufacturing a timeout at the boundary between two load phases.
+      while(t+12000<=end){
         const [name,n,step]=phase(t,mode);
         const batch=[];
         if(t>=controlAt && controls.length){

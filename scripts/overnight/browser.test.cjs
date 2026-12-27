@@ -9,9 +9,10 @@ test('parallel pages, delayed headers, HTTP errors, deadline and cancellation',{
   const server=http.createServer((req,res)=>{
     const send=(status)=>{res.writeHead(status,{'Content-Type':'text/html'});res.end('<title>local</title>')};
     if(req.url==='/slow')setTimeout(()=>send(200),3350);
+    else if(req.url==='/asset'){res.writeHead(200,{'Content-Type':'text/html'});res.end('<img src="/stall?secret=test-secret">')}
     else if(req.url==='/reject')send(403);
     else if(req.url==='/redirect'){res.writeHead(302,{Location:'/ok'});res.end()}
-    else if(req.url!=='/stall')send(200);
+    else if(!req.url.startsWith('/stall'))send(200);
   });
   server.listen(0,'127.0.0.1');
   t.after(()=>{server.closeAllConnections();server.close()});
@@ -31,6 +32,12 @@ test('parallel pages, delayed headers, HTTP errors, deadline and cancellation',{
   assert.equal(timeout.error,'TIMEOUT');
   assert.equal(redirect.status,200);
   assert.equal(redirect.redirects,1);
+  assert.equal(redirect.trace.first.status,302);
+  assert.equal(denied.trace.first.status,403);
+  const asset=await open('asset',1500);
+  assert.equal(asset.error,'LOAD_TIMEOUT');
+  assert.ok(asset.trace.resources.some(r=>r.type==='Image' && r.outcome==='pending' && r.stage==='headers'));
+  assert.ok(!JSON.stringify(asset.trace).includes('test-secret'));
   assert.ok(others.every(x=>x.status===200 && !x.error && x.dom>=0));
   const pending=open('stall');
   setTimeout(()=>controller.abort(),350);

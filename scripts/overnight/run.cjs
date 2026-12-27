@@ -4,6 +4,8 @@ const {spawn}=require('node:child_process');
 const readline=require('node:readline');
 const {setTimeout:sleep}=require('node:timers/promises');
 const {launch,tag}=require('./browser.cjs');
+const {fakeIP}=require('./network.cjs');
+const {isIPv4}=require('node:net');
 const {sites,presets,schedule,phase,allowed}=require('./plan.cjs');
 const {build}=require('./report.cjs');
 const root=path.resolve(__dirname,'../../local/overnight');
@@ -32,7 +34,7 @@ function sensor(){
 }
 async function main(){
   const [mode,...flags]=process.argv.slice(2);
-  if(!Object.hasOwn(presets,mode)||flags.some(f=>!['--watch','--allow-work-mismatch'].includes(f)))
+  if(!Object.hasOwn(presets,mode)||flags.some(f=>!['--watch','--allow-work-mismatch','--local-addresses'].includes(f)))
     throw Error('USE_pilot_OR_night');
   const config=JSON.parse(fs.readFileSync(path.join(root,'sites.json'),'utf8').replace(/^\uFEFF/,''));
   const all=sites(config);
@@ -42,7 +44,7 @@ async function main(){
   const worker=sensor();
   const id=mode+'-'+new Date().toISOString().replace(/[:.]/g,'-');
   const dir=path.join(root,id);
-  const meta={mode,duration:presets[mode],id,completed:false,revision:2};
+  const meta={mode,duration:presets[mode],id,completed:false,revision:3,localAddresses:flags.includes('--local-addresses')};
   function save(){
     const file=path.join(dir,'run.json');
     fs.writeFileSync(file+'.tmp',JSON.stringify(meta,null,2));
@@ -51,17 +53,49 @@ async function main(){
   function log(type,data){
     fs.appendFileSync(path.join(dir,type+'.jsonl'),JSON.stringify(data)+'\n');
   }
+  const names=new Map(all.map(s=>[s.host,s.id])),more=[],seenIPs=new Set();
+  function remember(id,host){
+    if(meta.localAddresses)log('private-names',{id,host});
+  }
+  const trace={
+    identify(host){
+      host=host.toLowerCase().replace(/\.$/,'');
+      if(names.has(host))return names.get(host);
+      if(!/^[a-z0-9._-]{1,253}$/.test(host)||names.size>=15000)return 'unknown';
+      const id='r'+(names.size+1);
+      names.set(host,id);more.push({host,id});remember(id,host);
+      return id;
+    },
+    address(id,ip,source){
+      if(!isIPv4(ip)||id==='unknown'||ip.startsWith('127.')||ip==='0.0.0.0')return;
+      const key=[id,ip,source].join('|');
+      if(seenIPs.has(key))return;
+      seenIPs.add(key);
+      log('addresses',{time:Date.now(),id,token:tag(ip),kind:fakeIP(ip)?'fake':'real',source});
+      if(meta.localAddresses)log('private-ips',{token:tag(ip),ip});
+    }
+  };
+  // Never publish the engine's internal lane identifiers. Preserve their identity
+  // only to calculate increments when the recent warning list changes order.
+  function sanitize(summary){
+    for(const g of summary?.dial||[])g.key=tag(g.key);
+  }
   let browser,poll,polling=false,tick,timer,watch=false,started=false,latest,failedPolls=0;
   function event(code){console.log(new Date().toISOString(),code);if(started)log('events',{time:Date.now(),code})}
   async function sample(){
     if(polling)return;
     polling=true;
     try{
-      const data=await worker.request('sample');
+      const data=await worker.request('sample',{more:more.splice(0,2000)});
+      sanitize(data.summary);
       const time=Date.now();
       for(const row of data.flows){
+        if(row.stamp<meta.start)continue;
+        if(row.fake)trace.address(row.id,row.fake,'mihomo');
+        if(row.target)trace.address(row.id,row.target,'mihomo');
+        delete row.target;
         if(row.fake)row.fake=tag(row.fake);
-        if(row.stamp>=meta.start && !flowKeys.has(row.stamp+'-'+row.id+'-'+row.fake+'-'+row.via)){
+        if(row.port==='443'&&!flowKeys.has(row.stamp+'-'+row.id+'-'+row.fake+'-'+row.via)){
           flowKeys.add(row.stamp+'-'+row.id+'-'+row.fake+'-'+row.via);log('flows',row);
         }
       }
@@ -86,6 +120,9 @@ async function main(){
     const slots=schedule(mode,active);
     browser=await launch(signal);
     fs.mkdirSync(dir,{recursive:true});
+    for(const [host,id] of names)remember(id,host);
+    sanitize(init.summary);
+    meta.dialBaseline=init.summary.dial;
     Object.assign(meta,{browser:browser.version,cores:init.cores,version:init.summary.version,
       watchBefore:init.watch,sites:all.map(({id,lane,control})=>({id,lane,control,plan:init.plans[id]||'',enabled:active.some(s=>s.id===id)})),
       planned:slots.reduce((a,s)=>a+s.items.length,0)});
@@ -121,7 +158,7 @@ async function main(){
         const err=rateLimited.has(s.id)?'RATE_LIMITED':late>3500?'SLOT_MISSED':blocked?'PROTECTION_UNKNOWN':
           latest.state[s.lane]!=='Ready'?'LANE_UNAVAILABLE':'';
         const row=err?{time:Date.now(),id:s.id,control:s.control,lane:s.lane,error:err}:
-          await browser.visit(s,Math.max(1000,slot.limit-late),signal);
+          await browser.visit(s,Math.max(1000,slot.limit-late),trace);
         row.phase=slot.phase;row.slot=slot.offset;row.parallel=slot.items.length;
         if(row.status===429)rateLimited.add(s.id);
         log('visits',row);count++;return row;

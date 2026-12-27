@@ -78,6 +78,7 @@ function channel(ws) {
 
 // Isolate each visit's events. Never attach to the operator's browser.
 const {isIP}=require('node:net');
+const {networkLog}=require('./network.cjs');
 const {createHmac,randomBytes}=require('node:crypto');
 const salt=randomBytes(32);
 function tag(text) {return createHmac('sha256',salt).update(text).digest('hex').slice(0,16)}
@@ -108,11 +109,13 @@ async function launch(signal,offline=false) {
     api=await connect(profile,child,signal);
     await api.send('Browser.setDownloadBehavior',{behavior:'deny'});
     return {close,version:(await api.send('Browser.getVersion')).product,
-      visit:(site,ms)=>visit(api,site,ms,signal)};
+      visit:(site,ms,trace)=>visit(api,site,ms,signal,trace)};
   } catch(e){await close();throw e}
 }
-async function visit(api,site,ms,signal) {
+async function visit(api,site,ms,signal,trace) {
   const row={time:Date.now(),id:site.id,lane:site.lane,control:!!site.control,error:''};
+  const network=networkLog(site,trace?.identify||(()=>site.id),tag,trace?.address||(()=>{}));
+  row.limit=ms;
   let targetId,sid,resolve,timer,start,request,loader,finished=false;
   const wait=new Promise(r=>resolve=r);
   function finish(err='') {
@@ -135,6 +138,7 @@ async function visit(api,site,ms,signal) {
     if(signal.aborted || finished){finish('STOPPED');return row}
     api.listeners.set(sid,({method,params:p})=>{
       if(finished)return;
+      network.receive(method,p,frame);
       if(method==='Page.javascriptDialogOpening')send('Page.handleJavaScriptDialog',{accept:false}).catch(()=>{});
       if(method==='Network.requestWillBeSent' && p.type==='Document' && p.frameId===frame){
         const first=p.redirectResponse;
@@ -181,6 +185,7 @@ async function visit(api,site,ms,signal) {
   }catch{row.error='BROWSER_ERROR'}
   finally{
     row.end=Date.now();
+    row.trace=network.result(row.error);
     clearTimeout(timer);
     signal.removeEventListener('abort',abort);
     api.listeners.delete(sid);

@@ -2,6 +2,7 @@
 setlocal
 set "WORKOPT="
 set "WATCHOPT="
+set "MAPOPT="
 chcp 65001 >nul
 set "NODE=%LOCALAPPDATA%\Author Software\nvm\installs\v24.21.0\node.exe"
 if not exist "%NODE%" set "NODE=node.exe"
@@ -23,12 +24,20 @@ echo.
 echo Для наблюдения маршрутов служба временно записывает соединения компьютера в памяти.
 choice /C YN /M "Включать сбор на время теста, если он выключен"
 if errorlevel 3 goto end
-if errorlevel 2 goto start
+if errorlevel 2 goto map
 if not errorlevel 1 goto end
 set "WATCHOPT=--watch"
+:map
+echo.
+echo Карта IP содержит домены тестовых страниц, их ресурсов и адреса назначений.
+choice /C YN /M "Сохранить отдельную локальную карту IP с реальными именами"
+if errorlevel 3 goto end
+if errorlevel 2 goto start
+if not errorlevel 1 goto end
+set "MAPOPT=--local-addresses"
 :start
 echo.
-"%NODE%" "%~dp0run.cjs" night %WORKOPT% %WATCHOPT%
+"%NODE%" "%~dp0run.cjs" night %WORKOPT% %WATCHOPT% %MAPOPT%
 if errorlevel 1 echo Проверьте сообщения выше и состояние записи в разделе «Трафик».
 goto end
 :missing

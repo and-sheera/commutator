@@ -2,3 +2,9 @@
 @media(max-width:900px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.split{grid-template-columns:1fr}.card{margin-bottom:0}.grid{margin-bottom:16px}}
 @media(max-width:520px){.card b{font-size:24px}.card{padding:12px}.grid{gap:9px}section{padding:13px}nav{gap:7px 14px}.shell,main{width:94%}th,td{padding:8px}h2{font-size:20px}}
 @media print{html{background:white;font-size:11px}header{background:white;color:#102938;padding:0}.top,header p{color:#304758}main,.shell{width:100%}nav,.controls,button,#journal{display:none}.grid{grid-template-columns:repeat(4,1fr)}.split{grid-template-columns:1fr 1fr}.wrap{overflow:visible;max-height:none}th,td{padding:4px;font-size:10px}section,.card{padding:9px;break-inside:avoid}.card b{font-size:21px}.plot{break-inside:avoid}body{print-color-adjust:exact}}
+.stage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:20px}
+.stage{background:#f3f7fa;border-radius:10px;padding:14px}
+.stage b{font-size:24px;letter-spacing:-.7px}
+.stage .bar{background:#d6e5ec;border-radius:4px;height:5px;margin:8px 0}
+.stage .bar i{display:block;background:#097968;height:100%;border-radius:4px}
+#fake td:nth-child(3),#warnings td:last-child{white-space:normal;min-width:160px;max-width:380px}

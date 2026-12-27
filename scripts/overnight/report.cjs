@@ -1,4 +1,5 @@
 'use strict';
+const detailed=require('./detail-report.cjs');
 const fs=require('node:fs'),path=require('node:path');
 const {round,mean,sum,p95,max,stats,group,read,exportData}=require('./metrics.cjs');
 const {lanes}=require('./plan.cjs');
@@ -76,7 +77,21 @@ function check(a){
     flags.push('Контрольные сервисы разных направлений увидели одинаковый внешний IP. Это повод сверить выходы.');
   const missing=lanes.filter(l=>!s.byLane[l].known);
   if(missing.length)flags.push('Нет подтверждённых наблюдений для направлений «'+missing.map(name).join('», «')+'».');
-  if(s.pages.errors)notes.push('Ошибки при загрузке страниц — '+s.pages.errors+'. Отказ HTTP или долгая загрузка ресурсов сами по себе не доказывают обрыв VPN.');
+  if(a.detail){
+    const {breakdown:{all:b},resources,warnings,mapping}=a.detail;
+    const codes=[...group(a.web.filter(v=>v.status>=400),v=>v.status)].map(([code,vs])=>'HTTP '+code+' × '+vs.length);
+    notes.push('Из '+b.total+' открытий страниц ответ HTTP 2xx–3xx получили '+b.http.ok+
+      ', полностью загрузились '+b.load.ok+'. '+(codes.length?'Ответы с ошибкой — '+codes.join(', ')+'. ':'')+
+      (b.http.unknown?'Без результата HTTP — '+b.http.unknown+'. ':'')+
+      (resources.totals.suspects?'Долгих запросов без завершения при тайм-ауте — '+resources.totals.suspects+'.':''));
+    if(warnings.byReason.length){
+      const top=warnings.byReason[0];
+      notes.push('Предупреждений Mihomo по всему компьютеру — '+(warnings.tcp+warnings.udp)+
+        '. Самая частая причина — «'+top.reason+'» ('+(top.tcp+top.udp)+'). По доменам теста найдены совпадения — '+warnings.named+'.');
+    }
+    if(mapping.fake.covered)notes.push('Для '+mapping.fake.covered+' имён увидели '+mapping.fake.unique+
+      ' разных FakeIP. Общих FakeIP — '+mapping.fake.shared.length+'. Общих IP назначения у основных сайтов — '+mapping.real.sharedMain+'.');
+  }else if(s.pages.errors)notes.push('Ошибки при загрузке страниц — '+s.pages.errors+'. Отказ HTTP или долгая загрузка ресурсов сами по себе не доказывают обрыв VPN.');
   if(s.byError.NAVIGATION_FAILED)notes.push('NAVIGATION_FAILED — инструмент не получил подтверждение перехода.'+(!m.revision?' В первой пробе команда имела отдельный лимит 3 с.':'')+' Эти события не классифицируются как сетевые обрывы.');
   if(s.byError.HTTP_429)notes.push('Сайт ограничил частоту обращений (HTTP 429). Проверьте его номер в журнале и исключите из следующего прогона.');
   if(s.byError.LOAD_TIMEOUT)notes.push('LOAD_TIMEOUT — сервер ответил, но страница не завершила загрузку до конца интервала.');
@@ -97,7 +112,7 @@ function check(a){
   const corrected=a.rows.filter(r=>r.via===r.lane&&r.plan&&r.plan!==r.lane);
   if(corrected.length)notes.push('Число переходов, где предварительный выбор по имени отличался от задания, а наблюдаемый выход совпал, — '+corrected.length+'. Правила сети могут изменить выбор после DNS.');
   if(!s.outages.length&&s.states)notes.push('В '+s.states+' снимках все три направления были готовы. Вынужденные отключения и восстановление после потери сети в сценарий не входят.');
-  if(!s.changes)notes.push('Смены имени у одного FakeIP в выборке не замечено. Полный оборот пула не подтверждён.');
+  if(!s.changes&&!a.detail)notes.push('Смены имени у одного FakeIP в выборке не замечено. Полный оборот пула не подтверждён.');
   if(m.mode==='pilot')notes.push('Короткий прогон проверяет сценарий и сбор показателей. Для оценки долговременного роста памяти нужны данные всей ночи.');
   return {flags,notes,severe:!!(h.mismatch||h.policyMismatch||s.outages.some(o=>!o.to))};
 }
@@ -113,6 +128,7 @@ function periods(a){
   }
   return result;
 }
+function helpers(){return {esc,fmt,name,label,time,pct,table,plot}}
 function render(a){
   const {meta:m,summary:s,web,rows,samples,processes,control,events}=a;
   const {flags,notes,severe}=check(a);
@@ -153,19 +169,22 @@ function render(a){
   const peak=Math.max(0,...rows.map(v=>v.parallel||0));
   const byProcess=table('Процесс|CPU ср.|CPU макс.|Старт, МБ|Конец, МБ|Δ МБ|Пик, МБ|Потоки макс.|Дескр. макс.|Новые PID',
     s.processSummary.map(p=>[label(p.name),pct(p.avg),pct(p.max),fmt(p.first),fmt(p.end),delta(p.delta),fmt(p.peak),fmt(p.threads),fmt(p.handles),p.added]));
-  const issues=flags.length?'Проверить результаты':'Нет явных сбоев';
+  const issues=flags.length?'Проверить результаты':w.errors?'Есть ошибки загрузки':'Нет явных сбоев';
   const allErrors=events.filter(e=>/ERROR|UNAVAILABLE|RESTART|CHECK_/.test(e.code));
   const status=m.completed?'Завершён':m.end?'Прерван':'Промежуточный отчёт';
   const verdict=severe?'Есть расхождения или незавершённые сбои':issues;
   const observed=web.filter(v=>v.category==='ok');
   const urlLinks=['visits.csv','monitor.csv','processes.csv','outages.csv','summary.json'];
+  if(a.detail)urlLinks.push('stages.csv','resources.csv','warnings.csv','warning-hosts.csv','addresses.csv','shared.csv');
   const body=[
     '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
     '<title>Коммутатор · '+date(m.start)+'</title><style>'+css+'</style><body><header><div class="shell">',
     '<div class="top"><div class="brand">КОММУТАТОР &nbsp; / &nbsp; WINDOWS</div><div>'+date(m.start)+' — '+time(end)+' · '+esc(Intl.DateTimeFormat().resolvedOptions().timeZone)+'</div></div>',
     '<div class="heading"><h1>'+(low?'Пробный прогон':'Ночная проверка')+'</h1><span class="badge '+(severe?'bad':flags.length?'warn':'')+'">'+verdict+'</span></div>',
     '<p>'+status+' · '+duration(s.duration)+' из '+duration(m.duration/1000)+' · Служба '+esc(m.version)+' · '+esc(m.browser)+'</p></div></header>',
-    '<main><nav><a href="#review">Вывод</a><a href="#pages">Страницы</a><a href="#paths">Маршруты</a><a href="#engine">Служба</a><a href="#resources">Ресурсы</a><a href="#journal">Журнал</a><button onclick="window.print()">Печать</button></nav>',
+    '<main><nav><a href="#review">Вывод</a>'+
+    (a.detail?'<a href="#stages">Этапы</a><a href="#requests">Ожидания</a><a href="#fake">FakeIP</a><a href="#warnings">Mihomo</a>':'')+
+    '<a href="#pages">Страницы</a><a href="#paths">Маршруты</a><a href="#engine">Служба</a><a href="#resources">Процессы</a><a href="#journal">Журнал</a><button onclick="window.print()">Печать</button></nav>',
     '<div class="grid">',
     box('Страницы открыты',pct(w.success),cardDetails),
     box('Ответ · P95',fmt(w.p95)+' мс','Успешные загрузки страниц'),
@@ -176,6 +195,7 @@ function render(a){
     '<div class="reason">'+notes.map(t=>'<p>'+esc(t)+'</p>').join('')+'</div>',
     '<div class="note">Запланировано переходов — '+m.planned+', записано — '+h.total+', пропущено в журнале — '+h.skipped+
     '. Контрольные запросы учитываются отдельно от обычных страниц. '+(missing?'Не допущены по предварительному выбору — '+missing+'.':'')+'</div></section>',
+    detailed.sections(a,helpers()),
     '<section id="pages"><h2>Страницы по направлениям</h2>',statTable(s.byLane),
     '<p class="note">Успех требует ответа основного документа с HTTP 2xx–3xx, DOMContentLoaded и события load до конца интервала. Страница входа тоже может вернуть 200. Время ответа считается от навигации до заголовков с учётом перенаправлений. P95 — граница, в которую уложились 95 % успешных загрузок.</p>',
     '<div class="split">',
@@ -228,6 +248,7 @@ function render(a){
 function build(dir){
   const a=read(dir);
   exportData(dir,a);
+  if(a.privateMap)fs.writeFileSync(path.join(dir,'private-addresses.html'),detailed.privatePage(a,helpers()));
   fs.writeFileSync(path.join(dir,'report.html'),render(a));
   return a.summary;
 }

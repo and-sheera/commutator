@@ -153,7 +153,14 @@ function read(dir){
     const lines=fs.readFileSync(file,'utf8').split('\n');
     return lines.filter((s,i)=>s&&i<lines.length-1).map(s=>JSON.parse(s));
   };
-  return analyze(meta,...['visits','samples','flows','events'].map(load));
+  const flows=load('flows');
+  const a=analyze(meta,load('visits'),load('samples'),flows,load('events'));
+  if(meta.revision>=3){
+    a.detail=require('./diagnostics.cjs').inspect(a,load('addresses'),flows);
+    if(meta.localAddresses)a.privateMap={names:new Map(load('private-names').map(r=>[r.id,r.host])),
+      ips:new Map(load('private-ips').map(r=>[r.token,r.ip]))};
+  }
+  return a;
 }
 function csv(rows,fields){
   function quote(v){
@@ -171,6 +178,20 @@ function exportData(dir,a){
     ...Object.fromEntries(lanes.flatMap(l=>['active','seen','fail'].map(k=>[l+'_'+k,s.lanes?.[l]?.[k]])))})),
     'utc phase health protection work direct personal watch active down up dns failed timeouts denied stale fake capacity a pending work_active direct_active personal_active work_seen direct_seen personal_seen work_fail direct_fail personal_fail procError serviceError');
   write('outages',a.summary.outages.map(o=>({...o,from:iso(o.from),to:o.to?iso(o.to):''})),'lane state from to seconds');
+  if(a.detail){
+    const {resources,warnings,mapping}=a.detail;
+    write('stages',a.rows.map(v=>({utc:v.utc,site:v.id,lane:v.lane,control:v.control,...v.stages,
+      firstStatus:v.trace?.first?.status,status:v.status,limit:v.limit,error:v.error,
+      dnsMs:v.trace?.first?.dns,tcpMs:v.trace?.first?.tcp,tlsMs:v.trace?.first?.tls,
+      headersMs:v.response,domMs:v.dom,loadMs:v.load})),
+      'utc site lane control dns tcp tls http load firstStatus status limit error dnsMs tcpMs tlsMs headersMs domMs loadMs');
+    write('resources',resources.items,'utc site lane phase pageError host key type ext outcome stage suspect alsoPendingOnSuccess warning background ms headers status error bytes');
+    write('warnings',warnings.dial,'utc reason tcp udp');
+    write('warning-hosts',warnings.domains,'utc host lane reason count last');
+    write('addresses',mapping.rows,'id site lane via pages fake real sources');
+    write('shared', ['real','fake'].flatMap(kind=>mapping[kind].shared.map(g=>({kind,...g}))),
+      'kind token ids sites via pages');
+  }
   fs.writeFileSync(path.join(dir,'summary.json'),JSON.stringify(a.summary,null,2));
 }
 module.exports={iso,round,sum,mean,max,p95,group,category,match,stats,analyze,read,csv,exportData};

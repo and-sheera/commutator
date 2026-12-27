@@ -38,8 +38,13 @@ function Get-ProcessData {
 }
 function Get-Summary {
     $rows=Read-Routing 'directions.diagnostic-report'
-    $stats=@{version=$rows[1]}
+    $stats=@{version=$rows[1];dial=@()}
     foreach($row in $rows) {
+        # The diagnostic report uses cumulative counters for each engine lane and fixed reason.
+        if($row -match '^([0-9 :.\-]+ UTC) [^0-9]+(\d+) .+?Mihomo . (lane-\d+) . (.+?) . [^ ]+ TCP=(\d+) UDP=(\d+) . [^=]+=(.+ UTC)$'){
+            $stats.dial+=@{session=$Matches[2];key=$Matches[3];reason=$Matches[4];tcp=[long]$Matches[5];udp=[long]$Matches[6];first=$Matches[7];last=$Matches[1]}
+            continue
+        }
         if($row -notmatch 'FakeIP .*?=(\d+)/(\d+) . [^=]+=(\d+) . [^=]+=(\d+) . DNS . [^=]+=(\d+) [^=]+=(\d+) [^=]+=(\d+) [^=]+=(\d+) [^=]+=(\d+)$'){continue}
         $stats.fake=[long]$Matches[1];$stats.capacity=[long]$Matches[2];$stats.a=[long]$Matches[3];$stats.pending=[long]$Matches[4]
         $stats.dns=[long]$Matches[5];$stats.denied=[long]$Matches[6];$stats.failed=[long]$Matches[7];$stats.timeouts=[long]$Matches[8];$stats.stale=[long]$Matches[9]
@@ -102,6 +107,7 @@ function Invoke-Probe($req) {
         }
         'restore' {Restore-Watch;return @{watch=(Read-Routing 'traffic.status')[1]}}
         'sample' {
+            foreach($item in $req.more){$hosts[$item.host]=$item.id}
             $o=@{flows=@();processes=@()}
             try {$o.processes=@(Get-ProcessData)}catch{$o.procError=$true}
             try {
@@ -120,9 +126,15 @@ function Invoke-Probe($req) {
                 }
                 if($m[1] -eq '1'){
                     $t=Read-Routing 'monitor.traffic'
+                    # Restrict host-level evidence to test domains, never export the full traffic history.
+                    $o.problems=@(foreach($p in ($t[2] | ConvertFrom-Json).problems){
+                        if($p.host -and $hosts.ContainsKey($p.host)){
+                            [pscustomobject]@{id=$hosts[$p.host];via=$labels[$p.lane];reason=$p.reason;count=$p.count;time=$p.time}
+                        }
+                    })
                     $o.flows=@(foreach($row in ($t[3] | ConvertFrom-Json)){
-                        if($row.name -and $hosts.ContainsKey($row.name) -and $row.port -eq '443' -and $row.app -match 'Chrome|msedge|Microsoft Edge'){
-                            [pscustomobject]@{id=$hosts[$row.name];stamp=[long]($row.stamp*1000);via=$labels[$row.via];mismatch=$row.mismatch;fake=$row.fake;proto=$row.proto}
+                        if($row.name -and $hosts.ContainsKey($row.name) -and $row.port -in @('80','443') -and $row.app -match 'Chrome|msedge|Microsoft Edge'){
+                            [pscustomobject]@{id=$hosts[$row.name];stamp=[long]($row.stamp*1000);via=$labels[$row.via];mismatch=$row.mismatch;fake=$row.fake;proto=$row.proto;target=$row.address;port=$row.port}
                         }
                     })
                 }
