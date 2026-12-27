@@ -1,305 +1,159 @@
 import { ScrollView } from "std-widgets.slint";
-import { Symbols, Ink, Metrics, OrbitArtwork, PrimaryButton, Heading, SectionLabel, Hint, ToolAction, ActionArea, SectionBox, Divider, FormPage, Limitation } from "common.slint";
+import { Symbols, Ink, Metrics, Hint, ToolAction, ActionArea, Divider, Button } from "common.slint";
 
-export struct HelpArticle {
-    id: string,
-    page: int,
-    title: string,
-    intro: string,
-    steps: [string],
-    note: string,
-}
-
-component TopicRow inherits Rectangle {
-    in property <string> title;
-    in property <image> icon;
-    in property <string> detail;
-    in property <bool> compact;
-    in property <bool> selected;
-    callback clicked();
-    accessible-role: button;
-    accessible-label: title;
-    accessible-action-default => { root.clicked(); }
-    min-height: max(row.min-height, compact ? Metrics.toolbar-height : Metrics.compact-route-height);
-    horizontal-stretch: 1;
-    border-radius: Metrics.navigation-radius;
-    background: selected ? Ink.selected : hit.has-hover ? Ink.line : transparent;
-    border-color: Ink.accent;
-    border-width: keys.has-focus ? 1px : 0px;
-    row := HorizontalLayout {
-        padding-left: Metrics.small-inset; padding-right: self.padding-left;
-        padding-top: Metrics.related-gap; padding-bottom: self.padding-top;
-        spacing: Metrics.section-gap;
-        if !root.compact: Image {
-            width: Metrics.icon-size; height: self.width; y: (parent.height - self.height) / 2;
-            source: root.icon; colorize: root.selected ? Ink.accent : Ink.muted;
-        }
-        VerticalLayout {
-            alignment: center; horizontal-stretch: 1;
-            Text {
-                text: root.title; color: root.selected ? Ink.accent : Ink.title; wrap: word-wrap;
-                font-size: root.compact ? Metrics.secondary-size : Metrics.body-size;
-                font-weight: root.selected || root.detail != "" ? FontWeight.semi-bold : FontWeight.normal;
-            }
-            if root.detail != "": Hint { text: root.detail; }
-        }
-        if !root.compact: Image {
-            source: @image-url("icons/right.svg"); width: 14px; height: self.width;
-            y: (parent.height - self.height) / 2; colorize: Ink.muted;
-        }
-    }
-    keys := FocusScope {
-        key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return { root.clicked(); return accept; }
-            reject
-        }
-    }
-    hit := ActionArea { clicked => { root.clicked(); } }
-}
-
-component Welcome inherits Rectangle {
-    min-height: max(92px, copy.preferred-height + 24px);
-    border-radius: Metrics.banner-radius;
-    border-color: Ink.banner-line; border-width: 1px;
-    background: Ink.banner;
-    clip: true;
-    OrbitArtwork {
-        width: max(0px, min(parent.width * 0.58, (parent.width - 320px) * 1.25));
-        height: min(parent.height, self.width * 0.24);
-        x: parent.width - self.width;
-        y: parent.height - self.height;
-    }
-    copy := VerticalLayout {
-        x: Metrics.section-inset; width: min(350px, parent.width * 0.54);
-        alignment: center; spacing: Metrics.related-gap;
-        Heading { text: "Как устроен Коммутатор"; color: Ink.title; font-size: root.width < 620px ? Metrics.dialog-title-size : Metrics.page-title-size; }
-        Hint { color: Ink.muted; text: "Как подключить VPN, настроить маршруты\nи проверить, куда идёт трафик."; }
-    }
-}
-
-component RulesHelp inherits VerticalLayout {
-    in property <string> mono-font;
-    spacing: Metrics.section-gap;
-    Heading { text: "Одна запись в строке"; }
-    GridLayout {
-        spacing-horizontal: 16px;
-        spacing-vertical: 6px;
-        Row { Text { color: Ink.title; text: "site.org"; font-family: root.mono-font; } Hint { text: "сайт и все его поддомены: www.site.org, mail.site.org…"; } }
-        Row { Text { color: Ink.title; text: "192.168.1.10"; font-family: root.mono-font; } Hint { text: "один IP-адрес"; } }
-        Row { Text { color: Ink.title; text: "10.0.0.0/8"; font-family: root.mono-font; } Hint { text: "диапазон адресов"; } }
-    }
-    Hint { text: "Ссылку из браузера можно вставить целиком — останется только сайт."; }
-    Hint { text: "Если подходят несколько правил, действует верхнее включённое направление, даже если ниже правило точнее."; }
-}
-
-struct ProtectionContext {
+export struct HelpContext {
+    windows: bool,
     minimal-vpn: bool,
     shared-protection: bool,
     protection-unknown: bool,
 }
 
-component RoutingHelp inherits VerticalLayout {
-    in property <ProtectionContext> protection;
-    spacing: Metrics.section-gap;
-    Heading { text: "Как направления узнают адреса и сети"; wrap: word-wrap; }
-    Limitation {
-        title: "DNS направления";
-        text: root.protection.minimal-vpn ? "DNS обслуживает Mihomo. Защита от утечек отключена."
-            : root.protection.shared-protection
-            ? "Mihomo выдаёт приложению временный адрес сайта. Настоящий адрес он узнаёт через DNS выбранного направления. Если DNS внутри VPN не отвечает, запрос не уходит напрямую."
-            : root.protection.protection-unknown ? "Служба не сообщает, как обрабатываются запросы DNS при обрыве VPN."
-            : Ink.windows
-            ? "Для подключённого VPN используется его DNS или настроенный резервный DNS через тот же туннель. Если путь не подтверждён, запрос завершится ошибкой."
-            : "Имя сайта из направления Коммутатор спрашивает у DNS его VPN через туннель: у OpenVPN — тот, что прислал сервер, у AmneziaWG — «DNS =» из профиля, у Xray — 1.1.1.1 и 8.8.8.8. Если у VPN своего DNS нет, спрашивается DNS текущей сети, иначе направление не работало бы вовсе. Пока VPN не подключён, имена его сайтов не узнаются.";
-    }
-    Limitation {
-        title: "Сети и домены от рабочего сервера";
-        text: "При подключении сервер OpenVPN может передать внутренние сети и домены. В профиле также могут быть строки route. Вручную добавлять эти правила не нужно. Список доступен в карточке VPN в разделе «Данные OpenVPN». Если одна сеть есть у двух VPN, действует верхнее направление.";
-    }
-    Divider {}
-    Heading { text: "Что обходит правила для сайтов"; wrap: word-wrap; }
-    Hint {
-        text: "Коммутатор связывает имя сайта с адресом из ответа DNS. Если приложение узнало адрес другим способом, правило для имени может не сработать. Правила для IP-адресов и диапазонов продолжают действовать.";
-    }
-    Limitation {
-        title: "Безопасный DNS в браузере (DoH)";
-        text: "Если браузер сам запрашивает адреса через DNS по HTTPS, сайт может открываться по маршруту для остального трафика. Проверьте настройку «Использовать безопасный DNS» в разделе «Безопасность» в Chrome или Edge. В Firefox она называется «DNS через HTTPS» и находится в разделе «Приватность и защита».";
-    }
-    // iCloud Private Relay exists only on Apple systems.
-    if !Ink.windows: Limitation {
-        title: "Частный узел iCloud (Private Relay)";
-        text: "Когда включён «Частный узел», Safari и часть системных приложений передают трафик через серверы Apple. Правила для сайтов могут не сработать. Проверить настройку можно в «Системных настройках» → ваше имя → iCloud → «Частный узел».";
-    }
-    Limitation {
-        title: "Адреса, которые приложение уже помнит";
-        text: root.protection.shared-protection
-            ? "После перезапуска Mihomo прежний временный адрес может перестать работать. Если сайт не открывается, перезапустите приложение, чтобы оно снова запросило адрес."
-            : "Сайт, открытый до включения VPN или до изменения правил, может до минуты идти прежним путём, а уже открытое соединение — до своего закрытия.";
-    }
-    Limitation {
-        title: "Общие адреса CDN";
-        text: root.protection.shared-protection
-            ? "Mihomo различает сайты по именам, даже когда у них один IP-адрес. При подключении по IP без запроса DNS действуют правила для сетей и остального трафика."
-            : Ink.windows
-            ? "У разных сайтов на одной CDN может быть общий IP. Если одному сайту нужен VPN, а другому прямой выход или другой VPN, Коммутатор блокирует адрес для всех. Чтобы открыть оба сайта, направьте их через один VPN или дождитесь, пока конфликт исчезнет."
-            : "Трафик разводится по адресу, а не по имени сайта. Если сайты из разных направлений получили один адрес (так бывает у Cloudflare и других CDN), оба пойдут через то направление, что выше в списке, — пока открыто соединение и ещё минуту после. «Проверить сайт» на «Обзоре» показывает, какой сайт занял адрес.";
-    }
+export struct HelpArticle {
+    id: string,
+    page: int,
+    title: string,
+    lines: [string],
+    note: string,
 }
 
-component ArticleBody inherits ScrollView {
-    in property <ProtectionContext> protection;
-    in property <HelpArticle> current;
-    in property <string> page-name;
-    in property <string> mono-font;
-    in property <string> foreign-help;
-    in property <string> domestic-help;
-    callback navigate();
-    changed current => { root.content-y = 0px; }
-    VerticalLayout {
-        width: parent.width;
-        alignment: start;
-        SectionBox {
-            Heading { text: root.current.title; font-size: Metrics.dialog-title-size; wrap: word-wrap; }
-            Hint { text: root.current.intro; font-size: Metrics.body-size; }
-            if root.current.id == "site" && root.foreign-help != "": Hint {
-                text: root.foreign-help == root.domestic-help ? root.foreign-help : "Зарубежные сайты — " + root.foreign-help;
+component Question inherits Rectangle {
+    in property <HelpArticle> item;
+    in property <bool> expanded;
+    callback toggle();
+    min-height: max(Metrics.compact-route-height, row.min-height);
+    border-radius: Metrics.row-radius;
+    background: hit.pressed ? Ink.line : hit.has-hover ? Ink.row-hover : transparent;
+    border-color: Ink.accent;
+    border-width: keys.has-focus ? 1px : 0px;
+    accessible-role: button;
+    accessible-label: item.title;
+    accessible-expandable: true;
+    accessible-expanded: expanded;
+    accessible-action-default => { root.toggle(); }
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.toggle();
+                return accept;
             }
-            if root.current.id == "site" && root.domestic-help != "" && root.domestic-help != root.foreign-help: Hint {
-                text: "Российские сайты — " + root.domestic-help;
-            }
-            for line[i] in root.current.steps: HorizontalLayout {
-                padding-top: Metrics.related-gap; spacing: Metrics.section-gap;
-                Rectangle {
-                    width: 25px; height: self.width; border-radius: 13px; background: Ink.selected; y: Metrics.caption-gap;
-                    Text { text: i + 1; color: Ink.accent; font-weight: FontWeight.semi-bold; horizontal-alignment: center; vertical-alignment: center; }
-                }
-                Text { text: line; color: Ink.title; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-            }
-            if root.current.note != "": Rectangle {
-                background: Ink.selected; border-radius: Metrics.navigation-radius;
-                VerticalLayout { padding: Metrics.panel-inset; Hint { text: root.current.note; color: Ink.title; } }
-            }
-            if root.current.id == "rule": RulesHelp { mono-font: root.mono-font; }
-            if root.current.id == "routing": RoutingHelp { protection: root.protection; }
-            if root.current.id == "site": VerticalLayout {
-                spacing: Metrics.control-gap;
-                Heading { text: "Какие сервисы видят мой IP"; }
-                Hint { text: "Cloudflare и whatismyip.ru сообщают, какой внешний IP они видят. Резервный сервис — curlmyip.ru. Страну, город и провайдера определяет ipinfo.io."; }
-                Hint { text: "Кнопка «Проверить» работает и при выключенном VPN. При прямом выходе сервисы видят ваш обычный IP. При активном VPN Коммутатор автоматически проверяет подключение при запуске и смене маршрутов. Автопроверку можно отключить в «Общих»."; }
-            }
-            HorizontalLayout {
-                padding-top: Metrics.related-gap; alignment: start;
-                PrimaryButton { text: "Открыть «" + root.page-name + "»"; clicked => { root.navigate(); } }
-            }
+            reject
         }
     }
+    row := HorizontalLayout {
+        padding-left: Metrics.panel-inset; padding-right: self.padding-left;
+        padding-top: Metrics.related-gap; padding-bottom: self.padding-top;
+        spacing: Metrics.group-gap;
+        Image {
+            source: root.item.id == "site" ? @image-url("icons/search.svg")
+                : root.item.id == "routing" ? @image-url("icons/world.svg") : Symbols.pages[root.item.page];
+            width: Metrics.icon-size; height: self.width; y: (parent.height - self.height) / 2;
+            colorize: root.expanded ? Ink.accent : Ink.muted;
+        }
+        Text {
+            text: root.item.title; wrap: word-wrap; horizontal-stretch: 1;
+            color: Ink.title; font-size: Metrics.body-size; font-weight: FontWeight.semi-bold;
+            vertical-alignment: center;
+        }
+        Image {
+            source: root.expanded ? @image-url("icons/down.svg") : @image-url("arrow.svg");
+            width: Metrics.arrow-size; height: self.width; y: (parent.height - self.height) / 2;
+            colorize: Ink.muted;
+        }
+    }
+    hit := ActionArea { clicked => { root.toggle(); } }
 }
 
-export component HelpCenter inherits FocusScope {
-    in property <ProtectionContext> protection;
+export component HelpCenter inherits ScrollView {
     in property <length> inset;
     in property <[string]> pages;
     in property <int> source-page;
     in-out property <string> topic;
     in-out property <string> query;
-    in property <string> mono-font;
+    in property <[HelpArticle]> results;
     in property <string> foreign-help;
     in property <string> domestic-help;
-    pure callback topics(string) -> [HelpArticle];
-    pure callback article(string) -> HelpArticle;
     callback navigate(int);
-    private property <[HelpArticle]> results: topics(query);
-    private property <HelpArticle> current: article(topic);
-    private property <bool> reading: current.id != "";
-    private property <bool> home: topic == "" && query == "";
-    in property <bool> compact;
     vertical-stretch: 1;
+    content-width: self.visible-width;
+    content-height: body.height;
+    changed query => { self.content-y = 0px; }
 
-    pure function topic-icon(item: HelpArticle) -> image {
-        return item.id == "site" ? @image-url("icons/search.svg")
-            : item.id == "routing" ? @image-url("icons/world.svg") : Symbols.pages[item.page];
-    }
-    function back() {
-        if root.home { root.navigate(root.source-page); }
-        else if root.reading { root.topic = ""; }
-        else { root.query = ""; }
-    }
-    init => { if root.topic != "" { root.focus(); } }
-    capture-key-pressed(event) => {
-        if event.text == Key.Escape { root.back(); return accept; }
-        reject
-    }
-    VerticalLayout {
-        if !root.home: HorizontalLayout {
-            padding-top: Metrics.page-start;
-            padding-left: root.inset; padding-right: root.inset;
-            spacing: Metrics.control-gap;
-            ToolAction {
-                symbol: @image-url("icons/left.svg"); tint: Ink.accent;
-                label: root.reading && root.query != "" ? "К списку" : "К началу справки";
-                caption: self.label; max-width: self.preferred-width;
-                clicked => { root.back(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            ToolAction {
-                label: "Вернуться в «" + root.pages[root.source-page] + "»"; caption: self.label;
-                symbol: Symbols.pages[root.source-page]; tint: Ink.accent; max-width: self.preferred-width;
-                clicked => { root.navigate(root.source-page); }
-            }
+    // Only scroll when the answer would otherwise be cut off. Leave the question visible.
+    function reveal(top: length, bottom: length) {
+        if top + self.content-y < 0px || bottom + self.content-y > self.visible-height {
+            self.content-y = min(0px, max(-top, self.visible-height - bottom));
         }
-        if root.home: FormPage {
-            side-inset: root.inset; dense: true;
-            Welcome {}
-            SectionLabel { text: "Инструкции"; min-height: 28px; }
-            Rectangle {
-                border-color: Ink.line; border-width: 1px; border-radius: Metrics.section-radius; background: Ink.card;
-                VerticalLayout {
-                    padding-left: Metrics.compact-gap; padding-right: self.padding-left;
-                    for item[i] in root.results: VerticalLayout {
-                        if i > 0: Divider {}
-                        TopicRow {
-                            title: item.title; icon: root.topic-icon(item);
-                            detail: item.id == "interface" ? "Разделы приложения и переключатель VPN"
-                                : item.id == "import" ? "Файл, ссылка или подписка"
-                                : item.id == "rule" ? "Правила для сайтов и сетей"
-                                : item.id == "routing" ? "DNS, сети и исключения" : "Маршрут и внешний IP";
-                            clicked => { root.topic = item.id; }
+    }
+
+    body := VerticalLayout {
+        width: min(900px, root.visible-width - 2 * root.inset);
+        x: (root.visible-width - self.width) / 2;
+        height: self.preferred-height;
+        padding-top: Metrics.page-start;
+        padding-bottom: Metrics.panel-inset;
+        if root.results.length == 0: HorizontalLayout {
+            spacing: Metrics.control-gap;
+            Hint { text: "Ничего не найдено. Попробуйте «пароль» или «сайт»."; horizontal-stretch: 1; }
+            Button { text: "Сбросить поиск"; clicked => { root.query = ""; } }
+        }
+        if root.results.length > 0: card := Rectangle {
+            border-color: Ink.line; border-width: 1px;
+            border-radius: Metrics.section-radius; background: Ink.card;
+            VerticalLayout {
+                padding: Metrics.compact-gap;
+                for item[i] in root.results: entry := VerticalLayout {
+                    private property <bool> expanded: root.topic == item.id;
+                    changed height => {
+                        if self.expanded {
+                            let top = card.y + self.y;
+                            root.reveal(top, top + self.height + Metrics.compact-gap + Metrics.panel-inset);
+                        }
+                    }
+                    if i > 0: Divider {}
+                    Question {
+                        item: item;
+                        expanded: entry.expanded;
+                        toggle => { root.topic = entry.expanded ? "" : item.id; }
+                    }
+                    if entry.expanded: VerticalLayout {
+                        padding-left: Metrics.panel-inset + Metrics.icon-size + Metrics.group-gap;
+                        padding-right: Metrics.section-inset;
+                        padding-bottom: Metrics.panel-inset;
+                        spacing: Metrics.control-gap;
+                        for line[n] in item.lines: HorizontalLayout {
+                            spacing: Metrics.related-gap;
+                            if item.id != "routing": Text {
+                                text: (n + 1) + "."; color: Ink.muted; font-size: Metrics.body-size;
+                                vertical-alignment: top;
+                            }
+                            Text { text: line; color: Ink.title; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                        if item.id == "site" && root.foreign-help != "": Hint {
+                            text: root.foreign-help == root.domestic-help ? root.foreign-help : "Зарубежные сайты — " + root.foreign-help;
+                        }
+                        if item.id == "site" && root.domestic-help != "" && root.domestic-help != root.foreign-help: Hint {
+                            text: "Российские сайты — " + root.domestic-help;
+                        }
+                        Hint { text: item.note; }
+                        HorizontalLayout {
+                            spacing: Metrics.control-gap;
+                            ToolAction {
+                                label: root.source-page == 4 ? "Вернуться в «Диагностику»" : "Вернуться в «" + root.pages[root.source-page] + "»";
+                                caption: self.label;
+                                symbol: @image-url("icons/left.svg"); tint: Ink.accent; max-width: self.preferred-width;
+                                clicked => { root.navigate(root.source-page); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if item.page != root.source-page: ToolAction {
+                                label: item.page == 4 ? "Открыть «Диагностику»" : "Открыть «" + root.pages[item.page] + "»";
+                                caption: self.label;
+                                symbol: Symbols.pages[item.page]; tint: Ink.accent; max-width: self.preferred-width;
+                                clicked => { root.navigate(item.page); }
+                            }
                         }
                     }
                 }
-            }
-        }
-        if root.query != "" && root.topic == "": FormPage {
-            side-inset: root.inset; dense: true;
-            SectionLabel { text: "Результаты поиска"; }
-            if root.results.length == 0: Hint { text: "Ничего не найдено. Попробуйте «правила», «профиль» или «сайт»."; }
-            for item in root.results: TopicRow {
-                title: item.title; icon: root.topic-icon(item);
-                clicked => { root.topic = item.id; }
-            }
-        }
-        if root.reading: HorizontalLayout {
-            padding-left: root.inset; padding-right: self.padding-left;
-            padding-top: Metrics.control-gap; padding-bottom: Metrics.panel-inset;
-            spacing: Metrics.group-gap;
-            if !root.compact: ScrollView {
-                width: 194px;
-                VerticalLayout {
-                    width: parent.width; alignment: start;
-                    for item in root.topics(""): TopicRow {
-                        title: item.title; compact: true; selected: item.id == root.topic;
-                        clicked => { root.topic = item.id; }
-                    }
-                }
-            }
-            ArticleBody {
-                horizontal-stretch: 1;
-                current: root.current;
-                protection: root.protection;
-                page-name: root.pages[root.current.page];
-                mono-font: root.mono-font;
-                foreign-help: root.foreign-help; domestic-help: root.domestic-help;
-                navigate => { root.navigate(root.current.page); }
             }
         }
     }

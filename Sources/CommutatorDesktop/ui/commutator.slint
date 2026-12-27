@@ -1,8 +1,8 @@
 import { LogLevel, Symbols, Ink, Metrics, IconDisc, OrbitArtwork, Button, PrimaryButton, Heading, SectionLabel, Hint, SectionBox, Divider, FormPage, ToolAction, ActionArea, MenuTrigger, DisclosureHeader, Limitation } from "common.slint";
 export { Ink, LogLevel } from "common.slint";
-import { HelpCenter, HelpArticle } from "help.slint";
+import { HelpCenter, HelpArticle, HelpContext } from "help.slint";
 import { MenuTheme } from "menu-style.slint";
-export { HelpArticle } from "help.slint";
+export { HelpArticle, HelpContext } from "help.slint";
 import { AboutSlint, ComboBox, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 
 export enum ProfileState { unknown, off, connected, connecting, reconnecting, checking, blocked, failed, dns, direct, mixed }
@@ -2155,8 +2155,23 @@ export component DesktopWindow inherits Window {
     out property <int> help-source;
     in-out property <string> help-topic;
     in-out property <string> help-query;
-    pure callback help-topics(string) -> [HelpArticle];
-    pure callback help-article(string) -> HelpArticle;
+    pure callback help-topics(string, HelpContext) -> [HelpArticle];
+    out property <[HelpArticle]> help-results: root.page == 5 ? root.help-topics(root.help-query, {
+        windows: root.on-windows,
+        minimal-vpn: root.minimal-vpn,
+        shared-protection: root.shared-protection,
+        protection-unknown: root.protection-unknown || !root.has-snapshot,
+    }) : [];
+    changed help-query => {
+        if root.page == 5 && root.help-query != "" {
+            root.help-topic = root.help-results.length == 1 ? root.help-results[0].id : "";
+        }
+    }
+    function help-back() {
+        if root.help-topic != "" { root.help-topic = ""; }
+        else if root.help-query != "" { root.help-query = ""; }
+        else { root.open-page(root.help-source); }
+    }
     private property <int> work-page: page == 5 ? help-source : page;
     public function show-help(topic: string) {
         if root.modal-open { return; }
@@ -2494,12 +2509,20 @@ export component DesktopWindow inherits Window {
                     }
                 }
                 Heading { text: root.pages[root.page]; font-size: Metrics.title-size; horizontal-stretch: 1; min-height: Metrics.toolbar-height; }
-                if root.page == 5: LineEdit {
-                    text <=> root.help-query;
-                    accessible-label: "Поиск по справке";
-                    placeholder-text: "Поиск по справке";
-                    preferred-width: 290px; min-width: 120px; max-width: 320px;
-                    edited => { root.help-topic = ""; }
+                if root.page == 5: FocusScope {
+                    forward-focus: search;
+                    capture-key-pressed(event) => {
+                        if event.text == Key.Escape { root.help-back(); return accept; }
+                        reject
+                    }
+                    search := LineEdit {
+                        text <=> root.help-query;
+                        accessible-label: "Поиск по справке";
+                        placeholder-text: "Поиск по справке";
+                        preferred-width: 290px; min-width: 120px; max-width: 320px;
+                        edited => { if self.text == "" { root.help-topic = ""; } }
+                        accepted => { if root.help-results.length > 0 { root.help-topic = root.help-results[0].id; } }
+                    }
                 }
                 if root.page == 2: HelpAction {
                     label: "Как добавить VPN"; caption: root.width < 900px || root.update-title != "" ? "" : self.label;
@@ -3912,24 +3935,23 @@ export component DesktopWindow inherits Window {
                         }
                     }
                 }
-                if root.page == 5: HelpCenter {
-                    inset: root.content-inset;
-                    compact: root.width < 900px;
-                    pages: root.pages;
-                    source-page: root.help-source;
-                    protection: {
-                        minimal-vpn: root.minimal-vpn,
-                        shared-protection: root.shared-protection,
-                        protection-unknown: root.protection-unknown,
-                    };
-                    topic <=> root.help-topic;
-                    query <=> root.help-query;
-                    topics(q) => { root.help-topics(q) }
-                    article(id) => { root.help-article(id) }
-                    navigate(p) => { root.open-page(p); }
-                    mono-font: root.mono-font;
-                    foreign-help: root.checking ? "" : root.foreign-check.route-help;
-                    domestic-help: root.checking ? "" : root.domestic-check.route-help;
+                if root.page == 5: FocusScope {
+                    init => { if root.help-topic != "" { self.focus(); } }
+                    capture-key-pressed(event) => {
+                        if event.text == Key.Escape { root.help-back(); return accept; }
+                        reject
+                    }
+                    HelpCenter {
+                        inset: root.content-inset;
+                        pages: root.pages;
+                        source-page: root.help-source;
+                        topic <=> root.help-topic;
+                        query <=> root.help-query;
+                        results: root.help-results;
+                        navigate(p) => { root.open-page(p); }
+                        foreign-help: root.checking ? "" : root.foreign-check.route-help;
+                        domestic-help: root.checking ? "" : root.domestic-check.route-help;
+                    }
                 }
             }
         }

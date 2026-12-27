@@ -4706,24 +4706,10 @@ mod tests {
         settle();
         for size in [MIN_WINDOW, DEFAULT_WINDOW] {
             harness.resize(size);
-            assert!(exists(
-                window,
-                "Mihomo выдаёт приложению временный адрес сайта. Настоящий адрес он узнаёт через DNS выбранного направления. Если DNS внутри VPN не отвечает, запрос не уходит напрямую.",
-                AccessibleRole::Text
-            ));
-            harness.scroll_down(
-                element(window, "DNS направления", AccessibleRole::Text),
-                size.height,
-            );
-            assert!(exists(
-                window,
-                "Mihomo различает сайты по именам, даже когда у них один IP-адрес. При подключении по IP без запроса DNS действуют правила для сетей и остального трафика.",
-                AccessibleRole::Text
-            ));
-            harness.scroll_down(
-                element(window, "Общие адреса CDN", AccessibleRole::Text),
-                -size.height,
-            );
+            let rules = window.get_help_results().row_data(2).unwrap();
+            assert!(rules.note.contains("Mihomo") && rules.note.contains("общим IP"));
+            assert!(rules.note.contains("запрос не уходит напрямую"));
+            assert!(exists(window, &rules.note, AccessibleRole::Text));
         }
     }
 
@@ -6506,36 +6492,19 @@ mod tests {
         assert!(!exists(
             window,
             "Как работают правила",
-            AccessibleRole::Text
+            AccessibleRole::Button
         ));
-        assert!(!exists(window, "DNS направления", AccessibleRole::Text));
         window.invoke_show_help("routing".into());
         settle();
-        assert!(exists(
-            window,
-            "Для подключённого VPN используется его DNS или настроенный резервный DNS через тот же туннель. Если путь не подтверждён, запрос завершится ошибкой.",
-            AccessibleRole::Text
-        ));
-        assert!(exists(window, "DNS направления", AccessibleRole::Text));
-        assert!(exists(
-            window,
-            "Сети и домены от рабочего сервера",
-            AccessibleRole::Text
-        ));
-        for title in [
-            "Безопасный DNS в браузере (DoH)",
-            "Адреса, которые приложение уже помнит",
-            "Общие адреса CDN",
-        ] {
-            assert!(exists(window, title, AccessibleRole::Text), "{title}");
-        }
+        let rules = window.get_help_results().row_data(2).unwrap();
+        assert!(rules.note.contains("через его туннель"));
+        assert!(exists(window, &rules.note, AccessibleRole::Text));
         assert!(
-            !exists(
-                window,
-                "Частный узел iCloud (Private Relay)",
-                AccessibleRole::Text
-            ),
-            "an Apple service only on the Mac"
+            rules
+                .lines
+                .iter()
+                .any(|line| line.contains("Данные OpenVPN")
+                    && exists(window, &line, AccessibleRole::Text))
         );
         button(window, "Вернуться в «Общие»").invoke_accessible_default_action();
         settle();
@@ -7427,7 +7396,11 @@ mod tests {
         window.invoke_show_help("rule".into());
         settle();
         assert_eq!(window.get_help_topic(), "rule");
-        assert!(exists(window, "Одна запись в строке", AccessibleRole::Text));
+        assert!(exists(
+            window,
+            "Как добавить сайт или сеть",
+            AccessibleRole::Button
+        ));
         let back = button(window, "Вернуться в «Маршруты»");
         assert_inside_window(window, back.clone());
         back.invoke_accessible_default_action();
@@ -10485,8 +10458,12 @@ mod tests {
     fn help_offline_search_and_text_instructions() {
         let h = Harness::new(Value::Null);
         let w = &h.window;
-        let click = |name| {
+        let click = |name: &str| {
             button(w, name).invoke_accessible_default_action();
+            settle();
+        };
+        let search = |query| {
+            field(w, "Поиск по справке").set_accessible_value(query);
             settle();
         };
         for windows in [true, false] {
@@ -10499,77 +10476,95 @@ mod tests {
                 settle();
                 assert_eq!(w.get_page(), help::PAGE);
                 assert_inside_window(w, field(w, "Поиск по справке"));
-                assert_eq!(w.invoke_help_topics("".into()).row_count(), 5);
-                assert_eq!(w.invoke_help_topics("нет-совпадений".into()).row_count(), 0);
-                assert_eq!(w.invoke_help_topics("переключатель".into()).row_count(), 1);
-                assert_inside_window(w, button(w, "Обзор интерфейса"));
-                click("Обзор интерфейса");
-                assert_eq!(w.get_help_topic(), "interface");
-                let guide = w.invoke_help_article(w.get_help_topic());
-                assert!(guide.intro.contains("боковой панели"));
-                assert!(guide.steps.iter().any(|s| s.contains("Журнале")));
-                assert!(!exists(w, "Далее", AccessibleRole::Button));
-                click("К началу справки");
-                field(w, "Поиск по справке").set_accessible_value("ПАРОЛЬ");
-                settle();
-                click("Как добавить VPN");
+                let topics = w.get_help_results();
+                assert_eq!(topics.row_count(), 5);
+                for topic in topics.iter() {
+                    assert_inside_window(w, button(w, &topic.title));
+                }
+                let import = topics.row_data(0).unwrap();
+                let rule = topics.row_data(1).unwrap();
+                let first_step = import.lines.row_data(0).unwrap();
+                assert_eq!(
+                    cursor_over(w, button(w, &import.title)),
+                    i_slint_core::cursor::MouseCursorInner::BuiltIn(
+                        i_slint_core::items::BuiltInMouseCursor::Pointer
+                    )
+                );
+                click(&import.title);
                 assert_eq!(w.get_help_topic(), "import");
-                click("К списку");
+                assert!(exists(w, &first_step, AccessibleRole::Text));
+                assert!(!exists(w, "К началу справки", AccessibleRole::Button));
+                click(&import.title);
+                assert!(!exists(w, &first_step, AccessibleRole::Text));
+                click("Что делать, если сайт не открывается");
+                assert_eq!(w.get_help_topic(), "trouble");
+                // Measuring the expanded row schedules the ScrollView's reveal handler.
+                let last = button(w, "Что делать, если сайт не открывается");
+                let _ = last.absolute_position();
+                settle();
+                assert_inside_window(w, button(w, "Что делать, если сайт не открывается"));
+                assert_inside_window(w, button(w, "Открыть «Диагностику»"));
+                search("ПАРОЛЬ");
+                assert_eq!(w.get_help_results().row_count(), 1);
+                assert_eq!(w.get_help_topic(), "import");
+                click(&import.title);
                 assert_eq!(w.get_help_query(), "ПАРОЛЬ");
-                click("К началу справки");
-                click("Как добавить сайт в «Работу»");
+                assert_eq!(w.get_help_topic(), "");
+                search("wiki.example");
                 assert_eq!(w.get_help_topic(), "rule");
-                let rule = w.invoke_help_article(w.get_help_topic());
-                assert!(rule.steps.iter().any(|s| s.contains("wiki.example")));
-                assert!(!exists(w, "Смотреть · 12 с", AccessibleRole::Button));
-                click("К началу справки");
-                click("Как проверить путь сайта");
-                assert_eq!(w.get_help_topic(), "site");
                 assert!(exists(
                     w,
-                    "Какие сервисы видят мой IP",
+                    &rule.lines.row_data(1).unwrap(),
                     AccessibleRole::Text
                 ));
-                click("К началу справки");
-                field(w, "Поиск по справке").set_accessible_value("DNS");
-                settle();
+                search("мой IP");
+                assert_eq!(w.get_help_topic(), "site");
+                assert!(
+                    w.get_help_results()
+                        .row_data(0)
+                        .unwrap()
+                        .note
+                        .contains("Cloudflare")
+                );
+                search("DNS");
+                assert_eq!(w.get_help_results().row_count(), 2);
+                assert_eq!(w.get_help_topic(), "");
                 click("Как работают правила");
                 assert_eq!(w.get_help_topic(), "routing");
-                // Slint excludes text clipped by the article viewport from accessibility queries.
-                let position = element(
-                    w,
-                    "Как направления узнают адреса и сети",
-                    AccessibleRole::Text,
-                )
-                .absolute_position();
-                let mut exceptions = false;
-                let mut private_relay = false;
-                for _ in 0..10 {
-                    exceptions |= exists(w, "Что обходит правила для сайтов", AccessibleRole::Text);
-                    private_relay |= exists(
-                        w,
-                        "Частный узел iCloud (Private Relay)",
-                        AccessibleRole::Text,
-                    );
-                    if exists(w, "Открыть «Маршруты»", AccessibleRole::Button) {
-                        break;
-                    }
-                    w.window().dispatch_event(WindowEvent::PointerScrolled {
-                        position,
-                        delta_x: 0.,
-                        delta_y: -200.,
-                    });
-                    settle();
-                }
-                assert!(exceptions);
-                assert_eq!(private_relay, !windows);
-                assert!(exists(w, "Открыть «Маршруты»", AccessibleRole::Button));
+                assert_inside_window(w, button(w, "Открыть «Маршруты»"));
+                search("Private Relay");
+                assert_eq!(w.get_help_results().row_count(), usize::from(!windows));
+                search("нет-совпадений");
+                click("Сбросить поиск");
+                assert_eq!(w.get_help_results().row_count(), 5);
+                assert!(w.get_help_query().is_empty());
                 assert!(!w.get_dirty());
                 assert!(h.sent.try_recv().is_err());
                 w.invoke_open_page(0);
                 settle();
             }
         }
+    }
+
+    #[test]
+    fn help_keyboard_opens_an_answer_and_returns_to_the_source() {
+        let h = Harness::new(Value::Null);
+        let w = &h.window;
+        w.invoke_show_help("rule".into());
+        settle();
+        h.press_key(Key::Escape);
+        assert!(w.get_help_topic().is_empty());
+        field(w, "Поиск по справке").mock_single_click(slint::platform::PointerEventButton::Left);
+        field(w, "Поиск по справке").set_accessible_value("DNS");
+        settle();
+        h.press_key(Key::Return);
+        assert_eq!(w.get_help_topic(), "routing");
+        h.press_key(Key::Escape);
+        assert_eq!(w.get_help_topic(), "");
+        h.press_key(Key::Escape);
+        assert_eq!(w.get_help_query(), "");
+        h.press_key(Key::Escape);
+        assert_eq!(w.get_page(), 0);
     }
 
     #[test]

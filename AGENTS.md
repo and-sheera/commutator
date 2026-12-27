@@ -6,7 +6,7 @@
 
 При оптимизации диагностики Slint проверяйте повтор замера, смену вкладки и выбор соединения тестами `diagnostic_monitor_reuses_unchanged_models` и `traffic_selection_keeps_the_table_and_updates_details`. В Windows проверяйте повторную выдачу, пополнение и очистку истории через `ServiceTests.exe --check-traffic`.
 
-В Slint проверяйте работу справки без службы, поиск и текстовые инструкции тестом `help_offline_search_and_text_instructions`. Возврат к черновику и подтверждение ухода проверяйте в `help_keeps_the_route_draft_and_still_guards_navigation`.
+В Slint проверяйте работу справки без службы, поиск и раскрытие ответа в списке тестом `help_offline_search_and_text_instructions`, Enter и Escape — `help_keyboard_opens_an_answer_and_returns_to_the_source`. Возврат к черновику и подтверждение ухода проверяйте в `help_keeps_the_route_draft_and_still_guards_navigation`.
 
 При ручном выключении настроенного «Личного» в Windows сохраняйте запрет остального трафика и DNS. Проверяйте переключение без замены Mihomo и OpenVPN, запоздалый DNS, запуск с выключенным «Личным» и отказ контроллера в `CheckPersonalSwitch`, TCP и UDP через локальный Mihomo в `CheckWorkRoutes`. В Slint проверяйте подтверждение блокировки тестом `mihomo_independent_disabled_personal_reports_the_confirmed_block`.
 
