@@ -20,6 +20,9 @@ private struct PanelSnapshot: Decodable {
 
     let visible, startup, online, running, canToggle, canEdit, addVPN, modal, checks, checking: Bool
     let state, status, headline, summary, error, update, checkTitle, checkedAt, foreign, domestic: String
+    let draftNotice: String
+    let dark: Bool
+    let linkColor: UInt32
     let directions: [Direction]
 
     var protection: ProtectionState {
@@ -46,7 +49,7 @@ private final class SlintMenuBar: NSObject, ObservableObject {
     func render(_ data: Data) {
         let decoded = try? JSONDecoder().decode(PanelSnapshot.self, from: data)
         // Hiding the menu item must not leave the Dock showing an old connection.
-        DockProtection.update(decoded?.protection ?? .error)
+        DockProtection.update(decoded?.protection ?? .error, status: decoded?.status)
         guard let next = decoded, next.visible,
               !next.startup || (UserDefaults.standard.object(forKey: "showsMenuBarExtra") as? Bool ?? true) else {
             // Never leave an old green status visible after a malformed snapshot.
@@ -64,9 +67,8 @@ private final class SlintMenuBar: NSObject, ObservableObject {
             item?.button?.action = #selector(togglePanel)
         }
         guard let button = item?.button else { return }
-        let status = next.startup ? next.summary : next.status
-        button.toolTip = "Коммутатор · \(status)"
-        button.setAccessibilityLabel("Коммутатор, \(status)")
+        button.toolTip = "Коммутатор · \(next.status)"
+        button.setAccessibilityLabel("Коммутатор, \(next.status)")
         guard changed || button.image == nil else { return }
         button.image = next.protection.shieldTemplate()
     }
@@ -99,6 +101,9 @@ private struct QuickPanel: View {
     @ObservedObject var menu: SlintMenuBar
     @Environment(\.colorScheme) private var colorScheme
     private var palette: PanelPalette { PanelPalette(scheme: colorScheme) }
+    private func link(_ state: PanelSnapshot) -> Color {
+        palette.linkColor(rgb: state.linkColor, forDarkScheme: state.dark)
+    }
 
     var body: some View {
         if let state = menu.snapshot {
@@ -127,14 +132,15 @@ private struct QuickPanel: View {
                 HStack {
                     Button("Открыть Коммутатор…") { menu.send(.init(op: "open", page: -1)) }
                     Spacer()
-                    Button("Настройки…") { menu.send(.init(op: "open", page: 3)) }.buttonStyle(.link)
+                    Button("Настройки…") { menu.send(.init(op: "open", page: 3)) }
+                        .buttonStyle(.link).tint(link(state)).foregroundStyle(link(state))
                     Menu {
                         Button("Маршруты", systemImage: "arrow.triangle.branch") { menu.send(.init(op: "open", page: 1)) }
                         Button("Диагностика", systemImage: "waveform.path.ecg.rectangle") { menu.send(.init(op: "open", page: 4)) }
                         Divider()
                         Button("Выйти", systemImage: "power") { menu.send(.init(op: "exit")) }
                     } label: { Label("Ещё", systemImage: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton).labelsHidden().fixedSize()
+                    .menuStyle(.borderlessButton).labelsHidden().fixedSize().tint(link(state))
                 }
                 .padding()
                 .background(palette.card)
@@ -149,6 +155,15 @@ private struct QuickPanel: View {
 
     private func contents(_ state: PanelSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            if !state.draftNotice.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(state.draftNotice).foregroundStyle(palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("К изменениям") { menu.send(.init(op: "open", page: 1)) }
+                        .buttonStyle(.link).tint(link(state)).foregroundStyle(link(state))
+                        .disabled(state.modal)
+                }
+            }
             if !state.error.isEmpty {
                 Label(state.error, systemImage: "xmark.octagon.fill").foregroundStyle(palette.error)
                 Button("Скрыть") { menu.send(.init(op: "dismiss")) }
@@ -215,7 +230,7 @@ private struct QuickPanel: View {
             Button(state.checkTitle, systemImage: "arrow.clockwise") {
                 menu.send(.init(op: "check"))
             }
-            .buttonStyle(.borderless).labelStyle(.iconOnly)
+            .buttonStyle(.borderless).labelStyle(.iconOnly).tint(link(state))
             .disabled(state.checking || state.modal).help(state.checkTitle)
         }
         LabeledContent("Зарубежные сайты", value: state.foreign)

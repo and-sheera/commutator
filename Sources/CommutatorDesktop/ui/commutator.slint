@@ -237,13 +237,17 @@ component DraftComboBox inherits ComboBox {
 
 component RouteField inherits Rectangle {
     in property <string> label;
+    in property <bool> static-value;
     private property <bool> stacked: self.width < 345px;
     private property <length> control-height: Ink.windows ? 32px : 26px;
     height: control-height + (stacked ? 23px : 0px);
-    Hint { x: 0px; y: 0px; text: root.label; width: 56px; height: root.stacked ? 19px : root.height; }
+    if !root.stacked || !root.static-value: Hint {
+        x: 0px; y: 0px; text: root.label; width: 56px; height: root.stacked ? 19px : root.height;
+    }
     HorizontalLayout {
         x: root.stacked ? 0px : 56px + Metrics.group-gap;
-        y: root.height - self.height;
+        // Keep the following controls aligned when switching between directions.
+        y: root.static-value ? (root.height - self.height) / 2 : root.height - self.height;
         width: root.width - self.x;
         height: root.control-height;
         @children
@@ -464,15 +468,22 @@ export struct TrafficRow {
 
 // A column title that sorts, as a Table column on the Mac: a click sorts by it, the next turns
 // the order over.
-component SortHeader inherits Rectangle {
+component SortHeader inherits FocusScope {
     in property <string> text;
+    in property <string> zone;
     in property <int> column;
     in-out property <int> current;
     in-out property <bool> ascending;
     callback changed();
     accessible-role: button;
     accessible-label: root.text;
+    accessible-description: root.zone + (root.current == root.column
+        ? root.ascending ? " По возрастанию" : " По убыванию" : "");
     accessible-action-default => { root.toggle(); }
+    key-pressed(event) => {
+        if event.text == " " || event.text == Key.Return { root.toggle(); return accept; }
+        reject
+    }
     function toggle() {
         if root.current == root.column {
             root.ascending = !root.ascending;
@@ -482,16 +493,32 @@ component SortHeader inherits Rectangle {
         }
         root.changed();
     }
-    ActionArea { clicked => { root.toggle(); } }
+    Rectangle {
+        x: -Metrics.compact-gap; width: root.width + 2 * Metrics.compact-gap;
+        y: 2px; height: parent.height - 4px;
+        background: hit.pressed ? Ink.selected : hit.has-hover ? Ink.row-hover : transparent;
+        border-radius: Metrics.row-radius;
+        border-width: root.has-focus ? 1px : 0px;
+        border-color: Ink.accent;
+    }
+    hit := ActionArea { clicked => { root.focus(); root.toggle(); } }
     HorizontalLayout {
         spacing: Metrics.compact-gap;
-        Text {
-            text: root.text;
-            font-size: Metrics.secondary-size;
-            font-weight: FontWeight.semi-bold;
-            color: Ink.muted;
-            vertical-alignment: center;
-            overflow: elide;
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.text;
+                font-size: Metrics.secondary-size;
+                font-weight: FontWeight.semi-bold;
+                color: root.current == root.column || hit.has-hover ? Ink.title : Ink.muted;
+                overflow: elide;
+            }
+            if root.zone != "": Text {
+                text: root.zone;
+                font-size: Metrics.secondary-size - 1px;
+                color: Ink.muted;
+                overflow: elide;
+            }
         }
         if root.current == root.column: Image {
             width: Metrics.arrow-size;
@@ -558,6 +585,7 @@ component TrafficCell inherits Rectangle {
 // PTR name and the tooltips need rows of their own.
 component TrafficTable inherits VerticalLayout {
     in property <bool> compact;
+    in property <string> time-zone;
     private property <length> app-width: root.compact ? 106px : 140px;
     private property <length> via-width: root.compact ? 128px : 164px;
     private property <length> port-width: 80px;
@@ -576,9 +604,16 @@ component TrafficTable inherits VerticalLayout {
         padding-right: Metrics.small-inset;
         spacing: Metrics.control-gap;
         height: 36px;
-        SortHeader { text: "Время"; column: 0; width: Metrics.time-column; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+        SortHeader { text: "Время"; zone: root.time-zone; column: 0; width: Metrics.time-column; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
         SortHeader { text: "Приложение"; column: 1; width: root.app-width; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
-        SortHeader { text: "Куда"; column: 2; horizontal-stretch: 1; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: Metrics.control-gap;
+            SortHeader { text: "Куда"; column: 2; preferred-width: 48px; horizontal-stretch: root.compact ? 0 : 1; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+            if root.compact: Text { text: "/"; color: Ink.muted; vertical-alignment: center; horizontal-stretch: 0; }
+            if root.compact: SortHeader { text: "Порт"; column: 4; width: 52px; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
+            if root.compact: Rectangle { horizontal-stretch: 1; }
+        }
         if !root.compact: SortHeader { text: "Порт"; column: 4; width: root.port-width; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
         SortHeader { text: "Через"; column: 3; width: root.via-width; current <=> root.sort-column; ascending <=> root.sort-ascending; changed => { root.sort-changed(); } }
     }
@@ -651,7 +686,8 @@ component TrafficTable inherits VerticalLayout {
                                 colorize: flow.tint;
                             }
                             via := Text {
-                                horizontal-stretch: 1; text: row.via; color: flow.tint;
+                                horizontal-stretch: 1; text: row.via;
+                                color: row.kind == LaneKind.other && row.marker >= 0 ? Ink.title : flow.tint;
                                 font-size: Metrics.secondary-size; overflow: elide; vertical-alignment: center;
                             }
                         }
@@ -694,7 +730,7 @@ component EmptyState inherits VerticalLayout {
 }
 
 export struct LogDirection { name: string, vpn: string, direct: bool, fallback: bool, detail: string, level: LogLevel }
-export struct LogEvent { time: string, stamp: string, level: LogLevel, label: string, title: string, summary: string, raw: string }
+export struct LogEvent { time: string, local-date: string, stamp: string, level: LogLevel, label: string, title: string, summary: string, raw: string }
 
 component LogCell inherits Text {
     in property <string> help: self.text;
@@ -708,12 +744,16 @@ component LogCell inherits Text {
 // The tab order follows the views offered by the connected service.
 component DiagnosticTabs inherits FocusScope {
     in property <bool> monitor;
+    in property <bool> measuring;
+    in property <bool> recording;
+    in property <string> monitor-status;
+    in property <string> traffic-status;
     in property <int> current;
     in property <bool> compact;
     callback select(int);
     private property <[string]> titles: monitor ? ["Журнал", "Монитор", "Трафик"] : ["Журнал", "Трафик"];
     height: Metrics.toolbar-height;
-    width: (compact ? 66px : 88px) * titles.length;
+    width: (compact ? 80px : 96px) * titles.length;
     accessible-role: tab-list;
     accessible-label: "Разделы диагностики";
     key-pressed(event) => {
@@ -731,10 +771,15 @@ component DiagnosticTabs inherits FocusScope {
     HorizontalLayout {
         padding: 2px;
         spacing: 2px;
-        for title[index] in root.titles: Rectangle {
+        for title[index] in root.titles: tab := Rectangle {
+            width: (root.width - 4px - 2px * (root.titles.length - 1)) / root.titles.length;
             private property <bool> active: index == root.current;
-            accessible-role: tab;
+            private property <bool> graph: root.monitor && index == 1;
+            private property <string> status: index == 0 ? "" : graph ? root.monitor-status : root.traffic-status;
+            private property <bool> live: index > 0 && (graph ? root.measuring : root.recording);
+            accessible-role: AccessibleRole.tab;
             accessible-label: title;
+            accessible-description: status;
             accessible-item-index: index;
             accessible-item-selectable: true;
             accessible-item-selected: self.active;
@@ -742,15 +787,24 @@ component DiagnosticTabs inherits FocusScope {
             border-radius: Ink.windows ? Metrics.row-radius : 7px;
             border-width: root.has-focus && self.active ? 1px : 0px;
             border-color: Ink.accent;
-            background: self.active ? Ink.card : hit.has-hover ? Ink.line : transparent;
-            Text {
-                text: title;
-                font-size: Ink.windows ? Metrics.body-size : Metrics.secondary-size;
-                color: parent.active ? Ink.accent : Ink.title;
-                font-weight: parent.active ? FontWeight.semi-bold : FontWeight.normal;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            background: self.active ? Ink.card : hit.has-hover ? Ink.row-hover : transparent;
+            HorizontalLayout {
+                alignment: center;
+                spacing: Metrics.compact-gap;
+                Text {
+                    text: title;
+                    font-size: Ink.windows ? Metrics.body-size : Metrics.secondary-size;
+                    color: tab.active ? Ink.accent : Ink.title;
+                    font-weight: tab.active ? FontWeight.semi-bold : FontWeight.normal;
+                    vertical-alignment: center;
+                }
+                if index > 0: Rectangle {
+                    width: 6px; height: self.width; border-radius: self.width / 2;
+                    y: (parent.height - self.height) / 2;
+                    background: tab.live ? Ink.accent : transparent;
+                }
             }
+            if index > 0: Tooltip { text: @markdown("\{tab.status}"); }
             hit := ActionArea { clicked => { root.focus(); root.select(index); } }
         }
     }
@@ -775,16 +829,6 @@ component DirectionIcon inherits IconDisc {
     private property <LaneKind> kind: route.vpn == "direct" ? LaneKind.direct : fallback ? LaneKind.personal : LaneKind.work;
     symbol: LaneStyle.icon(kind);
     tint: LaneStyle.tone(kind);
-}
-
-component DotAccent inherits Rectangle {
-    in property <color> tint: Ink.accent;
-    height: 24px;
-    for strength[index] in [0.12, 0.18, 0.3, 0.5, 0.8]: Rectangle {
-        width: 4px; height: self.width; border-radius: self.width / 2;
-        x: parent.width - (5 - index) * 11px;
-        background: root.tint.with-alpha(strength);
-    }
 }
 
 // A single line in the direction's own colour connects a VPN to its route.
@@ -950,7 +994,7 @@ component LogEvents inherits FocusScope {
                     private property <color> tone: item.level == LogLevel.info ? Ink.muted : Ink.log-color(item.level);
                     accessible-role: button;
                     accessible-label: item.summary;
-                    accessible-description: item.label + " · " + item.stamp;
+                    accessible-description: item.label + " · " + item.local-date + " " + item.time;
                     accessible-expandable: true;
                     accessible-expanded: root.opened == index;
                     accessible-action-default => { root.toggle(index); }
@@ -961,7 +1005,7 @@ component LogEvents inherits FocusScope {
                         padding-left: Metrics.panel-inset;
                         padding-right: Metrics.panel-inset;
                         spacing: Metrics.control-gap;
-                        LogCell { text: item.time; width: Metrics.time-column; font-family: root.font; color: Ink.muted; }
+                        LogCell { text: item.time; help: item.local-date + " " + item.time; width: Metrics.time-column; font-family: root.font; color: Ink.muted; }
                         HorizontalLayout {
                             width: Metrics.level-width;
                             padding-left: Metrics.control-gap;
@@ -1085,10 +1129,16 @@ component CheckResult inherits Rectangle {
     in property <ConnectionCheck> result;
     in property <bool> pending;
     in property <bool> stacked;
+    in property <bool> show-details;
     private property <bool> idle: !pending && result.status == CheckStatus.idle;
     in property <string> font;
     private property <bool> answered: result.status == CheckStatus.answered;
     private property <bool> missing-ip: result.status == CheckStatus.invalid && !result.route-warning;
+    // Share a line only for short addresses. Warnings and IPv6 keep the full column.
+    private property <bool> inline-ip: !show-details && !stacked && (idle || pending
+        || (answered && !result.route-warning && result.address.character-count <= 15));
+    private property <bool> has-address: !pending && result.address != "";
+    private property <string> ip-text: has-address ? result.address : "Внешний IP: —";
     private property <length> mark-size: 18px;
     private property <length> indent: mark-size + Metrics.control-gap;
     // When the two checks are stacked, place the IP and provider beside the route.
@@ -1139,14 +1189,23 @@ component CheckResult inherits Rectangle {
         VerticalLayout {
             padding-left: root.indent;
             spacing: 1px;
-            Text {
-                text: root.pending ? "Проверяем…" : root.idle ? "Ещё не проверено" : root.result.route != "" ? root.result.route : root.answered ? "Путь не определён"
-                    : root.result.status == CheckStatus.timeout ? "Нет ответа" : root.result.answer;
-                color: root.pending || root.idle || (root.missing-ip && root.result.route == "") ? Ink.muted : root.result.route-warning || (!root.answered && root.result.route == "") ? Ink.warning : Ink.title;
-                font-size: Metrics.body-size; wrap: word-wrap;
-                if !root.pending && root.result.route-help != "": Tooltip { text: @markdown("\{root.result.route-help}"); }
+            HorizontalLayout {
+                spacing: Metrics.control-gap;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.pending ? "Проверяем…" : root.idle ? "Ещё не проверено" : root.result.route != "" ? root.result.route : root.answered ? "Путь не определён"
+                        : root.result.status == CheckStatus.timeout ? "Нет ответа" : root.result.answer;
+                    color: root.pending || root.idle || (root.missing-ip && root.result.route == "") ? Ink.muted : root.result.route-warning || (!root.answered && root.result.route == "") ? Ink.warning : Ink.title;
+                    font-size: Metrics.body-size; wrap: word-wrap;
+                    if !root.pending && root.result.route-help != "": Tooltip { text: @markdown("\{root.result.route-help}"); }
+                }
+                if root.inline-ip: Hint {
+                    text: root.ip-text; wrap: no-wrap;
+                    font-family: root.has-address ? root.font : "";
+                    color: root.has-address ? Ink.title : Ink.muted;
+                }
             }
-            if root.stacked: Hint { text: "Запрос: " + root.request; }
+            if root.show-details && root.stacked: Hint { text: "Запрос: " + root.request; }
         }
     }
     details := VerticalLayout {
@@ -1156,19 +1215,18 @@ component CheckResult inherits Rectangle {
         height: self.preferred-height;
         spacing: 1px;
         // In the narrowest two-column view the time fits beside IPv4, but can wrap after the city.
-        private property <bool> time-by-ip: self.width < 15 * Metrics.body-size && root.result.address != ""
+        private property <bool> time-by-ip: !root.inline-ip && self.width < 15 * Metrics.body-size && root.result.address != ""
             && root.result.duration != "" && root.result.location != "";
         // Reserve a line for each ordinary result. Long addresses and warnings can still wrap.
         if !root.pending && root.result.status == CheckStatus.invalid && root.result.route != "": Hint {
             min-height: 22px; text: root.result.answer;
         }
-        if root.pending || root.result.status != CheckStatus.invalid || root.result.route == "" || root.result.address != "": HorizontalLayout {
-            private property <bool> available: !root.pending && root.result.address != "";
+        if !root.inline-ip && (root.pending || root.result.status != CheckStatus.invalid || root.result.route == "" || root.result.address != ""): HorizontalLayout {
             spacing: Metrics.control-gap;
             Hint {
                 horizontal-stretch: 1; min-height: 22px;
-                text: parent.available ? root.result.address : "Внешний IP: —";
-                font-family: parent.available ? root.font : ""; color: parent.available ? Ink.title : Ink.muted; wrap: char-wrap;
+                text: root.ip-text;
+                font-family: root.has-address ? root.font : ""; color: root.has-address ? Ink.title : Ink.muted; wrap: char-wrap;
             }
             if !root.pending && details.time-by-ip: Hint { text: root.result.duration; wrap: no-wrap; }
         }
@@ -1177,8 +1235,8 @@ component CheckResult inherits Rectangle {
                 : details.time-by-ip ? root.result.location
                 : root.result.location + (root.result.location != "" && root.result.duration != "" ? " · " : "") + root.result.duration;
         }
-        Hint { text: "Провайдер: " + (root.pending || root.result.provider == "" ? "—" : root.result.provider); }
-        if !root.stacked: Hint { text: "Запрос: " + root.request; }
+        if root.show-details: Hint { text: "Провайдер: " + (root.pending || root.result.provider == "" ? "—" : root.result.provider); }
+        if root.show-details && !root.stacked: Hint { text: "Запрос: " + root.request; }
     }
 }
 
@@ -1425,6 +1483,57 @@ component ModalActions inherits HorizontalLayout {
     spacing: Metrics.control-gap;
 }
 
+// Conditional sheet contents are created before the popup takes focus.
+// Deliver focus once the controls exist, also when Add changes to Login in place.
+component SheetActions inherits ModalActions {
+    callback initial-focus();
+    in property <bool> ready;
+    init => { if root.ready { root.initial-focus(); } }
+    changed ready => { if root.ready { root.initial-focus(); } }
+}
+
+enum CredentialPart { none, username, password, key }
+
+component CredentialInput inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> enabled;
+    in property <bool> saved;
+    in property <CredentialPart> part;
+    in-out property <CredentialPart> requested;
+    in-out property <string> value <=> editor.text;
+    callback accepted();
+    private property <bool> take-focus: enabled && requested == part;
+    function focus-requested() {
+        if self.take-focus {
+            self.requested = CredentialPart.none;
+            editor.focus();
+        }
+    }
+    init => { root.focus-requested(); }
+    changed take-focus => { root.focus-requested(); }
+    spacing: Metrics.control-gap;
+    Hint { text: root.label; width: Metrics.profile-label; }
+    Rectangle {
+        horizontal-stretch: 1;
+        vertical-stretch: 0;
+        HorizontalLayout {
+            editor := LineEdit {
+                enabled: root.enabled;
+                input-type: root.part == CredentialPart.username ? InputType.text : InputType.password;
+                placeholder-text: root.saved ? "Логин сохранён" : "";
+                accessible-label: root.label;
+                accepted => { root.accepted(); }
+            }
+        }
+        // Empty inputs have no placeholders. Keep the system focus cue unobstructed.
+        if root.enabled && !Ink.dark && !editor.has-focus: Rectangle {
+            border-width: 1px;
+            border-radius: Ink.windows ? 4px : 0px;
+            border-color: Ink.muted.with-alpha(0.42);
+        }
+    }
+}
+
 export enum TrayState { off, transition, protected, degraded, error }
 export enum DialogKind { message, notes, update, uninstall }
 
@@ -1597,7 +1706,7 @@ component LaneLine inherits HorizontalLayout {
         }
     }
     LogCell {
-        width: root.compact ? 70px : 116px;
+        width: root.compact ? 82px : 116px;
         help: "Активные соединения / все замеченные за сеанс";
         text: root.header ? (root.compact ? "Акт. / всего" : "Активно / всего") : root.lane.activity;
         color: root.header ? Ink.muted : Ink.title;
@@ -1763,6 +1872,7 @@ export component TrayPanel inherits Window {
     in property <bool> running;
     in property <bool> can-toggle;
     in property <bool> can-edit;
+    in property <string> draft-notice;
     in property <bool> add-vpn;
     in property <string> error;
     in property <string> update;
@@ -1776,10 +1886,13 @@ export component TrayPanel inherits Window {
     in property <string> foreign;
     in property <string> domestic;
     in property <length> available-height: 540px;
+    in property <length> opening-height;
     out property <length> panel-width: 372px;
-    out property <length> panel-height: min(available-height, 190px + (startup ? 3 : max(1, directions.length)) * 55px
+    out property <length> content-height: 190px + (startup ? 3 : max(1, directions.length)) * 55px
         + (!startup && add-vpn && directions.length > 0 ? 40px : 0px)
-        + (startup || checks-supported ? 110px : 0px) + (!startup && (error != "" || update != "") ? 54px : 0px));
+        + (draft-notice != "" ? 48px : 0px)
+        + (startup || checks-supported ? 110px : 0px) + (!startup && (error != "" || update != "") ? 54px : 0px);
+    out property <length> panel-height: min(available-height, opening-height > 0px ? opening-height : content-height);
     width: panel-width;
     height: panel-height;
     callback power(bool);
@@ -1789,42 +1902,35 @@ export component TrayPanel inherits Window {
     callback dismiss();
     callback add();
     VerticalLayout {
+        StatusBanner {
+            flyout: true;
+            startup: root.startup;
+            headline: root.headline;
+            state: root.startup ? TrayState.transition : root.state;
+            summary: root.summary;
+            if root.online && !root.startup && (!root.add-vpn || root.running): SnapshotSwitch {
+                y: (parent.height - 24px - self.height) / 2;
+                accessible-label: "Маршрутизация VPN";
+                value: root.running;
+                enabled: root.can-toggle;
+                request(wanted) => { root.power(wanted); }
+            }
+        }
         body := ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 alignment: start;
                 width: parent.width;
-                StatusBanner {
-                    flyout: true;
-                    startup: root.startup;
-                    headline: root.headline;
-                    state: root.startup ? TrayState.transition : root.state;
-                    summary: root.summary;
-                    if root.online && !root.startup && (!root.add-vpn || root.running): SnapshotSwitch {
-                        y: (parent.height - 24px - self.height) / 2;
-                        accessible-label: "Маршрутизация VPN";
-                        value: root.running;
-                        enabled: root.can-toggle;
-                        request(wanted) => { root.power(wanted); }
-                    }
-                }
                 VerticalLayout {
                     padding-left: 16px; padding-right: 16px; padding-top: 6px; padding-bottom: 10px;
                     spacing: 5px;
-                    if !root.startup && root.error != "": HorizontalLayout {
-                        spacing: Metrics.control-gap;
-                        Hint { text: root.error; color: Ink.error; horizontal-stretch: 1; }
-                        Button { text: "Скрыть"; clicked => { root.dismiss(); } }
-                    }
-                    if !root.startup && root.update != "" && root.error == "": Button {
-                        text: root.update;
-                        enabled: !root.modal-open;
-                        clicked => { root.open(3); }
-                    }
+                    if root.draft-notice != "": Hint { text: root.draft-notice; }
                     HorizontalLayout {
                         SectionLabel { text: "Направления"; horizontal-stretch: 1; }
                         ToolAction {
-                            label: "Маршруты"; caption: self.label; width: self.preferred-width; tint: Ink.accent;
+                            label: root.draft-notice == "" ? "Маршруты" : "К изменениям";
+                            caption: self.label; width: self.preferred-width; tint: Ink.accent;
+                            available: !root.modal-open;
                             symbol: Symbols.routes;
                             clicked => { root.open(1); }
                         }
@@ -1861,6 +1967,16 @@ export component TrayPanel inherits Window {
                                 }
                             }
                         }
+                    }
+                    if !root.startup && root.error != "": HorizontalLayout {
+                        spacing: Metrics.control-gap;
+                        Hint { text: root.error; color: Ink.error; horizontal-stretch: 1; }
+                        Button { text: "Скрыть"; clicked => { root.dismiss(); } }
+                    }
+                    if !root.startup && root.update != "" && root.error == "": Button {
+                        text: root.update;
+                        enabled: !root.modal-open;
+                        clicked => { root.open(3); }
                     }
                     if root.startup || (root.checks-supported && root.online): VerticalLayout {
                         padding-top: 4px; spacing: 2px;
@@ -1979,6 +2095,7 @@ export component DesktopWindow inherits Window {
     in-out property <string> site-input;
     in-out property <string> site-feedback;
     private property <bool> short-overview: root.height < 600px;
+    private property <bool> check-details-expanded;
     private property <bool> compact-directions: short-overview || self.width < (on-windows ? 1008px : 760px);
     private property <bool> unconfigured: root.online && root.profiles.length == 0 && !root.running && root.icon-state == TrayState.off;
     private property <string> connection-status: !online ? (connection-failed ? "Нет связи со службой" : "Подключение к службе…")
@@ -2063,10 +2180,14 @@ export component DesktopWindow inherits Window {
     // reader and tests), how many, and whether text in it is selected.
     in property <string> log-summary;
     in property <string> log-system;
+    in property <bool> system-current;
     in property <string> log-heading;
     in property <LogLevel> log-level;
     in property <[LogDirection]> log-directions;
     in property <string> log-date;
+    in property <int> utc-offset;
+    in property <string> time-zone: "UTC";
+    in property <string> sample-time;
     in property <string> short-report;
     in property <string> complete-report;
     in-out property <bool> report-full;
@@ -2086,6 +2207,15 @@ export component DesktopWindow inherits Window {
     in-out property <bool> monitor-fresh;
     out property <bool> monitor-active: monitoring && page == 4 && engine-monitor && online && running && !in-background;
     out property <bool> monitor-open: engine-monitor && show-monitor && !show-traffic;
+    private property <string> monitor-status: !online ? "Нет связи со службой"
+        : !monitoring ? (monitor-ready ? "Последний замер в " + sample-time : "Мониторинг выключен")
+        : routing-transition ? status : !running ? "Ожидание VPN"
+        : !monitor-active ? "Замеры приостановлены"
+        : !monitor-fresh ? (monitor-ready ? "Ждём новый замер…" : "Ждём первый замер")
+        : "Замеры идут, пока открыта «Диагностика»";
+    private property <string> traffic-status: !online ? "Нет связи со службой"
+        : !watching-traffic ? "Запись выключена" : !running ? "Запись начнётся после включения VPN" : "Идёт запись соединений";
+    private property <string> traffic-warning: "При выключении записи список очистится";
     changed monitor-active => {
         if !self.monitor-active { self.monitor-fresh = false; }
         self.schedule-changed();
@@ -2237,19 +2367,33 @@ export component DesktopWindow inherits Window {
     private property <[Vpn]> server-choices: root.servers-for(root.choices, parent-id);
     private property <int> explicit-server: root.choice-index(root.server-choices, root.current.vpn);
     in-out property <Sheet> sheet;
+    private property <bool> sheet-visible: sheet-popup.is-open;
     private property <length> modal-content-limit: root.height - 160px;
     private property <bool> help-open: sheet == Sheet.traffic || sheet == Sheet.about || sheet == Sheet.system;
     changed sheet => {
         if root.sheet == Sheet.closed { sheet-popup.close(); }
         else if !sheet-popup.is-open { sheet-popup.show(); }
+        if root.sheet == Sheet.system && root.online && !root.requesting-snapshot
+            && (!root.journal-open || !root.system-current) {
+            root.load-log();
+        }
     }
     // The direction «Добавить новый VPN…» was pressed for, which gets the VPN added.
     in-out property <string> sheet-direction;
     in-out property <string> sheet-error;
     in property <string> login-id;
+    in property <string> login-profile;
     in property <bool> login-needs-login;
     in property <bool> login-has-username;
     in property <bool> login-needs-key;
+    private property <string> login-title: (!login-needs-login ? "Пароль ключа"
+        : login-needs-key ? "Данные OpenVPN" : "Логин и пароль")
+        + (login-profile == "" ? "" : " · «" + login-profile + "»");
+    private property <string> sheet-title: sheet == Sheet.login ? login-title
+        : sheet == Sheet.replace ? replace-title : sheet == Sheet.transfer ? transfer-title
+        : sheet == Sheet.add ? "Новый VPN" : sheet == Sheet.system ? "О системе"
+        : sheet == Sheet.traffic ? "Как читать «Трафик»" : sheet == Sheet.about ? "О Коммутаторе"
+        : on-windows ? "Отчёт с IP-адресами" : "Отчёт";
     // «Заменить профиль…»: the VPN whose profile is replaced and the sheet's title.
     in-out property <string> replace-id;
     in-out property <string> replace-title;
@@ -2534,8 +2678,14 @@ export component DesktopWindow inherits Window {
                     }
                 }
                 if root.page == 2: HelpAction {
-                    label: "Как добавить VPN"; caption: root.width < 900px || root.update-title != "" ? "" : self.label;
+                    label: "Как добавить VPN"; caption: "";
                     clicked => { root.show-help("import"); }
+                }
+                if root.page == 2 && root.online && root.profiles.length > 0: Button {
+                    icon: @image-url("icons/add.svg");
+                    text: "Добавить VPN…";
+                    enabled: root.can-edit;
+                    clicked => { root.show-adding-vpn(); }
                 }
                 if root.page == 4 && root.journal-open && root.log-copied && !root.modal-open: Hint { text: "Скопировано"; }
                 if root.page == 4: diagnostics-menu := ContextMenuArea {
@@ -2559,7 +2709,7 @@ export component DesktopWindow inherits Window {
                         }
                         MenuSeparator {}
                         if root.show-traffic: MenuItem { icon: @image-url("icons/help.svg"); title: "Как читать «Трафик»"; activated => { root.sheet = Sheet.traffic; } }
-                        MenuItem { icon: @image-url("icons/screen.svg"); title: "О системе"; activated => { root.sheet = Sheet.system; if root.online && !root.journal-open { root.load-log(); } } }
+                        MenuItem { icon: @image-url("icons/screen.svg"); title: "О системе"; activated => { root.sheet = Sheet.system; } }
                     }
                     MenuTrigger {
                         label: "Действия диагностики";
@@ -2587,13 +2737,6 @@ export component DesktopWindow inherits Window {
                     MenuTrigger {
                         label: "Действия с маршрутами";
                         clicked => { route-menu.show({ x: self.anchor, y: self.height }); }
-                    }
-                }
-                if root.page == 2 && root.online && root.profiles.length > 0: vpn-menu := ContextMenuArea {
-                    Menu { MenuItem { icon: @image-url("icons/add.svg"); title: "Добавить VPN…"; enabled: root.can-edit; activated => { root.show-adding-vpn(); } } }
-                    MenuTrigger {
-                        label: "Действия с VPN";
-                        clicked => { vpn-menu.show({ x: self.anchor, y: self.height }); }
                     }
                 }
                 if root.update-phase == "available" || root.update-phase == "ready": update-area := ContextMenuArea {
@@ -2731,11 +2874,20 @@ export component DesktopWindow inherits Window {
                         }
                         if root.startup || root.checks-supported: HorizontalLayout {
                             spacing: Metrics.section-gap;
-                            min-height: Ink.windows ? 32px : 24px;
+                            min-height: Ink.windows ? 32px : root.short-overview ? 28px : 24px;
                             SectionLabel { text: "Проверка подключения";
                                 if root.checked-label != "": Tooltip { text: @markdown("\{root.checked-label}"); }
                             }
-                            Hint { text: !root.startup && (parent.width >= 585px || !root.online) ? root.checked-label : ""; horizontal-stretch: 1; }
+                            Hint {
+                                text: root.startup ? "" : parent.width >= 585px || !root.online ? root.checked-label
+                                    : !root.checking && root.checked-at.character-count <= 5 ? root.checked-at : "";
+                                horizontal-stretch: 1;
+                            }
+                            if !root.startup && root.short-overview: DisclosureHeader {
+                                title: "Подробности";
+                                accessible-description: "Провайдеры и адреса сервисов проверки подключения";
+                                open <=> root.check-details-expanded;
+                            }
                             if !root.startup: HelpAction {
                                 label: "Как работает проверка подключения";
                                 caption: "";
@@ -2760,6 +2912,7 @@ export component DesktopWindow inherits Window {
                                 height: compare ? max(foreign.height, domestic.height)
                                     : foreign.height + domestic.height + 2 * Metrics.control-gap + 1px;
                                 foreign := CheckResult {
+                                    show-details: !root.short-overview || root.check-details-expanded;
                                     stale: !root.online;
                                     x: 0px; y: 0px;
                                     stacked: !comparison.compare;
@@ -2773,6 +2926,7 @@ export component DesktopWindow inherits Window {
                                 if comparison.compare: Rectangle { x: comparison.half-width + comparison.gap; width: 1px; background: Ink.line; }
                                 if !comparison.compare: Divider { y: foreign.height + Metrics.control-gap; }
                                 domestic := CheckResult {
+                                    show-details: !root.short-overview || root.check-details-expanded;
                                     stale: !root.online;
                                     x: comparison.compare ? comparison.width - self.width : 0px;
                                     stacked: !comparison.compare;
@@ -2928,22 +3082,13 @@ export component DesktopWindow inherits Window {
                                     width: route-card.split - 2 * self.x;
                                     text: "Направления"; font-size: route-card.title-size;
                                 }
-                                if root.has-route: HorizontalLayout {
-                                    x: route-card.split + 1px; y: 0px; width: parent.width - self.x - 1px;
+                                if root.has-route: Heading {
+                                    x: route-card.split + 1px + Metrics.section-inset; y: 0px;
+                                    width: parent.width - self.x - Metrics.section-inset;
                                     height: route-card.header;
-                                    padding-left: Metrics.section-inset;
-                                    spacing: Metrics.control-gap;
-                                    Heading {
-                                        text: root.current.name; horizontal-stretch: 1;
-                                        font-size: route-card.title-size;
-                                        vertical-alignment: center; overflow: elide;
-                                    }
-                                    DotAccent {
-                                        width: 60px;
-                                        y: (parent.height - self.height) / 2;
-                                        tint: Ink.direction-color(root.current.vpn == "direct", root.current.id == root.fallback);
-                                    }
-                                    Rectangle { width: Metrics.control-gap; }
+                                    text: root.current.name;
+                                    font-size: route-card.title-size;
+                                    vertical-alignment: center; overflow: elide;
                                 }
                                 Divider { y: route-card.header; }
                                 route-list := FocusScope {
@@ -3048,6 +3193,7 @@ export component DesktopWindow inherits Window {
                                             spacing: Metrics.group-gap;
                                             RouteField {
                                                 label: "VPN";
+                                                static-value: root.current.vpn == "direct";
                                                 if root.current.vpn == "direct": Text {
                                                     text: "Без VPN"; color: Ink.muted;
                                                     vertical-alignment: center; horizontal-stretch: 1;
@@ -3453,7 +3599,7 @@ export component DesktopWindow inherits Window {
                                 spacing: Metrics.tight-gap; alignment: center;
                                 horizontal-stretch: 1;
                                 Text { text: "User-Agent"; color: Ink.title; }
-                                Hint { text: "Изменение сразу обновит все подписки."; }
+                                Hint { text: "После применения обновятся все подписки."; }
                             }
                             VerticalLayout {
                                 alignment: center;
@@ -3488,10 +3634,6 @@ export component DesktopWindow inherits Window {
                                 y: (parent.height - self.height)/2;
                             }
                             SettingLabel { label: "Коммутатор"; detail: "Версия " + root.version; }
-                            DotAccent {
-                                width: 60px;
-                                height: 32px; y: (parent.height - self.height) / 2;
-                            }
                             Button {
                                 text: "О Коммутаторе"; accessible-label: "О программе";
                                 height: Metrics.toolbar-height;
@@ -3551,6 +3693,10 @@ export component DesktopWindow inherits Window {
                         spacing: diagnostics.narrow ? Metrics.compact-gap : Metrics.control-gap;
                         if root.engine-monitor || root.traffic-supported: DiagnosticTabs {
                             monitor: root.engine-monitor;
+                            measuring: root.monitor-active && root.monitor-fresh;
+                            recording: root.online && root.running && root.watching-traffic;
+                            monitor-status: root.monitor-status;
+                            traffic-status: root.traffic-status;
                             compact: diagnostics.tight;
                             current: root.show-traffic ? (root.engine-monitor ? 2 : 1) : root.monitor-open ? 1 : 0;
                             select(index) => {
@@ -3579,7 +3725,7 @@ export component DesktopWindow inherits Window {
                             }
                             if !root.show-problems: ToolAction {
                                 width: diagnostics.narrow ? 92px : 112px;
-                                label: "Сбои подключения";
+                                label: "Сбои за сеанс · все направления";
                                 caption: root.failed-count > 0 ? "Сбои  " + (root.failed-count > 99 && diagnostics.narrow ? "99+" : root.failed-count > 9999 ? "9999+" : root.failed-count) : "Сбои";
                                 tint: root.failed-count > 0 ? Ink.warning : Ink.muted;
                                 symbol: @image-url("icons/warning.svg");
@@ -3621,19 +3767,21 @@ export component DesktopWindow inherits Window {
                             HorizontalLayout {
                                 Heading {
                                     horizontal-stretch: 1; overflow: elide;
-                                    text: "Сбои подключения" + (root.problem-lane == "" ? "" : " · " + root.problem-lane);
+                                    text: "Недавние сбои" + (root.problem-lane == "" ? "" : " · " + root.problem-lane);
                                 }
                                 if root.problem-lane != "": ToolAction {
                                     label: "Все направления"; caption: self.label; tint: Ink.accent;
                                     symbol: @image-url("icons/left.svg"); clicked => { root.problem-lane = ""; }
                                 }
                             }
-                            Hint { text: root.problem-hint; }
+                            Hint { text: root.problem-hint + (root.problem-hint == "" ? "" : " · " + root.time-zone); }
                             DiagnosticCard {
                                 vertical-stretch: 1;
                                 if root.visible-problems.length == 0: EmptyState {
                                     title: "Нет недавних записей о сбоях";
-                                    detail: "События VPN, сна и проверок DNS доступны в журнале.";
+                                    detail: root.failed-count > 0
+                                        ? "Счётчик учитывает весь сеанс. Здесь остаются только недавние записи."
+                                        : "События VPN, сна и проверок DNS доступны в журнале.";
                                 }
                                 if root.visible-problems.length > 0: ListView {
                                     for p[i] in root.visible-problems: Rectangle {
@@ -3754,7 +3902,7 @@ export component DesktopWindow inherits Window {
                                                 horizontal-stretch: 1; text: tick; color: Ink.muted; horizontal-alignment: center;
                                             }
                                         }
-                                        LogCell { width: 70px; horizontal-alignment: right; text: root.monitor-fresh ? "Сейчас" : "Пауза"; color: Ink.muted; }
+                                        LogCell { width: 70px; horizontal-alignment: right; text: root.monitor-fresh ? "Сейчас" : root.sample-time; color: Ink.muted; }
                                     }
                                 }
                             }
@@ -3786,14 +3934,13 @@ export component DesktopWindow inherits Window {
                             LogCell {
                                 horizontal-stretch: 1;
                                 color: Ink.muted;
-                                text: root.monitor-ready && !root.monitoring ? "Показаны данные на момент остановки"
-                                    : root.monitoring && root.monitor-ready && !root.monitor-fresh ? "Ждём новый замер…"
-                                    : root.monitoring ? "Замеры идут, пока открыта «Диагностика»" : "";
+                                text: root.online && root.monitor-ready ? root.monitor-status : "";
                             }
                             Hint { text: "Мониторинг"; }
                             OrbitSwitch {
                                 y: (parent.height - self.height) / 2;
                                 accessible-label: "Мониторинг";
+                                accessible-description: root.monitor-status;
                                 checked <=> root.monitoring;
                                 enabled: root.online || root.monitoring;
                                 toggled => { if root.monitor-active { root.load-log(); } }
@@ -3806,7 +3953,10 @@ export component DesktopWindow inherits Window {
                             text: !root.online && root.log-received ? "Последние данные" : diagnostics.narrow ? "События" : "События сеанса";
                             font-size: Metrics.body-size;
                         }
-                        LogCell { horizontal-stretch: 1; color: Ink.muted; text: root.log-date == "" ? "UTC" : root.log-date + " · UTC"; }
+                        LogCell {
+                            horizontal-stretch: 1; color: Ink.muted;
+                            text: root.log-date == "" ? root.time-zone : root.time-zone + " · " + root.log-date;
+                        }
                         ComboBox {
                             width: diagnostics.narrow ? 122px : 138px;
                             model: ["Все записи", "Только сбои", "Без сбоев"];
@@ -3886,8 +4036,8 @@ export component DesktopWindow inherits Window {
                             spacing: Metrics.control-gap;
                             ComboBox {
                                 accessible-label: "Протокол";
-                                width: diagnostics.narrow ? (diagnostics.available - 48px) / 2 : diagnostics.tight ? 96px : 152px;
-                                model: diagnostics.tight && !diagnostics.narrow ? ["Все", "TCP", "UDP"] : ["Все протоколы", "TCP", "UDP"];
+                                width: diagnostics.narrow ? (diagnostics.available - 48px) / 2 : diagnostics.tight ? 116px : 152px;
+                                model: diagnostics.tight && !diagnostics.narrow ? ["TCP и UDP", "TCP", "UDP"] : ["Все протоколы", "TCP", "UDP"];
                                 current-index <=> root.proto-filter;
                                 selected => { root.traffic-changed(); }
                             }
@@ -3900,7 +4050,7 @@ export component DesktopWindow inherits Window {
                             }
                             ToolAction {
                                 width: 32px;
-                                label: "Сбросить фильтры трафика"; symbol: @image-url("icons/refresh.svg");
+                                label: "Сбросить фильтры трафика"; symbol: @image-url("icons/filter-clear.svg");
                                 available: root.exit-filter != "" || root.app-filter != "" || root.traffic-query != "" || root.traffic-mode != 0 || root.proto-filter != 0;
                                 clicked => { root.open-flows("", ""); }
                             }
@@ -3921,6 +4071,7 @@ export component DesktopWindow inherits Window {
                         }
                         if root.traffic-rows.length > 0: TrafficTable {
                             compact: root.width < 930px;
+                            time-zone: root.time-zone;
                             vertical-stretch: 1;
                             rows: root.traffic-rows;
                             directions: root.rule-directions;
@@ -3945,11 +4096,17 @@ export component DesktopWindow inherits Window {
                     }
                     if root.show-traffic: HorizontalLayout {
                         spacing: Metrics.control-gap;
-                        Hint { text: "Соединений · " + root.traffic-rows.length + " из " + root.traffic-count; horizontal-stretch: 1; }
+                        LogCell {
+                            horizontal-stretch: 1; color: Ink.muted;
+                            private property <string> count: "Соединений · " + root.traffic-rows.length + " из " + root.traffic-count;
+                            text: !root.watching-traffic ? count : diagnostics.tight ? root.traffic-warning : count + "   ·   " + root.traffic-warning;
+                            help: count;
+                        }
                         Hint { text: "Записывать соединения"; }
                         SnapshotSwitch {
                             y: (parent.height - self.height) / 2;
                             accessible-label: "Записывать соединения";
+                            accessible-description: root.traffic-status + (root.watching-traffic ? ". " + root.traffic-warning : "");
                             value: root.watching-traffic;
                             enabled: root.can-edit && !root.traffic-busy;
                             request(value) => { root.set-traffic(value); }
@@ -4085,12 +4242,13 @@ export component DesktopWindow inherits Window {
                 y: (parent.height - self.height) / 2;
                 width: min(root.sheet == Sheet.report ? Metrics.report-width : root.sheet == Sheet.about ? 370px : root.sheet == Sheet.traffic ? 632px : 536px, parent.width - 32px);
                 height: sheet-body.preferred-height;
+                accessible-label: root.sheet-title;
                 sheet-body := VerticalLayout {
                     padding: Metrics.page-inset;
                     spacing: Metrics.group-gap;
                     if root.sheet == Sheet.transfer: VerticalLayout {
                         spacing: Metrics.group-gap;
-                        ModalTitle { title: root.transfer-title; symbol: @image-url("icons/paste.svg"); }
+                        ModalTitle { title: root.sheet-title; symbol: @image-url("icons/paste.svg"); }
                         ModalContent {
                             limit: root.modal-content-limit - 48px;
                             Hint { text: root.transfer-summary; }
@@ -4110,8 +4268,10 @@ export component DesktopWindow inherits Window {
                             }
                         }
                         Divider {}
-                        ModalActions {
-                            Button { text: "Отмена"; clicked => { root.sheet = Sheet.closed; } }
+                        SheetActions {
+                            ready: root.sheet-visible;
+                            initial-focus => { cancel-transfer.focus(); }
+                            cancel-transfer := Button { text: "Отмена"; clicked => { root.sheet = Sheet.closed; } }
                             PrimaryButton { text: "В черновик"; enabled: root.transfer-ready && root.can-edit; clicked => { root.accept-transfer(); } }
                         }
                     }
@@ -4120,7 +4280,7 @@ export component DesktopWindow inherits Window {
                         HorizontalLayout {
                             spacing: Metrics.group-gap;
                             ModalTitle {
-                                title: root.on-windows ? "Отчёт с IP-адресами" : "Отчёт";
+                                title: root.sheet-title;
                                 symbol: @image-url("icons/report.svg"); horizontal-stretch: 1;
                             }
                             OrbitCheckBox { text: "Все исходные записи"; checked <=> root.report-full; horizontal-stretch: 0; }
@@ -4136,10 +4296,12 @@ export component DesktopWindow inherits Window {
                             accessible-value: root.report-text;
                         }
                         Divider {}
-                        ModalActions {
+                        SheetActions {
+                            ready: root.sheet-visible;
+                            initial-focus => { close-report.focus(); }
                             alignment: stretch;
                             Hint { text: "Состав отчёта зависит от поиска и числа выбранных записей."; horizontal-stretch: 1; }
-                            Button { text: "Закрыть"; clicked => { root.sheet = Sheet.closed; } }
+                            close-report := Button { text: "Закрыть"; clicked => { root.sheet = Sheet.closed; } }
                             PrimaryButton {
                                 text: root.log-copied ? "Скопировано" : "Скопировать";
                                 reserved-width: 120px;
@@ -4151,7 +4313,7 @@ export component DesktopWindow inherits Window {
                     if root.help-open: VerticalLayout {
                         spacing: Metrics.group-gap;
                         if root.sheet != Sheet.about: ModalTitle {
-                            title: root.sheet == Sheet.system ? "О системе" : "Как читать «Трафик»";
+                            title: root.sheet-title;
                             symbol: root.sheet == Sheet.system ? @image-url("icons/screen.svg") : @image-url("icons/flow.svg");
                         }
                         ModalContent {
@@ -4167,7 +4329,16 @@ export component DesktopWindow inherits Window {
                             }
                             if root.sheet == Sheet.system: VerticalLayout {
                                 spacing: Metrics.section-gap;
-                                Text { text: root.log-system; color: Ink.title; wrap: word-wrap; }
+                                if root.requesting-snapshot: Hint { text: "Получаем сведения…"; }
+                                if !root.requesting-snapshot && !root.system-current: Hint {
+                                    color: Ink.error;
+                                    text: !root.online ? (root.error != "" ? root.error : "Нет связи со службой Коммутатора.")
+                                        : "Служба не передала сведения о системе.";
+                                }
+                                if root.log-system != "" && (!root.system-current || root.requesting-snapshot): Hint {
+                                    text: "Последние полученные сведения";
+                                }
+                                if root.log-system != "": Text { text: root.log-system; color: Ink.title; wrap: word-wrap; }
                             }
                             if root.sheet == Sheet.about: VerticalLayout {
                                 spacing: Metrics.section-gap;
@@ -4179,15 +4350,22 @@ export component DesktopWindow inherits Window {
                             }
                         }
                         Divider {}
-                        ModalActions {
-                            PrimaryButton { text: "Закрыть"; clicked => { root.sheet = Sheet.closed; } }
+                        SheetActions {
+                            ready: root.sheet-visible;
+                            initial-focus => { close-help.focus(); }
+                            if root.sheet == Sheet.system && (!root.system-current || root.requesting-snapshot): Button {
+                                text: "Повторить";
+                                enabled: !root.requesting-snapshot;
+                                clicked => { root.load-log(); }
+                            }
+                            close-help := PrimaryButton { text: "Закрыть"; clicked => { root.sheet = Sheet.closed; } }
                         }
                     }
                     if root.sheet == Sheet.add: VerticalLayout {
                         spacing: Metrics.group-gap;
                         ModalContent {
                             limit: root.modal-content-limit;
-                            ModalTitle { title: "Новый VPN"; symbol: Symbols.vpn; }
+                            ModalTitle { title: root.sheet-title; symbol: Symbols.vpn; }
                             SectionBox {
                                 background: Ink.canvas;
                                 border-color: root.drop-targeted ? Ink.accent : Ink.line;
@@ -4220,7 +4398,9 @@ export component DesktopWindow inherits Window {
                             }
                         }
                         Divider {}
-                        ModalActions {
+                        SheetActions {
+                            ready: root.sheet-visible;
+                            initial-focus => { link.focus(); }
                             if root.busy: BusySpinner { label: "Добавление"; }
                             Button { text: "Отмена"; enabled: !root.busy; clicked => { root.sheet = Sheet.closed; } }
                             add-link := PrimaryButton {
@@ -4234,8 +4414,8 @@ export component DesktopWindow inherits Window {
                         spacing: Metrics.group-gap;
                         ModalContent {
                             limit: root.modal-content-limit;
-                            ModalTitle { title: root.replace-title; symbol: @image-url("icons/refresh.svg"); }
-                            TextEdit {
+                            ModalTitle { title: root.sheet-title; symbol: @image-url("icons/refresh.svg"); }
+                            replacement := TextEdit {
                                 text <=> root.replace-text;
                                 font-family: root.mono-font;
                                 height: min(360px, root.height - 352px);
@@ -4248,7 +4428,9 @@ export component DesktopWindow inherits Window {
                             if root.sheet-error != "": ErrorText { text: root.sheet-error; }
                         }
                         Divider {}
-                        ModalActions {
+                        SheetActions {
+                            ready: root.sheet-visible;
+                            initial-focus => { replacement.focus(); }
                             alignment: stretch;
                             Button { text: "Выбрать файл…"; enabled: root.can-edit; clicked => { root.sheet-error = ""; root.replace-file(root.replace-id); } }
                             Rectangle { horizontal-stretch: 1; }
@@ -4265,56 +4447,64 @@ export component DesktopWindow inherits Window {
                         private property <string> username;
                         private property <string> password;
                         private property <string> key-password;
-                        private property <{title: string, detail: string}> prompt: !root.login-needs-login
-                            ? { title: "Пароль ключа", detail: "Введите пароль ключа OpenVPN. Его можно изменить на странице «VPN»." }
-                            : root.login-needs-key
-                                ? { title: "Логин, пароль и пароль ключа", detail: "Введите логин и пароль OpenVPN, а также пароль ключа. Их можно изменить на странице «VPN»." }
-                                : { title: "Логин и пароль", detail: "Профиль спрашивает логин и пароль — те же, что в официальном клиенте OpenVPN. Поменять их можно на странице «VPN»." };
+                        private property <CredentialPart> requested;
+                        private property <CredentialPart> missing:
+                            root.login-needs-login && !root.login-has-username && root.trimmed(self.username) == "" ? CredentialPart.username
+                            : root.login-needs-login && self.password == "" ? CredentialPart.password
+                            : root.login-needs-key && self.key-password == "" ? CredentialPart.key : CredentialPart.none;
                         function submit() {
                             if save-login.enabled {
                                 root.save-credentials(root.login-id, self.username, self.password, self.key-password);
+                            } else if root.can-edit {
+                                self.requested = self.missing;
                             }
                         }
                         spacing: Metrics.group-gap;
                         ModalContent {
                             limit: root.modal-content-limit;
-                            ModalTitle { title: credentials.prompt.title; symbol: @image-url("icons/vpn.svg"); }
-                            if root.login-needs-login: LineEdit {
-                                text <=> credentials.username;
-                                placeholder-text: root.login-has-username ? "Логин сохранён" : "Логин";
-                                accessible-label: "Логин";
+                            ModalTitle { title: root.sheet-title; symbol: @image-url("icons/vpn.svg"); }
+                            if root.login-needs-login: CredentialInput {
+                                label: "Логин";
+                                part: CredentialPart.username;
+                                saved: root.login-has-username;
+                                value <=> credentials.username;
+                                requested <=> credentials.requested;
                                 enabled: root.can-edit;
                                 accepted => { credentials.submit(); }
                             }
-                            if root.login-needs-login: LineEdit {
-                                text <=> credentials.password;
-                                input-type: InputType.password;
-                                placeholder-text: "Пароль";
-                                accessible-label: "Пароль";
+                            if root.login-needs-login: CredentialInput {
+                                label: "Пароль";
+                                part: CredentialPart.password;
+                                value <=> credentials.password;
+                                requested <=> credentials.requested;
                                 enabled: root.can-edit;
                                 accepted => { credentials.submit(); }
                             }
-                            if root.login-needs-key: LineEdit {
-                                text <=> credentials.key-password;
-                                input-type: InputType.password;
-                                placeholder-text: "Пароль ключа";
-                                accessible-label: "Пароль ключа";
+                            if root.login-needs-key: CredentialInput {
+                                label: "Пароль ключа";
+                                part: CredentialPart.key;
+                                value <=> credentials.key-password;
+                                requested <=> credentials.requested;
                                 enabled: root.can-edit;
                                 accepted => { credentials.submit(); }
                             }
-                            Hint { text: credentials.prompt.detail; }
+                            Hint {
+                                text: root.login-needs-login && root.login-needs-key
+                                    ? "Пароль ключа может отличаться от пароля для входа в OpenVPN."
+                                    : "Данные OpenVPN можно изменить в разделе «VPN».";
+                            }
                             if root.sheet-error != "": ErrorText { text: root.sheet-error; }
                         }
                         Divider {}
-                        ModalActions {
+                        SheetActions {
+                            ready: root.sheet-visible;
+                            initial-focus => { credentials.requested = credentials.missing; }
                             if root.busy: BusySpinner { label: "Сохранение"; }
                             Button { text: "Позже"; enabled: !root.busy; clicked => { root.sheet = Sheet.closed; } }
                             save-login := PrimaryButton {
                                 text: "Сохранить";
                                 enabled: root.can-edit && (root.login-needs-login || root.login-needs-key)
-                                    && (!root.login-needs-login || (credentials.password != ""
-                                        && (root.login-has-username || root.trimmed(credentials.username) != "")))
-                                    && (!root.login-needs-key || credentials.key-password != "");
+                                    && credentials.missing == CredentialPart.none;
                                 clicked => { credentials.submit(); }
                             }
                         }

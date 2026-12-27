@@ -2,10 +2,8 @@ use std::ffi::{CStr, CString, c_char, c_void};
 
 use serde_json::Value;
 
-use crate::{Backend, DesktopWindow, Reply, Tray, TrayState, quick};
-#[cfg(target_os = "macos")]
-use slint::ComponentHandle;
-use slint::Model;
+use crate::{Backend, DesktopWindow, Ink, Reply, Tray, TrayState, quick};
+use slint::{ComponentHandle, Model};
 use std::cell::{Cell, RefCell};
 
 type Render = extern "C" fn(*const c_char);
@@ -30,8 +28,10 @@ type Request = extern "C" fn(*const c_char) -> *mut c_char;
 pub extern "C" fn commutator_desktop_accent(rgb: u32) {
     let [_, r, g, b] = rgb.to_be_bytes();
     crate::appearance::remember(Some(slint::Color::from_rgb_u8(r, g, b)));
-    if WINDOW.with_borrow(Option::is_some) {
+    if let Some(window) = WINDOW.with_borrow(|slot| slot.as_ref().and_then(slint::Weak::upgrade)) {
         crate::appearance::refresh();
+        // The menu can remain open while the VPN is idle and the user changes accent.
+        window.invoke_desktop_changed();
     }
 }
 
@@ -91,6 +91,14 @@ pub unsafe extern "C" fn commutator_tray_action(input: *const c_char) {
 
 // Intentionally omit routing rules, service payloads and profile credentials from this ABI.
 pub(crate) fn snapshot(w: &DesktopWindow, t: &Tray) -> Value {
+    let ink = w.global::<Ink>();
+    let accent = ink.get_accent();
+    let link_color = u32::from_be_bytes([0, accent.red(), accent.green(), accent.blue()]);
+    let status = if w.get_startup() {
+        w.get_banner_summary()
+    } else {
+        t.get_status()
+    };
     let state = match t.get_state() {
         TrayState::Protected => "protected",
         TrayState::Degraded => "degraded",
@@ -113,7 +121,8 @@ pub(crate) fn snapshot(w: &DesktopWindow, t: &Tray) -> Value {
         "direct":row.vpn == "direct", "fallback":row.id == w.get_live_fallback(), "failed":row.show_log || row.fix_profile
     })).collect::<Vec<_>>();
     serde_json::json!({
-        "visible":w.get_tray_visible(), "state":state, "status":t.get_status().as_str(),
+        "visible":w.get_tray_visible(), "state":state, "status":status.as_str(),
+        "dark":ink.get_dark(), "linkColor":link_color, "draftNotice":quick::draft_notice(w, t),
         "startup":w.get_startup(), "headline":w.get_banner_headline().as_str(),
         "summary":w.get_banner_summary().as_str(), "online":t.get_online(), "running":t.get_running(),
         "canToggle": t.get_can_toggle(), "canEdit":t.get_can_toggle_directions(),

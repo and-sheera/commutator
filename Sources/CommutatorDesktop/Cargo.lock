@@ -755,7 +755,6 @@ dependencies = [
 name = "commutator-desktop"
 version = "0.1.0"
 dependencies = [
- "base64",
  "commutator-routing",
  "i-slint-backend-testing",
  "i-slint-core",

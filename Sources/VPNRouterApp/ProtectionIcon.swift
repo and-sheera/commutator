@@ -84,25 +84,30 @@ extension ProtectionState {
 @MainActor
 final class DockProtection: NSView {
     private var state: ProtectionState = .starting
+    private var statusText: String?
     private var appearanceObservation: NSKeyValueObservation?
 
-    static func update(_ state: ProtectionState) {
+    static func update(_ state: ProtectionState, status: String? = nil) {
         let app = NSApplication.shared
         let tile = app.dockTile
-        if let view = tile.contentView as? DockProtection {
-            guard view.state != state else { return }
-            view.state = state
+        let text = status ?? state.russianTitle
+        let view: DockProtection
+        if let current = tile.contentView as? DockProtection {
+            // Connecting and stopping share one glyph but need different VoiceOver labels.
+            guard current.state != state || current.statusText != text else { return }
+            view = current
         } else {
             guard tile.contentView == nil, app.applicationIconImage != nil else { return }
-            let view = DockProtection(frame: NSRect(origin: .zero, size: tile.size))
-            view.state = state
+            view = DockProtection(frame: NSRect(origin: .zero, size: tile.size))
             view.autoresizingMask = [.width, .height]
             view.appearanceObservation = app.observe(\.effectiveAppearance) { _, _ in
                 Task { @MainActor in NSApplication.shared.dockTile.display() }
             }
             tile.contentView = view
         }
-        tile.contentView?.setAccessibilityLabel("Коммутатор, VPN: \(state.russianTitle)")
+        view.state = state
+        view.statusText = text
+        view.setAccessibilityLabel("Коммутатор, VPN: \(text)")
         tile.display()
     }
 

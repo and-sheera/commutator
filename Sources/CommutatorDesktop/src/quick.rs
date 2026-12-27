@@ -15,6 +15,16 @@ pub(crate) enum Action {
     Exit,
 }
 
+/// Only describe the draft when the main switch is visible. The panel still
+/// shows the applied directions, never the contents of the editor.
+pub(crate) fn draft_notice(window: &DesktopWindow, tray: &Tray) -> &'static str {
+    if window.get_dirty() && tray.get_online() && (!tray.get_add_vpn() || tray.get_running()) {
+        "Чтобы переключить VPN, примените или отмените изменения в «Маршрутах»."
+    } else {
+        ""
+    }
+}
+
 /// Native events can arrive after a poll, a confirmation sheet or a second button press.
 /// Re-check the current controls here rather than trusting a snapshot from the popover.
 pub(crate) fn perform(window: &DesktopWindow, tray: &Tray, action: Action) {
@@ -148,7 +158,6 @@ pub(crate) mod windows {
 
     pub(crate) struct Flyout {
         panel: TrayPanel,
-        anchor: Rc<Cell<Option<Anchor>>>,
     }
 
     impl Flyout {
@@ -207,7 +216,7 @@ pub(crate) mod windows {
                     .is_some_and(|time| time.elapsed() < Duration::from_millis(180))
                 {
                     // A second click on the tray may already have dismissed the panel on focus loss.
-                    Self::copy(&p, &w, &t);
+                    Self::prepare(&p, &w, &t);
                     let Some(place) = Anchor::current() else {
                         t.invoke_open_window();
                         return;
@@ -227,7 +236,7 @@ pub(crate) mod windows {
                     });
                 }
             });
-            let (p, a) = (panel.as_weak(), anchor.clone());
+            let p = panel.as_weak();
             panel.window().on_winit_window_event(move |_, event| {
                 let Some(p) = p.upgrade() else {
                     return EventResult::Propagate;
@@ -248,7 +257,7 @@ pub(crate) mod windows {
                         return EventResult::PreventDefault;
                     }
                     WindowEvent::ScaleFactorChanged { .. } => {
-                        if let Some(place) = a.get() {
+                        if let Some(place) = anchor.get() {
                             place.place(&p);
                         }
                     }
@@ -256,7 +265,14 @@ pub(crate) mod windows {
                 }
                 EventResult::Propagate
             });
-            Ok(Self { panel, anchor })
+            Ok(Self { panel })
+        }
+
+        pub(crate) fn prepare(p: &TrayPanel, w: &DesktopWindow, t: &Tray) {
+            Self::copy(p, w, t);
+            // A bottom-anchored flyout would move the power switch under the
+            // pointer on every notice. Fit on open, scroll until the next open.
+            p.set_opening_height(p.get_content_height());
         }
 
         pub(crate) fn copy(p: &TrayPanel, w: &DesktopWindow, t: &Tray) {
@@ -268,6 +284,7 @@ pub(crate) mod windows {
             p.set_running(t.get_running());
             p.set_can_toggle(t.get_can_toggle());
             p.set_can_edit(t.get_can_toggle_directions());
+            p.set_draft_notice(draft_notice(w, t).into());
             p.set_modal_open(t.get_modal_open());
             p.set_error(t.get_error());
             p.set_update(t.get_update());
@@ -292,13 +309,7 @@ pub(crate) mod windows {
                 let _ = self.panel.hide();
                 return;
             }
-            let old = self.panel.get_panel_height();
             Self::copy(&self.panel, window, tray);
-            if old != self.panel.get_panel_height()
-                && let Some(place) = self.anchor.get()
-            {
-                place.place(&self.panel);
-            }
         }
     }
 }

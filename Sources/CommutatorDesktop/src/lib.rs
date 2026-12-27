@@ -1966,6 +1966,7 @@ impl Shell {
         });
         if let Some(vpn) = login {
             window.set_login_id(vpn.id.clone().into());
+            window.set_login_profile(vpn.name.clone().into());
             window.set_login_needs_login(vpn.needs_login && !vpn.has_password);
             window.set_login_has_username(vpn.has_username || !vpn.username.is_empty());
             window.set_login_needs_key(vpn.needs_key_password && !vpn.has_key_password);
@@ -2138,7 +2139,8 @@ impl Shell {
         }
         let mut dates = events
             .iter()
-            .filter_map(|e| e.stamp.split_once(' ').map(|(d, _)| d));
+            .map(|e| e.local_date.as_str())
+            .filter(|date| !date.is_empty());
         let first = dates.next().unwrap_or_default();
         let last = dates.next_back().unwrap_or(first);
         window.set_log_date(if first == last {
@@ -2292,6 +2294,7 @@ impl Shell {
     // unavailable reply. In either case retire the last confirmed shield.
     fn show_offline(&self, window: &DesktopWindow, error: Option<String>) {
         window.set_online(false);
+        window.set_system_current(false);
         self.monitor.borrow_mut().clear(window);
         window.set_routing_transition(false);
         window.set_status("Служба недоступна".into());
@@ -2481,6 +2484,18 @@ impl Shell {
                 now: state.now.unwrap_or_else(unix_now),
                 offset: state.utc_offset,
             };
+            if i64::from(window.get_utc_offset()) != clock.offset {
+                window.set_utc_offset(clock.offset as i32);
+                self.monitor.borrow().show_time(window);
+                let minutes = clock.offset.unsigned_abs() / 60;
+                let sign = if clock.offset < 0 { "−" } else { "+" };
+                let zone = match minutes % 60 {
+                    _ if minutes == 0 => "UTC".to_owned(),
+                    0 => format!("UTC{sign}{}", minutes / 60),
+                    m => format!("UTC{sign}{}:{m:02}", minutes / 60),
+                };
+                window.set_time_zone(zone.into());
+            }
             let (routes, headline, summary) = present(&state, clock);
             self.observe_status(tray, Some(&state));
             self.errors.borrow_mut().routing(
@@ -2726,6 +2741,11 @@ impl Shell {
             }
             self.show_error(window);
         }
+        // A successful reconnect alone doesn't refresh the OS and component details.
+        // Keep the last actual summary available while a new one is missing.
+        if operation == "snapshot" && window.get_sheet() == Sheet::System && reply.log.is_none() {
+            window.set_system_current(false);
+        }
         if let Some(log) = reply.log {
             // The Windows client and the shell are separate programs: both versions are named.
             let summary = match log.summary.split_once('\n') {
@@ -2739,14 +2759,18 @@ impl Shell {
                     env!("CARGO_PKG_VERSION")
                 ),
             };
-            window.set_log_system(
-                format!(
-                    "{}\n{}",
-                    summary.lines().next().unwrap_or_default(),
-                    log.system
-                )
-                .into(),
-            );
+            let current = !reply.unavailable && !log.system.trim().is_empty();
+            window.set_system_current(current);
+            if current {
+                window.set_log_system(
+                    format!(
+                        "{}\n{}",
+                        summary.lines().next().unwrap_or_default(),
+                        log.system
+                    )
+                    .into(),
+                );
+            }
             window.set_log_summary(summary.into());
             window.set_log_received(true);
             window.set_log_has_lines(!log.lines.is_empty());
@@ -2891,8 +2915,8 @@ fn status_mark(mark: &StatusMark) -> String {
     )
 }
 
-// Explorer draws the mark over the pinned application's own icon.
-#[cfg(any(windows, test))]
+// The tray has as little as 16px for the whole shield. Explorer separately
+// draws this same mark over the pinned application's own, unchanged icon.
 fn taskbar_badge(mark: &StatusMark) -> slint::Image {
     let mark = status_mark(mark);
     let svg = format!(
@@ -2901,18 +2925,8 @@ fn taskbar_badge(mark: &StatusMark) -> slint::Image {
     slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded taskbar badge")
 }
 
-// Slint takes one image, and its embedded SVG loader cannot resolve relative file paths.
 fn tray_icon(mark: StatusMark) -> slint::Image {
-    use base64::prelude::*;
-    let mark = status_mark(&mark);
-    let art = BASE64_STANDARD.encode(include_bytes!("../../../Config/AppIcon.png"));
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 16 16">
-            <image xlink:href="data:image/png;base64,{art}" x="-1.7" y="-1.7" width="17.4" height="17.4"/>
-            <g transform="translate(4.5 4.5) scale(.71875)">{mark}</g>
-        </svg>"#
-    );
-    slint::Image::load_from_svg_data(svg.as_bytes()).expect("embedded status icon")
+    taskbar_badge(&mark)
 }
 
 /// Connects the tray menu. Its commands go out at once, like the window's.
@@ -4620,6 +4634,8 @@ mod tests {
             assert_eq!(window.get_icon_state(), icon);
             assert_eq!(harness.tray.get_state(), icon);
             assert!(harness.tray.get_tip().contains(title));
+            // Dock and menu must receive different labels for the two transition phases.
+            assert_eq!(macos::snapshot(window, &harness.tray)["status"], title);
             match result {
                 "partial" => {
                     assert!(!window.get_summary().contains("напрямую"));
@@ -5100,23 +5116,31 @@ mod tests {
         for (login, key, title) in [
             (false, true, "Пароль ключа"),
             (true, false, "Логин и пароль"),
-            (true, true, "Логин, пароль и пароль ключа"),
+            (true, true, "Данные OpenVPN"),
         ] {
             let snapshot = state(false, json!([]));
             let harness = Harness::new(snapshot.clone());
             let window = &harness.window;
             harness.resize(MIN_WINDOW);
             window.set_login_id("profile".into());
+            window.set_login_profile("Офис".into());
             window.set_login_needs_login(login);
             window.set_login_needs_key(key);
             window.set_sheet(Sheet::Login);
             settle();
-            in_sheet(window, title, AccessibleRole::Text);
+            let heading = format!("{title} · «Офис»");
+            in_sheet(window, &heading, AccessibleRole::Text);
+            assert!(exists(window, &heading, AccessibleRole::Groupbox));
             let input = |label| in_sheet(window, label, AccessibleRole::TextInput);
             let save = || in_sheet(window, "Сохранить", AccessibleRole::Button);
             for (name, needed) in [("Логин", login), ("Пароль", login), ("Пароль ключа", key)]
             {
                 assert_eq!(exists(window, name, AccessibleRole::TextInput), needed);
+                if needed {
+                    let field = input(name);
+                    let right = |row: ElementHandle| row.absolute_position().x + row.size().width;
+                    assert!((right(field) - right(save())).abs() <= 1., "{name}");
+                }
             }
             if login {
                 input("Пароль").set_accessible_value("pass");
@@ -5134,6 +5158,13 @@ mod tests {
                 input("Пароль ключа").set_accessible_value("key");
             }
             settle();
+            if login {
+                in_sheet(window, "Логин", AccessibleRole::Text);
+                in_sheet(window, "Пароль", AccessibleRole::Text);
+            }
+            if key {
+                in_sheet(window, "Пароль ключа", AccessibleRole::Text);
+            }
             assert_eq!(save().accessible_enabled(), Some(true));
             harness.reply("poll", json!({"unavailable":true,"error":"Нет связи"}));
             assert_eq!(save().accessible_enabled(), Some(false));
@@ -5159,6 +5190,60 @@ mod tests {
             assert_eq!(save().accessible_enabled(), Some(false));
             harness.press_key(Key::Return);
             assert!(harness.sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn sheet_keyboard_enters_the_first_required_field_and_advances_on_return() {
+        for (login, saved) in [(true, false), (true, true), (false, false)] {
+            let h = Harness::new(state(false, json!([])));
+            let w = &h.window;
+            h.resize(MIN_WINDOW);
+            let type_key = |key: &str| {
+                w.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                w.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                settle();
+            };
+            w.invoke_show_adding_vpn();
+            settle();
+            type_key("a");
+            assert_eq!(field(w, "Ссылка").accessible_value().as_deref(), Some("a"));
+
+            // Import can replace the add form without closing the outer popup.
+            w.set_login_id("office".into());
+            w.set_login_profile("Офис".into());
+            w.set_login_needs_login(login);
+            w.set_login_has_username(saved);
+            w.set_login_needs_key(true);
+            w.set_sheet(Sheet::Login);
+            settle();
+            if login {
+                if !saved {
+                    h.press_key(Key::Tab);
+                    w.window().dispatch_event(WindowEvent::KeyPressed {
+                        text: Key::Shift.into(),
+                    });
+                    h.press_key(Key::Tab);
+                    w.window().dispatch_event(WindowEvent::KeyReleased {
+                        text: Key::Shift.into(),
+                    });
+                    type_key("u");
+                    h.press_key(Key::Return);
+                }
+                type_key("p");
+                h.press_key(Key::Return);
+            }
+            assert!(h.sent.try_recv().is_err());
+            type_key("k");
+            h.press_key(Key::Return);
+            assert_eq!(
+                h.next_request(),
+                json!({"op":"save_credentials","id":"office",
+                    "username":if login && !saved {"u"} else {""},
+                    "password":if login {"p"} else {""},"key_password":"k"})
+            );
         }
     }
 
@@ -5202,7 +5287,7 @@ mod tests {
             "Добавление",
             AccessibleRole::ProgressIndicator
         ));
-        assert!(exists(window, "Логин и пароль", AccessibleRole::Text));
+        in_sheet(window, "Логин и пароль · «Офис»", AccessibleRole::Text);
         in_sheet(window, "Логин", AccessibleRole::TextInput).set_accessible_value(" user ");
         in_sheet(window, "Пароль", AccessibleRole::TextInput).set_accessible_value("secret");
         settle();
@@ -5860,6 +5945,23 @@ mod tests {
                 json!({"state":traffic_state(true, running, json!([entry]))}),
             );
             assert_eq!(record().accessible_checked(), Some(true));
+            assert!(
+                record()
+                    .accessible_description()
+                    .unwrap()
+                    .contains("При выключении записи список очистится")
+            );
+            assert!(
+                exists(
+                    w,
+                    "При выключении записи список очистится",
+                    AccessibleRole::Text
+                ) || exists(
+                    w,
+                    "Соединений · 1 из 1   ·   При выключении записи список очистится",
+                    AccessibleRole::Text
+                )
+            );
             h.clear_traffic_from_menu();
             assert_eq!(h.next_request(), json!({"op":"clear_traffic"}));
             pending();
@@ -5911,6 +6013,7 @@ mod tests {
     fn diagnostic_monitor_runs_only_on_request_and_keeps_the_last_graph() {
         for windows in [true, false] {
             let mut snapshot = traffic_state(false, true, json!([]));
+            snapshot["utc_offset"] = json!(19800);
             snapshot["engine_monitor"] = json!(true);
             snapshot["monitor"] = json!({
                 "sample":{"generation":"first","stamp":1000,"valid":true,"down":125000}
@@ -5946,6 +6049,9 @@ mod tests {
             h.reply_to(number, json!({"state":snapshot}));
             assert!(w.get_monitor_ready() && w.get_monitor_fresh());
             assert_eq!(w.get_rate_down(), "1 Мбит/с");
+            let monitor_tab = tab("Монитор").absolute_position();
+            assert_eq!(w.get_sample_time(), "05:30:01");
+            assert_eq!(w.get_time_zone(), "UTC+5:30");
             for (traffic, log) in [(true, false), (false, true)] {
                 w.set_show_monitor(false);
                 w.set_show_traffic(traffic);
@@ -5953,6 +6059,13 @@ mod tests {
                 assert_eq!(request()["view_monitor"], true);
                 assert_eq!(request()["view_log"], log);
                 assert_eq!(request()["view_traffic"], traffic);
+                assert_eq!(tab("Монитор").absolute_position(), monitor_tab);
+                assert!(
+                    tab("Монитор")
+                        .accessible_description()
+                        .unwrap()
+                        .contains("Замеры идут")
+                );
             }
             w.set_show_monitor(true);
             w.set_page(0);
@@ -5976,11 +6089,20 @@ mod tests {
             assert_eq!(request()["view_monitor"], false);
             assert!(!w.get_monitor_fresh());
             snapshot["monitor"]["sample"]["stamp"] = json!(5000);
+            snapshot["utc_offset"] = json!(10800);
             snapshot["monitor"]["sample"]["down"] = json!(125000);
             snapshot["watching_traffic"] = json!(true);
             h.reply("poll", json!({"state":snapshot}));
             assert_eq!(w.get_rate_down(), "0 Кбит/с");
             assert!(w.get_watching_traffic() && !w.get_monitoring());
+            assert_eq!(
+                tab("Монитор").accessible_description().as_deref(),
+                Some("Последний замер в 03:00:03")
+            );
+            assert_eq!(
+                tab("Трафик").accessible_description().as_deref(),
+                Some("Идёт запись соединений")
+            );
             assert_eq!(h.shell.monitor.borrow().len(), 2);
             w.set_show_traffic(true);
             assert_eq!(request()["view_traffic"], true);
@@ -5993,6 +6115,38 @@ mod tests {
             assert!(w.get_monitoring() && !w.get_watching_traffic());
             assert_eq!(w.get_rate_down(), "1 Мбит/с");
         }
+    }
+
+    #[test]
+    fn diagnostic_monitor_waits_without_claiming_live_measurements() {
+        let mut snapshot = traffic_state(false, false, json!([]));
+        snapshot["engine_monitor"] = json!(true);
+        let h = Harness::new(snapshot.clone());
+        let w = &h.window;
+        w.show().unwrap();
+        w.set_page(4);
+        w.set_show_monitor(true);
+        w.set_monitoring(true);
+        settle();
+        assert!(exists(w, "VPN выключен", AccessibleRole::Text));
+        assert!(!w.get_monitor_active());
+        assert_eq!(
+            switch(w, "Мониторинг").accessible_description().as_deref(),
+            Some("Ожидание VPN")
+        );
+        snapshot["running"] = json!(true);
+        h.reply("poll", json!({"state":snapshot}));
+        assert!(exists(w, "Ждём первый замер", AccessibleRole::Text));
+        assert_eq!(
+            switch(w, "Мониторинг").accessible_description().as_deref(),
+            Some("Ждём первый замер")
+        );
+        w.set_online(false);
+        settle();
+        assert_eq!(
+            switch(w, "Мониторинг").accessible_description().as_deref(),
+            Some("Нет связи со службой")
+        );
     }
 
     #[test]
@@ -6473,6 +6627,15 @@ mod tests {
                 );
             }
         }
+        harness.resize(MIN_WINDOW);
+        assert_eq!(window.get_traffic_sort_column(), 4);
+        assert_inside_window(window, button(window, "Порт"));
+        button(window, "Порт").invoke_accessible_default_action();
+        settle();
+        assert_eq!(
+            traffic_column(window, |r| r.detail.clone()),
+            ["TCP 5228", "TCP 993", "TCP 443"]
+        );
         button(window, "Через").invoke_accessible_default_action();
         field(window, "Сайт, адрес или приложение").set_accessible_value("Mail");
         settle();
@@ -6625,7 +6788,7 @@ mod tests {
         // One User-Agent for every subscription, applied with the button or Enter.
         assert!(exists(
             window,
-            "Изменение сразу обновит все подписки.",
+            "После применения обновятся все подписки.",
             AccessibleRole::Text
         ));
         assert_eq!(
@@ -8796,8 +8959,43 @@ mod tests {
     }
 
     #[test]
+    fn log_tab_local_midnight_keeps_utc_in_report_and_search() {
+        let mut snapshot = state(true, json!([]));
+        snapshot["utc_offset"] = json!(-12600);
+        let h = Harness::new(snapshot.clone());
+        let w = &h.window;
+        w.set_page(4);
+        let lines = [
+            "2024-03-01 03:29:59.042 UTC Windows interface=30 code=5",
+            "2024-03-01 03:30:05.000 UTC Маршрутизация: включается",
+        ];
+        h.reply(
+            "poll",
+            json!({"state":snapshot, "log":{"summary":LOG_SUMMARY,"lines":lines}}),
+        );
+        assert_eq!(w.get_log_date(), "2024-02-29 — 2024-03-01");
+        assert_eq!(w.get_time_zone(), "UTC−3:30");
+        assert_eq!(w.get_log_events().row_data(0).unwrap().time, "23:59:59");
+        for query in ["23:59:59", "2024-02-29", "2024-02-29 23:59", "03:29:59.042"] {
+            field(w, "Поиск по журналу").set_accessible_value(query);
+            settle();
+            assert_eq!(w.get_log_count(), 1, "{query}");
+        }
+        w.invoke_copy_log(true);
+        let report = h.next_request();
+        assert!(
+            report["lines"][1]
+                .as_str()
+                .unwrap()
+                .starts_with("2024-03-01 03:29:59.042 ")
+        );
+        assert_eq!(report["lines"][4], lines[0]);
+    }
+
+    #[test]
     fn log_tab_mac_time_and_original_order() {
-        let state = state(true, json!([]));
+        let mut state = state(true, json!([]));
+        state["utc_offset"] = json!(10800);
         let harness = Harness::new(state.clone());
         let window = &harness.window;
         window.set_page(4);
@@ -8807,9 +9005,13 @@ mod tests {
             json!({"state":state,"log":{"summary":"Коммутатор 1, компонент 1","system":"macOS 14",
             "utc":{"2026-12-13 01:15:07":"2026-12-12 22:15:07"},"lines":[original]}}),
         );
-        assert!(exists(window, "22:15:07", AccessibleRole::Text));
+        assert!(exists(window, "01:15:07", AccessibleRole::Text));
         assert!(exists(window, "VPN подключён", AccessibleRole::Button));
-        assert!(exists(window, "2026-12-12 · UTC", AccessibleRole::Text));
+        assert!(exists(window, "UTC+3 · 2026-12-13", AccessibleRole::Text));
+        assert_eq!(
+            window.get_log_events().row_data(0).unwrap().stamp,
+            "2026-12-12 22:15:07"
+        );
         assert!(exists(window, "Успех", AccessibleRole::Text));
         assert_eq!(log_shown(&harness), original);
         harness.reply(
@@ -9102,6 +9304,27 @@ mod tests {
         assert_inside_window(window, usage);
         assert_inside_window(window, element(window, "Отключено", AccessibleRole::Text));
         assert_inside_window(window, button(window, "К маршрутам"));
+    }
+
+    #[test]
+    fn vpn_header_adds_another_profile_without_a_menu() {
+        for windows in [false, true] {
+            let h = Harness::new(general_state());
+            let w = &h.window;
+            w.set_on_windows(windows);
+            w.set_page(2);
+            w.set_update_phase("ready".into());
+            w.set_update_version("1.2.3".into());
+            h.resize(MIN_WINDOW);
+            let add = button(w, "Добавить VPN…");
+            let update = button(w, "Обновление 1.2.3 скачано");
+            assert_inside_window(w, add.clone());
+            assert_inside_window(w, update.clone());
+            assert!(add.absolute_position().x + add.size().width <= update.absolute_position().x);
+            add.invoke_accessible_default_action();
+            settle();
+            assert_eq!(w.get_sheet(), Sheet::Add);
+        }
     }
 
     #[test]
@@ -9401,15 +9624,8 @@ mod tests {
                     assert!(count(tone) > 250, "{phase} dark={night}");
                     assert!(count(glyph) > 40, "{phase} dark={night}");
                 }
-                // The tray retains the logo. Explorer supplies its own underneath the badge.
-                assert!(
-                    icon.as_bytes()
-                        .chunks_exact(4)
-                        .take(48 * 12)
-                        .filter(|p| p[3] > 128)
-                        .count()
-                        > 200
-                );
+                // No second layer of logo artwork behind the small tray glyph.
+                assert!(icon.as_bytes() == badge.as_bytes());
                 assert_eq!(badge.as_bytes()[3], 0);
             }
         }
@@ -9537,6 +9753,27 @@ mod tests {
     }
 
     #[test]
+    fn quick_panel_macos_links_use_the_contrast_adjusted_ink_accent() {
+        let harness = Harness::new(fixed_snapshot());
+        let window = &harness.window;
+        window.set_on_windows(false);
+        let ink = window.global::<Ink>();
+        for dark in [false, true] {
+            ink.set_dark(dark);
+            for rgb in [0xffff00, 0x777777] {
+                macos::commutator_desktop_accent(rgb);
+                appearance::refresh();
+                let menu = macos::snapshot(window, &harness.tray);
+                let accent = ink.get_accent();
+                let expected = u32::from_be_bytes([0, accent.red(), accent.green(), accent.blue()]);
+                assert_eq!(menu["dark"], dark);
+                assert_eq!(menu["linkColor"], expected);
+                assert_ne!(expected, rgb);
+            }
+        }
+    }
+
+    #[test]
     fn quick_panel_startup_tracks_the_first_snapshot_only() {
         let h = Harness::new(Value::Null);
         let w = &h.window;
@@ -9550,9 +9787,11 @@ mod tests {
         assert_eq!(initial["startup"], true);
         assert_eq!(initial["headline"], "Запуск Коммутатора");
         assert_eq!(initial["summary"], "Подключаемся к службе…");
+        assert_eq!(initial["status"], initial["summary"]);
         assert_eq!(initial["online"], false);
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(3100));
         assert_eq!(menu()["summary"], "Служба отвечает дольше обычного");
+        assert_eq!(menu()["status"], menu()["summary"]);
         assert!(h.sent.try_recv().is_err());
         h.reply("snapshot", json!({"error":"Нет связи."}));
         assert_eq!(menu()["startup"], false);
@@ -9616,7 +9855,7 @@ mod tests {
         let (w, t) = (&harness.window, &harness.tray);
         let panel = TrayPanel::new().unwrap();
         panel.set_windows(true);
-        quick::windows::Flyout::copy(&panel, w, t);
+        quick::windows::Flyout::prepare(&panel, w, t);
         panel.window().set_size(slint::LogicalSize::new(
             panel.get_panel_width(),
             panel.get_panel_height(),
@@ -9635,6 +9874,27 @@ mod tests {
         };
         let initial = positions();
         assert!(initial[0].y < initial[1].y);
+        let height = panel.get_panel_height();
+        for (error, update) in [
+            ("", "Доступно обновление"),
+            ("Нет связи со службой", ""),
+            ("", ""),
+        ] {
+            t.set_error(error.into());
+            t.set_update(update.into());
+            quick::windows::Flyout::copy(&panel, w, t);
+            settle();
+            assert_eq!(panel.get_panel_height(), height);
+            let current = positions();
+            assert_eq!(current[0], initial[0]);
+            assert_eq!(current[1].y, initial[1].y);
+        }
+        t.set_update("Доступно обновление".into());
+        quick::windows::Flyout::prepare(&panel, w, t);
+        assert!(panel.get_panel_height() > height);
+        t.set_update("".into());
+        quick::windows::Flyout::prepare(&panel, w, t);
+        assert_eq!(panel.get_panel_height(), height);
         for phase in [
             "starting",
             "protected",
@@ -9777,8 +10037,37 @@ mod tests {
         let harness = Harness::new(state(true, json!([route("work", "Работа", true, "")])));
         let w = &harness.window;
         harness.open_routes(0);
+        assert_eq!(macos::snapshot(w, &harness.tray)["draftNotice"], "");
         field(w, "Правила").set_accessible_value("example.org");
-        settle();
+        harness.sync();
+        let menu = macos::snapshot(w, &harness.tray);
+        assert_eq!(menu["canToggle"], false);
+        assert_eq!(menu["canEdit"], true);
+        let notice = menu["draftNotice"].as_str().unwrap();
+        assert!(notice.contains("примените или отмените изменения"));
+        assert!(!menu.to_string().contains("example.org"));
+        #[cfg(windows)]
+        {
+            let panel = TrayPanel::new().unwrap();
+            panel.set_windows(true);
+            quick::windows::Flyout::prepare(&panel, w, &harness.tray);
+            let page = Rc::new(Cell::new(-1));
+            let target = page.clone();
+            panel.on_open(move |value| target.set(value));
+            settle();
+            assert_eq!(panel.get_draft_notice(), notice);
+            assert!(!panel.get_can_toggle() && panel.get_can_edit());
+            ElementQuery::from_root(&panel)
+                .match_descendants()
+                .match_accessible_role(AccessibleRole::Button)
+                .match_accessible_label("К изменениям")
+                .find_first()
+                .unwrap()
+                .invoke_accessible_default_action();
+            assert_eq!(page.get(), 1);
+        }
+        quick::perform(w, &harness.tray, quick::Action::Open { page: 1 });
+        assert!(w.get_dirty() && !w.get_dialog_open());
         quick::perform(w, &harness.tray, quick::Action::Open { page: 3 });
         assert!(w.get_dialog_open() && w.get_dirty());
         harness.press_key(Key::Escape);
@@ -10308,9 +10597,13 @@ mod tests {
                     "При активном VPN проверяем подключение при запуске и смене маршрутов. При прямом выходе сервис видит обычный IP.",
                     AccessibleRole::Text
                 ));
-                let vpn = action(2, "Как добавить VPN").size().width;
+                let vpn = action(2, "Как добавить VPN");
                 assert_eq!(overview, 32.);
-                assert!(vpn >= overview && vpn < size.width * 0.6);
+                assert_eq!(vpn.size().width, overview);
+                let add = button(w, "Добавить VPN…");
+                assert_inside_window(w, add.clone());
+                assert!(vpn.absolute_position().x + vpn.size().width <= add.absolute_position().x);
+                assert!(!exists(w, "Действия с VPN", AccessibleRole::Button));
                 let report = action(4, "Просмотреть отчёт");
                 assert_inside_window(w, report.clone());
                 let right = |a: ElementHandle| a.absolute_position().x + a.size().width;
@@ -10356,7 +10649,7 @@ mod tests {
             assert_eq!(window.get_selected(), 1);
             assert_route_actions_inside_window(window);
             page(2);
-            assert_inside_window(window, button(window, "Действия с VPN"));
+            assert_inside_window(window, button(window, "Добавить VPN…"));
             assert_inside_window(
                 window,
                 button(window, &format!("Действия с профилем «{name}»")),
@@ -10727,6 +11020,20 @@ mod tests {
                 settle();
                 assert_inside_window(w, button(w, "Что делать, если сайт не открывается"));
                 assert_inside_window(w, button(w, "Открыть «Диагностику»"));
+                for query in ["монитор", "скорость", "график"] {
+                    search(query);
+                    assert_eq!(w.get_help_results().row_count(), 1);
+                    assert_eq!(w.get_help_topic(), "trouble");
+                    assert!(
+                        w.get_help_results()
+                            .row_data(0)
+                            .unwrap()
+                            .lines
+                            .iter()
+                            .any(|line| line.contains("Мониторинг")
+                                && line.contains("приостанавливаются"))
+                    );
+                }
                 search("ПАРОЛЬ");
                 assert_eq!(w.get_help_results().row_count(), 1);
                 assert_eq!(w.get_help_topic(), "import");
@@ -10989,7 +11296,7 @@ mod tests {
         harness.resize(MIN_WINDOW);
         window.set_page(2);
         settle();
-        let top = || button(window, "Действия с VPN").absolute_position().y;
+        let top = || button(window, "Добавить VPN…").absolute_position().y;
         let windows_top = top();
         window.set_on_windows(false);
         settle();
@@ -11293,6 +11600,59 @@ mod tests {
     }
 
     #[test]
+    fn system_sheet_distinguishes_loading_stale_and_unavailable_and_retries() {
+        use i_slint_core::{cursor::MouseCursorInner, items::BuiltInMouseCursor};
+        for windows in [false, true] {
+            let state = state(false, json!([]));
+            let h = Harness::new(state.clone());
+            let w = &h.window;
+            w.set_on_windows(windows);
+            w.set_page(4);
+            h.resize(MIN_WINDOW);
+            w.set_sheet(Sheet::System);
+            let retry = || in_sheet(w, "Повторить", AccessibleRole::Button);
+            let old = "Последние полученные сведения";
+            assert_eq!(h.next_request()["view_log"], true);
+            in_sheet(w, "Получаем сведения…", AccessibleRole::Text);
+            assert_eq!(cursor_over(w, retry()), MouseCursorInner::default());
+            h.reply("snapshot", json!({"state":state}));
+            in_sheet(
+                w,
+                "Служба не передала сведения о системе.",
+                AccessibleRole::Text,
+            );
+            assert!(!exists(w, old, AccessibleRole::Text));
+            assert_eq!(
+                cursor_over(w, retry()),
+                MouseCursorInner::BuiltIn(BuiltInMouseCursor::Pointer)
+            );
+            retry().invoke_accessible_default_action();
+            assert_eq!(h.next_request()["view_log"], true);
+            h.reply(
+                "snapshot",
+                json!({"state":state, "log":{"summary":LOG_SUMMARY,"system":"OS 1"}}),
+            );
+            let first = w.get_log_system();
+            assert!(first.contains("OS 1"));
+            h.reply("poll", json!({"unavailable":true, "error":"Нет связи."}));
+            in_sheet(w, "Нет связи.", AccessibleRole::Text);
+            in_sheet(w, old, AccessibleRole::Text);
+            in_sheet(w, &first, AccessibleRole::Text);
+            retry().invoke_accessible_default_action();
+            assert_eq!(h.next_request()["view_log"], true);
+            in_sheet(w, "Получаем сведения…", AccessibleRole::Text);
+            h.reply(
+                "snapshot",
+                json!({"state":state, "log":{"summary":LOG_SUMMARY,"system":"OS 2"}}),
+            );
+            assert!(w.get_log_system().contains("OS 2"));
+            assert!(!exists(w, old, AccessibleRole::Text));
+            h.press_key(Key::Return);
+            assert_eq!(w.get_sheet(), Sheet::Closed);
+        }
+    }
+
+    #[test]
     fn sheet_actions_align_with_fields_and_only_enabled_buttons_point() {
         use i_slint_core::{cursor::MouseCursorInner, items::BuiltInMouseCursor};
         let hand = MouseCursorInner::BuiltIn(BuiltInMouseCursor::Pointer);
@@ -11462,6 +11822,19 @@ mod tests {
                 row("Напрямую").invoke_accessible_default_action();
                 settle();
                 assert_eq!(row("Работа").absolute_position(), first);
+                if !windows && size == MIN_WINDOW {
+                    let in_editor = |label: &str| {
+                        ElementQuery::from_root(w)
+                            .match_descendants()
+                            .match_accessible_role(AccessibleRole::Text)
+                            .match_accessible_label(label)
+                            .find_all()
+                            .iter()
+                            .any(|item| item.absolute_position().x > right)
+                    };
+                    assert!(in_editor("Без VPN"));
+                    assert!(!in_editor("VPN"));
+                }
                 assert_inside_window(w, element(w, "Есть изменения", AccessibleRole::Text));
                 assert_route_actions_inside_window(w);
             }
@@ -12079,6 +12452,61 @@ mod tests {
             window.set_site_feedback("Правило добавлено.".into());
             settle();
             assert_eq!(geometry(), initial);
+        }
+    }
+
+    #[test]
+    fn short_overview_folds_only_secondary_details() {
+        let mut snapshot = fixed_snapshot();
+        snapshot["checks_supported"] = json!(true);
+        snapshot["checked_at"] = json!("12:36");
+        snapshot["foreign_check"] = json!({
+            "status":"Проверено", "address":"203.0.113.24", "route":"через «Личный»",
+            "location":"Нидерланды, Амстердам", "provider":"Example Hosting"
+        });
+        snapshot["domestic_check"] = json!({
+            "status":"Проверено", "address":"198.51.100.17", "route":"напрямую"
+        });
+        for windows in [false, true] {
+            let h = Harness::new(snapshot.clone());
+            let w = &h.window;
+            w.set_on_windows(windows);
+            h.resize(MIN_WINDOW);
+            let details = button(w, "Подробности");
+            assert_inside_window(w, details.clone());
+            assert_eq!(details.accessible_expanded(), Some(false));
+            let text = |s: &str| exists(w, s, AccessibleRole::Text);
+            assert!(
+                text("203.0.113.24") && text("Нидерланды, Амстердам") && text("через «Личный»")
+            );
+            assert!(!text("Провайдер: Example Hosting"));
+            assert!(!text("Запрос: cloudflare.com/cdn-cgi/trace"));
+            assert_inside_window(w, field(w, "Сайт или IP"));
+            let check_site = button(w, "Проверить сайт");
+            assert_inside_window(w, check_site.clone());
+            // The card has a 12 px bottom inset below the last action.
+            assert!(
+                check_site.absolute_position().y + check_site.size().height + 12.
+                    <= MIN_WINDOW.height
+            );
+            details.invoke_accessible_default_action();
+            settle();
+            assert!(text("Провайдер: Example Hosting"));
+            assert!(text("Запрос: cloudflare.com/cdn-cgi/trace"));
+            assert!(text("Запрос: whatismyip.ru/api/ip"));
+            details.invoke_accessible_default_action();
+            let mut warning = snapshot.clone();
+            warning["foreign_check"]["route"] =
+                json!("интерфейс «Wi-Fi», по правилам — через «Работа»");
+            warning["domestic_check"]["status"] = json!("Локальный адрес");
+            h.reply("poll", json!({"state": warning}));
+            assert!(exists(w, "Расхождение с правилами", AccessibleRole::Image));
+            assert!(text(&w.get_foreign_check().route));
+            assert!(text("Сервис вернул локальный адрес вместо внешнего IP"));
+            assert!(!text("Провайдер: Example Hosting"));
+            h.resize(DEFAULT_WINDOW);
+            assert!(!exists(w, "Подробности", AccessibleRole::Button));
+            assert!(text("Провайдер: Example Hosting"));
         }
     }
 

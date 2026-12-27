@@ -14,6 +14,7 @@ pub struct Status {
     sources: HashMap<u32, Source>,
     lanes: HashMap<String, String>,
     utc: HashMap<String, String>,
+    offset: i64,
     pub(super) startup_dns: String,
 }
 
@@ -178,6 +179,7 @@ impl Status {
                 .map(|r| (r.id.clone(), r.name.clone()))
                 .collect(),
             utc: std::mem::take(&mut log.utc),
+            offset: state.utc_offset,
             startup_dns: std::mem::take(&mut log.startup_dns),
         }
     }
@@ -242,6 +244,37 @@ impl<'a> Entry<'a> {
     fn date(&self) -> &'a str {
         self.stamp.split_once(' ').map_or("", |(date, _)| date)
     }
+}
+
+// A service timestamp may have only a clock. Keep it undated in that case.
+// The original UTC stamp remains the event identity and the report timestamp.
+fn local_stamp(stamp: &str, offset: i64) -> (String, String) {
+    let (date, time) = stamp.split_once(' ').unwrap_or(("", stamp));
+    let time = time.split('.').next().unwrap_or_default();
+    let mut fields = time.split(':').map(str::parse::<i64>);
+    let (Some(Ok(h @ 0..=23)), Some(Ok(m @ 0..=59)), Some(Ok(s @ 0..=59)), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return (date.into(), time.into());
+    };
+    let seconds = h * 3600 + m * 60 + s + offset;
+    let t = seconds.rem_euclid(86400);
+    let local = format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
+    if date.is_empty() || (0..86400).contains(&seconds) {
+        return (date.into(), local);
+    }
+    let mut parts = date.split('-').map(str::parse::<i64>);
+    let (Some(Ok(y @ 1..=9999)), Some(Ok(m @ 1..=12)), Some(Ok(d @ 1..=31)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return (date.into(), local);
+    };
+    // Inverse of view::civil, with March as the first month of the year.
+    let y = y - i64::from(m <= 2);
+    let m = (m + 9) % 12;
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 719469;
+    let (year, month, day) = super::view::civil(days + seconds.div_euclid(86400));
+    (format!("{year:04}-{month:02}-{day:02}"), local)
 }
 
 struct Group<'a> {
@@ -584,7 +617,7 @@ impl Group<'_> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
-        let time = self.first.time().split('.').next().unwrap_or_default();
+        let (date, time) = local_stamp(self.first.stamp, status.offset);
         let title = if self.count > 1 {
             format!("{} ×{}", self.title, self.count)
         } else {
@@ -592,6 +625,7 @@ impl Group<'_> {
         };
         LogEvent {
             time: time.into(),
+            local_date: date.into(),
             summary: self.summary().into(),
             title: title.into(),
             raw: raw.into(),
@@ -671,7 +705,11 @@ pub fn selection(
                     .local_dns(status)
                     .is_some_and(|s| s.to_lowercase().contains(&needle))
                 || group.level.label().to_lowercase().contains(&needle)
-                || group.first.stamp.contains(&needle))
+                || group.first.stamp.contains(&needle)
+                || (needle.contains([':', '-']) && {
+                    let (date, time) = local_stamp(group.first.stamp, status.offset);
+                    format!("{date} {time}").contains(&needle)
+                }))
                 && !group
                     .ids
                     .iter()

@@ -289,7 +289,8 @@ export component FormPage inherits ScrollView {
         padding-top: Metrics.page-start;
         padding-bottom: root.dense ? Metrics.small-inset : Metrics.page-inset;
         alignment: start;
-        spacing: root.dense ? 6px : Metrics.section-gap;
+        // Keep room for two status lines even when the menu takes a row inside the window.
+        spacing: !root.dense ? Metrics.section-gap : root.height < 440px ? Metrics.compact-gap : Metrics.related-gap;
         @children
     }
 }

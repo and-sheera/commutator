@@ -157,6 +157,7 @@ impl History {
         }
         *self = Self::default();
         w.set_monitor_ready(false);
+        w.set_sample_time("".into());
         w.set_monitor_fresh(false);
         w.set_chart_lane("".into());
         self.clear_recording(w);
@@ -196,8 +197,15 @@ impl History {
         }
     }
 
+    pub(super) fn show_time(&self, w: &DesktopWindow) {
+        let Some(s) = self.samples.back() else { return };
+        let t = (s.stamp.div_euclid(1000) + i64::from(w.get_utc_offset())).rem_euclid(86400);
+        w.set_sample_time(format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60).into());
+    }
+
     pub(super) fn show(&self, w: &DesktopWindow) {
         let Some(s) = self.samples.back() else { return };
+        self.show_time(w);
         w.set_monitor_ready(true);
         let selected = w.get_chart_lane();
         let lane = selected.as_str();
@@ -354,7 +362,7 @@ impl History {
         }
         w.set_problem_hint(
             if self.listening {
-                "Одинаковые сбои объединены. Указано местное время последней попытки."
+                "Одинаковые сбои объединены. Время последней попытки"
             } else {
                 "Данные о новых сбоях пока недоступны."
             }

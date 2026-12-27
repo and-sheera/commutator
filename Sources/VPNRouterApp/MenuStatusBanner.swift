@@ -19,6 +19,11 @@ struct PanelPalette {
     var title: Color { Color(panelRGB: dark ? 0xf2f4f6 : 0x1d1d1f) }
     var muted: Color { Color(panelRGB: dark ? 0xb3b9c3 : 0x626268) }
     var accent: Color { Color(nsColor: .controlAccentColor) }
+    // Ink uses a different lightness for text and control fills. During an
+    // appearance change SwiftUI can redraw before the new Ink snapshot arrives.
+    func linkColor(rgb: UInt32, forDarkScheme: Bool) -> Color {
+        dark == forDarkScheme ? Color(panelRGB: rgb) : title
+    }
     var work: Color { Color(panelRGB: dark ? 0x68d6c6 : 0x137874) }
     var direct: Color { Color(panelRGB: dark ? 0x86c1fc : 0x346ca2) }
     var personal: Color { Color(panelRGB: dark ? 0xc4a4fd : 0x7954ac) }

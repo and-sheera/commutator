@@ -1946,7 +1946,9 @@ namespace Commutator
                     throw new Exception("Expected overview result for " + address);
                 return result;
             };
-            Equal("True", state("snapshot")["checks_supported"].ToString());
+            var initial = state("snapshot");
+            Equal("True", initial["checks_supported"].ToString());
+            Equal(((int)DateTimeOffset.Now.Offset.TotalSeconds).ToString(), initial["utc_offset"].ToString());
             ChecksDesktopTrayPoll();
             Equal("", (string)((Dictionary<string, object>)state("poll")["foreign_check"])["status"]);
             Equal("0", foreignCalls.ToString());
