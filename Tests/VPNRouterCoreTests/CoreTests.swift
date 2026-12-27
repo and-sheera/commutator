@@ -1354,6 +1354,10 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
 }
 
 @Test func macLogSeveritySeparatesDialWarningsFromDNSOutages() {
+    #expect(LogSeverity.information.title == "Событие")
+    #expect(LogSeverity.success.title == "Успех")
+    #expect(LogSeverity.warning.title == "Внимание")
+    #expect(LogSeverity.error.title == "Ошибка")
     let prefix = "2026-12-27 12:34:56 Сеанс 1 · Подключения Mihomo · lane-0 · DNS · "
     let suffix = " · предупреждений TCP=10 UDP=1 · доменов=1 · повторов=10 · неучтено=0 · по-доменам=1:11"
     for code in ["NXDOMAIN", "NODATA"] {

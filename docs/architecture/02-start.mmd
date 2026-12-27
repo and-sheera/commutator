@@ -1,6 +1,8 @@
 flowchart TB
   start["Включить маршрутизацию"] --> lock["WFP закрывает доступ приложений<br/>Разрешены служебные соединения"]
   lock --> network["Определить физическую сеть<br/>Закрепить маршруты к серверам VPN"]
+  lock -.-> wcm["WCM · только если параметра нет<br/>Задать EnableBadStateTracking = 0<br/>и сохранить маркер владения"]
+  wcm -.-> undo["При снятии защиты удалить только<br/>свой ноль и маркер владения"]
   network --> ovpn["Для включённого OpenVPN<br/>дождаться TAP, адреса и PUSH"]
   network --> off["Выключенные VPN<br/>Сохранить запрет по их правилам"]
   ovpn --> plan["Rust формирует план Mihomo<br/>Группы VPN закрыты до проверки"]
@@ -11,7 +13,7 @@ flowchart TB
   check -->|Да| allow["Первый общий допуск под WFP<br/>Открыть разрешённые направления"]
   allow --> monitor["Следить за каждым VPN отдельно"]
   class start,plan,run main
-  class lock,network guard
+  class lock,network,wcm,undo guard
   class wait,off stopPath
   class allow,monitor directPath
   class ovpn workPath

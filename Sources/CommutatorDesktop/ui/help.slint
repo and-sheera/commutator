@@ -21,10 +21,6 @@ component Question inherits Rectangle {
     in property <bool> expanded;
     callback toggle();
     min-height: max(Metrics.compact-route-height, row.min-height);
-    border-radius: Metrics.row-radius;
-    background: hit.pressed ? Ink.line : hit.has-hover ? Ink.row-hover : transparent;
-    border-color: Ink.accent;
-    border-width: keys.has-focus ? 1px : 0px;
     accessible-role: button;
     accessible-label: item.title;
     accessible-expandable: true;
@@ -39,6 +35,14 @@ component Question inherits Rectangle {
             }
             reject
         }
+    }
+    Rectangle {
+        y: Metrics.compact-gap / 2;
+        height: root.height - Metrics.compact-gap;
+        border-radius: Metrics.row-radius;
+        background: hit.pressed ? Ink.line : hit.has-hover ? Ink.row-hover : transparent;
+        border-color: Ink.accent;
+        border-width: keys.has-focus ? 1px : 0px;
     }
     row := HorizontalLayout {
         padding-left: Metrics.panel-inset; padding-right: self.padding-left;
@@ -117,26 +121,31 @@ export component HelpCenter inherits ScrollView {
                         toggle => { root.topic = entry.expanded ? "" : item.id; }
                     }
                     if entry.expanded: VerticalLayout {
-                        padding-left: Metrics.panel-inset + Metrics.icon-size + Metrics.group-gap;
-                        padding-right: Metrics.section-inset;
                         padding-bottom: Metrics.panel-inset;
                         spacing: Metrics.control-gap;
-                        for line[n] in item.lines: HorizontalLayout {
-                            spacing: Metrics.related-gap;
-                            if item.id != "routing": Text {
-                                text: (n + 1) + "."; color: Ink.muted; font-size: Metrics.body-size;
-                                vertical-alignment: top;
+                        VerticalLayout {
+                            padding-left: Metrics.panel-inset + Metrics.icon-size + Metrics.group-gap;
+                            padding-right: Metrics.section-inset;
+                            spacing: Metrics.control-gap;
+                            for line[n] in item.lines: HorizontalLayout {
+                                spacing: Metrics.related-gap;
+                                if item.id != "routing": Text {
+                                    text: (n + 1) + "."; color: Ink.muted; font-size: Metrics.body-size;
+                                    vertical-alignment: top;
+                                }
+                                Text { text: line; color: Ink.title; wrap: word-wrap; horizontal-stretch: 1; }
                             }
-                            Text { text: line; color: Ink.title; wrap: word-wrap; horizontal-stretch: 1; }
+                            if item.id == "site" && root.foreign-help != "": Hint {
+                                text: root.foreign-help == root.domestic-help ? root.foreign-help : "Зарубежные сайты — " + root.foreign-help;
+                            }
+                            if item.id == "site" && root.domestic-help != "" && root.domestic-help != root.foreign-help: Hint {
+                                text: "Российские сайты — " + root.domestic-help;
+                            }
+                            Hint { text: item.note; }
                         }
-                        if item.id == "site" && root.foreign-help != "": Hint {
-                            text: root.foreign-help == root.domestic-help ? root.foreign-help : "Зарубежные сайты — " + root.foreign-help;
-                        }
-                        if item.id == "site" && root.domestic-help != "" && root.domestic-help != root.foreign-help: Hint {
-                            text: "Российские сайты — " + root.domestic-help;
-                        }
-                        Hint { text: item.note; }
                         HorizontalLayout {
+                            padding-left: Metrics.panel-inset - Metrics.action-inset;
+                            padding-right: self.padding-left;
                             spacing: Metrics.control-gap;
                             ToolAction {
                                 label: root.source-page == 4 ? "Вернуться в «Диагностику»" : "Вернуться в «" + root.pages[root.source-page] + "»";

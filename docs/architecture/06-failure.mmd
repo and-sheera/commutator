@@ -14,10 +14,14 @@ flowchart TB
   tap --> close
   fail --> close
   close --> other["Правила сохраняются<br/>Остальные исправные выходы работают"]
+  type -.->|NCSI · Личный| hint["Пропал интернет на TUN<br/>Также пропала обычная связь<br/>или изменился маршрут к VPN"]
+  hint -.->|Дважды подряд| recovering["Статус «Восстановление»<br/>до возврата интернета на TUN"]
+  recovering -.-> unchanged["По этой подсказке служба<br/>сохраняет WFP, DNS и выходы"]
   class type,probe main
   class all,fail,close stopPath
   class other,keep directPath
-  class tap,second,manual guard
+  class tap,second,manual,hint,recovering guard
+  class unchanged main
   classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
   classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
   classDef stopPath fill:#ffebea,stroke:#c94748,color:#882525

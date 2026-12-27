@@ -1020,7 +1020,7 @@ component LogEvents inherits FocusScope {
                             LogCell { text: item.label; color: row.tone; horizontal-stretch: 1; }
                         }
                         Text {
-                            text: item.summary; color: row.tone;
+                            text: item.summary; color: Ink.title;
                             font-size: Metrics.body-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                             Tooltip { text: @markdown("\{item.summary}"); }
                         }

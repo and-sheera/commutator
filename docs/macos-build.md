@@ -1,6 +1,6 @@
 # Коммутатор для macOS · сборка и проверка
 
-Исходники предназначены для тестовой сборки на **Apple Silicon, macOS 14 или новее**. Используйте ветку `slint-mihomo` с последним коммитом синхронизации. Версия приложения остаётся 1.1.1. Пакет для стенда не публикуйте как обновление.
+Исходники предназначены для тестовой сборки на **Apple Silicon, macOS 14 или новее**. Используйте ветку `slint-mihomo` с последним коммитом синхронизации. Версия приложения 1.1.2, сборка 11. Пакет для стенда не публикуйте как обновление.
 
 ## Сборка
 
@@ -21,7 +21,7 @@ brew list --versions go automake autoconf pkg-config openssl@3 lzo lz4
 make installer-mihomo
 ```
 
-Цель запускает `make test-mihomo`, собирает приложение с Slint и системным компонентом и создаёт **Build/MihomoUnified/Commutator-Mihomo-arm64.pkg**. Обычная цель `make installer` собирает другой сетевой стек. Отдельный запуск тестов не устанавливает правила PF. В тесте macEngineAcceptsGeneratedPlan движок проверяет синтетическую конфигурацию с флагом -t.
+Цель запускает `make test-mihomo`, собирает приложение с Slint и системным компонентом и создаёт **Build/MihomoUnified/Commutator-Mihomo-arm64.pkg**. Для проверки файла автообновления выполните `make Build/MihomoUnified/Commutator.pkg`. Эта цель собирает пакет Mihomo и копирует его под именем `Commutator.pkg` без публикации. Обычная цель `make installer` собирает другой сетевой стек. Отдельный запуск тестов не устанавливает правила PF. В тесте macEngineAcceptsGeneratedPlan движок проверяет синтетическую конфигурацию с флагом -t.
 
 ```sh
 codesign --verify --deep --strict Build/MihomoUnified/Commutator.app

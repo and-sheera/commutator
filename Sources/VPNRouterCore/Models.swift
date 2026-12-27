@@ -489,7 +489,7 @@ public struct RouterErrorInfo: Error, LocalizedError, Codable, Equatable, Sendab
 }
 
 public enum VPNRouterVersion {
-    public static let current = "1.1.1"
+    public static let current = "1.1.2"
 
     /// Numeric per component: "1.0.10" is newer than "1.0.9". A leading "v"
     /// is the release tag's, not the version's.
@@ -629,6 +629,15 @@ public struct Diagnostics: Codable, Sendable {
 /// A dial warning cannot by itself prove a DNS outage, even after many retries.
 public enum LogSeverity: Sendable, Equatable {
     case information, success, warning, error
+
+    public var title: String {
+        switch self {
+        case .information: "Событие"
+        case .success: "Успех"
+        case .warning: "Внимание"
+        case .error: "Ошибка"
+        }
+    }
 
     public static func classify(_ line: String) -> Self {
         if line.contains(" · Подключения Mihomo · ") {

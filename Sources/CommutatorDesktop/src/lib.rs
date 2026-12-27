@@ -9687,6 +9687,53 @@ mod tests {
         }
     }
 
+    // Accessibility actions skip pointer dispatch and cannot detect a focus
+    // scope that swallows the first press inside a disclosure.
+    fn left_click_at(w: &DesktopWindow, x: f32, y: f32) {
+        cursor_at(w, x, y);
+        let position = slint::LogicalPosition::new(x, y);
+        let button = slint::platform::PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        settle();
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle();
+    }
+
+    #[test]
+    fn openvpn_disclosure_responds_to_the_first_click() {
+        for windows in [true, false] {
+            for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+                let mut snapshot = state(true, json!([]));
+                snapshot["profiles"] = json!([{"id":"office","name":"Офис","kind":"openvpn",
+                    "detail":"OpenVPN","needs_key_password":true,"has_key_password":true,"editable":true}]);
+                let h = Harness::new(snapshot.clone());
+                let w = &h.window;
+                w.set_on_windows(windows);
+                w.set_page(2);
+                h.resize(size);
+                let expanded = || exists(w, "Пароль ключа", AccessibleRole::TextInput);
+                let click = |arrow: bool| {
+                    let header = button(w, "Данные OpenVPN");
+                    let p = header.absolute_position();
+                    let s = header.size();
+                    let x = if arrow { 12. } else { s.width * 0.6 };
+                    left_click_at(w, p.x + x, p.y + s.height * 0.5);
+                };
+                assert!(!expanded());
+                click(false);
+                assert!(expanded(), "first click on the title, windows={windows}");
+                h.reply("poll", json!({"state":snapshot}));
+                assert!(expanded());
+                click(true);
+                assert!(!expanded(), "first click on the arrow");
+                h.press_key(Key::Return);
+                assert!(expanded(), "keyboard focus after the click");
+            }
+        }
+    }
+
     #[test]
     fn compact_vpn_cards_keep_actions_and_saved_key_accessible() {
         let mut snapshot = state(false, json!([]));
@@ -11432,6 +11479,48 @@ mod tests {
                 assert!(h.sent.try_recv().is_err());
                 w.invoke_open_page(0);
                 settle();
+            }
+        }
+    }
+
+    #[test]
+    fn help_hover_and_return_follow_the_question_edges() {
+        use i_slint_core::{cursor::MouseCursorInner, items::BuiltInMouseCursor};
+        let pointer = MouseCursorInner::BuiltIn(BuiltInMouseCursor::Pointer);
+        for windows in [true, false] {
+            for size in [MIN_WINDOW, DEFAULT_WINDOW] {
+                let h = Harness::new(Value::Null);
+                let w = &h.window;
+                w.set_on_windows(windows);
+                h.resize(size);
+                w.invoke_show_help("".into());
+                settle();
+                let title = w.get_help_results().row_data(1).unwrap().title;
+                let question = button(w, &title);
+                assert_eq!(cursor_over(w, question.clone()), pointer);
+                let p = question.absolute_position();
+                left_click_at(w, p.x + 12., p.y + question.size().height * 0.5);
+                assert_eq!(w.get_help_topic(), "rule");
+                let back = button(w, "Вернуться в «Обзор»");
+                let next = button(w, "Открыть «Маршруты»");
+                let _ = back.absolute_position();
+                settle();
+                assert_inside_window(w, back.clone());
+                assert_inside_window(w, next.clone());
+                let q = button(w, &title);
+                let p = back.absolute_position();
+                let left = p.x - q.absolute_position().x;
+                let right = q.absolute_position().x + q.size().width
+                    - next.absolute_position().x
+                    - next.size().width;
+                assert!((left - 4.).abs() < 1. && (right - left).abs() < 1.);
+                let y = p.y + back.size().height * 0.5;
+                let gap = (p.x + back.size().width + next.absolute_position().x) * 0.5;
+                assert_eq!(cursor_over(w, next), pointer);
+                assert_ne!(cursor_at(w, gap, y), pointer);
+                assert_eq!(cursor_over(w, back), pointer);
+                left_click_at(w, p.x + 12., y);
+                assert_eq!(w.get_page(), 0);
             }
         }
     }

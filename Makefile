@@ -50,6 +50,11 @@ installer-mihomo: $(TOOLS) test-mihomo
 	./scripts/build-app.sh --mihomo
 	./scripts/build-installer.sh --mihomo
 
+# The updater matches the exact asset name. Keep the base package separate.
+RELEASE_PKG := Build/MihomoUnified/Commutator.pkg
+$(RELEASE_PKG): installer-mihomo
+	cp Build/MihomoUnified/Commutator-Mihomo-arm64.pkg "$@"
+
 # make version V=1.0.7: both places the version lives, plus the build number.
 version:
 	@test -n "$(V)" || { echo "Укажите версию: make version V=1.0.7"; exit 1; }
@@ -65,8 +70,8 @@ release-notes:
 
 # One command from sources to a GitHub Release. The package is built from the
 # pushed commit and the tag lands on it, so what users get is what is in git.
-release: release-notes setup-signing test installer
+release: release-notes setup-signing test $(RELEASE_PKG)
 	@command -v gh >/dev/null || { echo "Нужен GitHub CLI, один раз: brew install gh && gh auth login"; exit 1; }
 	@git diff --quiet HEAD || { echo "Есть незакоммиченные изменения (после сборки движков — Vendor/SHA256SUMS): закоммитьте, запушьте и повторите"; exit 1; }
 	@test -n "$$(git branch -r --contains HEAD)" || { echo "Коммит ещё не на GitHub: git push и повторите"; exit 1; }
-	gh release create "v$(VERSION)" Build/Commutator.pkg --target "$$(git rev-parse HEAD)" --title "Commutator $(VERSION)" --notes "$$NOTES"
+	gh release create "v$(VERSION)" "$(RELEASE_PKG)" --target "$$(git rev-parse HEAD)" --title "Commutator $(VERSION)" --notes "$$NOTES"

@@ -4,16 +4,20 @@ flowchart TB
   dns -->|Да| tcp("TCP и TLS установлены?")
   tcp -->|Нет| transport["Разделить отказ TCP, тайм-аут<br/>и ошибку сертификата или TLS"]
   tcp -->|Да| http("Конечный HTTP 2xx–3xx?")
-  http -->|Нет| status["Нет ответа или получена ошибка?<br/>401 и 503 подтверждают ответ HTTP"]
+  http -->|Нет| status["Отличить отсутствие ответа<br/>от полученного HTTP 4xx или 5xx"]
   http -->|Да| page("DOM и load до лимита?")
   page -->|Да| done["Страница загружена<br/>Отдельные ресурсы могли дать ошибку"]
+  done -.-> shop["Для магазина проверить витрину<br/>Вместо неё возможна проверка<br/>посетителя даже при HTTP 200"]
   page -->|Нет| pending["Проверить запросы от 3 с<br/>Нет заголовков или события завершения"]
   pending --> compare["Сравнить с успешным открытием<br/>Сверить домен и время с Mihomo"]
-  dnsFail --> evidence["Сверить фактический выход и предупреждения<br/>Учесть фоновый трафик компьютера"]
+  dnsFail --> evidence["Сверить фактический выход<br/>и предупреждения Mihomo"]
   transport --> evidence
+  evidence -->|Предупреждение DNS| groups["В сводке за сеанс найти<br/>направление и причину сбоя"]
+  groups --> repeats["Сопоставить число доменов и повторы<br/>TCP и UDP учитываются вместе"]
   class a,compare main
   class dnsFail,transport,status stopPath
-  class pending,evidence guard
+  class pending,evidence,shop guard
+  class groups,repeats main
   class done directPath
   classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
   classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f

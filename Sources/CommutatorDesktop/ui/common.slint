@@ -383,12 +383,14 @@ export component DisclosureHeader inherits ActionArea {
     accessible-expandable: true;
     accessible-expanded: root.open;
     accessible-action-default => { root.open = !root.open; }
-    clicked => { root.open = !root.open; }
+    clicked => { keys.focus(); root.open = !root.open; }
     max-width: content.preferred-width;
     min-height: max(28px, content.min-height);
     vertical-stretch: 0;
     forward-focus: keys;
     keys := FocusScope {
+        // Let the parent ActionArea receive the first pointer press.
+        focus-on-click: false;
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return { root.open = !root.open; return accept; }
             reject

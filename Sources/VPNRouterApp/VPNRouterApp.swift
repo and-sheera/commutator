@@ -1903,15 +1903,20 @@ private struct LogText: NSViewRepresentable {
             let palette = PanelPalette(scheme: colorScheme)
             let font = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
             let log = NSMutableAttributedString()
+            let messageColor = NSColor(palette.title)
             for line in lines {
-                let tone: Color = switch LogSeverity.classify(line) {
+                let level = LogSeverity.classify(line)
+                let tone: Color = switch level {
                 case .information: palette.information
                 case .success: palette.success
                 case .warning: palette.warning
                 case .error: palette.error
                 }
-                log.append(NSAttributedString(string: line + "\n", attributes: [
+                log.append(NSAttributedString(string: "[\(level.title)] ", attributes: [
                     .font: font, .foregroundColor: NSColor(tone),
+                ]))
+                log.append(NSAttributedString(string: line + "\n", attributes: [
+                    .font: font, .foregroundColor: messageColor,
                 ]))
             }
             text.textStorage?.setAttributedString(log)

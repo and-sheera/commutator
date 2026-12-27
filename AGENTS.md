@@ -10,7 +10,7 @@
 
 В Slint первой вкладкой «Диагностики» оставляйте «Журнал». Проверяйте ручной запуск, паузу в фоне, независимость от «Трафика» и сохранение последнего графика в `diagnostic_monitor_runs_only_on_request_and_keeps_the_last_graph`. Для macOS проверяйте запрос замера в `macMonitorRequiresExplicitDiagnosticsOptIn`. При оптимизации диагностики Slint проверяйте повтор замера, смену вкладки и выбор соединения тестами `diagnostic_monitor_reuses_unchanged_models` и `traffic_selection_keeps_the_table_and_updates_details`. В Windows проверяйте повторную выдачу, пополнение и очистку истории через `ServiceTests.exe --check-traffic`. При изменении опроса проверяйте интервалы тестом `idle_polling_follows_visibility_and_refreshes_after_a_late_tray_reply`, скорость обработки ответов сравнивайте на одной машине через `replay_diagnostics` из DEVELOP.md.
 
-В Slint проверяйте работу справки без службы, поиск и раскрытие ответа в списке тестом `help_offline_search_and_text_instructions`, Enter и Escape — `help_keyboard_opens_an_answer_and_returns_to_the_source`. Возврат к черновику и подтверждение ухода проверяйте в `help_keeps_the_route_draft_and_still_guards_navigation`.
+В Slint проверяйте работу справки без службы, поиск и раскрытие ответа в списке тестом `help_offline_search_and_text_instructions`, Enter и Escape — `help_keyboard_opens_an_answer_and_returns_to_the_source`. Наведение, положение кнопок и возврат по щелчку проверяйте в `help_hover_and_return_follow_the_question_edges`. Возврат к черновику и подтверждение ухода проверяйте в `help_keeps_the_route_draft_and_still_guards_navigation`.
 
 При ручном выключении настроенного «Личного» в Windows сохраняйте запрет остального трафика и DNS. Проверяйте переключение без замены Mihomo и OpenVPN, запоздалый DNS, запуск с выключенным «Личным» и отказ контроллера в `CheckPersonalSwitch`, TCP и UDP через локальный Mihomo в `CheckWorkRoutes`. В Slint проверяйте подтверждение блокировки тестом `mihomo_independent_disabled_personal_reports_the_confirmed_block`.
 
@@ -34,11 +34,11 @@
 
 В Windows сохраняйте порядок «Работа» → «Напрямую» → «Личный» по LegacyIDs в службе и Slint. Проверяйте все перестановки и сохранение прежнего плана в ChecksFixedOrderAndSavedDirections и windows_fixed_routes_keep_rules_in_role_order.
 
-В диалогах Slint проверяйте выравнивание полей и доступность кнопок тестом `sheet_actions_align_with_fields_and_only_enabled_buttons_point`. В Windows проверяйте курсор и нажатие в меню через `popup_menu_points_only_at_available_actions_and_opens_by_click`. В «Журнале» сохраняйте нейтральное выделение строки и различайте типы событий значком, текстом и цветом. Проверяйте уровни событий DNS и восстановление тестом `log_tab_mihomo_dial_levels_repeats_and_recovery`.
+В диалогах Slint проверяйте выравнивание полей и доступность кнопок тестом `sheet_actions_align_with_fields_and_only_enabled_buttons_point`. В Windows проверяйте курсор и нажатие в меню через `popup_menu_points_only_at_available_actions_and_opens_by_click`. В «Журнале» сохраняйте нейтральные текст сообщения и выделение строки. Значок и статус окрашивайте по важности события. Проверяйте уровни событий DNS и восстановление тестом `log_tab_mihomo_dial_levels_repeats_and_recovery`.
 
 В Slint на вкладке «Журнал» копирование отчёта доступно через «…». Проверяйте временное подтверждение копирования тестом `the_log_copies_the_shown_lines_and_says_so_for_a_moment` и выравнивание кнопок в «Общих» без пояснений и с результатом проверки тестом `general_actions_share_a_column_when_details_wrap`.
 
-На странице VPN проверяйте меню «…» двух компактных карточек, отмену удаления выбранного профиля и раскрытие поля сохранённого пароля ключа тестом `compact_vpn_cards_keep_actions_and_saved_key_accessible`.
+На странице VPN проверяйте меню «…» двух компактных карточек, отмену удаления выбранного профиля и раскрытие поля сохранённого пароля ключа тестом `compact_vpn_cards_keep_actions_and_saved_key_accessible`. Проверяйте первый щелчок по «Данные OpenVPN» и клавишу Enter в `openvpn_disclosure_responds_to_the_first_click`.
 
 При изменении «Маршрутов» проверяйте отсутствие поля названия и положение общих элементов при переключении трёх направлений тестом `route_fields_stay_aligned_across_fixed_directions`.
 
@@ -175,7 +175,7 @@ README.md — для пользователей, DEVELOP.md — сборка, р
 # Commands
 В CI обеих платформ сохраняйте независимые задачи `desktop` и `service-tests`. На macOS запускайте в `service-tests` обе конфигурации Swift и после `make test-mihomo` проверяйте повторную выдачу FakeIP через `scripts/check-mihomo-native.ps1 -DarwinOnly`.
 На Mac проверьте `make test-mihomo` и `make installer-mihomo`. Версию и SHA-256 Darwin задаёт `scripts/prepare-mihomo-macos.sh`. Условия приёмки общих IP и ограничения IPv4 описаны в [схеме маршрутизации](docs/domain-routing.md).
-Для отдельной приёмки macOS на Mac выполните `zsh scripts/build-routing-core-macos.sh swift build` и `make test`. Приложение собирает `make app`, пакет — `make installer`.
+Для отдельной приёмки macOS на Mac выполните `zsh scripts/build-routing-core-macos.sh swift build` и `make test`. Базовые цели `make app` и `make installer` оставляйте для проверок без Mihomo. Пакет для выпуска `Build/MihomoUnified/Commutator.pkg` должен собираться через `installer-mihomo`.
 Общее ядро маршрутизации — Rust 1.95+. Запустите `cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore`.
 Windows — [полную автоматическую регрессию](DEVELOP.md#автоматическая-регрессия-windows) ядра, службы, Slint и установщика проводите на одном коммите с одной целью сборки. Запишите версию и SHA-256 проверенного EXE.
 Windows — для задач с живой проверкой DNS, IPv4 или WFP начните с [проверки готовности VMware](scripts/windows-stand/directions/README.md). После изменения сценариев направлений запустите в Windows PowerShell `scripts/windows-stand/directions/check.ps1` без ВМ. На изолированном стенде проверяйте обычный прогон и `-Transitions` с разными RunId. Для проверок службы запустите `scripts/build-windows.ps1 -Test` в Windows PowerShell. Остальные сценарии описаны в [инструкции стенда](DEVELOP.md#стенд-windows).
