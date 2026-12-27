@@ -18,7 +18,8 @@ pub(super) struct Polls {
 impl Polls {
     fn schedule(&self, w: &DesktopWindow) {
         let background = w.get_in_background() || !w.window().is_visible();
-        let seconds = if !background && diagnostics_visible(w) {
+        let live = !w.get_monitor_open() || w.get_monitor_active();
+        let seconds = if !background && diagnostics_visible(w) && live {
             1
         } else if background
             && w.get_online()
@@ -124,6 +125,16 @@ mod tests {
         let settle = slint::platform::update_timers_and_animations;
         settle();
         assert_eq!(polls.timer.interval(), Duration::from_secs(1));
+        w.set_show_monitor(true);
+        settle();
+        assert_eq!(polls.timer.interval(), Duration::from_secs(3));
+        w.set_running(true);
+        w.set_monitoring(true);
+        settle();
+        assert_eq!(polls.timer.interval(), Duration::from_secs(1));
+        w.set_show_monitor(false);
+        w.set_running(false);
+        settle();
         w.set_in_background(true);
         settle();
         assert_eq!(polls.timer.interval(), Duration::from_secs(6));

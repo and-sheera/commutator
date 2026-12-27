@@ -1194,6 +1194,22 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     #expect(try IPCCodec.decoder.decode(RouterSettings.self, from: Data("{}".utf8)).watchTraffic == false)
 }
 
+@Test func macMonitorRequiresExplicitDiagnosticsOptIn() throws {
+    func requested(_ operation: IPCOperation, payload: Data? = nil) throws -> Bool {
+        let message = try IPCCodec.encoder.encode(IPCRequest(operation, payload: payload))
+        return try IPCCodec.decoder.decode(IPCRequest.self, from: message).requestsMonitor
+    }
+
+    let enabled = try IPCCodec.encoder.encode(true)
+    let disabled = try IPCCodec.encoder.encode(false)
+    #expect(try requested(.getDiagnostics, payload: enabled))
+    #expect(try !requested(.getDiagnostics, payload: disabled))
+    #expect(try !requested(.getDiagnostics))
+    #expect(try !requested(.getDiagnostics, payload: Data("invalid".utf8)))
+    #expect(try !requested(.getLog, payload: enabled))
+    #expect(try !requested(.setEnabled, payload: enabled))
+}
+
 @Test func settingsFromBeforeRoutesBecomeWorkDirectAndPersonal() throws {
     let old = #"""
     {"rules":[{"id":"\#(UUID())","target":"corporate","kind":"domain","value":"corp.example","enabled":true},

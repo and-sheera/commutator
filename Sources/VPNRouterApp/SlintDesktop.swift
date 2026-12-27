@@ -77,6 +77,7 @@ private func desktopRequest(_ source: UnsafePointer<CChar>) -> UnsafeMutablePoin
 @MainActor
 private final class DesktopBridge {
     private let model = AppModel()
+    private var viewingTraffic = false
     private var pendingUpdate: (token: String, release: AppRelease, package: ConfirmedUpdate)?
 
     init() {
@@ -170,10 +171,14 @@ private final class DesktopBridge {
             // Share the first XPC poll with the native menu. Before it completes,
             // desktopServiceReady is false even on a healthy launch.
             await model.waitForInitialLoad()
+            // Recording is independent of whether the window needs the individual rows.
+            viewingTraffic = request.view_traffic == true
             var reply = stateReply()
-            if request.view_log == true, model.desktopServiceReady {
-                reply.log = await log()
-                reply.state?.monitor = model.diagnosticsInfo?.monitor
+            let journal = request.view_log == true
+            let monitor = request.view_monitor == true && reply.state?.engine_monitor == true
+            if model.desktopServiceReady && (journal || monitor) {
+                reply.state?.monitor = await model.refreshDiagnostics(summary: journal, monitor: monitor)
+                if journal { reply.log = await log() }
             }
             return reply
         default:
@@ -323,7 +328,6 @@ private final class DesktopBridge {
     }
 
     private func log() async -> LogData {
-        await model.refreshDiagnostics()
         await model.refreshLog()
         let local = logClock(.current)
         let utc = logClock(.gmt)
@@ -418,7 +422,7 @@ private final class DesktopBridge {
         let protection = status.mihomoResult.map {
             EngineProtection(result: $0, recovering_after_sleep: status.recoveringAfterSleep == true)
         }
-        return Snapshot(engine_monitor: protection != nil, monitor: model.diagnosticsInfo?.monitor,
+        return Snapshot(engine_monitor: protection != nil, monitor: nil,
                         protection: protection, independent_switches: status.fallbackBlocked != nil,
                         fallback_blocked: status.fallbackBlocked == true, phase: status.protection.rawValue, message: status.lastError?.message ?? "",
                         running: model.displayedEnabled, can_toggle: model.pendingEnabled == nil,
@@ -452,7 +456,7 @@ private final class DesktopBridge {
                         },
                         site_rule_host: model.routeCheck.flatMap { RuleSet.checkedHost($0.host) } ?? "",
                         watching_traffic: model.settings.watchTraffic,
-                        traffic: model.traffic.entries.map(TrafficRow.init),
+                        traffic: viewingTraffic ? model.traffic.entries.map(TrafficRow.init) : [],
                         version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? VPNRouterVersion.current,
                         default_user_agent: XrayProfileParser.defaultUserAgent,
                         update: updateStatus(),
@@ -647,6 +651,8 @@ private struct Request: Decodable {
     var task: String?
     var direction: String?
     var view_log: Bool?
+    var view_monitor: Bool?
+    var view_traffic: Bool?
     var lines: [String]?
     var title: String?
     var buttons: [String]?

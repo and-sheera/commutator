@@ -711,7 +711,7 @@ component DiagnosticTabs inherits FocusScope {
     in property <int> current;
     in property <bool> compact;
     callback select(int);
-    private property <[string]> titles: monitor ? ["Монитор", "Трафик", "Журнал"] : ["Журнал", "Трафик"];
+    private property <[string]> titles: monitor ? ["Журнал", "Монитор", "Трафик"] : ["Журнал", "Трафик"];
     height: Metrics.toolbar-height;
     width: (compact ? 66px : 88px) * titles.length;
     accessible-role: tab-list;
@@ -1568,7 +1568,6 @@ component LaneLine inherits HorizontalLayout {
     in property <LaneRow> lane;
     in property <bool> header;
     in property <bool> selected;
-    in property <bool> paused;
     callback select();
     callback traffic();
     callback problems();
@@ -1589,7 +1588,7 @@ component LaneLine inherits HorizontalLayout {
             x: 0px; y: (parent.height - self.height)/2;
             width: min(parent.width, self.preferred-width);
             label: "Показать скорость · " + root.lane.name;
-            caption: root.lane.name; available: !root.paused;
+            caption: root.lane.name;
             opacity: 1;
             tint: root.selected ? Ink.accent : Ink.title;
             icon-tint: LaneStyle.tone(root.lane.kind);
@@ -2082,10 +2081,18 @@ export component DesktopWindow inherits Window {
     in property <[LogEvent]> main-events;
     in property <bool> engine-monitor;
     in property <bool> monitor-ready;
-    in-out property <bool> show-monitor: true;
+    in-out property <bool> show-monitor;
+    in-out property <bool> monitoring;
+    in-out property <bool> monitor-fresh;
+    out property <bool> monitor-active: monitoring && page == 4 && engine-monitor && online && running && !in-background;
     out property <bool> monitor-open: engine-monitor && show-monitor && !show-traffic;
+    changed monitor-active => {
+        if !self.monitor-active { self.monitor-fresh = false; }
+        self.schedule-changed();
+    }
     changed monitor-open => {
-        if root.monitor-open && !root.chart-paused { root.monitor-changed(); }
+        if self.monitor-open { self.monitor-changed(); }
+        self.schedule-changed();
     }
     private property <bool> journal-open: !monitor-open && !show-traffic;
     in-out property <bool> show-problems;
@@ -2093,7 +2100,6 @@ export component DesktopWindow inherits Window {
     pure callback matching-problems([ProblemRow], string) -> [ProblemRow];
     private property <[ProblemRow]> visible-problems: root.matching-problems(root.problems, root.problem-lane);
     in property <int> failed-count;
-    in-out property <bool> chart-paused;
     in-out property <int> chart-period;
     in-out property <string> chart-lane;
     in property <string> monitor-summary;
@@ -2289,6 +2295,7 @@ export component DesktopWindow inherits Window {
     callback release-notes();
     pure callback trimmed(string) -> string;
     callback load-log();
+    callback load-report();
     callback traffic-changed();
     callback traffic-selection-changed();
     callback clear-traffic();
@@ -2550,11 +2557,14 @@ export component DesktopWindow inherits Window {
                         }
                         MenuSeparator {}
                         if root.show-traffic: MenuItem { icon: @image-url("icons/help.svg"); title: "Как читать «Трафик»"; activated => { root.sheet = Sheet.traffic; } }
-                        MenuItem { icon: @image-url("icons/screen.svg"); title: "О системе"; activated => { root.sheet = Sheet.system; } }
+                        MenuItem { icon: @image-url("icons/screen.svg"); title: "О системе"; activated => { root.sheet = Sheet.system; if root.online && !root.journal-open { root.load-log(); } } }
                     }
                     MenuTrigger {
                         label: "Действия диагностики";
-                        clicked => { diagnostics-menu.show({ x: self.anchor, y: self.height }); }
+                        clicked => {
+                            if root.monitor-open && root.online { root.load-report(); }
+                            diagnostics-menu.show({ x: self.anchor, y: self.height });
+                        }
                     }
                 }
                 if root.page == 3: general-menu := ContextMenuArea {
@@ -2662,7 +2672,7 @@ export component DesktopWindow inherits Window {
                             compact: root.short-overview;
                             diagnostics: root.connection-problem;
                             action: root.connection-failed || root.unconfigured;
-                            diagnose => { root.open-page(4); }
+                            diagnose => { root.show-monitor = false; root.show-traffic = false; root.open-page(4); }
                             if root.connection-failed || root.unconfigured: VerticalLayout {
                                 alignment: center;
                                 if root.connection-failed: PrimaryButton { text: "Повторить"; enabled: !root.busy && !root.polling; clicked => { root.refresh(); } }
@@ -2707,7 +2717,7 @@ export component DesktopWindow inherits Window {
                                                 if root.profiles.length == 0 { root.page = 2; root.add-vpn-for(row.id); }
                                                 else { root.open-route(row.id); }
                                             } else {
-                                                root.show-monitor = row.connected == "Заблокировано" && root.engine-monitor;
+                                                root.show-monitor = false;
                                                 root.show-traffic = false;
                                                 root.open-page(4);
                                                 if root.online { root.load-log(); }
@@ -3540,14 +3550,14 @@ export component DesktopWindow inherits Window {
                         if root.engine-monitor || root.traffic-supported: DiagnosticTabs {
                             monitor: root.engine-monitor;
                             compact: diagnostics.tight;
-                            current: root.show-traffic ? 1 : root.engine-monitor && !root.show-monitor ? 2 : 0;
+                            current: root.show-traffic ? (root.engine-monitor ? 2 : 1) : root.monitor-open ? 1 : 0;
                             select(index) => {
                                 if index != self.current {
-                                    if root.engine-monitor { root.show-monitor = index == 0; }
+                                    root.show-monitor = root.engine-monitor && index == 1;
                                     root.show-problems = false;
-                                    root.show-traffic = index == 1;
+                                    root.show-traffic = index == (root.engine-monitor ? 2 : 1);
                                     root.log-selected = false;
-                                    if root.online { root.load-log(); }
+                                    if root.online && !root.monitor-open { root.load-log(); }
                                 }
                             }
                         }
@@ -3559,14 +3569,7 @@ export component DesktopWindow inherits Window {
                                 accessible-label: "Период графика";
                                 model: ["1 мин", "5 мин", "1 час"];
                                 current-index <=> root.chart-period;
-                                enabled: !root.chart-paused;
                                 selected => { root.monitor-changed(); }
-                            }
-                            Button {
-                                width: min(self.preferred-width, diagnostics.narrow ? 98px : 136px);
-                                text: root.chart-paused ? "Продолжить" : "Пауза";
-                                icon: diagnostics.narrow ? @image-url("") : root.chart-paused ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
-                                clicked => { root.chart-paused = !root.chart-paused; if !root.chart-paused { root.monitor-changed(); } }
                             }
                             if root.show-problems: Button {
                                 text: "К графику";
@@ -3602,16 +3605,13 @@ export component DesktopWindow inherits Window {
                         if !root.monitor-ready || !root.online: DiagnosticCard {
                             vertical-stretch: 1;
                             EmptyState {
-                                highlighted: true; symbol: Symbols.diagnostics;
-                                title: !root.online ? "Нет связи со службой" : root.routing-transition ? root.status
-                                    : !root.running ? "VPN выключен" : "Ждём данные о скорости";
-                                detail: root.online && !root.running && !root.routing-transition
-                                    ? "Включите VPN в боковой панели, чтобы увидеть скорость сети."
-                                    : "Подробности подключения доступны в журнале.";
-                                HorizontalLayout {
-                                    alignment: center;
-                                    Button { text: "Открыть журнал"; clicked => { root.show-monitor = false; if root.online { root.load-log(); } } }
-                                }
+                                symbol: Symbols.diagnostics;
+                                title: !root.online ? "Нет связи со службой" : !root.monitoring ? "Мониторинг выключен"
+                                    : root.routing-transition ? root.status : !root.running ? "VPN выключен" : "Ждём первый замер";
+                                detail: !root.online ? "Проверьте состояние подключения в журнале."
+                                    : !root.monitoring ? "Включите мониторинг, чтобы увидеть скорость и активные соединения."
+                                    : !root.running ? "Замеры начнутся после включения VPN."
+                                    : "Данные появятся через несколько секунд.";
                             }
                         }
                         if root.monitor-ready && root.online && root.show-problems: VerticalLayout {
@@ -3674,7 +3674,7 @@ export component DesktopWindow inherits Window {
                             DiagnosticCard {
                                 vertical-stretch: 1;
                                 Rectangle {
-                                    height: diagnostics.short ? 64px : 86px;
+                                    height: diagnostics.short ? 56px : 86px;
                                     background: Ink.card;
                                     HorizontalLayout {
                                         padding-left: diagnostics.narrow ? Metrics.control-gap : Metrics.section-inset;
@@ -3706,7 +3706,7 @@ export component DesktopWindow inherits Window {
                                                 x: parent.width - self.width - Metrics.control-gap;
                                                 y: (parent.height - self.height)/2;
                                                 label: "Все направления"; caption: root.chart-lane;
-                                                badge: true; dismiss: true; available: !root.chart-paused;
+                                                badge: true; dismiss: true;
                                                 tint: LaneStyle.tone(root.chart-kind); symbol: LaneStyle.icon(root.chart-kind);
                                                 clicked => { root.chart-lane = ""; root.monitor-changed(); }
                                             }
@@ -3727,6 +3727,7 @@ export component DesktopWindow inherits Window {
                                         Rectangle {
                                             width: Metrics.scale-column;
                                             for label[i] in root.scale-ticks: LogCell {
+                                                visible: parent.height >= 76px || Math.mod(i, 2) == 0;
                                                 y: 3px + (parent.height - 6px) * i / 4 - self.height / 2;
                                                 width: 100%; height: self.preferred-height;
                                                 text: label; color: Ink.muted; horizontal-alignment: right;
@@ -3751,12 +3752,12 @@ export component DesktopWindow inherits Window {
                                                 horizontal-stretch: 1; text: tick; color: Ink.muted; horizontal-alignment: center;
                                             }
                                         }
-                                        LogCell { width: 70px; horizontal-alignment: right; text: root.chart-paused ? "Пауза" : "Сейчас"; color: Ink.muted; }
+                                        LogCell { width: 70px; horizontal-alignment: right; text: root.monitor-fresh ? "Сейчас" : "Пауза"; color: Ink.muted; }
                                     }
                                 }
                             }
                             table := DiagnosticCard {
-                                private property <length> row-height: diagnostics.short ? 37px : 46px;
+                                private property <length> row-height: diagnostics.short ? 34px : 46px;
                                 height: (Ink.windows ? 2px : 6px) + Metrics.toolbar-height + self.row-height * clamp(root.lanes.length, 1, 4);
                                 LaneLine { header: true; height: Metrics.toolbar-height; compact: diagnostics.tight; }
                                 if root.lanes.length == 0: LogCell {
@@ -3769,13 +3770,31 @@ export component DesktopWindow inherits Window {
                                         Divider { y: 0px; }
                                         LaneLine {
                                             compact: diagnostics.tight;
-                                            lane: lane; selected: root.chart-lane == lane.name; paused: root.chart-paused;
+                                            lane: lane; selected: root.chart-lane == lane.name;
                                             select => { root.chart-lane = self.selected ? "" : lane.name; root.monitor-changed(); }
                                             problems => { root.problem-lane = lane.name; root.show-problems = true; }
                                             traffic => { root.open-flows(lane.name, ""); }
                                         }
                                     }
                                 }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Metrics.control-gap;
+                            LogCell {
+                                horizontal-stretch: 1;
+                                color: Ink.muted;
+                                text: root.monitor-ready && !root.monitoring ? "Показаны данные на момент остановки"
+                                    : root.monitoring && root.monitor-ready && !root.monitor-fresh ? "Ждём новый замер…"
+                                    : root.monitoring ? "Замеры идут, пока открыта «Диагностика»" : "";
+                            }
+                            Hint { text: "Мониторинг"; }
+                            OrbitSwitch {
+                                y: (parent.height - self.height) / 2;
+                                accessible-label: "Мониторинг";
+                                checked <=> root.monitoring;
+                                enabled: root.online || root.monitoring;
+                                toggled => { if root.monitor-active { root.load-log(); } }
                             }
                         }
                     }

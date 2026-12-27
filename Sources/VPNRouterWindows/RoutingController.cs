@@ -56,16 +56,22 @@ namespace Commutator
         private string[] tcpSummary = Array.Empty<string>();
         private int trafficBusy;
         private bool watchTraffic;
-        // The dashboard polls only while showing diagnostics. Expire interest
-        // even if the client exits without notifying the service.
+        // Expire interest even if the client exits. One window leaving
+        // diagnostics must never cancel another window's active subscription.
         internal sealed class MonitorSchedule
         {
             private long until;
             internal void Request(long now) { Interlocked.Exchange(ref until, now + 8 * System.Diagnostics.Stopwatch.Frequency); }
             internal bool Requested(long now) { return now < Interlocked.Read(ref until); }
         }
+        private readonly MonitorSchedule diagnosticsSchedule = new MonitorSchedule();
         private readonly MonitorSchedule monitorSchedule = new MonitorSchedule();
         internal bool DiagnosticsRequested()
+        {
+            return diagnosticsSchedule.Requested(System.Diagnostics.Stopwatch.GetTimestamp());
+        }
+
+        private bool MonitorRequested()
         {
             return monitorSchedule.Requested(System.Diagnostics.Stopwatch.GetTimestamp());
         }
@@ -580,10 +586,10 @@ namespace Commutator
         internal bool TrafficTimerRunning { get { lock (gate) return trafficTimer != null; } }
 #endif
 
-        // Called under gate. Renewing diagnostics must not postpone the next sample.
+        // Called under gate. Watching failures alone does not need /connections.
         private void UpdateTrafficTimer()
         {
-            if (phase == Active && (watchTraffic || DiagnosticsRequested()))
+            if (phase == Active && (watchTraffic || MonitorRequested()))
             {
                 if (trafficTimer == null)
                     trafficTimer = new Timer(state => SampleTraffic(), null, 2000, 2000);
@@ -628,7 +634,7 @@ namespace Commutator
                 {
                     recording = watchTraffic;
                     diagnostics = DiagnosticsRequested();
-                    if (phase != Active || (!recording && !diagnostics))
+                    if (phase != Active || (!recording && !MonitorRequested()))
                     {
                         UpdateTrafficTimer();
                         return;
@@ -898,12 +904,15 @@ namespace Commutator
         {
             if (request.Length == 1 && (request[0] == "monitor.status" || request[0] == "monitor.traffic"))
             {
-                monitorSchedule.Request(System.Diagnostics.Stopwatch.GetTimestamp());
+                bool detailed = request[0] == "monitor.traffic";
                 SplitRoutingSession.EngineMonitor monitor;
                 bool watch;
                 int version;
                 lock (gate)
                 {
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (!detailed) monitorSchedule.Request(now);
+                    if (!detailed || watchTraffic) diagnosticsSchedule.Request(now);
                     UpdateTrafficTimer();
                     monitor = CurrentMonitor();
                     watch = watchTraffic;
@@ -911,7 +920,7 @@ namespace Commutator
                 }
                 if (monitor != null)
                 {
-                    var reply = monitor.Reply(request[0] == "monitor.traffic", watch, version);
+                    var reply = monitor.Reply(detailed, watch, version);
                     lock (gate)
                         if (monitor == CurrentMonitor() && version == recordingEpoch && watch == watchTraffic)
                             return reply;
@@ -1810,6 +1819,7 @@ namespace Commutator
 
         private string[] DiagnosticReport(bool localStartupDns = false)
         {
+            diagnosticsSchedule.Request(System.Diagnostics.Stopwatch.GetTimestamp());
             var head = new[] { "diagnostic-report", typeof(RoutingController).Assembly.GetName().Version.ToString(3),
                 DiagnosticState() };
             var dns = dnsDiagnostics.Snapshot(extended: true).Concat(tcpSummary).ToArray();
@@ -1821,7 +1831,11 @@ namespace Commutator
             if (summary != null)
                 dns = dns.Concat(new[] { RoutingJournal.Stamp("Сеанс " + generation + " · " + summary) }).ToArray();
             var monitor = CurrentMonitor();
-            if (monitor != null) dns = dns.Concat(monitor.DialReport(generation)).ToArray();
+            if (monitor != null)
+            {
+                session.ObserveWarnings();
+                dns = dns.Concat(monitor.DialReport(generation)).ToArray();
+            }
             var interfaces = session != null && directionUpdates.Applied == directionUpdates.Current
                 ? session.DiagnosticInterfaces(directionUpdates.Current.Visible.Items) : Array.Empty<string>();
             // Very long user direction names can dominate a frame. Drop old history before

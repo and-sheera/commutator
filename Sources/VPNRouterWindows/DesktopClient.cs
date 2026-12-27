@@ -27,22 +27,29 @@ namespace Commutator
         // «Трафик» as the service last sent it: whether it records, and the rows.
         private volatile Tuple<bool, object[]> trafficShown = Tuple.Create(false, new object[0]);
         private volatile bool viewingTraffic;
-        private volatile object monitorSnapshot;
-
-        private void ReadMonitor()
+        private object ReadMonitor(bool sampling, bool traffic)
         {
             try
             {
-                var reply = Send(viewingTraffic ? "monitor.traffic" : "monitor.status");
+                // Older services start sampling even on a traffic read. Check the
+                // recording preference cheaply before asking for any rows.
+                if (!sampling && !trafficShown.Item1)
+                {
+                    ReadTraffic(Send("traffic.status"));
+                    if (!trafficShown.Item1) return null;
+                }
+                // Recording already drives the sampling timer. Both views can
+                // share its response without fetching the same counters twice.
+                var reply = Send(traffic && (!sampling || trafficShown.Item1) ? "monitor.traffic" : "monitor.status");
                 if (reply.Length != 4 || reply[0] != "monitor") throw new InvalidDataException();
                 var json = Json();
-                monitorSnapshot = json.DeserializeObject(reply[2]);
                 trafficShown = Tuple.Create(reply[1] == "1", json.Deserialize<object[]>(reply[3]));
+                return sampling ? json.DeserializeObject(reply[2]) : null;
             }
             catch (Exception)
             {
-                monitorSnapshot = null;
                 trafficShown = Tuple.Create(trafficShown.Item1, new object[0]);
+                return null;
             }
         }
         private long snapshotSequence;
@@ -225,10 +232,6 @@ namespace Commutator
                         return Update(request);
                 case "poll":
                 case "snapshot":
-                    // «Трафик» is asked of the service only while it is shown: up to a thousand rows.
-                    viewingTraffic = request.view_traffic;
-                    if (viewingTraffic || request.view_log) ReadMonitor();
-                    else monitorSnapshot = null;
                     return new ClientReply { state = Snapshot(poll: request), log = request.view_log ? Log() : null };
                 case "set_routing":
                     lock (pipeGate)
@@ -272,11 +275,9 @@ namespace Commutator
                     break;
                 case "set_traffic":
                     ReadTraffic(Send("traffic.watch", request.enabled ? "1" : "0"));
-                    ReadMonitor();
                     break;
                 case "clear_traffic":
                     ReadTraffic(Send("traffic.clear"));
-                    ReadMonitor();
                     break;
                 case "save_routes":
                     Send(Draft(request).Fields("directions.apply.v2"));
@@ -1114,13 +1115,21 @@ namespace Commutator
         {
             lock (snapshotGate)
             {
+                // Never attach a previous poll's counters to a command or log-only reply.
+                object monitor = null;
+                if (poll != null)
+                {
+                    viewingTraffic = poll.view_traffic;
+                    if (poll.view_monitor || poll.view_traffic)
+                        monitor = ReadMonitor(poll.view_monitor, poll.view_traffic);
+                }
                 var status = Send("directions.desktop-status");
                 // A poll overtaken by a command may have been discarded by the window.
                 // Only skip a read relative to a snapshot it actually displayed.
-                if (poll != null && poll.op == "poll" && !poll.view_log && !poll.view_traffic &&
+                if (poll != null && poll.op == "poll" && !poll.view_log && !poll.view_traffic && !poll.view_monitor &&
                     poll.tray_since > 0 && poll.tray_since == snapshotSequence && status.SequenceEqual(snapshotStatus))
                     return null;
-                var state = ReadSnapshot(status, refreshChecks);
+                var state = ReadSnapshot(status, refreshChecks, monitor);
                 snapshotSequence = poll == null ? 0 : poll.seq;
                 snapshotStatus = status;
                 return state;
@@ -1136,7 +1145,7 @@ namespace Commutator
             }
         }
 
-        private object ReadSnapshot(string[] status, bool refreshChecks)
+        private object ReadSnapshot(string[] status, bool refreshChecks, object monitor)
         {
             RoutingHealth health;
             if (status.Length < 4 || (status.Length - 4) % 3 != 0 || !Enum.TryParse(status[2], out health))
@@ -1224,7 +1233,7 @@ namespace Commutator
                 subscription_agent = agent ?? "",
                 default_user_agent = XraySubscription.DefaultUserAgent,
                 uninstall_supported = WindowsUninstaller.Installed() != null,
-                monitor = monitorSnapshot,
+                monitor,
                 engine_monitor = true,
                 traffic_supported = true,
                 watching_traffic = trafficShown.Item1,
@@ -1317,6 +1326,7 @@ namespace Commutator
             public string task { get; set; }
             public bool view_log { get; set; }
             public bool view_traffic { get; set; }
+            public bool view_monitor { get; set; }
             public long tray_since { get; set; }
             public string title { get; set; }
             public string[] buttons { get; set; }

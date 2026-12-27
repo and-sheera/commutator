@@ -620,6 +620,12 @@ public struct IPCRequest: Codable, Sendable {
         self.operation = operation
         self.payload = payload
     }
+
+    /// Plain diagnostics and older clients never opt in to reading the engine's connections.
+    public var requestsMonitor: Bool {
+        guard operation == .getDiagnostics, let payload else { return false }
+        return (try? IPCCodec.decoder.decode(Bool.self, from: payload)) == true
+    }
 }
 
 public struct IPCResponse: Codable, Sendable {

@@ -206,7 +206,7 @@ actor RouterCoordinator {
             case .getDiagnostics:
                 var diagnostics = Diagnostics(status: reported(), physicalInterface: snapshot?.physicalInterface)
                 #if MIHOMO_UNIFIED
-                if let live = session, let flows = try? live.control.flows() {
+                if request.requestsMonitor, let live = session, let flows = try? live.control.flows() {
                     diagnostics.monitor = session?.monitor.sample(flows, names: live.laneNames, order: live.order)
                 }
                 #endif

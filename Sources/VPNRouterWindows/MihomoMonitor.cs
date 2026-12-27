@@ -39,12 +39,27 @@ namespace Commutator
                 if (child != null && Telemetry != null && Alive)
                     Telemetry.Sample(child.ProcessId, () => !child.WaitForExit(0), record, epoch, lifetime.Token, diagnostics);
             }
+
+            internal void ObserveWarnings()
+            {
+                var child = process;
+                if (child != null && Telemetry != null && Alive)
+                    Telemetry.ObserveWarnings(child.ProcessId, () => !child.WaitForExit(0), lifetime.Token);
+            }
         }
 
         internal void RefreshMonitor(bool record, int epoch, bool diagnostics)
         {
             var reader = unified;
             if (reader != null) reader.SampleMonitor(record, epoch, diagnostics);
+        }
+
+        internal void ObserveWarnings()
+        {
+            // A concurrent engine shutdown must not prevent reading the journal.
+            var reader = unified;
+            try { if (reader != null) reader.ObserveWarnings(); }
+            catch (Exception) { }
         }
 
         // One generation only. No raw controller response, token or warning is
@@ -302,22 +317,30 @@ namespace Commutator
                 }
             }
 
+            // /logs carries dial failures even when nobody needs connection samples.
+            internal void ObserveWarnings(int pid, Func<bool> alive, CancellationToken stop)
+            {
+                lock (sync)
+                {
+                    if (warningStream == null)
+                    {
+                        var stream = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                        warningStream = stream;
+                        Task.Run(() => Warnings(pid, alive, stream));
+                    }
+                    // Bound the synchronous reader even when the desktop goes away.
+                    warningStream.CancelAfter(5000);
+                }
+            }
+
             internal void Sample(int pid, Func<bool> alive, bool record, int version, CancellationToken stop, bool diagnostics = true)
             {
                 lock (sync)
                 {
                     if (version < epoch) return;
                     if (version != epoch || recording != record) Reset(version, record);
-                    if (diagnostics && warningStream == null)
-                    {
-                        var stream = CancellationTokenSource.CreateLinkedTokenSource(stop);
-                        warningStream = stream;
-                        Task.Run(() => Warnings(pid, alive, stream));
-                    }
-                    // Even if samples stop altogether (blocked session or lost
-                    // desktop), the synchronous /logs reader has a deadline.
-                    if (warningStream != null) warningStream.CancelAfter(diagnostics ? 5000 : 0);
                 }
+                if (diagnostics) ObserveWarnings(pid, alive, stop);
                 using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
                 using (var client = new TcpClient(AddressFamily.InterNetwork))
                 using (deadline.Token.Register(client.Close))

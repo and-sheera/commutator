@@ -142,23 +142,32 @@ impl History {
         true
     }
 
-    pub(super) fn receive(
-        &mut self,
-        w: &DesktopWindow,
-        state: Option<State>,
-        colors_changed: bool,
-    ) {
-        let state = state.unwrap_or_default();
+    // Recorded failure groups can contain hostnames. A frozen graph must not
+    // keep them after the service has cleared the recording.
+    pub(super) fn clear_recording(&mut self, w: &DesktopWindow) {
+        self.problems.clear();
+        w.set_problems(ModelRc::default());
+        w.set_show_problems(false);
+        w.set_problem_lane("".into());
+    }
+
+    pub(super) fn clear(&mut self, w: &DesktopWindow) {
+        if self.samples.is_empty() {
+            return;
+        }
+        *self = Self::default();
+        w.set_monitor_ready(false);
+        w.set_monitor_fresh(false);
+        w.set_chart_lane("".into());
+        self.clear_recording(w);
+        w.set_lanes(ModelRc::default());
+        w.set_speeds(ModelRc::default());
+    }
+
+    pub(super) fn receive(&mut self, w: &DesktopWindow, state: State, colors_changed: bool) {
+        // After a pause the service can return an empty snapshot until its next tick.
         let Some(s) = state.sample else {
-            *self = Self::default();
-            w.set_chart_paused(false);
-            w.set_monitor_ready(false);
-            w.set_chart_lane("".into());
-            w.set_show_problems(false);
-            w.set_problem_lane("".into());
-            w.set_problems(ModelRc::default());
-            w.set_lanes(ModelRc::default());
-            w.set_speeds(ModelRc::default());
+            w.set_monitor_fresh(false);
             return;
         };
         if self
@@ -166,17 +175,19 @@ impl History {
             .back()
             .is_some_and(|last| last.generation != s.generation)
         {
-            w.set_chart_paused(false);
             w.set_chart_lane("".into());
             w.set_show_problems(false);
             w.set_problem_lane("".into());
         }
         let fresh = self.push(s);
+        if fresh {
+            w.set_monitor_fresh(true);
+        }
         let failures_changed = self.problems != state.problems || self.listening != state.listening;
         self.problems = state.problems;
         self.listening = state.listening;
 
-        if w.get_monitor_open() && !w.get_chart_paused() {
+        if w.get_monitor_open() {
             if fresh || !w.get_monitor_ready() {
                 self.show(w);
             } else if failures_changed || colors_changed {

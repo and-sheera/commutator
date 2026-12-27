@@ -7212,6 +7212,11 @@ namespace Commutator
                 service.Dispatch(new[] { "start", "personal.ovpn", "", "", "" });
                 if (!ready.Task.Wait(3000)) throw new TimeoutException("Monitor did not start.");
                 if (service.TrafficTimerRunning) throw new Exception("Idle session started sampling.");
+                service.Dispatch(new[] { "directions.diagnostic-report", "startup-dns" });
+                if (!service.DiagnosticsRequested() || service.TrafficTimerRunning)
+                    throw new Exception("The journal needs warnings, but not connection samples.");
+                Equal("[]", service.Dispatch(new[] { "monitor.traffic" })[3]);
+                if (service.TrafficTimerRunning) throw new Exception("Reading disabled traffic started sampling.");
                 Equal("traffic|1", string.Join("|", service.Dispatch(new[] { "traffic.watch", "1" })));
                 // Kept across a restart of the service, as watchTraffic on the Mac.
                 var restarted = new RoutingController(catalog, (updates, stop, status) => Task.FromResult(0));
@@ -7236,7 +7241,7 @@ namespace Commutator
                 Equal("traffic|1", string.Join("|", service.Dispatch(new[] { "traffic.clear" })));
                 Equal("[]", service.Dispatch(new[] { "monitor.traffic" })[3]);
                 Equal("traffic|0", string.Join("|", service.Dispatch(new[] { "traffic.watch", "0" })));
-                if (!service.TrafficTimerRunning) throw new Exception("Visible diagnostics lost sampling.");
+                if (!service.TrafficTimerRunning) throw new Exception("Stopping recording disabled a requested monitor.");
                 service.Dispatch(new[] { "directions.stop" });
                 WaitUntil(() => service.Dispatch(new[] { "directions.desktop-status" })[2] == "Off");
                 if (service.TrafficTimerRunning) throw new Exception("Stopped session kept sampling.");
@@ -7263,6 +7268,7 @@ namespace Commutator
         private static void ReportsRecordedTrafficToTheWindow()
         {
             var monitor = TestMonitor(IndependentDirections());
+            bool recording = false;
             var flow = TestFlow(RoutingTrial.Work, "tcp", "lane-0");
             Observe(monitor, flow);
             var sent = new List<string>();
@@ -7275,11 +7281,15 @@ namespace Commutator
                     case "directions.desktop-status": return new[] { "active", "VPN включён", "Connected", "0" };
                     case "directions.get.v2": return RoutingDirections.Default().Fields("directions.v2");
                     case "profiles.list": return new[] { "profiles" };
-                    case "monitor.traffic": return monitor.Reply(true, true);
-                    case "traffic.status":
+                    case "directions.diagnostic-report": return new[] { "diagnostic-report", "1", "Ready" };
+                    case "monitor.status": return monitor.Reply(false, recording);
+                    case "monitor.traffic": return monitor.Reply(true, recording);
                     case "traffic.watch":
+                        recording = fields[1] == "1";
+                        goto case "traffic.status";
+                    case "traffic.status":
                     case "traffic.clear":
-                        return new[] { "traffic", "1" };
+                        return new[] { "traffic", recording ? "1" : "0" };
                     default: throw new Exception("Unexpected command: " + fields[0]);
                 }
             }, uri => null);
@@ -7290,18 +7300,46 @@ namespace Commutator
             Equal(typeof(DesktopClient).Assembly.GetName().Version.ToString(3), state["version"].ToString());
             if (sent.Any(line => line == "monitor.traffic" || line.StartsWith("traffic.", StringComparison.Ordinal)))
                 throw new Exception("Traffic was asked while it was not shown.");
+            var log = json.Deserialize<Dictionary<string, object>>(client.Reply("{\"op\":\"poll\",\"view_log\":true}"));
+            if (log["log"] == null || ((Dictionary<string, object>)log["state"])["monitor"] != null)
+                throw new Exception("The journal requires no monitor.");
             state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
                 client.Reply("{\"op\":\"poll\",\"view_traffic\":true}"))["state"];
+            Equal("False", state["watching_traffic"].ToString());
+            if (sent.Any(line => line.StartsWith("monitor.", StringComparison.Ordinal)))
+                throw new Exception("An idle diagnostics view requested samples.");
+            sent.Clear();
+            log = json.Deserialize<Dictionary<string, object>>(
+                client.Reply("{\"op\":\"poll\",\"view_log\":true,\"view_monitor\":true}"));
+            if (log["log"] == null || ((Dictionary<string, object>)log["state"])["monitor"] == null)
+                throw new Exception("Explicit monitoring must keep running on the journal.");
+            Equal("1", sent.Count(line => line == "monitor.status").ToString());
+            sent.Clear();
+            state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
+                client.Reply("{\"op\":\"poll\",\"view_log\":true,\"view_monitor\":false}"))["state"];
+            if (state["monitor"] != null || sent.Contains("monitor.status"))
+                throw new Exception("A stopped monitor must not return its previous sample.");
+            recording = true;
+            state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
+                client.Reply("{\"op\":\"poll\",\"view_traffic\":true}"))["state"];
+            if (state["monitor"] != null) throw new Exception("Traffic recording enabled the monitor.");
             Equal("True", state["watching_traffic"].ToString());
             Equal("1", sent.Count(line => line == "monitor.traffic").ToString());
             var entry = (Dictionary<string, object>)((System.Collections.ArrayList)state["traffic"])[0];
             Equal(Guid.Parse(flow.id).ToString("N"), (string)entry["id"]);
             Equal("tcp|private.work.test|Work|False", string.Join("|", entry["proto"], entry["name"],
                 entry["via"], entry["mismatch"]));
+            sent.Clear();
+            state = (Dictionary<string, object>)json.Deserialize<Dictionary<string, object>>(
+                client.Reply("{\"op\":\"poll\",\"view_traffic\":true,\"view_monitor\":true}"))["state"];
+            if (state["monitor"] == null || sent.Contains("monitor.status") || sent.Count(line => line == "monitor.traffic") != 1)
+                throw new Exception("Recording and monitoring must use one response.");
             client.Reply("{\"op\":\"set_traffic\",\"enabled\":false}");
             Equal("traffic.watch|0", sent.Last(line => line.StartsWith("traffic.watch", StringComparison.Ordinal)));
             client.Reply("{\"op\":\"clear_traffic\"}");
             Equal("traffic.clear", sent.Last(line => line.StartsWith("traffic.", StringComparison.Ordinal)));
+            if (sent.Contains("monitor.status") || sent.Count(line => line == "monitor.traffic") != 1)
+                throw new Exception("Clearing or stopping recording unexpectedly started monitoring.");
         }
 
         private static void ReportsDiagnosticStateWithoutPrivateNames(string catalog)

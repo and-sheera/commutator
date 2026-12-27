@@ -875,11 +875,19 @@ final class AppModel: ObservableObject {
 
     /// Polled every second while the page is open, so a failure stays quiet:
     /// the status banner already says when the daemon is gone.
-    func refreshDiagnostics() async {
-        guard var value = try? await client.request(.getDiagnostics, as: Diagnostics.self) else { return }
-        // Only the app knows its own bundle version; the daemon reports its own.
-        value.appVersion = appVersion
-        diagnosticsInfo = value
+    @discardableResult
+    func refreshDiagnostics(summary: Bool = true, monitor: Bool = false) async -> EngineMonitor? {
+        guard var value = try? await client.request(.getDiagnostics, payload: monitor, as: Diagnostics.self) else {
+            return nil
+        }
+        // A sample belongs to this poll only. Never replay it with an unrelated snapshot.
+        let sample = value.monitor
+        if summary {
+            value.monitor = nil
+            value.appVersion = appVersion
+            diagnosticsInfo = value
+        }
+        return monitor ? sample : nil
     }
 
     /// The lines over the log, and the head of what «Скопировать» copies.

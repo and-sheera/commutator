@@ -2290,7 +2290,7 @@ impl Shell {
     // unavailable reply. In either case retire the last confirmed shield.
     fn show_offline(&self, window: &DesktopWindow, error: Option<String>) {
         window.set_online(false);
-        self.monitor.borrow_mut().receive(window, None, false);
+        self.monitor.borrow_mut().clear(window);
         window.set_routing_transition(false);
         window.set_status("Служба недоступна".into());
         window.set_headline(window.get_status());
@@ -2542,11 +2542,14 @@ impl Shell {
             }
             window.set_traffic_supported(state.traffic_supported);
             window.set_engine_monitor(state.engine_monitor);
-            if state.engine_monitor && window.get_watching_traffic() && !state.watching_traffic {
+            if state.engine_monitor
+                && ((window.get_watching_traffic() && !state.watching_traffic)
+                    || (operation == "clear_traffic" && failure.is_none()))
+            {
+                self.monitor.borrow_mut().clear_recording(window);
                 window.set_traffic_query("".into());
                 window.set_app_filter("".into());
                 window.set_traffic_selected("".into());
-                window.set_chart_paused(false);
             }
             window.set_watching_traffic(state.watching_traffic);
             window.set_icon_state(match state.phase {
@@ -2577,10 +2580,18 @@ impl Shell {
                 window.set_live_routes(model(routes));
             }
             window.set_live_fallback(state.fallback.clone().into());
-            if state.engine_monitor && diagnostics_visible(window) {
-                self.monitor
-                    .borrow_mut()
-                    .receive(window, state.monitor.take(), colors_changed);
+            // A late sample, a compact tray reply or an unrelated command must not
+            // replace the last graph after the user stops monitoring.
+            if !state.engine_monitor || !state.running {
+                self.monitor.borrow_mut().clear(window);
+            } else if window.get_monitor_active() && diagnostics_visible(window) {
+                if let Some(sample) = state.monitor.take() {
+                    self.monitor
+                        .borrow_mut()
+                        .receive(window, sample, colors_changed);
+                } else if matches!(operation, "poll" | "snapshot") {
+                    window.set_monitor_fresh(false);
+                }
             }
             if **self.traffic.borrow() != state.traffic
                 || (colors_changed && !state.traffic.is_empty())
@@ -2994,7 +3005,11 @@ fn bind_tray(window: &DesktopWindow, tray: &Tray, shell: &Rc<Shell>, tx: &Comman
 fn lane(request: &Value) -> Option<&'static str> {
     match request["op"].as_str()? {
         // Reading a tab must not dim the VPN switch. Startup and retry still block.
-        "snapshot" if request["view_log"] == true || request["view_traffic"] == true => {
+        "snapshot"
+            if request["view_log"] == true
+                || request["view_traffic"] == true
+                || request["view_monitor"] == true =>
+        {
             Some("diagnostics")
         }
         "check_connection" => Some("checking"),
@@ -3432,6 +3447,18 @@ fn bind(window: &DesktopWindow, shell: &Rc<Shell>, tx: &Commands) {
         });
     }
     action!(on_release_notes, || json!({"op":"release_notes"}));
+    // The monitor's report menu needs a current log only when opened.
+    {
+        let weak = window.as_weak();
+        let tx = tx.clone();
+        window.on_load_report(move || {
+            if let Some(window) = weak.upgrade() {
+                let mut request = diagnostic_request(&window, "snapshot");
+                request["view_log"] = true.into();
+                dispatch(&window, &tx, request);
+            }
+        });
+    }
     {
         let weak = window.as_weak();
         let tx = tx.clone();
@@ -3670,6 +3697,8 @@ pub fn run<T>(
                     Winit::ThemeChanged(_) => {
                         let _ = slint::invoke_from_event_loop(appearance::refresh);
                     }
+                    #[cfg(target_os = "macos")]
+                    Winit::Occluded(hidden) => window.set_in_background(*hidden),
                     Winit::Resized(_) => {
                         if let Some(minimized) = window
                             .window()
@@ -3812,8 +3841,13 @@ fn diagnostics_visible(window: &DesktopWindow) -> bool {
 
 fn diagnostic_request(window: &DesktopWindow, operation: &str) -> Value {
     let diagnostics = diagnostics_visible(window);
-    json!({"op": operation, "view_log": diagnostics && !window.get_show_traffic(),
-           "view_traffic": diagnostics && window.get_show_traffic()})
+    let journal = !window.get_show_traffic() && !window.get_monitor_open();
+    json!({
+        "op": operation,
+        "view_log": diagnostics && (journal || window.get_sheet() == Sheet::System),
+        "view_traffic": diagnostics && window.get_show_traffic(),
+        "view_monitor": diagnostics && window.get_monitor_active(),
+    })
 }
 
 #[cfg(test)]
@@ -5743,9 +5777,14 @@ mod tests {
                 settle();
                 check();
             }
-            for label in ["Трафик", "Журнал", "Монитор"] {
+            for label in ["Монитор", "Трафик", "Журнал"] {
                 element(w, label, AccessibleRole::Tab)
                     .mock_single_click(slint::platform::PointerEventButton::Left);
+                if label == "Монитор" {
+                    assert!(h.sent.try_recv().is_err());
+                    check();
+                    continue;
+                }
                 let (number, request) = h.numbered_request();
                 assert_eq!(request["op"], "snapshot");
                 assert_eq!(request["view_traffic"], label == "Трафик");
@@ -5841,6 +5880,94 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_monitor_runs_only_on_request_and_keeps_the_last_graph() {
+        for windows in [true, false] {
+            let mut snapshot = traffic_state(false, true, json!([]));
+            snapshot["engine_monitor"] = json!(true);
+            snapshot["monitor"] = json!({
+                "sample":{"generation":"first","stamp":1000,"valid":true,"down":125000}
+            });
+            let h = Harness::new(snapshot.clone());
+            let w = &h.window;
+            w.set_on_windows(windows);
+            w.show().unwrap();
+            w.set_page(4);
+            h.resize(MIN_WINDOW);
+            let request = || diagnostic_request(w, "poll");
+            let toggle = || switch(w, "Мониторинг").invoke_accessible_default_action();
+            let tab = |label: &str| element(w, label, AccessibleRole::Tab);
+            assert!(tab("Журнал").absolute_position().x < tab("Монитор").absolute_position().x);
+            assert!(tab("Монитор").absolute_position().x < tab("Трафик").absolute_position().x);
+            assert_eq!(request()["view_log"], true);
+            assert_eq!(request()["view_monitor"], false);
+            tab("Монитор").invoke_accessible_default_action();
+            settle();
+            assert!(h.sent.try_recv().is_err());
+            assert_inside_window(w, switch(w, "Мониторинг"));
+            assert!(exists(w, "Мониторинг выключен", AccessibleRole::Text));
+            assert_eq!(request()["view_log"], false);
+            assert_eq!(request()["view_monitor"], false);
+            h.reply("poll", json!({"state":snapshot}));
+            assert!(!w.get_monitor_ready());
+            toggle();
+            let (number, start) = h.numbered_request();
+            assert_eq!(start["view_monitor"], true);
+            assert_eq!(start["view_log"], false);
+            assert_eq!(start["view_traffic"], false);
+            assert!(!w.get_busy());
+            h.reply_to(number, json!({"state":snapshot}));
+            assert!(w.get_monitor_ready() && w.get_monitor_fresh());
+            assert_eq!(w.get_rate_down(), "1 Мбит/с");
+            for (traffic, log) in [(true, false), (false, true)] {
+                w.set_show_monitor(false);
+                w.set_show_traffic(traffic);
+                settle();
+                assert_eq!(request()["view_monitor"], true);
+                assert_eq!(request()["view_log"], log);
+                assert_eq!(request()["view_traffic"], traffic);
+            }
+            w.set_show_monitor(true);
+            w.set_page(0);
+            settle();
+            assert_eq!(request()["view_monitor"], false);
+            w.set_page(4);
+            w.set_in_background(true);
+            settle();
+            assert_eq!(request()["view_monitor"], false);
+            snapshot["monitor"]["sample"]["stamp"] = json!(3000);
+            snapshot["monitor"]["sample"]["down"] = json!(0);
+            h.reply("poll", json!({"state":snapshot}));
+            assert_eq!(h.shell.monitor.borrow().len(), 1);
+            w.set_in_background(false);
+            settle();
+            assert_eq!(request()["view_monitor"], true);
+            h.reply("poll", json!({"state":snapshot}));
+            assert_eq!(w.get_rate_down(), "0 Кбит/с");
+            toggle();
+            settle();
+            assert_eq!(request()["view_monitor"], false);
+            assert!(!w.get_monitor_fresh());
+            snapshot["monitor"]["sample"]["stamp"] = json!(5000);
+            snapshot["monitor"]["sample"]["down"] = json!(125000);
+            snapshot["watching_traffic"] = json!(true);
+            h.reply("poll", json!({"state":snapshot}));
+            assert_eq!(w.get_rate_down(), "0 Кбит/с");
+            assert!(w.get_watching_traffic() && !w.get_monitoring());
+            assert_eq!(h.shell.monitor.borrow().len(), 2);
+            w.set_show_traffic(true);
+            assert_eq!(request()["view_traffic"], true);
+            assert_eq!(request()["view_monitor"], false);
+            w.set_show_traffic(false);
+            toggle();
+            let (number, _) = h.numbered_request();
+            snapshot["watching_traffic"] = json!(false);
+            h.reply_to(number, json!({"state":snapshot}));
+            assert!(w.get_monitoring() && !w.get_watching_traffic());
+            assert_eq!(w.get_rate_down(), "1 Мбит/с");
+        }
+    }
+
+    #[test]
     fn diagnostic_monitor_keeps_four_lanes_and_shows_the_selected_counts() {
         let mut state = traffic_state(true, true, json!([]));
         state["routes"] = json!([
@@ -5863,6 +5990,8 @@ mod tests {
         let w = &h.window;
         w.show().unwrap();
         w.set_page(4);
+        w.set_show_monitor(true);
+        w.set_monitoring(true);
         h.reply(
             "poll",
             json!({"state":state,"log":{"summary":LOG_SUMMARY,"lines":[]}}),
@@ -5938,6 +6067,8 @@ mod tests {
         let w = &h.window;
         w.show().unwrap();
         w.set_page(4);
+        w.set_show_monitor(true);
+        w.set_monitoring(true);
         h.resize(MIN_WINDOW);
         h.reply("poll", json!({"state":snapshot}));
         assert_eq!(w.get_failed_count(), 12);
@@ -5946,13 +6077,13 @@ mod tests {
             w.get_problems().row_data(1).unwrap().kind,
             LaneKind::Personal
         );
-        button(w, "Пауза").invoke_accessible_default_action();
+        switch(w, "Мониторинг").invoke_accessible_default_action();
         snapshot["monitor"]["sample"]["stamp"] = json!(3000);
         snapshot["monitor"]["problems"] = json!([]);
         h.reply("poll", json!({"state":snapshot}));
         button(w, "Сбои · Личный").invoke_accessible_default_action();
         settle();
-        assert!(w.get_show_problems() && w.get_chart_paused());
+        assert!(w.get_show_problems() && !w.get_monitoring());
         assert!(!exists(
             w,
             "Трафик · Работа · mail.example",
@@ -5974,6 +6105,15 @@ mod tests {
         button(w, "Сбросить фильтры трафика").invoke_accessible_default_action();
         settle();
         assert!(w.get_exit_filter().is_empty() && w.get_traffic_query().is_empty());
+        snapshot["monitor"] = Value::Null;
+        snapshot["traffic"] = json!([]);
+        h.reply("clear_traffic", json!({"state":snapshot}));
+        assert!(w.get_monitor_ready() && !w.get_monitoring());
+        assert_eq!(w.get_problems().row_count(), 0);
+        w.set_show_traffic(false);
+        settle();
+        assert_eq!(w.get_problems().row_count(), 0);
+        assert_eq!(w.get_failed_count(), 12);
     }
 
     #[test]
@@ -6001,13 +6141,16 @@ mod tests {
         let w = &h.window;
         w.show().unwrap();
         w.set_page(4);
+        w.set_show_monitor(true);
+        w.set_monitoring(true);
         h.reply("poll", json!({"state":state}));
         assert!(w.get_monitor_open() && w.get_monitor_ready());
-        assert_eq!(diagnostic_request(w, "poll")["view_log"], true);
+        assert_eq!(diagnostic_request(w, "poll")["view_log"], false);
+        assert_eq!(diagnostic_request(w, "poll")["view_monitor"], true);
         w.hide().unwrap();
         assert_eq!(
             diagnostic_request(w, "poll"),
-            json!({"op":"poll", "view_log":false, "view_traffic":false})
+            json!({"op":"poll", "view_log":false, "view_traffic":false, "view_monitor":false})
         );
         w.show().unwrap();
         assert_eq!(w.get_rate_down(), "1 Мбит/с");
@@ -6025,23 +6168,24 @@ mod tests {
         w.invoke_monitor_changed();
         assert_eq!(w.get_rate_down(), "500 Кбит/с");
         assert_eq!(w.get_speeds().row_count(), 90);
-        w.set_chart_paused(true);
+        w.set_monitoring(false);
         state["monitor"]["sample"]["stamp"] = json!(3000);
         state["monitor"]["sample"]["lanes"][0]["down"] = json!(0);
         h.reply("poll", json!({"state":state}));
         assert_eq!(w.get_rate_down(), "500 Кбит/с");
         for (x, y) in [(740., 520.), (1050., 650.)] {
             h.resize(slint::LogicalSize::new(x, y));
-            assert_inside_window(w, button(w, "Продолжить"));
+            assert_inside_window(w, switch(w, "Мониторинг"));
             w.set_show_problems(true);
             settle();
             assert_inside_window(w, button(w, "К журналу"));
             w.set_show_problems(false);
             settle();
         }
+        w.set_monitoring(true);
         state["monitor"]["sample"]["generation"] = json!("second");
         h.reply("poll", json!({"state":state}));
-        assert!(!w.get_chart_paused());
+        assert!(w.get_monitor_fresh());
         assert_eq!(h.shell.monitor.borrow().len(), 1);
         w.set_show_traffic(true);
         w.set_traffic_mode(1);
@@ -6084,6 +6228,8 @@ mod tests {
         let w = &h.window;
         w.show().unwrap();
         w.set_page(4);
+        w.set_show_monitor(true);
+        w.set_monitoring(true);
         h.reply("poll", json!({"state":state}));
         let speeds = w.get_speeds();
         let ticks = w.get_scale_ticks();
@@ -6112,6 +6258,12 @@ mod tests {
         assert!(speeds.row_data(28).unwrap().measured);
         assert_eq!(w.get_rate_down(), "0 Кбит/с");
         state["monitor"] = Value::Null;
+        h.reply("poll", json!({"state":state}));
+        assert!(speeds == w.get_speeds() && !w.get_monitor_fresh());
+        state["monitor"] = json!({"sample":null});
+        h.reply("poll", json!({"state":state}));
+        assert!(speeds == w.get_speeds());
+        state["running"] = json!(false);
         h.reply("poll", json!({"state":state}));
         let empty = w.get_speeds();
         assert_eq!(empty.row_count(), 0);
@@ -7473,7 +7625,7 @@ mod tests {
         element(window, "Трафик", AccessibleRole::Tab).invoke_accessible_default_action();
         assert_eq!(
             harness.next_request(),
-            json!({"op":"snapshot","view_log":false,"view_traffic":true}),
+            json!({"op":"snapshot","view_log":false,"view_traffic":true,"view_monitor":false}),
             "the service sends connections only while they are shown"
         );
         harness.reply(
@@ -8673,7 +8825,7 @@ mod tests {
         window.invoke_load_log();
         assert_eq!(
             harness.next_request(),
-            json!({"op":"snapshot","view_log":true,"view_traffic":false}),
+            json!({"op":"snapshot","view_log":true,"view_traffic":false,"view_monitor":false}),
             "the log loads as soon as it is opened"
         );
         let lines: Vec<String> = ["первое", "Ошибка: второе", "третье"]
