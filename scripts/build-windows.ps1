@@ -88,6 +88,7 @@ $arguments = @(
     (Join-Path $sources 'WindowsDnsPolicy.cs')
     (Join-Path $sources 'RoutingDns.cs')
     (Join-Path $sources 'LeakProtection.cs')
+    (Join-Path $sources 'WcmBadStateTracking.cs')
     (Join-Path $sources 'ConnectivityTrace.cs')
     (Join-Path $sources 'SplitDnsProxy.cs')
     (Join-Path $sources 'DnsDiagnostics.cs')
@@ -137,6 +138,7 @@ if ($Test) {
     $testArguments += "/resource:$guardCases,mihomo_guard.json"
     $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\MihomoGuardTests.cs'
     $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\MihomoIndependentTests.cs'
+    $testArguments += Join-Path $projectRoot 'Tests\VPNRouterWindowsTests\WcmBadStateTrackingTests.cs'
     $policyCases = Join-Path $projectRoot 'Sources\CommutatorRouting\tests\policy.json'
     & $compiler /target:exe /main:Commutator.ServiceTests "/out:$testOutput" "/resource:$policyCases,policy.json" @testArguments $testSource
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать проверки службы Коммутатора.' }

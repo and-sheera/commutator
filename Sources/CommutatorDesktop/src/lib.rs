@@ -7427,6 +7427,59 @@ mod tests {
         assert_eq!(w.get_summary(), "Остальной трафик заблокирован.");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn overview_personal_recovery_keeps_tray_and_notice_distinct_from_a_block() {
+        let mut ready = fixed_snapshot();
+        ready["running"] = json!(true);
+        ready["phase"] = json!("protected");
+        ready["protection"] = json!({"mode":"mihomo_independent","result":"active"});
+        ready["routes"][2]["vpn"] = json!("home");
+        ready["choices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"home","name":"Дом"}));
+        for route in ready["routes"].as_array_mut().unwrap() {
+            route["tunnel"] = json!({"phase":"connected"});
+        }
+        let h = Harness::new(ready.clone());
+        h.tray.set_macos(false);
+        let mut down = ready.clone();
+        down["phase"] = json!("degraded");
+        down["protection"]["result"] = json!("partial");
+        down["routes"][2]["tunnel"] =
+            json!({"phase":"reconnecting","traffic":"Восстановление соединения"});
+        h.reply("poll", json!({"state":down}));
+        assert_eq!(h.overview(2).connected, "Восстановление");
+        assert_eq!(h.overview(0).connected, "Подключено");
+        assert_eq!(
+            h.window.get_summary(),
+            "Связь через «Личный» не подтверждена."
+        );
+        assert_eq!(h.window.get_icon_state(), TrayState::Degraded);
+        let notice = h.shell.notice.take().unwrap();
+        assert_eq!(notice.title, "«Личный» — путь не подтверждён");
+        assert!(notice.problem && h.tray.get_tip().contains(&notice.title));
+        h.reply("poll", json!({"state":down}));
+        assert_eq!(h.shell.notice.take(), None);
+
+        down["routes"][0]["tunnel"] = json!({"phase":"reconnecting","outcome":"blocked"});
+        h.reply("poll", json!({"state":down}));
+        assert_eq!(
+            h.window.get_summary(),
+            "Трафик направления «Работа» заблокирован."
+        );
+        assert_eq!(h.overview(2).connected, "Восстановление");
+        let details = h.shell.notice.take().unwrap().body;
+        assert!(details.contains("«Работа» — трафик заблокирован"));
+        assert!(details.contains("«Личный» — путь не подтверждён"));
+
+        h.reply("poll", json!({"state":ready}));
+        assert_eq!(h.overview(2).connected, "Подключено");
+        assert_eq!(h.window.get_icon_state(), TrayState::Protected);
+        assert_eq!(h.shell.notice.take().unwrap().title, "VPN восстановлен");
+    }
+
     #[test]
     fn overview_manual_switch_keeps_neighbours_and_notices_truthful() {
         let mut snapshot = fixed_snapshot();

@@ -67,6 +67,35 @@ namespace Commutator
             private int suspect;
             internal void Suspect() { Interlocked.Exchange(ref suspect, 1); }
             internal bool TakeSignal() { return Interlocked.Exchange(ref suspect, 0) != 0; }
+
+            // Only the monitor samples this. A new grant (wake, re-enable, readmission)
+            // must establish its own baseline before it can report a loss.
+            internal PersonalConnectivity Connectivity;
+            internal bool Recovering { get { return Connectivity != null && Connectivity.Recovering; } }
+        }
+
+        internal sealed class PersonalConnectivity
+        {
+            private bool tunOnline, physicalOnlineWithTun;
+            private int misses;
+            internal bool Recovering { get; private set; }
+
+            internal bool Observe(bool? tun, bool? physical, bool routeLost)
+            {
+                bool before = Recovering;
+                if (tun == true)
+                {
+                    // Use the last healthy TUN sample. A physical NCSI loss from
+                    // much earlier (e.g. when WFP was armed) is not new evidence.
+                    tunOnline = true;
+                    physicalOnlineWithTun = physical == true;
+                    Recovering = false;
+                }
+                bool lost = tunOnline && tun == false && (routeLost || (physicalOnlineWithTun && physical == false));
+                misses = lost ? misses + 1 : 0;
+                if (misses >= 2) Recovering = true;
+                return before != Recovering;
+            }
         }
 
         // The core may share a single proxy across several imported profiles.
@@ -578,6 +607,7 @@ namespace Commutator
         private volatile bool stopWork, startWork;
         private volatile string closedPersonalLane;
         private string personalLane, personalProfile;
+        private IPAddress personalEndpoint;
         private int switchesChanged;
         // Presentation only. A manual start never grants access or extends a VPN deadline.
         private readonly Dictionary<string, Stopwatch> opening = new Dictionary<string, Stopwatch>();
@@ -677,6 +707,31 @@ namespace Commutator
                 (tapProcesses.TryGetValue(direction.Profile, out tunnel) && !tunnel.ConnectionFailed);
         }
 
+        // Presentation only. An unbound lookup can change while a live, bound socket
+        // keeps working. Never withdraw a grant or modify DNS based on these hints.
+        private bool ObservePersonalConnectivity(uint tun, RoutingUpdates updates)
+        {
+            var current = access;
+            LaneGrant grant;
+            if (personalLane == null || current == null || !current.Grants.TryGetValue(personalProfile, out grant))
+                return false;
+            var tunnel = system.InternetAccess(tun);
+            var physical = system.InternetAccess(direct.Index);
+            bool lost = false;
+            if (tunnel == false && personalEndpoint != null)
+            {
+                var route = system.BestRoute(personalEndpoint);
+                lost = route.Code == 1231 || route.Code == 1232 ||
+                    (route.Code == 0 && !route.UsesAdapter(direct.Index, 32));
+            }
+            if (grant.Connectivity == null) grant.Connectivity = new PersonalConnectivity();
+            if (!grant.Connectivity.Observe(tunnel, physical, lost) || current != access) return false;
+            updates.Trace(grant.Connectivity.Recovering
+                ? "Mihomo · связь через основной VPN не подтверждена · защита сохранена"
+                : "Mihomo · Windows снова видит интернет на TUN");
+            return true;
+        }
+
         private void ReportIndependent(RoutingUpdates updates, RoutingDirections settings,
             Action<string, string[]> status, Dictionary<string, long> retry)
         {
@@ -698,14 +753,22 @@ namespace Commutator
                         if (states[d.Id] != DirectionHealth.Opening) opening.Remove(d.Id);
             }
             refreshWakeStatus = false;
+            bool personalRecovering = false;
             foreach (var direction in enabled)
             {
+                if (states[direction.Id] != DirectionHealth.Ready) continue;
                 TapPath tap;
-                if (states[direction.Id] == DirectionHealth.Ready && taps.TryGetValue(direction.Profile, out tap) && tap.Confirming)
+                if (taps.TryGetValue(direction.Profile, out tap) && tap.Confirming)
                     states[direction.Id] = DirectionHealth.Recovering;
+                else if (personalLane != null && direction.Profile == personalProfile &&
+                    active.Grant(direction).Recovering)
+                {
+                    personalRecovering = true;
+                    states[direction.Id] = DirectionHealth.Recovering;
+                }
             }
             updates.Degraded = states.Values.Any(value => value != DirectionHealth.Ready);
-            waitingForOpenVpn = active != null && updates.Degraded && enabled.All(d =>
+            waitingForOpenVpn = active != null && updates.Degraded && !personalRecovering && enabled.All(d =>
             {
                 if (states[d.Id] == DirectionHealth.Ready || states[d.Id] == DirectionHealth.Recovering) return true;
                 OpenVpnSession.Tunnel tunnel;
@@ -717,6 +780,7 @@ namespace Commutator
             status(active == null ? "Ожидание сети · трафик заблокирован" :
                 enabled.Length == 0 ? "Все направления выключены" :
                 RoutingUpdates.OpeningDirections(states.Values) ? "Подключение направления" :
+                personalRecovering ? "Связь через основной VPN не подтверждена · защита сохранена" :
                 waitingForOpenVpn && RecoveringAfterSleep ? "Восстановление соединения" : updates.Degraded
                 ? "Маршрутизация работает частично · недоступные направления заблокированы"
                 : "Маршрутизация IPv4 включена · раздельная защита",
@@ -788,7 +852,7 @@ namespace Commutator
                 key => key, StringComparer.OrdinalIgnoreCase);
             // Only a dedicated native fallback can be switched independently.
             // A proxy shared by two imported profiles must never be split here.
-            personalLane = closedPersonalLane = null;
+            personalProfile = personalLane = closedPersonalLane = null;
             var fallback = policy.Fallback;
             if (fallback != null && !taps.ContainsKey(fallback.Profile) && lanes.ContainsKey(fallback.Profile) &&
                 !canonicalProfiles.Any(p => p.Key != fallback.Profile && p.Value == fallback.Profile) &&
@@ -1025,7 +1089,8 @@ namespace Commutator
                         bool finishOpening;
                         lock (gate) finishOpening = opening.Count != 0 && settings.Visible.Items.Any(d =>
                             opening.ContainsKey(d.Id) && !StillOpening(d, retry));
-                        if ((refreshWakeStatus || finishOpening) && MihomoPublished)
+                        bool connectivityChanged = inspectTap && ObservePersonalConnectivity(index, updates);
+                        if ((refreshWakeStatus || finishOpening || connectivityChanged) && MihomoPublished)
                             ReportIndependent(updates, settings, status, retry);
                         if (MihomoPublished && (!updates.Degraded || updates.Health.Values.All(
                             h => h == DirectionHealth.Ready || h == DirectionHealth.Recovering)))

@@ -1,5 +1,7 @@
 # Project
 
+В Windows проверяйте владение `EnableBadStateTracking` на модели реестра в `WcmBadStateTrackingTests` через `--check-mihomo` и `--check-handoff`. Сохраняйте ручной ноль и правки администратора, проверяйте повтор отката в `InstallerRemovalTests.ps1` и `InstallerRollbackTests.ps1`. При потере интернета без потери Wi-Fi проверяйте `CheckPersonalConnectivity` и `overview_personal_recovery_keeps_tray_and_notice_distinct_from_a_block`. Подсказка NCSI не должна менять WFP, маршруты, DNS и селекторы Mihomo.
+
 В «Диагностике» сохраняйте UTC в отчёте и местное время в интерфейсе. Проверяйте смену даты и поиск тестами `log_tab_local_midnight_keeps_utc_in_report_and_search` и `log_tab_mac_time_and_original_order`. Сверяйте индикаторы вкладок при паузе и ожидании VPN тестами `diagnostic_monitor`, подсказку о черновике и положение переключателей в панели тестами `quick_panel`. На обеих платформах проверяйте подписи и фокус в формах через `sheet_keyboard`, повтор запроса сведений через `system_sheet`.
 
 При изменении оформления Slint проверяйте обе темы, смену системного акцента и контраст тестами `appearance::tests` и `windows_accent`. Сохраняйте независимые от акцента цвета состояний, направлений и графика. Сверяйте панель SwiftUI с `Ink`. Для мастера Windows проверяйте `Test-InstallerWizard.ps1` в обеих темах.

@@ -40,6 +40,15 @@ function New-Object($ComObject) {
 
 class TestLegacyGuard {
     static [bool]$Protected
+    static [hashtable]$Wcm
+    static [void] RestoreWcmAfterRollback() {
+        $state = [TestLegacyGuard]::Wcm
+        if ($state.Service.Status -ne 'Stopped' -or [IO.File]::ReadAllText($state.Exe) -ne 'new-Commutator.exe') {
+            throw 'WCM was restored outside the stopped candidate.'
+        }
+        $state.Calls++
+        if ($state.Denied) { throw 'WCM recovery denied.' }
+    }
     static [void] Protect() { [TestLegacyGuard]::Protected = $true }
     static [void] ConfirmOff() { [TestLegacyGuard]::Protected = $false }
     static [void] Resume([Action]$wait) {
@@ -60,7 +69,7 @@ function Get-TestFiles($Directory) {
 }
 
 function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Legacy, [switch]$Mihomo,
-                     [switch]$Embedded, [switch]$SameEngine) {
+                     [switch]$Embedded, [switch]$SameEngine, [switch]$PriorWcm) {
     $work = Join-Path $suite ([guid]::NewGuid().ToString('N'))
     $null = [IO.Directory]::CreateDirectory($work)
     $functions = Join-Path $work 'functions.ps1'
@@ -85,7 +94,7 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
     function Set-MihomoRecovery {
         if (!$Mihomo -or $scm.Status -ne 'Running' -or $scm.Active -eq [bool]$Off) { throw 'Premature recovery configuration.' }
         $registry.Recovery = $true
-        if ($Fail -eq 'Recovery') { throw 'SCM configuration failed.' }
+        if ($Fail -in 'Recovery', 'Wcm') { throw 'SCM configuration failed.' }
     }
     function Get-LegacyRoutingRollback { [TestLegacyGuard] }
     [TestLegacyGuard]::Protected = $false
@@ -128,6 +137,7 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
     foreach ($name in $files.Keys) {
         $old[$name] = "old-$name"
         if ($name -eq 'setup-windows.ps1' -and !$Legacy) { $old[$name] += ' --recover-network' }
+        if ($name -eq 'setup-windows.ps1' -and $PriorWcm) { $old[$name] += ' OwnsWcmBadStateTracking' }
         [IO.File]::WriteAllText($files[$name], $old[$name])
         [IO.File]::WriteAllText((Join-Path $work $name), "new-$name")
     }
@@ -135,6 +145,7 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
     if ($SameEngine) { [IO.File]::WriteAllText($files['mihomo.exe'], 'new-mihomo.exe') }
     if ($Fail -eq 'MissingSetup') { [IO.File]::Delete($appSetup) }
     $scm = [pscustomobject]@{ Status = 'Running'; Active = !$Off; Lock = $null; Premature = $false; Mixed = $false; Stopped = $false; ExitCode = 0 }
+    [TestLegacyGuard]::Wcm = @{ Service = $scm; Exe = $appExe; Calls = 0; Started = $false; Denied = $Fail -eq 'Wcm' }
     $scm | Add-Member ScriptMethod Refresh {
         if ($this.Status -eq 'Running' -and [IO.File]::Exists($routingUpdate) -and
             [IO.File]::ReadAllText($routingUpdate) -eq 'starting') {
@@ -156,6 +167,7 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
     }
     $scm | Add-Member ScriptMethod Start {
         $candidate = [IO.File]::ReadAllText($appExe) -eq 'new-Commutator.exe'
+        if ($candidate) { [TestLegacyGuard]::Wcm.Started = $true }
         foreach ($name in $files.Keys) {
             if ($Embedded -and !$candidate -and $name -eq 'mihomo.exe') {
                 if ([IO.File]::Exists($files[$name])) { $this.Mixed = $true }
@@ -195,6 +207,18 @@ function Test-Update([string]$Locked, [string]$Fail, [switch]$Off, [switch]$Lega
         throw "Mixed start, premature commit, changed profiles or leftover staging files. $failure"
     }
     $keep = Test-Path (Join-Path $rollback 'KeepRollback')
+    $shouldRestoreWcm = $failure -and [TestLegacyGuard]::Wcm.Started -and !$PriorWcm
+    if ([TestLegacyGuard]::Wcm.Calls -ne [int]$shouldRestoreWcm) {
+        throw "Unexpected WCM rollback for '$Locked $Fail', prior support=$PriorWcm. $failure"
+    }
+    if ($Fail -eq 'Wcm') {
+        if (!$failure -or !$keep -or $scm.Status -ne 'Stopped' -or
+            [IO.File]::ReadAllText($appExe) -ne 'new-Commutator.exe' -or
+            [IO.File]::ReadAllText((Join-Path $rollback 'Commutator.exe')) -ne 'old-Commutator.exe') {
+            throw "Failed WCM recovery lost the service or its backup. $failure"
+        }
+        return
+    }
     if ($Fail -eq 'ProtocolCleanup') {
         if (!$failure -or !$keep -or !$scm.Active -or $scm.Status -ne 'Running' -or
             [IO.File]::ReadAllText($appExe) -ne 'old-Commutator.exe' -or $registry.package.DisplayVersion -ne '1.0') {
@@ -282,6 +306,9 @@ try {
     Test-Update -Mihomo -Off
     Test-Update -Mihomo -Fail MinimalActive
     Test-Update -Mihomo -Fail Recovery
+    Test-Update -Mihomo -Fail Recovery -PriorWcm
+    Test-Update -Mihomo -Fail Recovery -Legacy
+    Test-Update -Mihomo -Fail Wcm
     Test-Update -Mihomo -Fail Resume
     Test-Update -Fail Registry
     Test-Update -Fail ProtocolCleanup
@@ -299,7 +326,7 @@ try {
     Test-Update -Fail Crash
     Test-Update -Legacy -Locked commutator_routing.dll
     Test-Update -Fail Rollback
-    'OK: update, locked components, routing, registry and incomplete rollback.'
+    'OK: update, locked components, routing, WCM, registry and incomplete rollback.'
 }
 finally {
     if ([IO.Directory]::Exists($suite)) { [IO.Directory]::Delete($suite, $true) }

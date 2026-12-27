@@ -93,6 +93,12 @@ namespace Commutator
                 throw new Exception("Invalid OpenVPN route snapshot: " + snapshot);
         }
 
+        internal void TestPersonalEndpoint(IPAddress pin)
+        {
+            ReserveEndpoint(pin);
+            personalEndpoint = pin;
+        }
+
         internal void TestEarlierSessionStart() { dropWindowStart = DateTime.UtcNow.AddMinutes(-3); }
         internal void TestNextWindow() { nextDropCheck = 0; }
 
@@ -1593,6 +1599,64 @@ namespace Commutator
             }
         }
 
+        private static void CheckPersonalConnectivity()
+        {
+            var state = new SplitRoutingSession.PersonalConnectivity();
+            if (state.Observe(false, false, true) || state.Observe(false, false, true))
+                throw new Exception("No baseline at startup");
+            if (state.Observe(true, true, false) || state.Observe(true, false, false) ||
+                state.Observe(false, false, false) || state.Observe(false, false, false))
+                throw new Exception("Stale physical NCSI failure treated as a new uplink loss");
+            if (state.Observe(false, false, true) || state.Observe(null, false, true) ||
+                state.Observe(false, false, true) || state.Observe(true, true, true) || state.Recovering)
+                throw new Exception("Unknown hint or a single missed sample caused a false loss");
+            if (state.Observe(false, false, false) || !state.Observe(false, false, false) ||
+                !state.Recovering || state.Observe(null, true, false) || !state.Recovering ||
+                !state.Observe(true, true, false) || state.Recovering)
+                throw new Exception("Loss on both previously connected interfaces or recovery was missed");
+
+            using (var trial = new MihomoTrial(false))
+            using (var stop = new CancellationTokenSource(12000))
+            {
+                var pin = IPAddress.Parse("192.0.2.9");
+                var network = trial.Network;
+                var updates = trial.Updates;
+                int sample = 0, reports = 0, selects = 0, grants = 0;
+                trial.Session.TestPersonalEndpoint(pin);
+                network.Connectivity = index =>
+                {
+                    if (index == network.Physical) return false; // NCSI filtered even when online.
+                    if (index != 20) throw new Exception("Expected the published TUN");
+                    sample++;
+                    network.RedirectedHost = sample == 2 || sample == 3 ? pin : null;
+                    return network.RedirectedHost == null;
+                };
+                trial.Reader.TestSelect = (key, allow) =>
+                {
+                    if (!allow || ++selects > 2) throw new Exception("Connectivity hints changed selectors");
+                };
+                trial.Reader.TestIndependentPublish = paths =>
+                {
+                    if (++grants > 1) throw new Exception("Connectivity hints replaced WFP permissions");
+                    return delegate { };
+                };
+                trial.Reader.TestIndependent(updates, (status, rows) =>
+                {
+                    bool lost = ++reports == 2;
+                    if (sample != (reports == 1 ? 0 : lost ? 3 : 4) ||
+                        updates.Health["home"] != (lost ? DirectionHealth.Recovering : DirectionHealth.Ready) ||
+                        updates.Health["work"] != DirectionHealth.Ready || updates.Health["direct"] != DirectionHealth.Ready ||
+                        updates.Degraded != lost || !trial.Session.MihomoPublished || trial.Session.RecoveringAfterSleep ||
+                        status.Contains("заблокирован") || trial.Calls != 0 || !updates.GuardConfirmed ||
+                        !network.Routes.Any(r => r.Address.Equals(pin) && r.Prefix == 32))
+                        throw new Exception("Wrong Personal status or protection during uplink loss");
+                    if (reports == 3) updates.Current = IndependentDirections();
+                }, stop.Token).GetAwaiter().GetResult();
+                if (reports != 3 || grants != 1 || selects != 2) throw new Exception("Missing Personal recovery");
+            }
+            Console.WriteLine("Personal: Internet loss with live Wi-Fi and /32, recovery without DNS or WFP changes passed.");
+        }
+
         private static void CheckPersonalSwitch()
         {
             const string work = "c0de0000-0000-4000-8000-000000000011";
@@ -1796,6 +1860,7 @@ namespace Commutator
 
         private static void CheckIndependent()
         {
+            CheckPersonalConnectivity();
             CheckPersonalSwitch();
             CheckWorkSwitch();
             CheckManualOpeningStatus();

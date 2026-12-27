@@ -423,6 +423,7 @@ namespace Commutator
             blockedFallback = blockedPersonal == null ? null : policy.Fallback;
             var result = new List<object>();
             var prepared = new Dictionary<string, PreparedMihomoProfile>();
+            personalEndpoint = null;
             var subscriptions = new Dictionary<string, XraySubscription>();
             var pins = new Dictionary<string, IPAddress>(StringComparer.OrdinalIgnoreCase);
             var directDns = networkDns.Select(ip => ip.ToString()).ToArray();
@@ -506,6 +507,7 @@ namespace Commutator
                     vpn.Dns = servers.Select(ip => ip.ToString()).ToArray();
                     prepared.Add(profile, vpn);
                 }
+                if (last) personalEndpoint = IPAddress.Parse(vpn.Pin);
                 probeTypes[key] = vpn.Kind == "wireguard" ? "AmneziaWG/WireGuard" : "Xray";
                 result.Add(new { domains, networks, kind = vpn.Kind, source = vpn.Source, pin = vpn.Pin, dns = vpn.Dns });
             }

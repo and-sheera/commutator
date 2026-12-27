@@ -573,8 +573,11 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
     if ($Dependencies.ContainsKey('Minimal') -and $Dependencies.Minimal -and (Test-Path -LiteralPath $enabledPath)) {
         throw 'Тестовая версия работает без защиты. Выключите VPN в Коммутаторе и повторите установку.'
     }
-    $legacy = $backups.ContainsKey('setup-windows.ps1') -and
-        -not [IO.File]::ReadAllText($backups['setup-windows.ps1']).Contains('--recover-network')
+    $priorSetup = if ($backups.ContainsKey('setup-windows.ps1')) {
+        [IO.File]::ReadAllText($backups['setup-windows.ps1'])
+    }
+    $legacy = $null -ne $priorSetup -and !$priorSetup.Contains('--recover-network')
+    $priorWcm = $null -ne $priorSetup -and $priorSetup.Contains('OwnsWcmBadStateTracking')
     $handoff = $null
     $savedExe = Join-Path $Rollback 'Commutator.exe'
     $keep = Join-Path $Rollback 'KeepRollback'
@@ -646,6 +649,12 @@ function Update-Package($Record, [string]$Version, $Dependencies, [string]$Publi
         try {
             if ($candidatePublished) {
                 Stop-InstalledService $handle
+                # Leave WFP and routing intent intact. A previous service without WCM
+                # support cannot release a setting acquired by this candidate.
+                if (!$priorWcm) {
+                    $recovery = Get-LegacyRoutingRollback
+                    $recovery::RestoreWcmAfterRollback()
+                }
                 [IO.File]::Delete($appExe)
             }
             foreach ($entry in $published) {

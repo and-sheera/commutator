@@ -37,6 +37,33 @@ namespace Commutator
 
     internal static partial class WindowsIPv4
     {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ConnectivityHint
+        {
+            public int Level, Cost;
+            public byte ApproachingLimit, OverLimit, Roaming;
+        }
+
+        [DllImport("iphlpapi.dll")]
+        private static extern uint GetNetworkConnectivityHintForInterface(uint index, out ConnectivityHint hint);
+
+        // A local hint, never a request to perform an NCSI probe.
+        public static bool? InternetAccess(uint index)
+        {
+            ConnectivityHint hint;
+            try
+            {
+                if (GetNetworkConnectivityHintForInterface(index, out hint) != 0) return null;
+            }
+            catch (EntryPointNotFoundException) { return null; } // Windows before 10 2004.
+            switch (hint.Level)
+            {
+                case 3: return true; // Internet
+                case 1: case 2: case 4: return false; // None, local, captive portal
+                default: return null; // Unknown or hidden
+            }
+        }
+
         private const uint ManagedMetric = 2718, NetManagementProtocol = 3;
         private const ushort InterNetwork = 2, InterNetworkV6 = 23;
 

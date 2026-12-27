@@ -70,6 +70,7 @@ namespace Commutator
             }
             if (args.SequenceEqual(new[] { "--check-mihomo-guard" }) || args.SequenceEqual(new[] { "--check-mihomo" }))
             {
+                WcmBadStateTrackingTests.Run();
                 CheckMihomoGuard();
                 CheckMihomoTransitions();
                 if (args[0] == "--check-mihomo")
@@ -158,6 +159,7 @@ namespace Commutator
             }
             if (args.Length == 0 || args.SequenceEqual(new[] { "--check-handoff" }))
             {
+                WcmBadStateTrackingTests.Run();
                 RestartsAfterInteractiveOpenVpnOutlivesService();
                 ChecksWakeStability();
                 ChecksResumeProbe();
@@ -3960,6 +3962,8 @@ namespace Commutator
             public int CapturedRouteTables;
 
             public DateTime Now { get { return Clock; } }
+            public Func<uint, bool?> Connectivity;
+            public bool? InternetAccess(uint index) { return Connectivity == null ? null : Connectivity(index); }
 
             public void ExpectExit(uint expected)
             {

@@ -214,6 +214,14 @@ namespace Commutator
             finally { File.Delete(temporary); }
         }
 
+        private string wcmWarning;
+
+        internal void WcmWarning(string value)
+        {
+            wcmWarning = value;
+            if (value != null) RecordEvent(value);
+        }
+
         private void RecordEvent(string text)
         {
             stateEvents.Add(text);
@@ -783,6 +791,7 @@ namespace Commutator
             if (identity == null)
             {
                 stateEvents.Clear();
+                if (wcmWarning != null) RecordEvent(wcmWarning);
                 previousDns.Clear();
                 checks.Clear();
                 generation = 0;

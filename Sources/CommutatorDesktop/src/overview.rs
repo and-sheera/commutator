@@ -120,6 +120,22 @@ pub(super) fn degraded_summary(state: &Snapshot, rows: &[Row], original: String)
         .map(|r| format!("«{}»", r.name))
         .collect::<Vec<_>>();
     if blocked.is_empty() {
+        // Windows can lose Internet reachability while the fallback still has its grant.
+        #[cfg(windows)]
+        if state.protection_mode() == ProtectionMode::MihomoIndependent
+            && !state.recovering_after_sleep()
+            && let Some(personal) = rows.iter().find(|r| {
+                r.fallback
+                    && r.vpn != "direct"
+                    && profile_state(state.phase, state.running, r) == ProfileState::Reconnecting
+            })
+        {
+            let mut text = format!("Связь через «{}» не подтверждена.", personal.name);
+            if !opening.is_empty() {
+                text.push_str(&format!(" Подключение — {opening}."));
+            }
+            return text;
+        }
         return original;
     }
     let names = blocked.join(", ");

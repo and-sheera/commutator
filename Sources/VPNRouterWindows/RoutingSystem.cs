@@ -224,6 +224,7 @@ namespace Commutator
     internal interface IRoutingSystem
     {
         DateTime Now { get; }
+        bool? InternetAccess(uint index);
         RouteSelection BestRoute(IPAddress address);
         RouteSelection BestRouteOnInterface(IPAddress address, uint index);
         RouteTableSnapshot CaptureRouteTable(ManagedRoute expected, RouteSelection selected);
@@ -244,6 +245,8 @@ namespace Commutator
         private WindowsRoutingSystem() { }
 
         public DateTime Now { get { return DateTime.UtcNow; } }
+
+        public bool? InternetAccess(uint index) { return WindowsIPv4.InternetAccess(index); }
 
         public RouteSelection BestRoute(IPAddress address)
         {

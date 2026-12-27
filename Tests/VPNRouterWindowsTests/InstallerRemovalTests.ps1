@@ -46,7 +46,10 @@ function Start-Process($FilePath, $ArgumentList, $WindowStyle, [switch]$Wait, [s
         throw 'Unexpected process launch.'
     }
     if ($fault -ne 'WFP') { $scm.Guard = $false }
-    $result = [pscustomobject]@{ ExitCode = [int]$scm.Guard }
+    if (!$scm.Guard -and $fault -notin 'InitialRollback', 'WcmPending') {
+        $registry[$serviceKey].Remove('OwnsWcmBadStateTracking')
+    }
+    $result = [pscustomobject]@{ ExitCode = [int]($scm.Guard -or $fault -eq 'InitialRollback') }
     $result | Add-Member ScriptMethod Dispose {}
     $result
 }
@@ -91,6 +94,8 @@ function Test-Removal($Case) {
     $packageId = [guid]::NewGuid()
     $sc = 'Invoke-TestServiceControl'
     $registry = @{ $packageKey = @{ PackageId = "$packageId"; InstallLocation = $install } }
+    $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName"
+    $registry[$serviceKey] = @{ OwnsWcmBadStateTracking = 1 }
     $quiet = $true
     $null = [IO.Directory]::CreateDirectory($maintenance)
     [IO.File]::WriteAllText($maintenanceScript, 'maintenance')
@@ -168,6 +173,19 @@ function Test-Removal($Case) {
     [IO.File]::WriteAllText($profile, 'profile')
     [IO.File]::WriteAllText((Join-Path $catalog 'mihomo.exe'), 'installed engine')
     [IO.File]::WriteAllText($journal, '192.0.2.1')
+    if ($Case -eq 'ManualZero') {
+        # A pre-existing zero is not proof of ownership and does not require recovery.
+        $registry[$serviceKey].Clear()
+        $wcmKey = 'HKLM:\SOFTWARE\Microsoft\WcmSvc'
+        $registry[$wcmKey] = @{ EnableBadStateTracking = 0 }
+        $scm.Guard = $false
+        function Start-Process { throw 'Unexpected network recovery without a WCM marker.' }
+        Remove-Installation -Rollback
+        if ($scm.Registered -or $registry[$wcmKey].EnableBadStateTracking -ne 0) {
+            throw 'Failed rollback with a manual WCM setting.'
+        }
+        return
+    }
     $lock = $null
     if ($Case -eq 'Profiles') { $lock = [IO.File]::OpenRead($profile) }
     if ($Case -eq 'Setup') { $lock = [IO.File]::OpenRead($appSetup) }
@@ -176,23 +194,29 @@ function Test-Removal($Case) {
     $failure = $null
     try {
         if ($Case -eq 'Directory') { [Environment]::CurrentDirectory = $install }
-        try { Remove-Package $true } catch { $failure = $_ }
+        try {
+            if ($Case -eq 'InitialRollback') { Remove-Installation -Rollback }
+            else { Remove-Package $true }
+        }
+        catch { $failure = $_ }
     }
     finally {
         [Environment]::CurrentDirectory = $previous
         if ($lock) { $lock.Dispose() }
     }
     $filesRemoved = $Case -in 'Setup', 'Marker', 'Directory'
+    if (!$failure) { throw "Removal unexpectedly succeeded for $Case." }
     $code = Get-RemovalErrorCode $failure.Exception
     if (($Case -eq 'Open' -and $code -ne 32) -or
         ($Case -in 'Setup', 'Marker', 'Profiles', 'Directory' -and $code -ne 145) -or
-        ($Case -in 'DNS', 'WFP', 'Delete', 'Pending' -and $code -ne 1)) {
+        ($Case -in 'DNS', 'WFP', 'Delete', 'Pending', 'InitialRollback', 'WcmPending' -and $code -ne 1)) {
         throw "Unexpected removal status for $Case ($code)."
     }
-    if (!$failure -or !$registry[$packageKey] -or ![IO.File]::Exists($maintenanceScript) -or
+    if (!$registry[$packageKey] -or ![IO.File]::Exists($maintenanceScript) -or
         ![IO.File]::Exists($marker) -or ($Case -notin 'Marker', 'Directory' -and ![IO.File]::Exists($appSetup)) -or
         [IO.File]::Exists($exe) -eq $filesRemoved -or [IO.File]::Exists($profile) -eq $filesRemoved -or
         $scm.Registered -ne (!$filesRemoved -and $Case -ne 'Profiles') -or
+        $registry[$serviceKey].ContainsKey('OwnsWcmBadStateTracking') -ne ($Case -in 'Open', 'DNS', 'WFP', 'InitialRollback', 'WcmPending') -or
         $scm.Guard -ne ($Case -in 'Open', 'DNS', 'WFP') -or [IO.File]::Exists($journal) -ne ($Case -in 'Open', 'DNS')) {
         throw "$Case did not leave a retryable installation. $scm $failure"
     }
@@ -204,6 +228,7 @@ function Test-Removal($Case) {
         throw "$Case removed the wrong shortcut."
     }
     if ($scm.Registered -or $scm.Guard -or $scm.Dns -ne '192.0.2.1' -or $registry[$packageKey] -or
+        $registry[$serviceKey].ContainsKey('OwnsWcmBadStateTracking') -or
         [IO.Directory]::Exists($install) -or ![IO.File]::Exists($maintenanceScript)) {
         throw "$Case failed to finish removal after retry."
     }
@@ -213,10 +238,10 @@ $priorExitCode = $global:LASTEXITCODE
 try {
     foreach ($case in 'Missing', 'Wrong', 'Extra', 'DirectoryOnly', 'ServiceOnly', 'DirectoryMarker', 'Replaced',
         'Open', 'DNS', 'WFP', 'Delete', 'Pending', 'Profiles', 'Registry', 'Setup', 'Marker', 'Directory',
-        'Maintenance', 'MaintenanceDirectory') {
+        'Maintenance', 'MaintenanceDirectory', 'ManualZero', 'InitialRollback', 'WcmPending') {
         Test-Removal $case
     }
-    'OK: package ownership, service removal, DNS, WFP, profiles and retry.'
+    'OK: package ownership, service removal, DNS, WFP, WCM, profiles and retry.'
 }
 finally {
     $global:LASTEXITCODE = $priorExitCode

@@ -28,6 +28,14 @@ namespace Commutator
             LeakProtection.SetGuard(GuardMode.Off);
         }
 
+        // The package stopped the candidate and is about to restore a version without WCM
+        // ownership support. Leave its WFP guard and routing intent intact.
+        public static void RestoreWcmAfterRollback()
+        {
+            using (RoutingService.OwnNetwork(RoutingService.InstalledCatalog()))
+                WcmBadStateTracking.Update(false);
+        }
+
         public static void Resume(Action waitForPolicy)
         {
             string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Commutator");
@@ -125,7 +133,8 @@ namespace Commutator
             var profiles = new VpnProfiles(catalog);
             controller = new RoutingController(catalog, (updates, stop, status) =>
                 SplitRoutingSession.RunUnified(catalog, profiles, updates, stop, status),
-                setGuard: LeakProtection.SetGuard,
+                setGuard: mode => WcmBadStateTracking.SetGuard(mode, LeakProtection.SetGuard,
+                    WcmBadStateTracking.Update, controller.WcmWarning),
                 dns: new RoutingDns(new WindowsDnsPolicy(catalog), route => new SplitDnsProxy(route)));
             ServiceName = NameInScm;
             CanShutdown = true;
@@ -141,17 +150,27 @@ namespace Commutator
             return File.Open(Path.Combine(directory, "routing.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         }
 
-        internal static void RecoverNetwork()
+        internal static string InstalledCatalog()
         {
             string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Commutator");
             if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Недопустимый каталог Коммутатора.");
-            string profiles = Path.Combine(directory, "Profiles");
+            return Path.Combine(directory, "Profiles");
+        }
+
+        internal static void RecoverNetwork()
+        {
+            string profiles = InstalledCatalog();
             RecoverNetwork(profiles, () =>
             {
                 ClearNetwork(profiles, task => task.GetAwaiter().GetResult());
                 SystemNetwork.Checkpoint().Clear();
-            }, LeakProtection.SetGuard);
+            }, mode =>
+            {
+                LeakProtection.SetGuard(mode);
+                // Removal must keep the service key and the recovery executable on failure.
+                WcmBadStateTracking.Update(false);
+            });
         }
 
         private static void ClearNetwork(string profiles, Action<Task> wait)

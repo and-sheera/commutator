@@ -127,6 +127,13 @@ function Restore-CommutatorTapAdapters {
     }
 }
 
+function Test-WcmRecoveryPending {
+    # SCM deletes the ownership marker with the service. Only the service can
+    # distinguish its WCM change from an administrator's pre-existing value.
+    $state = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName"
+    return $null -ne $state.OwnsWcmBadStateTracking
+}
+
 function Remove-Installation {
     param([switch]$Rollback)
 
@@ -186,7 +193,8 @@ function Remove-Installation {
         throw 'Служба не завершила восстановление правил DNS Windows. Повторите удаление после восстановления сети.'
     }
     # A service stop keeps the guard for restart and update. Only removal releases it.
-    if (-not $Rollback -and (Test-Path -LiteralPath $catalog -PathType Container)) {
+    # A failed first install can have started the service before rollback.
+    if ($profiles -and (!$Rollback -or ($registration -and (Test-WcmRecoveryPending)))) {
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
             ((Get-Item -LiteralPath $exe -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'Восстановите файл службы Коммутатора и повторите удаление.'
@@ -200,6 +208,9 @@ function Remove-Installation {
         finally { $recovery.Dispose() }
     }
     if ($registration) {
+        if (Test-WcmRecoveryPending) {
+            throw 'Не удалось восстановить параметры подключения Windows. Повторите удаление после восстановления сети.'
+        }
         & $sc delete $serviceName | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось удалить регистрацию службы Коммутатора.' }
         # Windows can defer deletion until the last open service handle is closed.
