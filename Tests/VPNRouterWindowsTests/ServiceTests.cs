@@ -50,6 +50,12 @@ namespace Commutator
                 CheckIndependentReactiveDns();
                 return 0;
             }
+            if (args.SequenceEqual(new[] { "--check-dns-deadline" }))
+            {
+                ChecksDnsDeadline();
+                Console.WriteLine("OK: independent TXT probes share the deadline on loopback.");
+                return 0;
+            }
             if (args.SequenceEqual(new[] { "--check-independent" }))
             {
                 CheckMihomoMonitor();

@@ -326,16 +326,53 @@ namespace Commutator
                 }
             }
 
+            private static async Task AnswerProbe(TcpListener socket, CancellationToken stop)
+            {
+                using (var peer = await socket.AcceptTcpClientAsync())
+                using (stop.Register(peer.Close))
+                {
+                    var stream = peer.GetStream();
+                    var packet = await SplitDnsProxy.ReadFrameAsync(stream, stop);
+                    await SplitDnsProxy.WriteFrameAsync(stream, DnsQuestion.Read(packet).NoData(packet), stop);
+                }
+            }
+
+            private async Task PrepareProbeSockets(TcpListener socket, CancellationToken stop)
+            {
+                // First use of async TCP can consume the whole probe budget on a busy runner.
+                // Finish a loopback exchange before starting either lane's deadline.
+                using (var client = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true })
+                using (stop.Register(client.Close))
+                {
+                    var reply = AnswerProbe(socket, stop);
+                    await client.ConnectAsync(IPAddress.Loopback, dnsPort);
+                    var query = DnsQuestion.AddressQuery(ProbeHost(name));
+                    var stream = client.GetStream();
+                    await SplitDnsProxy.WriteFrameAsync(stream, query, stop);
+                    var answer = await SplitDnsProxy.ReadFrameAsync(stream, stop);
+                    await reply;
+                    DnsQuestion.Read(query).ValidateResponse(query, answer);
+                }
+
+                // Have the responder waiting before starting the fast probe's retry timer.
+                var ready = AnswerProbe(socket, stop);
+                var fast = await ProbeIndependent(new[] { "lane-0" }, stop);
+                await ready;
+                if (fast[0] != null || ProbeRetries != 0 || socket.Pending())
+                    throw new Exception("Fast answer must not trigger another TXT");
+            }
+
             internal async Task TestIndependentDns(CancellationToken stop)
             {
                 var socket = new TcpListener(IPAddress.Loopback, 0);
+                socket.Start();
+                using (stop.Register(socket.Stop))
                 try
                 {
-                    socket.Start();
                     dnsPort = ((IPEndPoint)socket.LocalEndpoint).Port;
+                    await PrepareProbeSockets(socket, stop);
                     var clock = Stopwatch.StartNew();
                     var check = ProbeIndependent(new[] { "lane-0", "lane-1" }, stop);
-                    using (stop.Register(socket.Stop))
                     using (var first = await socket.AcceptTcpClientAsync())
                     using (var second = await socket.AcceptTcpClientAsync())
                     {
@@ -345,24 +382,31 @@ namespace Commutator
                         int index = slow.Name.Contains(".lane-0.") ? 0 : 1;
                         if (slow.QueryType != 16 || silent.QueryType != 16 || !silent.Name.Contains(".lane-" + (1 - index) + "."))
                             throw new Exception("Expected parallel TXT probes on distinct VPNs");
+                        var answer = slow.NoData(packet);
+                        string[] results;
                         using (var extra = await socket.AcceptTcpClientAsync())
                         using (var another = await socket.AcceptTcpClientAsync())
                         {
+                            // Time receipt of both frames, not parsing them in the test server.
+                            var retry = await SplitDnsProxy.ReadFrameAsync(extra.GetStream(), stop);
+                            var other = await SplitDnsProxy.ReadFrameAsync(another.GetStream(), stop);
+                            var retryMs = clock.ElapsedMilliseconds;
+                            await SplitDnsProxy.WriteFrameAsync(first.GetStream(), answer, stop);
+                            results = await check;
+                            clock.Stop();
+
                             var names = new HashSet<string> { slow.Name, silent.Name };
                             var lanes = new HashSet<int>();
-                            foreach (var client in new[] { extra, another })
+                            foreach (var frame in new[] { retry, other })
                             {
-                                var q = DnsQuestion.Read(await SplitDnsProxy.ReadFrameAsync(client.GetStream(), stop));
+                                var q = DnsQuestion.Read(frame);
                                 if (q.QueryType != 16 || !names.Add(q.Name)) throw new Exception("Expected a fresh TXT");
                                 if (q.Name.Contains(".lane-0.")) lanes.Add(0);
                                 if (q.Name.Contains(".lane-1.")) lanes.Add(1);
                             }
-                            if (lanes.Count != 2 || clock.ElapsedMilliseconds < 700 || clock.ElapsedMilliseconds > 1600)
-                                throw new Exception("Expected one delayed TXT per pending VPN");
-                            await SplitDnsProxy.WriteFrameAsync(first.GetStream(), slow.NoData(packet), stop);
-                            await check;
+                            if (lanes.Count != 2 || retryMs < 700 || retryMs > 1600)
+                                throw new Exception("Expected one delayed TXT per pending VPN, received after " + retryMs + " ms");
                         }
-                        var results = await check;
                         if (results[index] != null || results[1 - index] != TimeoutReason ||
                             clock.ElapsedMilliseconds < 1900 || clock.ElapsedMilliseconds > 2600 ||
                             socket.Pending() || ProbeRetries != 2 ||
@@ -381,14 +425,6 @@ namespace Commutator
                         if ((await rescue)[0] != null || ProbeRetries != 1 || clock.ElapsedMilliseconds >= 1900 ||
                             !ProbeDetails.Contains("отмена после ответа / ответ за") || socket.Pending())
                             throw new Exception("Second reply must cancel the silent first attempt");
-                    }
-                    var fast = ProbeIndependent(new[] { "lane-0" }, stop);
-                    using (var client = await socket.AcceptTcpClientAsync())
-                    {
-                        var packet = await SplitDnsProxy.ReadFrameAsync(client.GetStream(), stop);
-                        await SplitDnsProxy.WriteFrameAsync(client.GetStream(), DnsQuestion.Read(packet).NoData(packet), stop);
-                        if ((await fast)[0] != null || ProbeRetries != 0 || socket.Pending())
-                            throw new Exception("Fast answer must not trigger another TXT");
                     }
                     var both = await ProbeIndependent(new[] { "lane-0", "lane-1" }, stop);
                     if (both.Any(result => result != TimeoutReason) ||
