@@ -8,21 +8,23 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: '1.95.0'
+
 jobs:
   service-tests:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
       - name: Test the Rust routing policy
-        shell: powershell
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          cargo +1.95.0 test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +1.95.0 test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore --features mihomo-preview
+        run: cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore
+      - name: Test Mihomo routing and FakeIP
+        run: cargo test --locked --manifest-path Sources/CommutatorRouting/Cargo.toml --target-dir Build/RoutingCore --features mihomo-preview
       - name: Prepare the pinned Mihomo engine for Independent
         shell: pwsh
         run: |
@@ -41,9 +43,10 @@ jobs:
           # check-mihomo-config.ps1 verifies the SHA-256 before executing the engine.
       - name: Build and test the Windows service
         shell: powershell
-        run: |
-          $env:RUSTUP_TOOLCHAIN = '1.95.0'
-          .\scripts\build-windows.ps1 -Test
+        run: .\scripts\build-windows.ps1 -Test
+      - name: Check FakeIP reuse and DNS on loopback
+        shell: pwsh
+        run: ./scripts/check-mihomo-native.ps1
       - name: Check the VMware window probe and capture parser without starting a guest
         shell: powershell
         run: .\scripts\windows-stand\directions\check.ps1
@@ -55,9 +58,8 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
       - name: Build the Slint desktop executable
         shell: powershell
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          $env:RUSTUP_TOOLCHAIN = '1.95.0'
-          .\scripts\build-desktop-windows.ps1
+        run: .\scripts\build-desktop-windows.ps1

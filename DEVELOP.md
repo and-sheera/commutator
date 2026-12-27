@@ -20,6 +20,17 @@
 
 На Mac с Apple Silicon выполните `make setup-signing` и `make installer-mihomo`. Сборка включает `make test-mihomo`. Для отдельной проверки базового варианта используйте `make test`. Пакет Mihomo создаётся в `Build/MihomoUnified/Commutator-Mihomo-arm64.pkg`. См. [подготовку, подпись и приёмку на Mac](docs/macos-build.md).
 
+### Проверки GitHub Actions
+
+При push, pull request и ручном запуске [Windows checks](.github/workflows/windows.yml) и [macOS checks](.github/workflows/macos.yml) выполняют две независимые задачи. Обе используют Rust 1.95.0.
+
+| Задача | Windows | macOS на Apple Silicon |
+|---|---|---|
+| `desktop` | Сборка приложения Slint | Сборка Slint и XPC-адаптера с `MIHOMO_UNIFIED=1` |
+| `service-tests` | Сборка службы с `-Test`, проверка Mihomo на loopback и проверка сценариев стенда без запуска ВМ | Базовая сборка Swift, `make test`, `make test-mihomo` и [проверка TCP и UDP](docs/macos-build.md#проверки-в-ci) |
+
+Обе задачи `service-tests` запускают тесты Rust с обычными настройками и с `mihomo-preview`. Сначала они проверяют план маршрутизации, затем запускают проверки служб и локального Mihomo. Установщики собираются отдельно.
+
 ## Пакет для Windows
 
 Соберите один `Commutator-Setup-x64.exe` для Windows 10 21H2 x64 (сборка 19044) и новее, включая Windows 11 x64 (от сборки 22000). Пользователь запускает EXE в своей учётной записи, подтверждает повышение прав и проходит русский мастер. Пакет офлайн устанавливает окно Slint `CommutatorDesktop.exe`, службу `Commutator.exe`, закреплённые версии OpenVPN и Mihomo и подписанный TAP-Windows6. При UAC с другой учётной записью мастер добавляет в группу операторов пользователя текущего интерактивного сеанса.

@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [engine, dir, file, nextPool, darwinFile] = process.argv.slice(2);
-const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+const darwinOnly = nextPool === '--darwin-only';
 const host = '127.0.0.1';
 const peers = [];
 const hits = [];
@@ -358,13 +358,17 @@ async function checkDarwinDirect(open = false) {
     } finally { await stop(); }
     console.log('OK: Darwin FakeIP wrap, TCP/UDP stale slots rejected, direct echo and',open?'open':'closed','VPN selectors');
 }
-try {
-    const dest = await listen(socket=>{hits.push('bypass');socket.destroy();});
+async function checkPlans() {
+    // checkDarwinDirect writes the loopback configuration to the engine's working file.
+    const config = darwinOnly ? null : JSON.parse(fs.readFileSync(file, 'utf8'));
     port = await listen(socket=>socket.destroy());
     await new Promise(resolve=>peers.pop().close(resolve));
     await checkDarwinDirect();
     // A separate synthetic cache per engine avoids depending on shutdown timing.
     await checkDarwinDirect(true);
+    if (darwinOnly) return;
+
+    const dest = await listen(socket=>{hits.push('bypass');socket.destroy();});
     const {dns}=config;
     assert.deepEqual(config.proxies.map(p=>p.type),['openvpn','wireguard','vless','direct','trojan','direct','wireguard']);
     assert.equal(config.proxies.at(-1)['amnezia-wg-option'].jc,4);
@@ -542,6 +546,10 @@ try {
         issued.add(ip);
     }
     console.log('Small pool unique addresses:',issued.size,'reused before restart:',reused);
+}
+
+try {
+    await checkPlans();
 } finally {
     await stop();
     for(const s of peers)s.close();
