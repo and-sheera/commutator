@@ -170,6 +170,16 @@ public struct ConnectionSummary: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct RouterStatus: Codable, Equatable, Sendable {
+    /// A pending user command changes the switch immediately, while XPC
+    /// can still report the last confirmed state to a simultaneous poll.
+    public func desktopState(pending: Bool?) -> (phase: String, result: String?) {
+        guard let pending, mihomoResult != nil else { return (protection.rawValue, mihomoResult) }
+        if mihomoResult == "blocked" || protection == .error {
+            return (protection.rawValue, mihomoResult)
+        }
+        return pending ? ("starting", "waiting") : ("stopping", "stopping")
+    }
+
     public var mihomoResult: String?
     public var recoveringAfterSleep: Bool?
     /// Present only on daemons that keep disabled routes in the Mihomo policy.
@@ -308,6 +318,19 @@ public struct RouterSettings: Codable, Equatable, Sendable {
     /// straight out.
     public var defaultDirection: UUID?
     public var launchAtLogin: Bool
+
+    /// Persist only the system's observed state, even if a separate XPC
+    /// settings write succeeds after the login item operation has failed.
+    public mutating func confirmLoginItem(requested: Bool, registered: Bool, needsApproval: Bool,
+                                          failure: String? = nil) -> String? {
+        launchAtLogin = registered
+        if let failure { return "Автозапуск: \(failure)" }
+        if requested && needsApproval {
+            return "Разрешите автозапуск в настройках macOS и повторите включение."
+        }
+        return registered == requested ? nil : "macOS не подтвердила изменение автозапуска."
+    }
+
     /// The «Трафик» tab records only when asked: nettop costs CPU for as long
     /// as it runs, and most days no one looks.
     public var watchTraffic: Bool
@@ -589,7 +612,7 @@ public struct LogChunk: Codable, Sendable {
 
 public enum IPCOperation: String, Codable, Sendable {
     case getStatus, replaceProfile, updateCredentials, updateRules, setEnabled, getDiagnostics, getLog, lookupNames, updateXray
-    case getProfile
+    case getProfile, getTraffic
     /// Payload: the id of the saved VPN to forget.
     case deleteConnection
     /// Payload: a `RemotePreference`.

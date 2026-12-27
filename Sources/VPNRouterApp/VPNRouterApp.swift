@@ -1614,7 +1614,7 @@ private struct GeneralPage: View {
     var body: some View {
         Form {
             Section {
-                Toggle(isOn: $model.settings.launchAtLogin) {
+                Toggle(isOn: Binding(get: { model.settings.launchAtLogin }, set: { _ = model.setLoginItem($0) })) {
                     Text("Открывать при входе в macOS")
                     Text("Без этого после перезагрузки Mac VPN выключен, пока вы не откроете приложение")
                 }
@@ -1694,7 +1694,6 @@ private struct GeneralPage: View {
             }
         }
         .formStyle(.grouped)
-        .onChange(of: model.settings.launchAtLogin) { _, _ in model.updateGeneralSettings() }
     }
 }
 

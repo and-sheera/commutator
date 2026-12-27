@@ -1,5 +1,30 @@
 import Foundation
 
+/// Only requested by the recording window. Never included in Diagnostics.
+public struct EngineFlow: Codable, Sendable {
+    public let id: UUID
+    public let network, source, address, port, name, via, planned, rule: String
+    public let mismatch: Bool
+
+    public init(id: UUID, network: String, source: String, address: String, port: String,
+                name: String, via: String, planned: String, rule: String, mismatch: Bool) {
+        self.id = id
+        self.network = network
+        self.source = source
+        self.address = address
+        self.port = port
+        self.name = name
+        self.via = via
+        self.planned = planned
+        self.rule = rule
+        self.mismatch = mismatch
+    }
+
+    public static func isFake(_ address: String) -> Bool {
+        address.hasPrefix("198.18.") || address.hasPrefix("198.19.")
+    }
+}
+
 /// One socket as `nettop -n -x -J interface,state` prints it, e.g.
 /// `tcp4 192.168.1.2:64917<->17.57.146.140:5223,en0,Established,`.
 /// The interface is the kernel's own account of where the flow goes, which is

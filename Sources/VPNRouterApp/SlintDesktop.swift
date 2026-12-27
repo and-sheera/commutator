@@ -289,8 +289,7 @@ private final class DesktopBridge {
             let id = try connection(request.id).id
             model.updateXray(.init(connection: id, refresh: true))
         case "set_login":
-            model.settings.launchAtLogin = request.enabled == true
-            model.updateGeneralSettings()
+            error = model.setLoginItem(request.enabled == true)
         case "set_traffic":
             model.settings.watchTraffic = request.enabled == true
             model.updateGeneralSettings()
@@ -430,12 +429,13 @@ private final class DesktopBridge {
             }
             return row
         }
-        let protection = status.mihomoResult.map {
+        let display = status.desktopState(pending: model.pendingEnabled)
+        let protection = display.result.map {
             EngineProtection(result: $0, recovering_after_sleep: status.recoveringAfterSleep == true)
         }
         return Snapshot(engine_monitor: protection != nil, monitor: nil,
                         protection: protection, independent_switches: status.fallbackBlocked != nil,
-                        fallback_blocked: status.fallbackBlocked == true, phase: status.protection.rawValue, message: status.lastError?.message ?? "",
+                        fallback_blocked: status.fallbackBlocked == true, phase: display.phase, message: status.lastError?.message ?? "",
                         running: model.displayedEnabled, can_toggle: model.pendingEnabled == nil,
                         now: Int(Date().timeIntervalSince1970), utc_offset: TimeZone.current.secondsFromGMT(),
                         routes: routes, fallback: model.routing.defaultDirection?.uuidString ?? "", profiles: profiles, choices: choices,
@@ -467,7 +467,7 @@ private final class DesktopBridge {
                         },
                         site_rule_host: model.routeCheck.flatMap { RuleSet.checkedHost($0.host) } ?? "",
                         watching_traffic: model.settings.watchTraffic,
-                        traffic: viewingTraffic ? model.traffic.entries.map(TrafficRow.init) : [],
+                        traffic: viewingTraffic && model.settings.watchTraffic ? model.traffic.entries.map(TrafficRow.init) : [],
                         version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? VPNRouterVersion.current,
                         default_user_agent: XrayProfileParser.defaultUserAgent,
                         update: updateStatus(),
@@ -686,6 +686,8 @@ private struct TrafficRow: Encodable {
     var proto: String
     var name: String
     var name_source: String
+    var fake, planned, rule: String
+    var mismatch: Bool
     var via: String
     var early: String
 
@@ -704,6 +706,11 @@ private struct TrafficRow: Encodable {
         proto = entry.flow.proto
         name = entry.name ?? ""
         name_source = entry.nameSource == .reverse ? "reverse" : entry.nameSource == .dns ? "dns" : ""
+        if entry.engine != nil { name_source = "mihomo" }
+        fake = entry.fake
+        planned = entry.engine?.planned ?? ""
+        rule = entry.engine?.rule ?? ""
+        mismatch = entry.engine?.mismatch ?? false
         via = entry.via
         early = entry.early == .beforeTunnel ? "before_tunnel" : entry.early == .beforeRecording ? "before_recording" : ""
     }

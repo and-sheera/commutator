@@ -7176,6 +7176,49 @@ mod tests {
     }
 
     #[test]
+    fn mac_pending_power_and_recording_follow_confirmed_snapshots() {
+        let h = Harness::new(fixed_snapshot());
+        let w = &h.window;
+        w.set_on_windows(false);
+        for (running, phase, result) in [
+            (true, "starting", "waiting"),
+            (false, "stopping", "stopping"),
+        ] {
+            let mut s = fixed_snapshot();
+            s["running"] = json!(running);
+            s["can_toggle"] = json!(false);
+            s["phase"] = json!(phase);
+            s["protection"] = json!({"mode":"mihomo_independent","result":result});
+            h.reply("poll", json!({"state":s}));
+            assert_eq!(w.get_icon_state(), TrayState::Transition);
+            assert_eq!(macos::snapshot(w, &h.tray)["state"], "transition");
+        }
+
+        let mut row = traffic_entry("flow", 1., "Browser", "192.0.2.1", "Личный");
+        row["name_source"] = json!("mihomo");
+        row["planned"] = json!("Работа");
+        row["rule"] = json!("Сеть");
+        row["mismatch"] = json!(true);
+        let mut s = traffic_state(true, true, json!([row]));
+        s["engine_monitor"] = json!(true);
+        w.set_page(4);
+        w.set_show_traffic(true);
+        h.reply("poll", json!({"state":s}));
+        w.set_traffic_mode(2);
+        w.set_traffic_selected("flow".into());
+        w.invoke_traffic_changed();
+        assert_eq!(w.get_traffic_rows().row_count(), 1);
+        assert!(w.get_connection_mismatch());
+        assert!(w.get_connection_detail().contains("Работа"));
+        s["watching_traffic"] = json!(false);
+        s["traffic"] = json!([]);
+        h.reply("set_traffic", json!({"state":s}));
+        assert_eq!(w.get_traffic_rows().row_count(), 0);
+        assert!(!w.get_connection_mismatch());
+        assert!(!w.get_connection_detail().contains("192.0.2.1"));
+    }
+
+    #[test]
     fn mac_manual_switches_share_the_overview_and_menu_status() {
         let mut s = fixed_snapshot();
         s["running"] = json!(true);

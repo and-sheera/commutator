@@ -140,11 +140,14 @@ final class AppModel: ObservableObject {
     func dismissError() { dismissedError = currentError }
 
     private let client = XPCClient()
-    private(set) lazy var traffic = TrafficMonitor { [client] addresses in
+    private(set) lazy var traffic = TrafficMonitor(lookup: { [client] addresses in
         (try? await client.request(.lookupNames, payload: addresses, as: [String: String].self)) ?? [:]
-    }
+    }, engine: { [client] in
+        try? await client.request(.getTraffic, as: [EngineFlow].self)
+    })
     private var pollTask: Task<Void, Never>?
     private var previousStatus: RouterStatus?
+    private var serviceLost = false
     private var syncedToDaemon = false
     private let settingsKey = "router-settings"
     private var unsafeImportContinuation: CheckedContinuation<String?, Never>?
@@ -860,10 +863,9 @@ final class AppModel: ObservableObject {
     }
 
     func updateGeneralSettings() {
-        if !settings.watchTraffic { traffic.stop() }
+        if !settings.watchTraffic { traffic.disable() }
         do {
             try persistSettings()
-            configureLoginItem()
             queueSettingsPush()
         } catch { errorMessage = error.localizedDescription }
     }
@@ -1252,7 +1254,10 @@ final class AppModel: ObservableObject {
     }
 
     private func bootstrap() async {
-        configureLoginItem()
+        let wanted = settings.launchAtLogin
+        loginWarning = configureLoginItem(wanted)
+        if wanted != settings.launchAtLogin { try? persistSettings() }
+        errorMessage = loginWarning
         startPolling()
         watchUpdates()
         // A component installed by an earlier run already answers, and polling
@@ -1388,7 +1393,7 @@ final class AppModel: ObservableObject {
         do {
             let current = settings
             status = try await client.request(.updateRules, payload: current, as: RouterStatus.self)
-            errorMessage = nil
+            if errorMessage != loginWarning { errorMessage = nil }
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -1504,15 +1509,26 @@ final class AppModel: ObservableObject {
                         componentFix = nil
                         dropMissingVPNs(latest.connections)
                         await syncConfiguration()
-                        if syncedToDaemon { resumeAfterUpdate() }
+                        if syncedToDaemon {
+                            if serviceLost {
+                                serviceLost = false
+                                notify("Связь со службой восстановлена", status.summary(settings))
+                            }
+                            previousStatus = status
+                            resumeAfterUpdate()
+                        }
                     } else {
                         notifyTransitions(from: previousStatus, to: latest)
-                        previousStatus = latest
+                        if latest.protection != .starting { previousStatus = latest }
                         status = latest
                         traffic.follow(latest, directions: settings.activeDirections, recording: settings.watchTraffic)
                     }
                     observeCheckPath()
                 } catch {
+                    if syncedToDaemon && !installingUpdate && !serviceLost {
+                        serviceLost = true
+                        notify("Служба недоступна", "Не удалось проверить состояние VPN.")
+                    }
                     syncedToDaemon = false
                     traffic.stop()
                     finishInitialLoad()
@@ -1532,6 +1548,14 @@ final class AppModel: ObservableObject {
         // per tunnel phase used to post five for a single «Включить».
         #if MIHOMO_UNIFIED
         guard let old, new.shouldNotify(after: old) else { return }
+        if new.mihomoResult == "blocked" {
+            notify("Трафик заблокирован", new.summary(settings))
+            return
+        }
+        if new.protection == .protected, old.mihomoResult == "blocked" {
+            notify("Доступ восстановлен", new.summary(settings))
+            return
+        }
         if new.protection == .protected, new.tunnels.isEmpty { return }
         #else
         guard let old, old.protection != new.protection, new.protection != .starting else { return }
@@ -1551,15 +1575,34 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func configureLoginItem() {
-        // The demo's settings are made up and never saved: neither is the real login item touched.
-        guard isInApplications, !XPCClient.isDemo else { return }
+    private var loginWarning: String?
+
+    @discardableResult
+    func setLoginItem(_ enabled: Bool) -> String? {
+        loginWarning = configureLoginItem(enabled)
+        errorMessage = loginWarning
+        updateGeneralSettings()
+        return loginWarning
+    }
+
+    private func configureLoginItem(_ enabled: Bool) -> String? {
+        if XPCClient.isDemo { settings.launchAtLogin = enabled; return nil }
+        guard isInApplications else {
+            settings.launchAtLogin = false
+            return enabled ? "Для автозапуска перенесите Коммутатор в «Программы»." : nil
+        }
+        let service = SMAppService.mainApp
+        var failure: String?
         do {
-            let service = SMAppService.mainApp
-            if settings.launchAtLogin, service.status == .notRegistered { try service.register() }
-            if settings.launchAtLogin, service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-            if !settings.launchAtLogin, service.status == .enabled { try service.unregister() }
-        } catch { errorMessage = "Автозапуск: \(error.localizedDescription)" }
+            if enabled && service.status == .notRegistered { try service.register() }
+            if !enabled && (service.status == .enabled || service.status == .requiresApproval) {
+                try service.unregister()
+            }
+        } catch { failure = error.localizedDescription }
+        let status = service.status
+        if enabled && status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        return settings.confirmLoginItem(requested: enabled, registered: status == .enabled,
+                                         needsApproval: status == .requiresApproval, failure: failure)
     }
 
     private func persistSettings() throws {

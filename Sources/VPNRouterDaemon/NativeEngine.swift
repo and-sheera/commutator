@@ -108,6 +108,8 @@ final class MihomoPoolReservation: @unchecked Sendable {
     private let file: URL
     private let cache: URL
     private var lanes: [(Set<String>, String)] = []
+    private var exits: [String?] = []
+    private var permits: [String: UUID] = [:]
     private var next = 0
     private var wrapped = false
     private var stopped = false
@@ -201,9 +203,33 @@ final class MihomoPoolReservation: @unchecked Sendable {
         return true
     }
 
-    func configure(_ rules: [(Set<String>, String)]) {
+    func configure(_ rules: [(Set<String>, String)], exits: [String?]) {
         lock.lock(); defer { lock.unlock() }
         lanes = rules
+        self.exits = exits
+        permits.removeAll()
+    }
+
+    // Only the confirmed session can grant access. A rapid close/open must
+    // never make a response from the previous permission valid again.
+    func publishDNS(unavailable: Set<String>, paused: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard !paused, !stopped, lanes.count == exits.count else {
+            permits.removeAll()
+            return
+        }
+        for case let exit? in exits where exit != "REJECT" {
+            if unavailable.contains(exit) { permits[exit] = nil }
+            else if permits[exit] == nil { permits[exit] = UUID() }
+        }
+    }
+
+    func permit(_ name: String) -> UUID? {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, !invalidPool, !needsProof, let index = lane(name),
+              lanes[index].1 != "blocked", exits.indices.contains(index),
+              let exit = exits[index] else { return nil }
+        return permits[exit]
     }
 
     func updateWork(_ domains: Set<String>) {
@@ -211,16 +237,21 @@ final class MihomoPoolReservation: @unchecked Sendable {
         if !lanes.isEmpty { lanes[0].0 = domains }
     }
 
-    private func role(_ name: String) -> String? {
-        for (domains, role) in lanes.dropLast() {
+    private func lane(_ name: String) -> Int? {
+        for (index, row) in lanes.dropLast().enumerated() {
+            let domains = row.0
             var suffix = name[...]
             while !suffix.isEmpty {
-                if domains.contains(String(suffix)) { return role }
+                if domains.contains(String(suffix)) { return index }
                 guard let dot = suffix.firstIndex(of: ".") else { break }
                 suffix = suffix[suffix.index(after: dot)...]
             }
         }
-        return lanes.last?.1
+        return lanes.indices.last
+    }
+
+    private func role(_ name: String) -> String? {
+        lane(name).map { lanes[$0].1 }
     }
 
     var active: Bool {
@@ -251,6 +282,13 @@ final class MihomoPoolReservation: @unchecked Sendable {
         wrapped = step.wrapped
         inFlight = marker
         return step.marker
+    }
+
+    // A withdrawn request may have advanced the cursor with a marker.
+    // Preserve that advance but do not allocate another address for it.
+    func cancelUnsent() {
+        lock.lock(); defer { lock.unlock() }
+        inFlight = false
     }
 
     func invalidate() {

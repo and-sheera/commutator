@@ -128,8 +128,23 @@ struct MihomoControl: Sendable {
                 let host: String?
                 let destinationIP: String?
                 let remoteDestination: String?
+                let network: String?
+                let sourceIP: String?
+                let sourcePort: Port?
+                let destinationPort: Port?
+
+                // Controller releases encode ports as numbers or decimal strings.
+                struct Port: Decodable {
+                    let value: UInt16?
+                    init(from decoder: Decoder) throws {
+                        let data = try decoder.singleValueContainer()
+                        if let number = try? data.decode(UInt16.self) { value = number }
+                        else { value = UInt16((try? data.decode(String.self)) ?? "") }
+                    }
+                }
             }
             let metadata: Metadata?
+            let rule: String?
             let id: UUID
             let chains: [String]
             let download: Int64
@@ -270,6 +285,87 @@ struct MihomoWake {
     }
 }
 
+// Match the exact ordered plan, including pushed networks and unavailable
+// directions. Do not retain profile source, credentials or tracker history.
+struct MihomoTrafficPolicy: Sendable {
+    private struct Row: Sendable {
+        let label: String
+        let exit: String?
+        var domains: Set<String>
+        var networks: Set<CIDR>
+    }
+    private var rows = [Row]()
+    private var labels = [String: String]()
+
+    init() {}
+
+    init(lanes: [MihomoLane], exits: [String?], names: [String]) {
+        guard lanes.count == exits.count, lanes.count == names.count else { return }
+        for (i, lane) in lanes.enumerated() {
+            let exit = exits[i]
+            let name = names[i]
+            rows.append(Row(label: name, exit: exit,
+                            domains: Set(lane.domains.map { $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }),
+                            networks: Set(lane.networks.compactMap { CIDR($0) })))
+            guard let exit, exit != "REJECT" else { continue }
+            if let previous = labels[exit], previous != name { labels[exit] = "Общий выход" }
+            else { labels[exit] = name }
+        }
+    }
+
+    mutating func updateWork(_ work: MihomoWorkRules) {
+        guard !rows.isEmpty else { return }
+        rows[0].domains = work.domains
+        rows[0].networks = work.networks
+    }
+
+    func sample(_ snapshot: MihomoControl.Flows) -> [EngineFlow] {
+        var result = [EngineFlow]()
+        for flow in snapshot.connections ?? [] {
+            guard let meta = flow.metadata, meta.type?.lowercased() == "tun",
+                  let network = meta.network?.lowercased(), ["tcp", "udp"].contains(network),
+                  let port = meta.destinationPort?.value, port > 0 else { continue }
+            let host = meta.host.flatMap(RuleSet.normalizeDomain) ?? ""
+            // remoteDestination can be the proxy itself. It is not evidence
+            // of a match against a destination CIDR.
+            let destination = meta.destinationIP ?? ""
+            let target = IPAddress(destination).flatMap { ip -> IPAddress? in
+                guard ip.family == .v4, !EngineFlow.isFake(destination),
+                      let first = ip.bytes.first, first > 0, first < 224, first != 127 else { return nil }
+                return ip
+            }
+            let expected = rows.first { row in
+                row.domains.contains { host == $0 || host.hasSuffix("." + $0) } ||
+                    target.map { ip in row.networks.contains { $0.contains(ip) } } == true
+            } ?? rows.last
+            let keys = Set(flow.chains.map { $0.hasPrefix("guard-") ? String($0.dropFirst(6)) : $0 }
+                .filter { labels[$0] != nil })
+            let actual = keys.count == 1 ? keys.first : nil
+            let via = actual.flatMap { labels[$0] } ?? "Выход не подтверждён"
+            var planned = expected?.label ?? ""
+            if target == nil { planned = host.isEmpty ? "" : planned + " (только домен)" }
+            let mismatch = target != nil && actual != nil && via != "Общий выход" &&
+                !planned.isEmpty && expected?.exit != actual
+            let rule: String
+            switch flow.rule {
+            case "DomainSuffix": rule = "Домен"
+            case "IPCIDR": rule = "Сеть"
+            case "Match": rule = "Остальной трафик"
+            default: rule = "Правило движка"
+            }
+            var source = ""
+            if let ip = meta.sourceIP, let local = meta.sourcePort?.value, local > 0 {
+                source = "\(ip):\(local)"
+            }
+            result.append(EngineFlow(id: flow.id, network: network, source: source,
+                                     address: target?.description ?? "", port: String(port), name: host,
+                                     via: via, planned: planned, rule: rule, mismatch: mismatch))
+            if result.count == 1000 { break }
+        }
+        return result
+    }
+}
+
 struct MihomoSession {
     let control: MihomoControl
     let device: String
@@ -288,6 +384,7 @@ struct MihomoSession {
     let probe: String
     var engineEndpoints = Set<String>()
     var monitor = MihomoCounters()
+    var trafficPolicy = MihomoTrafficPolicy()
     var transport = [String: MihomoHistory]()
     var retryDNS = [String: Date]()
     var scheduledDNS = [String: MihomoDNSRound]()

@@ -205,6 +205,7 @@ final class DNSProxy: @unchecked Sendable {
     private struct Allocation: Sendable {
         let query: Data
         let name: String
+        let permit: UUID
         let expiry: DispatchTime
         let complete: @Sendable (Data) -> Void
     }
@@ -212,19 +213,20 @@ final class DNSProxy: @unchecked Sendable {
 
     private func enqueue(_ query: Data, name: String, complete: @escaping @Sendable (Data) -> Void) -> Bool {
         guard let question = try? DNSMessage.question(of: query), question.type == 1 else { return false }
-        guard pool?.active == true, allocations.count < 256, !name.hasSuffix(".commutator.test"),
+        guard let permit = pool?.permit(name), allocations.count < 256, !name.hasSuffix(".commutator.test"),
               !name.contains("\\"), name != "key-offset-fake-ip", name != "key-cycle-fake-ip" else {
             complete(DNSMessage.serverFailure(for: query))
             return true
         }
-        allocations.append(Allocation(query: query, name: name, expiry: .now() + Self.perServerTimeout, complete: complete))
+        allocations.append(Allocation(query: query, name: name, permit: permit, expiry: .now() + Self.perServerTimeout, complete: complete))
         if allocations.count == 1 { nextAllocation() }
         return true
     }
 
     private func nextAllocation() {
         guard let item = allocations.first else { return }
-        guard DispatchTime.now() < item.expiry, let (role, marker) = pool?.begin(item.name) else {
+        guard DispatchTime.now() < item.expiry, pool?.permit(item.name) == item.permit,
+              let (role, marker) = pool?.begin(item.name) else {
             finishAllocation(nil)
             return
         }
@@ -259,6 +261,11 @@ final class DNSProxy: @unchecked Sendable {
                 self.finishAllocation(nil)
                 return
             }
+            guard self.pool?.permit(item.name) == item.permit else {
+                if marker { self.pool?.cancelUnsent() }
+                self.finishAllocation(nil)
+                return
+            }
             if marker { self.allocate(item, role: role, marker: skip, remaining: remaining - 1) }
             else { self.finishAllocation(data) }
         }
@@ -266,6 +273,14 @@ final class DNSProxy: @unchecked Sendable {
             switch state {
             case .ready:
                 guard let self else { finish(nil); return }
+                guard self.pool?.permit(item.name) == item.permit else {
+                    guard once.claim() else { return }
+                    upstream.stateUpdateHandler = nil
+                    upstream.cancel()
+                    self.pool?.cancelUnsent()
+                    self.finishAllocation(nil)
+                    return
+                }
                 upstream.send(content: Self.framed(request), completion: .contentProcessed { error in
                     guard error == nil else { finish(nil); return }
                     self.receiveExactly(2, from: upstream) { header in
@@ -327,6 +342,9 @@ final class DNSProxy: @unchecked Sendable {
     /// exhausted, so a dead first server costs one timeout instead of the class.
     private func startUDPForward(_ query: Data, name: String, servers: ArraySlice<String>, client: NWConnection) {
         guard let server = servers.first else { failUDP(query, to: client); return }
+        #if MIHOMO_UNIFIED
+        guard let permit = pool?.permit(name) else { failUDP(query, to: client); return }
+        #endif
         #if SINGBOX_NATIVE
         guard upstreams.servers(for: name).contains(server) else { failUDP(query, to: client); return }
         #endif
@@ -342,12 +360,22 @@ final class DNSProxy: @unchecked Sendable {
             guard let self, let client else { return }
             switch state {
             case .ready:
+                #if MIHOMO_UNIFIED
+                guard self.pool?.permit(name) == permit else { next(); return }
+                #endif
                 connection.send(content: query, completion: .contentProcessed { error in
                     guard error == nil else { next(); return }
                     connection.receiveMessage { response, _, _, _ in
                         // Only a reply to this very query: another may be forged.
                         guard let response, let parsed = try? DNSMessage.parse(response, answering: query), once.claim()
                         else { next(); return }
+                        #if MIHOMO_UNIFIED
+                        guard self.pool?.permit(name) == permit else {
+                            self.failUDP(query, to: client)
+                            connection.cancel()
+                            return
+                        }
+                        #endif
                         guard self.validReply(parsed) else {
                             self.failUDP(query, to: client)
                             connection.cancel()
@@ -426,6 +454,9 @@ final class DNSProxy: @unchecked Sendable {
 
     private func startTCPForward(_ query: Data, name: String, servers: ArraySlice<String>, client: NWConnection) {
         guard let server = servers.first else { failTCP(query, to: client); return }
+        #if MIHOMO_UNIFIED
+        guard let permit = pool?.permit(name) else { failTCP(query, to: client); return }
+        #endif
         #if SINGBOX_NATIVE
         guard upstreams.servers(for: name).contains(server) else { failTCP(query, to: client); return }
         #endif
@@ -444,6 +475,9 @@ final class DNSProxy: @unchecked Sendable {
                 if case .cancelled = state { next() }
                 return
             }
+            #if MIHOMO_UNIFIED
+            guard self.pool?.permit(name) == permit else { next(); return }
+            #endif
             upstream.send(content: Self.framed(query), completion: .contentProcessed { error in
                 guard error == nil else { next(); return }
                 self.receiveExactly(2, from: upstream) { header in
@@ -453,6 +487,13 @@ final class DNSProxy: @unchecked Sendable {
                     self.receiveExactly(size, from: upstream) { response in
                         guard let response, let parsed = try? DNSMessage.parse(response, answering: query), once.claim()
                         else { next(); return }
+                        #if MIHOMO_UNIFIED
+                        guard self.pool?.permit(name) == permit else {
+                            self.failTCP(query, to: client)
+                            upstream.cancel()
+                            return
+                        }
+                        #endif
                         guard self.validReply(parsed) else {
                             self.failTCP(query, to: client)
                             upstream.cancel()

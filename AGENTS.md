@@ -20,6 +20,8 @@
 
 На Mac проверяйте ожидание CONNECTED и обязательного DNS в `macPolicyWaitsForConnectedAndKeepsRequiredDNS`, общий срок TXT в `macOverlappingDNSProbesShareOneDeadline`, подтверждение после сна в `macOpenVPNNeedsNewEvidenceAfterEveryWake` и восстановление собственного /32 в `macOnlyRestoresOwnedPinsAfterWithdrawal`. На стенде воспроизведите сон между PUSH и CONNECTED и потерю маршрута utun по [инструкции](docs/macos-build.md).
 
+Для macOS с Mihomo проверяйте отзыв разрешений клиентского DNS, общую блокировку, переходный щит, подтверждение автозапуска и сравнение выходов по [сценариям сверки с Windows](docs/macos-build.md#сверка-с-windows). Запись соединений включается отдельно от мониторинга. Имена и адреса из списка соединений не должны попадать в отчёт.
+
 При изменении переключателей macOS проверяйте `macIndependentSwitchesKeepTheirPolicy`, `macSwitchesExcludeSleepAndIgnoreStaleDNS`, `macOpeningAndManualRemovalAreNotOutages`, `macEngineAcceptsGeneratedPlan`, `darwin_idle_requires_explicit_denial_and_preserves_the_direct_list` и `mac_manual_switches_share_the_overview_and_menu_status`. Для отдельного OpenVPN сохраняйте блокировку рабочих правил до свежего PUSH. Для выключенного настроенного «Личного» сохраняйте отказ остального трафика и DNS. Изменение utun или DNS требует защищённой замены плана. Проверяйте PID, PF и пакеты на отдельном Mac.
 
 Для пакета macOS с Mihomo используйте [инструкцию сборки](docs/macos-build.md) и make installer-mihomo. Проверьте фиксированный порядок, подтверждение селекторов через закрытый Unix-сокет, события сна, сохранение PF при отказе и реакцию на запоздалый результат DNS. Сборка на Windows не подтверждает работу macOS.

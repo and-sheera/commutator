@@ -275,7 +275,7 @@ struct TrafficOwner: Sendable {
     var isSystem: Bool { path.map { $0.hasPrefix("/System/") || $0.hasPrefix("/usr/") } ?? false }
 }
 
-struct TrafficEntry: Identifiable {
+struct TrafficEntry: Identifiable, Sendable {
     /// The daemon's DNS answer names the site; a PTR name only names the
     /// address's owner.
     enum NameSource { case dns, reverse }
@@ -291,11 +291,12 @@ struct TrafficEntry: Identifiable {
     var name: String?
     var nameSource: NameSource?
     var early: Early?
+    var engine: EngineFlow?
+    var fake = ""
 }
 
-/// Every outbound connection with the interface the kernel reports for it,
-/// read from `nettop`, which ships with every macOS. Kept in memory, newest
-/// first, and capped, so it never grows past what is worth scrolling.
+/// The shared TUN does not identify a lane. Use the controller's chains
+/// for Mihomo and nettop for owners. Keep the interface view for older daemons.
 @MainActor
 final class TrafficMonitor: ObservableObject {
     @Published private(set) var entries: [TrafficEntry] = []
@@ -311,12 +312,26 @@ final class TrafficMonitor: ObservableObject {
     private var ready = false
     private var firstSample = true
 
-    init(lookup: @escaping @Sendable ([String]) async -> [String: String]) { self.lookup = lookup }
+    private let engine: @Sendable () async -> [EngineFlow]?
+    private var usingEngine = false
+
+    init(lookup: @escaping @Sendable ([String]) async -> [String: String],
+         engine: @escaping @Sendable () async -> [EngineFlow]?) {
+        self.lookup = lookup
+        self.engine = engine
+    }
 
     /// Records while routing is on, since only then is «через что» a question,
     /// and the user has switched recording on.
     func follow(_ status: RouterStatus, directions: [Direction], recording: Bool) {
-        guard recording && status.desiredEnabled else { stop(); return }
+        guard recording else { disable(); return }
+        guard status.desiredEnabled else { stop(); return }
+        if usingEngine != (status.mihomoResult != nil) {
+            stop()
+            usingEngine = status.mihomoResult != nil
+        }
+        // A shared utun cannot refine an engine-reported exit.
+        if usingEngine { start(); return }
         // Remembered rather than replaced: a poll that lands mid-reconnect has
         // no interface name, and forgetting ours then labelled our own flows
         // as some other program's tunnel.
@@ -336,8 +351,14 @@ final class TrafficMonitor: ObservableObject {
         start()
     }
 
+    func disable() {
+        stop()
+        if !entries.isEmpty || !reverse.isEmpty || !pendingNames.isEmpty { clear() }
+    }
+
     func clear() {
         discardPending()
+        reverse.removeAll()
         entries.removeAll()
     }
 
@@ -356,7 +377,9 @@ final class TrafficMonitor: ObservableObject {
         // burns ~140% CPU, while a snapshot takes 0.07 s.
         // ponytail: a connection shorter than the interval can fall between
         // snapshots; shorten the sleep if that starts to matter.
+        let readEngine: (@Sendable () async -> [EngineFlow]?)? = usingEngine ? engine : nil
         poller = Task.detached { [weak self] in
+            var previous = Set<UUID>()
             var lastSeen: [String: Date] = [:]
             while !Task.isCancelled {
                 guard let generation = await self?.generation, !Task.isCancelled else { return }
@@ -366,12 +389,14 @@ final class TrafficMonitor: ObservableObject {
                 let pipe = Pipe()
                 process.standardOutput = pipe
                 process.standardError = FileHandle.nullDevice
-                guard (try? process.run()) != nil else { return }
+                let launched = (try? process.run()) != nil
+                if !launched { pipe.fileHandleForWriting.closeFile() }
                 let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                process.waitUntilExit()
+                if launched { process.waitUntilExit() }
                 guard !Task.isCancelled else { return }
                 var owner = TrafficOwner(app: "?", process: "?", pid: 0)
                 var batch: [(TrafficOwner, ObservedFlow)] = []
+                var sockets = [String: [(TrafficOwner, ObservedFlow)]]()
                 let now = Date()
                 for line in output.components(separatedBy: "\n") {
                     if let row = ObservedFlow.process(line) {
@@ -379,6 +404,15 @@ final class TrafficMonitor: ObservableObject {
                         continue
                     }
                     guard let flow = ObservedFlow.parse(line) else { continue }
+                    if readEngine != nil {
+                        // Only attribute a TCP flow when the local endpoint is unique.
+                        if flow.proto == "tcp", let space = line.firstIndex(of: " "),
+                           let end = line.firstIndex(of: "<"), space < end {
+                            let local = line[line.index(after: space)..<end]
+                            sockets["\(local)|\(flow.port)", default: []].append((owner, flow))
+                        }
+                        continue
+                    }
                     let key = "\(owner.pid)|\(flow.proto)|\(flow.address)|\(flow.port)|\(flow.interface)"
                     // A long-lived connection is in every sample; it is news the first
                     // time, and again only after five quiet minutes.
@@ -388,10 +422,34 @@ final class TrafficMonitor: ObservableObject {
                     batch.append((owner, flow))
                 }
                 if lastSeen.count > 10_000 { lastSeen = lastSeen.filter { now.timeIntervalSince($0.value) < 300 } }
-                if !batch.isEmpty { await self?.record(batch, generation: generation) }
+                if let readEngine {
+                    if let sample = await readEngine(), !Task.isCancelled {
+                        var fresh = [TrafficEntry]()
+                        for row in sample where !previous.contains(row.id) {
+                            let candidates = sockets["\(row.source)|\(row.port)"] ?? []
+                            let match = row.network == "tcp" && candidates.count == 1 ? candidates.first : nil
+                            let owner = match?.0 ?? TrafficOwner(app: "Неизвестно", process: "", pid: 0)
+                            let raw = match?.1.address ?? ""
+                            let flow = ObservedFlow(proto: row.network, address: row.address, port: row.port,
+                                                    interface: match?.1.interface ?? "")
+                            fresh.append(TrafficEntry(time: now, owner: owner, flow: flow, via: row.via,
+                                                      name: row.name.isEmpty ? nil : row.name, engine: row,
+                                                      fake: EngineFlow.isFake(raw) ? raw : ""))
+                        }
+                        if await self?.recordEngine(fresh, generation: generation) == true {
+                            previous = Set(sample.map(\.id))
+                        }
+                    }
+                } else if !batch.isEmpty { await self?.record(batch, generation: generation) }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+    }
+
+    private func recordEngine(_ fresh: [TrafficEntry], generation: UInt64) -> Bool {
+        guard generation == self.generation, poller != nil else { return false }
+        if !fresh.isEmpty { entries = Array((fresh + entries).prefix(limit)) }
+        return true
     }
 
     func stop() {

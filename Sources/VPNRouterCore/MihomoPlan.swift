@@ -142,6 +142,14 @@ extension RouterStatus {
     /// An opening is not an outage. A removed outage is not a recovery.
     public func shouldNotify(after old: Self) -> Bool {
         guard protection != .starting, recoveringAfterSleep != true else { return false }
+        // PF may withdraw the entire session while individual tunnels
+        // still report connected. This event is independent of lane loss.
+        if mihomoResult == "blocked" {
+            return old.mihomoResult != "blocked" || old.recoveringAfterSleep == true
+        }
+        if old.mihomoResult == "blocked", old.recoveringAfterSleep != true {
+            return true
+        }
         let failed = Set(tunnels.filter { $0.value.phase != .connected && $0.value.opening != true && $0.value.confirmingAfterWake != true }.keys)
         let previous = Set(old.tunnels.filter { $0.value.phase != .connected && $0.value.opening != true && $0.value.confirmingAfterWake != true }.keys)
         if protection == .degraded {

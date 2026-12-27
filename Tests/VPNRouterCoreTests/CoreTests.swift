@@ -8,6 +8,116 @@ import Testing
 private let work = UUID(), direct = UUID(), ai = UUID()
 
 #if MIHOMO_UNIFIED
+@Test func macClientDNSWithdrawsOnlyTheChangedExit() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let pool = try MihomoPoolReservation(boot: UUID(), file: dir.appendingPathComponent("pool.json"),
+                                         cache: dir.appendingPathComponent("cache.db"))
+    pool.configure([(["corp.test"], "work"), (["public.test"], "direct"), ([], "personal")],
+                   exits: ["lane-0", "lane-1", "lane-2"])
+    #expect(pool.permit("corp.test") == nil)
+    pool.publishDNS(unavailable: [], paused: false)
+    let work = try #require(pool.permit("x.corp.test"))
+    let personal = try #require(pool.permit("other.test"))
+    let direct = try #require(pool.permit("public.test"))
+    let (role, skip) = try #require(pool.begin("x.corp.test"))
+    #expect(!skip)
+    pool.publishDNS(unavailable: ["lane-0"], paused: false)
+    #expect(pool.permit("x.corp.test") == nil)
+    #expect(pool.permit("public.test") == direct)
+    #expect(pool.permit("other.test") == personal)
+    pool.publishDNS(unavailable: ["lane-2"], paused: false)
+    // An in-flight lookup must advance the cursor even though the reply
+    // must not reach the client after the fast off/on cycle.
+    #expect(pool.accept("198.18.0.4", name: "x.corp.test", selected: role, marker: false) != nil)
+    #expect(pool.permit("x.corp.test") != work)
+    #expect(pool.permit("other.test") == nil)
+    #expect(!pool.needsReplacement)
+    pool.publishDNS(unavailable: [], paused: false)
+    #expect(pool.permit("other.test") != personal)
+    let (_, marker) = try #require(pool.begin("public.test"))
+    #expect(marker)
+    pool.publishDNS(unavailable: [], paused: true)
+    #expect(pool.permit("public.test") == nil)
+    #expect(pool.accept("198.18.0.5", name: "public.test", selected: "direct", marker: true) == false)
+    pool.cancelUnsent()
+    pool.publishDNS(unavailable: [], paused: false)
+    #expect(pool.permit("public.test") != direct)
+    #expect(pool.begin("public.test")?.1 == false)
+    pool.stop()
+    #expect(pool.permit("public.test") == nil)
+}
+
+@Test func macDesktopShowsPendingPowerAndGlobalDenial() {
+    var off = RouterStatus()
+    off.mihomoResult = "off"
+    #expect(off.desktopState(pending: true).phase == "starting")
+    #expect(off.desktopState(pending: true).result == "waiting")
+    var ready = RouterStatus(protection: .protected, tunnels: [work: .init(phase: .connected)], desiredEnabled: true)
+    ready.mihomoResult = "active"
+    #expect(ready.desktopState(pending: false).phase == "stopping")
+    #expect(ready.desktopState(pending: false).result == "stopping")
+    #expect(ready.desktopState(pending: nil).result == "active")
+    var denied = ready
+    denied.protection = .degraded
+    denied.mihomoResult = "blocked"
+    #expect(denied.desktopState(pending: false).result == "blocked")
+    #expect(denied.shouldNotify(after: ready))
+    #expect(!denied.shouldNotify(after: denied))
+    #expect(ready.shouldNotify(after: denied))
+    denied.recoveringAfterSleep = true
+    #expect(!denied.shouldNotify(after: ready))
+    #expect(!ready.shouldNotify(after: denied))
+}
+
+@Test func macLoginSettingRequiresSystemConfirmation() {
+    var settings = RouterSettings()
+    let failure = settings.confirmLoginItem(requested: true, registered: false, needsApproval: false, failure: "отказ")
+    #expect(failure?.contains("отказ") == true && !settings.launchAtLogin)
+    let pending = settings.confirmLoginItem(requested: true, registered: false, needsApproval: true)
+    #expect(pending != nil && !settings.launchAtLogin)
+    let success = settings.confirmLoginItem(requested: true, registered: true, needsApproval: false)
+    #expect(success == nil && settings.launchAtLogin)
+    let removal = settings.confirmLoginItem(requested: false, registered: true, needsApproval: false)
+    #expect(removal != nil && settings.launchAtLogin)
+}
+
+@Test func macTrafficComparesKnownTunDestinationsAndLiveWorkRules() throws {
+    var work = MihomoLane(domains: ["corp.test"], networks: ["10.0.0.0/8"], dns: [])
+    work.kind = "openvpn_adapter"
+    let direct = MihomoLane(domains: ["public.test"], networks: [], dns: [])
+    let rest = MihomoLane(domains: [], networks: [], dns: [])
+    let exits: [String?] = ["lane-0", "lane-1", "lane-2"]
+    let labels = ["Работа", "Напрямую", "Личный"]
+    var policy = MihomoTrafficPolicy(lanes: [work, direct, rest], exits: exits, names: labels)
+    func snapshot(_ destination: String, _ chain: [String], kind: String = "Tun") throws -> MihomoControl.Flows {
+        let metadata: [String: Any] = ["network": "tcp", "type": kind, "host": "public.test",
+                                      "destinationIP": destination, "remoteDestination": "10.0.0.2",
+                                      "sourceIP": "192.0.2.1", "sourcePort": "4000", "destinationPort": 443]
+        let flow: [String: Any] = ["id": UUID().uuidString, "metadata": metadata, "chains": chain,
+                                   "upload": 0, "download": 0, "rule": "DomainSuffix"]
+        let data = try JSONSerialization.data(withJSONObject: ["connections": [flow]])
+        return try JSONDecoder().decode(MihomoControl.Flows.self, from: data)
+    }
+    let observed = try snapshot("10.2.3.4", ["lane-1", "guard-lane-1"])
+    let row = try #require(policy.sample(observed).first)
+    #expect(row.mismatch && row.planned == "Работа" && row.via == "Напрямую")
+    #expect(row.source == "192.0.2.1:4000" && row.port == "443")
+    let fake = try snapshot("198.18.0.4", ["lane-2"])
+    #expect(policy.sample(fake).first?.mismatch == false)
+    let ambiguous = try snapshot("10.2.3.4", ["lane-1", "lane-2"])
+    #expect(policy.sample(ambiguous).first?.mismatch == false)
+    let inner = try snapshot("10.2.3.4", ["lane-2"], kind: "Inner")
+    #expect(policy.sample(inner).isEmpty)
+    work.networks = []
+    policy.updateWork(try MihomoWorkRules(work))
+    #expect(policy.sample(observed).first?.mismatch == false)
+    let shared = MihomoTrafficPolicy(lanes: [work, direct, rest], exits: ["lane-0", "lane-1", "lane-0"], names: labels)
+    let both = try snapshot("10.2.3.4", ["lane-0"])
+    #expect(shared.sample(both).first?.mismatch == false)
+}
+
 @Test func macMihomoRestoresOnlyCleanCache() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -21,7 +131,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     let rules: [(Set<String>, String)] = [(["work.test"], "work"), (["public.test"], "direct"), ([], "personal")]
     for i in 0..<80 {
         let pool = try openPool()
-        pool.configure(rules)
+        pool.configure(rules, exits: ["lane-0", "DIRECT", "lane-2"])
         #expect(pool.start == 0)
         if i > 0 {
             #expect(!pool.verifyResume("198.18.0.3"))
@@ -38,7 +148,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     try Data(repeating: 2, count: 4096).write(to: cache)
     let replaced = try openPool()
     #expect(replaced.start == 0 && !replaced.restoring)
-    replaced.configure(rules)
+    replaced.configure(rules, exits: ["lane-0", "DIRECT", "lane-2"])
     let (direct, skip) = try #require(replaced.begin("public.test"))
     #expect(direct == "direct" && skip)
     #expect(replaced.accept("198.18.0.4", name: "public.test", selected: direct, marker: true) == true)
@@ -51,7 +161,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     try replaced.saveAfterCleanExit()
     let fresh = try openPool()
     #expect(!fresh.restoring && fresh.start == 0)
-    fresh.configure(rules)
+    fresh.configure(rules, exits: ["lane-0", "DIRECT", "lane-2"])
     #expect(fresh.begin("app.public.test")?.0 == "direct")
     fresh.updateWork(["public.test"])
     #expect(fresh.accept("198.18.0.4", name: "app.public.test", selected: "direct", marker: true) == nil)

@@ -17,7 +17,16 @@ actor RouterCoordinator {
     private var mihomo: Process?
     private var engineID = UUID()
     private var mihomoPool: MihomoPoolReservation?
-    private var session: MihomoSession?
+    private var session: MihomoSession? {
+        didSet {
+            if let session { publishDNS(session) }
+            else { mihomoPool?.publishDNS(unavailable: [], paused: true) }
+        }
+    }
+
+    private func publishDNS(_ live: MihomoSession) {
+        mihomoPool?.publishDNS(unavailable: live.unavailable, paused: live.paused || live.needsNewPlan)
+    }
     private var wakeTime: Date?
     private var sleeping = false
     // The supervisor echoes a unique process token. Queued PUSH/CONNECTED from a stopped
@@ -228,6 +237,23 @@ actor RouterCoordinator {
             case .getLog:
                 let cursor: Int = try decodePayload(request)
                 return try response(TunnelLog.shared.lines(after: cursor))
+            case .getTraffic:
+                #if MIHOMO_UNIFIED
+                if settings.watchTraffic, let live = session, !live.paused {
+                    let instance = engineID
+                    let api = live.control
+                    let policy = live.trafficPolicy
+                    // A slow controller must not delay revocation on the coordinator.
+                    let rows = await Task.detached {
+                        guard let snapshot = try? api.flows() else { return [EngineFlow]() }
+                        return policy.sample(snapshot)
+                    }.value
+                    if settings.watchTraffic, instance == engineID, session?.paused == false {
+                        return try response(rows)
+                    }
+                }
+                #endif
+                return try response([EngineFlow]())
             case .lookupNames:
                 let addresses: [String] = try decodePayload(request)
                 return try response(addresses.reduce(into: [String: String]()) { $0[$1] = recentNames[$1] })
@@ -1808,6 +1834,7 @@ extension RouterCoordinator {
             // Withdraw before publishing any grants, including simultaneous changes.
             for (row, plan, lane) in switches where !row.enabled {
                 next.disable(lane)
+                publishDNS(next)
                 next.opening[plan.id] = nil
                 if plan.isOpenVPN { try publishMihomo(next) }
                 try next.control.select(lane, open: false)
@@ -2001,6 +2028,7 @@ extension RouterCoordinator {
               var live = session, live.gates[device] == "lane-0", let before = live.workRules else { throw failure }
         // Keep the transport alive. While two providers are replaced, no application
         // may reach a fallback under a mixture of the old and new policies.
+        mihomoPool?.publishDNS(unavailable: [], paused: true)
         try pf.applyMihomo(physical: network.physicalInterface, dns: [], endpoints: live.endpoints)
         filterHistory.add("замена правил OpenVPN")
         try live.control.select("lane-0", open: false)
@@ -2021,6 +2049,7 @@ extension RouterCoordinator {
             try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
         }
         live.workRules = after
+        live.trafficPolicy.updateWork(after)
         live.initialPush[id] = next
         if !live.paused { try verifyCapture(live) }
         try publishMihomo(live)
@@ -2045,6 +2074,7 @@ extension RouterCoordinator {
         if failed { live.opening[id] = nil }
         session = live
         if live.closed.insert(device).inserted {
+            publishDNS(live)
             // Withdraw packet access first. Keep the VPN transport and all other routes.
             try publishMihomo(live)
             try live.control.select(lane, open: false)
@@ -2324,7 +2354,6 @@ extension RouterCoordinator {
         control = api
         let cache = URL(fileURLWithPath: api.socket).deletingLastPathComponent().appendingPathComponent("cache.db")
         let pool = try MihomoPoolReservation(boot: boot, file: file, cache: cache)
-        pool.configure(roles)
         mihomoPool = pool
         let plan = try MihomoPlan.compile(lanes, physical: network.physicalInterface, device: device,
                                           generation: pool.start / 8, block: pool.start % 8, legacyOrder: pool.legacy,
@@ -2337,6 +2366,7 @@ extension RouterCoordinator {
         try routes.bindMihomo(Set(vpnDNS.keys), endpoints: endpoints, network: network)
         try pf.applyMihomo(physical: network.physicalInterface, dns: [], endpoints: endpoints, vpnDNS: vpnDNS)
         let gates = try plan.gates(for: lanes)
+        pool.configure(roles, exits: plan.exits)
         var names = [String: String]()
         var tunnelByLane = [String: String]()
         var order = [String]()
@@ -2408,6 +2438,7 @@ extension RouterCoordinator {
                                              vpnDNS: vpnDNS, gates: gates, checks: plan.checks, initialPush: pushed,
                                              workRules: workRules, laneNames: names, order: order, tunnelByLane: tunnelByLane, probe: probe)
                     live.engineEndpoints = Set(plan.servers)
+                    live.trafficPolicy = MihomoTrafficPolicy(lanes: lanes, exits: plan.exits, names: labels)
                     live.retryDNS = retry
                     if let previous {
                         live.wake = previous.wake
@@ -2547,6 +2578,7 @@ extension RouterCoordinator {
         guard var live = session, !live.paused else { return }
         do {
             live.paused = true
+            publishDNS(live)
             for id in Array(live.opening.keys) { live.opening[id]?.pause(at: ProcessInfo.processInfo.systemUptime) }
             live.scheduledDNS.removeAll()
             try publishMihomo(live)
@@ -2682,6 +2714,7 @@ extension RouterCoordinator {
     }
 
     private func failMihomo(_ network: NetworkSnapshot, error: RouterErrorInfo) {
+        mihomoPool?.publishDNS(unavailable: [], paused: true)
         try? pf.applyMihomo(physical: network.physicalInterface, dns: [])
         stopMihomo()
         for id in running.keys { tunnelStatus[id] = .init(phase: .error) }
