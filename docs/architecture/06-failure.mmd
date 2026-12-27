@@ -1,22 +1,24 @@
 flowchart TB
-  event["Работающий сеанс · обнаружен сбой"] --> type{"Что случилось?"}
-  type -->|Отказ службы, TUN или Mihomo| all["Общая блокировка WFP<br/>Закрыты все три пути"]
-  type -->|Потерян TAP| tap["Снять разрешение WFP<br/>для этого OpenVPN"]
-  type -->|Ошибка клиентского DNS| probe["Проверить DNS затронутого VPN<br/>TXT через тот же выход"]
-  probe --> late{"Нет ответа<br/>через 750 мс?"}
+  type("Что изменилось в работающем сеансе?")
+  type -->|Отказ службы, TUN или Mihomo| all["Общая блокировка WFP<br/>Закрыты все направления"]
+  type -->|Пользователь выключил VPN| manual["Сохранить запрет до включения"]
+  type -->|Потерян TAP| tap["Отозвать разрешение WFP<br/>этого OpenVPN"]
+  type -->|Ошибка DNS клиента| probe["Проверить DNS затронутого VPN<br/>TXT через тот же выход"]
+  probe --> late("Нет ответа через 750 мс?")
   late -->|Да| second["Второе имя TXT<br/>Общий срок обеих попыток · 2 с"]
-  late -->|Нет| valid{"Получен корректный<br/>ответ?"}
+  late -->|Нет| valid("Есть корректный ответ?")
   second --> valid
-  valid -->|Нет| fail["Закрыть путь этого VPN<br/>Повтор при готовности через 5 с"]
-  tap --> close["Группа VPN → REJECT<br/>Закрыть его потоки TCP и UDP"]
+  valid -->|Нет| fail["Отозвать доступ<br/>Повтор через 5 с, если путь готов"]
+  valid -->|Да| keep["Проверить актуальность пути<br/>Сохранить или вернуть доступ"]
+  manual --> close["Закрыть группу VPN и её DNS<br/>Завершить её TCP и UDP"]
+  tap --> close
   fail --> close
-  close --> other["Другие исправные выходы работают<br/>Правила закрытого VPN сохраняются"]
-  valid -->|Да| keep["Сохранить или вернуть доступ<br/>после проверки актуальности пути"]
-  class event,probe main
+  close --> other["Правила сохраняются<br/>Остальные исправные выходы работают"]
+  class type,probe main
   class all,fail,close stopPath
   class other,keep directPath
-  class tap,second guard
+  class tap,second,manual guard
   classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
   classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
-  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305
   classDef stopPath fill:#ffebea,stroke:#c94748,color:#882525
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305

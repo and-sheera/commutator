@@ -1,24 +1,24 @@
 flowchart TB
-  req["Домен, IP или сеть"] --> w{"1 · Работа включена<br/>и правило подходит?"}
-  w -->|Да| work["Работа · например mail.corp.ru<br/>по правилу corp.ru"]
-  w -->|Нет| d{"2 · Напрямую включено<br/>и правило подходит?"}
-  d -->|Да| direct["Напрямую · например news.ru<br/>по правилу .ru"]
-  d -->|Нет| p{"3 · Личный включён?"}
-  p -->|Да| personal["Личный · например video.example"]
-  p -->|Нет| bypass["Остальной трафик без VPN<br/>Выбор пользователя"]
-  direct --> net["Обычная сеть"]
-  work --> ready{"Выбранный VPN<br/>доступен?"}
+  req["Имя или IP назначения"] --> w("1 · Есть совпадение<br/>с правилом «Работы»?")
+  w -->|Да| work["Работа · отдельный OpenVPN<br/>Домены, сети и маршруты из PUSH"]
+  w -->|Нет| d("2 · Подходит активное<br/>правило «Напрямую»?")
+  d -->|Да| direct["Напрямую<br/>Обычная сеть"]
+  d -->|Нет| p("3 · У «Личного»<br/>есть профиль?")
+  p -->|Да| personal["Личный<br/>Остальной трафик"]
+  p -->|Нет| bypass["Без назначенного VPN<br/>Обычная сеть"]
+  work --> ready("VPN включён и доступ разрешён?")
   personal --> ready
-  ready -->|Да| go["Выйти через выбранный VPN"]
-  ready -->|Нет| block["Закрыть доступ<br/>Не переходить к следующему правилу"]
-  bypass --> net
+  ready -->|Да| go["Трафик и DNS через выбранный VPN"]
+  ready -->|Нет| block["Закрыть трафик и DNS<br/>Сохранить приоритет правила"]
   class work workPath
-  class direct,bypass,net directPath
+  class direct,bypass directPath
   class personal personalPath
   class block stopPath
   class req,go main
+  class ready guard
   classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
   classDef workPath fill:#e5f0ff,stroke:#2364b4,color:#123d75
-  classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
   classDef personalPath fill:#f2eaff,stroke:#8152b3,color:#512888
+  classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
   classDef stopPath fill:#ffebea,stroke:#c94748,color:#882525
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305

@@ -10,12 +10,12 @@ flowchart TB
   daemon --> plan
   vpn["OpenVPN · параметры PUSH<br/>Домены, сети и DNS"] --> plan
   plan --> process["Mihomo · обработка трафика<br/>DNS, TUN и выбор выхода"]
-  svc -.->|Группы VPN| control["Открыть или закрыть<br/>отдельную группу VPN"]
+  svc -.-> control["Открыть или закрыть<br/>отдельную группу VPN"]
   control -.-> process
-  daemon -.-> todo["Mac · тест<br/>Проверить отзыв доступа"]
+  daemon -.->|Unix-сокет| control
+  process <-->|Привязки FakeIP| cache["Локальный кеш Mihomo<br/>Закрытый каталог службы или демона"]
   class ui,svc,daemon,plan,process main
   class w,m,control guard
-  class todo target
+  class cache main
   classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
   classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305
-  classDef target fill:#fff6e2,stroke:#ac7122,stroke-dasharray:5 4,color:#70420a

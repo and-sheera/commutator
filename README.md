@@ -20,7 +20,7 @@
 
 <p align="center"><img src="Config/Screenshot.png" width="640" alt="«Обзор»: три направления и результаты проверки подключения к зарубежным и российским сайтам"></p>
 
-[Как Коммутатор выбирает путь к сайту](docs/architecture.md) · [Все схемы в одном HTML](docs/architecture.html) · [Общая схема Windows и Mac](docs/architecture/00-map.svg)
+[Как Коммутатор выбирает путь к сайту](docs/architecture.md) · [Переключить сценарий](docs/commutator.html) · [Все схемы в одном HTML](docs/architecture.html) · [Общая схема Windows и Mac](docs/architecture/00-map.svg)
 
 ### Переключатели в тестовой сборке для Mac
 

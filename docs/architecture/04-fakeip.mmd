@@ -1,14 +1,17 @@
 flowchart TB
   b["Браузер запрашивает два имени"] --> a["mail.corp.example"]
   b --> c["video.example"]
-  a --> f1["FakeIP · 198.18.0.10"]
-  c --> f2["FakeIP · 198.18.0.11"]
+  a --> f1["Адрес для «Работы»<br/>198.18.0.10"]
+  c --> f2["Адрес для «Личного»<br/>198.18.0.11"]
   f1 --> t1["TUN → mail.corp.example<br/>Совпало правило corp.example"]
   f2 --> t2["TUN → video.example<br/>Явного правила нет"]
   t1 --> w["Работа · OpenVPN<br/>DNS рабочего VPN"]
   t2 --> p["Личный · AmneziaWG<br/>DNS личного VPN"]
   w -->|Через рабочий VPN| host["Один реальный IP · 203.0.113.8<br/>Два разных соединения"]
   p -->|Через личный VPN| host
+  host --> note["Один IP назначения не определяет выход.<br/>Проверяем цепочку соединения в Mihomo"]
+  class note guard
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305
   class b,host main
   class a,f1,t1,w workPath
   class c,f2,t2,p personalPath

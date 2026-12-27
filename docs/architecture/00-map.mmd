@@ -3,7 +3,8 @@ flowchart TB
   ui -->|Именованный канал| win["Windows x64<br/>Системная служба"]
   ui -->|XPC| mac["macOS на Apple Silicon<br/>Системный демон"]
   win -.-> wfp["WFP · фильтры Windows<br/>Общий запрет и разрешения"]
-  wfp -.-> watch["Служба Windows следит за сеансом<br/>Сеть, адаптеры и DNS"]
+  win -.-> watch["Контроль сеанса<br/>Сеть, интерфейсы и DNS"]
+  mac -.-> watch
   watch -->|Отказ одного VPN| one["Закрыть его группу в Mihomo<br/>Завершить её TCP и UDP"]
   watch -->|Потеря общего TUN| all["Закрыть все направления<br/>до восстановления сеанса"]
   one --> rest["Остальные выходы работают<br/>Нет перехода на прямой путь"]
@@ -12,10 +13,9 @@ flowchart TB
   win --> core["Общее ядро Rust · mihomo_plan<br/>Домены, сети, DNS и выходы"]
   mac --> core
   mac -.-> pf["PF · фильтры macOS<br/>Ограничения интерфейсов"]
-  mac -.-> goal["Тест для Mac · защита<br/>Раздельный возврат VPN"]
   core -.-> engine["Mihomo · один процесс на устройстве"]
   app["Браузер или мессенджер"] -->|Имя сайта| dns["Системный DNS<br/>Windows · NRPT / Mac · loopback"]
-  dns --> fake["DNS Mihomo<br/>Имя ↔ виртуальный IP"]
+  dns --> fake["DNS Mihomo и проверка адреса<br/>Имя ↔ FakeIP из циклического пула"]
   app -->|TCP или UDP к виртуальному IP| tun["Виртуальный интерфейс<br/>Windows · TUN / Mac · utun"]
   fake --> engine
   tun --> engine
@@ -36,11 +36,9 @@ flowchart TB
   class wfp,pf,watch,test guard
   class one,all stopPath
   class rest,reopen main
-  class goal target
   classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
   classDef workPath fill:#e5f0ff,stroke:#2364b4,color:#123d75
   classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
   classDef personalPath fill:#f2eaff,stroke:#8152b3,color:#512888
   classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305
   classDef stopPath fill:#ffebea,stroke:#c94748,color:#882525
-  classDef target fill:#fff6e2,stroke:#ac7122,stroke-dasharray:5 4,color:#70420a

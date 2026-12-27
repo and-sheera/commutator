@@ -1,0 +1,20 @@
+flowchart TB
+  start["Запрос A для домена"] --> role["Определить направление по имени<br/>и проверить разрешение DNS"]
+  role --> choice("Следующая позиция закреплена<br/>за нужным направлением?")
+  choice -->|Нет или позиция неизвестна| skip["Служебное имя занимает позицию<br/>Соединение с ним запрещено"]
+  skip --> next["Уточнить позицию по ответу Mihomo<br/>После конца пула вернуться к началу"]
+  next --> choice
+  choice -->|Да| ask["Запросить адрес у Mihomo<br/>Кеш или новая привязка"]
+  ask --> verify("Адрес соответствует направлению<br/>и правила ещё действуют?")
+  verify -->|Нет| stop["Не выдавать адрес клиенту<br/>Закрыть небезопасный путь"]
+  verify -->|Да| ok["Вернуть FakeIP приложению"]
+  ok --> wrap["На следующем обороте тот же адрес<br/>доступен только прежнему направлению"]
+  cache["Штатный перезапуск<br/>Проверка кеша и границ пула"] -.-> ask
+  class start,role,ask,next main
+  class choice,skip,cache guard
+  class stop stopPath
+  class ok,wrap directPath
+  classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
+  classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
+  classDef stopPath fill:#ffebea,stroke:#c94748,color:#882525
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305

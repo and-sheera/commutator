@@ -1,0 +1,21 @@
+flowchart TB
+  a["Открытие страницы по HTTPS"] --> dns("DNS вернул адрес?")
+  dns -->|Нет| dnsFail["Проверить DNS клиента<br/>и состояние направления"]
+  dns -->|Да| tcp("TCP и TLS установлены?")
+  tcp -->|Нет| transport["Разделить отказ TCP, тайм-аут<br/>и ошибку сертификата или TLS"]
+  tcp -->|Да| http("Конечный HTTP 2xx–3xx?")
+  http -->|Нет| status["Нет ответа или получена ошибка?<br/>401 и 503 подтверждают ответ HTTP"]
+  http -->|Да| page("DOM и load до лимита?")
+  page -->|Да| done["Страница загружена<br/>Отдельные ресурсы могли дать ошибку"]
+  page -->|Нет| pending["Проверить запросы от 3 с<br/>Нет заголовков или события завершения"]
+  pending --> compare["Сравнить с успешным открытием<br/>Сверить домен и время с Mihomo"]
+  dnsFail --> evidence["Сверить фактический выход и предупреждения<br/>Учесть фоновый трафик компьютера"]
+  transport --> evidence
+  class a,compare main
+  class dnsFail,transport,status stopPath
+  class pending,evidence guard
+  class done directPath
+  classDef main fill:#e9f1fb,stroke:#365a87,color:#132e50
+  classDef directPath fill:#dcf7ee,stroke:#178065,color:#0a513f
+  classDef stopPath fill:#ffebea,stroke:#c94748,color:#882525
+  classDef guard fill:#fff3d9,stroke:#b37b24,color:#724305

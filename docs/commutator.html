@@ -1,0 +1,181 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Коммутатор — схема маршрутизации</title>
+<style>
+:root{color-scheme:light dark;--background:Canvas;--foreground:CanvasText;--border:color-mix(in srgb,CanvasText 18%,Canvas);--viz-series-1:light-dark(#2268bd,#81bbff);--viz-series-2:light-dark(#00836f,#59d6bd);--viz-series-3:light-dark(#8950b5,#cea2ff);--destructive:light-dark(#ac3022,#ff9685)}
+body{max-width:880px;margin:3vw auto;padding:16px;font:16px/1.5 system-ui,sans-serif;color:CanvasText;background:Canvas}
+.viz-row,.form-label{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+select,button{font:inherit;padding:9px 12px;border:1px solid var(--border);border-radius:9px;background:Canvas;color:CanvasText;max-width:100%;cursor:pointer}
+button[aria-pressed=true]{background:CanvasText;color:Canvas}
+footer{margin-top:20px;padding-top:14px;border-top:1px solid var(--border);font-size:14px}
+a{color:var(--viz-series-1)}
+</style>
+<body><div id="cm-map" lang="ru">
+<style>
+#cm-map{--w:var(--viz-series-1);--d:var(--viz-series-2);--p:var(--viz-series-3);--line:color-mix(in srgb,var(--foreground) 47%,var(--background));--face:color-mix(in srgb,var(--foreground) 6%,var(--background));overflow-wrap:anywhere;line-height:1.45}
+#cm-map h2{margin:0 70px 16px 0;font-size:1.32em}
+#cm-map .cm-flow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));text-align:center;gap:0;margin-top:18px}
+#cm-map .cm-item{position:relative;padding:0 6px}
+#cm-map .cm-art{width:min(100%,140px);height:92px;margin:auto;display:block;stroke:var(--line);fill:var(--background);stroke-linejoin:round;stroke-linecap:round;stroke-width:1.4}
+#cm-map .cm-arrow{position:absolute;left:calc(100% - min(18%,36px));width:min(36%,72px);height:18px;top:36px;stroke:var(--line);fill:none;stroke-width:1.5}
+#cm-map strong{font-weight:600;display:block}
+#cm-map .cm-fork{width:100%;height:44px;display:block;fill:none;stroke-width:1.8}
+#cm-map .cm-outs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+#cm-map .cm-out{padding:12px 10px;background:color-mix(in srgb,var(--c) 8%,var(--background));border-top:3px solid var(--c);border-radius:3px 3px 10px 10px}
+#cm-map .cm-out span{display:block;margin:6px 0}
+#cm-map .cm-off{border-top-style:dashed;background:var(--face)}
+#cm-map .cm-off b{color:var(--destructive)}
+#cm-map .cm-note{padding:12px 0;border-bottom:1px solid var(--border);margin-bottom:14px}
+#cm-map .cm-step{display:grid;grid-template-columns:30px minmax(0,1fr);gap:10px;position:relative;padding:0 0 15px}
+#cm-map .cm-step:not(:last-child):before{content:"";position:absolute;left:13px;top:28px;bottom:0;border-left:1px solid var(--line)}
+#cm-map .cm-n{background:var(--face);width:27px;height:27px;display:grid;place-items:center;border-radius:50%}
+#cm-map .cm-list{margin-top:16px}
+#cm-map .cm-tag{font-size:.87em;margin:8px 0}
+@media(max-width:550px){
+#cm-map .cm-flow,#cm-map .cm-outs{grid-template-columns:1fr;text-align:left;gap:12px}
+#cm-map .cm-item{display:grid;grid-template-columns:32% 1fr;gap:12px;align-items:center;padding:0}
+#cm-map .cm-art{height:66px}
+#cm-map .cm-arrow{top:calc(100% - 3px);left:calc(16% - 10px);width:20px;transform:rotate(90deg)}
+#cm-map .cm-fork{display:none}
+#cm-map .cm-outs{margin:18px 0 0 16%;border-left:1px solid var(--line);padding-left:15px}
+#cm-map .cm-out{position:relative}
+#cm-map .cm-out:before{content:"";width:15px;position:absolute;left:-15px;top:18px;border-top:2px solid var(--c)}
+}
+</style>
+<h2>Коммутатор · как выбирается путь к сайту</h2>
+<div class="viz-controls">
+<label class="form-label">Сценарий
+<select class="form-select" id="cm-case">
+
+</select></label>
+</div>
+<div class="cm-tag">Mihomo · Windows и macOS · <a href="architecture.html">Открыть атлас из 10 схем</a></div>
+<div class="cm-flow">
+<div class="cm-item">
+<svg class="cm-art" viewBox="0 0 140 92" aria-hidden="true">
+<g transform="matrix(1 .18 -.38 .86 35 6)">
+<rect y="6" width="92" height="70" rx="6" fill="var(--face)"/><rect width="92" height="70" rx="6"/>
+<path d="M0 16H92M10 8h1m6 0h1m6 0h1" fill="none" stroke-width="2"/>
+<circle cx="27" cy="42" r="15" stroke="var(--w)"/><ellipse cx="27" cy="42" rx="6" ry="15" stroke="var(--w)"/>
+<path d="M12 42H42M50 32h31M50 42h24M50 52h18" fill="none"/>
+</g></svg>
+<div><strong>Приложение</strong>Браузер запрашивает адрес сайта через DNS</div>
+<svg class="cm-arrow" aria-hidden="true"><path d="M0 9H1000"/><svg x="100%" overflow="visible"><path d="M-9 3L-2 9L-9 15"/></svg></svg>
+</div>
+<div class="cm-item">
+<svg class="cm-art" viewBox="0 0 140 92" aria-hidden="true">
+<g transform="matrix(1 .23 -.55 .7 46 23)">
+<rect width="82" height="65" rx="6" fill="var(--face)"/><rect y="-9" width="82" height="65" rx="6"/><rect y="-21" width="82" height="65" rx="6"/>
+<path d="M12 -6h19m11 0h27M12 11h19m11 0h27M12 28h19m11 0h27" fill="none" stroke-width="4"/>
+<path d="M42 -6h27" stroke="var(--w)" stroke-width="4"/><path d="M42 11h27" stroke="var(--d)" stroke-width="4"/><path d="M42 28h27" stroke="var(--p)" stroke-width="4"/>
+</g></svg>
+<div><strong>DNS и FakeIP</strong>После проверки правил браузер получает виртуальный IPv4</div>
+<svg class="cm-arrow" aria-hidden="true"><path d="M0 9H1000"/><svg x="100%" overflow="visible"><path d="M-9 3L-2 9L-9 15"/></svg></svg>
+</div>
+<div class="cm-item">
+<svg class="cm-art" viewBox="0 0 140 92" aria-hidden="true">
+<path d="M15 48l30-39 81 20v16L95 85 15 65Z" fill="var(--face)"/><path d="M15 48l30-39 81 20-31 40Z"/>
+<path d="M72 22L61 37 37 44l-5 7m29-14 22 17-6 10M61 37l-7 19" fill="none"/>
+<path d="M26 58l12 3" stroke="var(--w)" stroke-width="5"/><path d="M48 63l12 3" stroke="var(--d)" stroke-width="5"/><path d="M70 68l12 3" stroke="var(--p)" stroke-width="5"/>
+</svg>
+<div><strong>Общий туннель TUN</strong>Mihomo принимает TCP или UDP и ищет первое совпадение</div>
+</div>
+</div>
+<svg class="cm-fork" aria-hidden="true">
+<path stroke="var(--line)" d="M0 17H0"/><line x1="83.33%" x2="83.33%" y1="3" y2="17" stroke="var(--line)"/>
+<line x1="16.67%" x2="83.33%" y1="17" y2="17" stroke="var(--line)"/>
+<svg x="16.67%" overflow="visible"><path d="M0 17V40m-5-6 5 6 5-6" stroke="var(--w)"/></svg>
+<svg x="50%" overflow="visible"><path d="M0 17V40m-5-6 5 6 5-6" stroke="var(--d)"/></svg>
+<svg x="83.33%" overflow="visible"><path d="M0 17V40m-5-6 5 6 5-6" stroke="var(--p)"/></svg>
+</svg>
+<div aria-live="polite">
+<div class="cm-outs" id="cm-outputs"></div>
+<div class="cm-note" id="cm-result"></div>
+</div>
+<div class="viz-row" id="cm-nav" aria-label="Подробности схемы">
+<button type="button" class="btn">Правила и DNS</button>
+<button type="button" class="btn">Windows</button>
+<button type="button" class="btn">macOS</button>
+<button type="button" class="btn">Восстановление</button>
+<button type="button" class="btn">Цикл FakeIP</button>
+<button type="button" class="btn">Диагностика</button>
+</div>
+<div class="cm-list" id="cm-detail" aria-live="polite"></div>
+<script>
+(()=>{
+const root=document.getElementById('cm-map'), el=id=>root.querySelector('#cm-'+id), input=el('case'), buttons=Array.from(el('nav').children)
+const scenarios=[
+  ['Оба VPN работают', [], 'В примере «Работа» использует отдельный OpenVPN, «Личный» — AmneziaWG. У каждого VPN свой DNS.'],
+  ['Обрыв «Работы»', [0], 'Известные рабочие правила сохраняют приоритет. Пока VPN недоступен, рабочая почта закрыта, хотя домен подходит и для прямого выхода.'],
+  ['Обрыв «Личного»', [2], 'Остальной трафик и его DNS закрыты до восстановления личного VPN.'],
+  ['Обрыв обоих VPN', [0,2], 'Остаются доступны сайты и сети прямого направления. Оба VPN восстанавливаются независимо.'],
+  ['«Личный» выключен вручную', [2], 'Профиль «Личного» назначен. До ручного включения остальной трафик и DNS заблокированы. Правила «Работы» и прямого выхода действуют.'],
+  ['Остановился Mihomo', [0,1,2], 'При отказе общего движка или TUN требуется закрыть все три пути. В Windows действует WFP. На Mac защиту PF при сбоях проверяют отдельно.'],
+  ['Сон Windows', [0,1,2], 'При системном Suspend служба закрывает доступ приложений. OpenVPN, Mihomo, перехват DNS и базовые фильтры остаются.'],
+  ['После сна готов только рабочий VPN', [2], 'Вернулась прежняя сеть. Маршруты проверены, рабочий VPN готов. Личный VPN откроется после своей проверки.'],
+  ['«Работа» выключена вручную', [0], 'Коммутатор закрывает известные рабочие правила и останавливает отдельный OpenVPN. При повторном включении он ждёт новые параметры PUSH.'],
+  ['У «Личного» нет профиля', [], 'Остальной трафик идёт через обычную сеть. При назначенном, но выключенном профиле «Личного» этот путь был бы закрыт.', true],
+  ['Оба настроенных VPN выключены вручную', [0,2], 'Маршрутизация включена. Рабочие правила и остальной трафик закрыты. Доступны разрешённые прямые назначения. VPN ждут команды пользователя.'],
+  ['Сон macOS', [0,1,2], 'Демон закрывает клиентский доступ под PF. После сна он проверяет сеть, маршруты и utun. Приёмка на Mac проводится отдельно.']
+]
+for(const [title] of scenarios)input.add(new Option(title))
+const pages=[
+[
+['Настройки → действующий план','В «VPN» добавляют профили. В «Маршрутах» назначают их направлениям и нажимают «Применить». Служба передаёт движку правила доменов, IP и подсетей.'],
+['Первое совпадение определяет выход','В примере правило corp.ru охватывает и mail.corp.ru. «Работа» выше общего правила .ru, поэтому рабочая почта идёт в OpenVPN. Ядро также учитывает правила сервера OpenVPN.'],
+['Имя → виртуальный адрес → соединение','Когда браузер подключается к виртуальному IP, Mihomo восстанавливает имя. Два сайта с одним реальным IP могут идти через разные VPN. Для подключения сразу по IP действуют правила адресов и сетей.'],
+['Выход → реальный адрес → сайт','Для VPN движок использует DNS через тот же VPN, для прямого выхода — DNS обычной сети. Получение FakeIP само по себе не подтверждает доступность сайта.']
+],
+[
+['Slint ⇄ именованный канал ⇄ служба Windows','Окно и трей передают команды оператора. Служба проверяет права, управляет профилями и возвращает состояние. Трафик браузера через окно не проходит.'],
+['WFP закрывает доступ до готовности','Служба закрепляет маршруты к серверам. Отдельный OpenVPN поднимает адаптер TAP и получает от сервера настройки PUSH — сети, домены и DNS.'],
+['Ядро Rust → один процесс Mihomo','mihomo_plan собирает правила. Системная политика DNS направляет запросы к локальному обработчику. Mihomo обслуживает FakeIP и TUN. AmneziaWG и WireGuard работают внутри движка.'],
+['Общий старт → раздельный доступ','Сначала группы VPN закрыты командой REJECT. После общей проверки служба разрешает выходы. Затем каждый VPN можно закрыть отдельно вместе с его DNS и активными потоками.'],
+['Проверка результата','«Обзор» показывает решение правил. В «Трафике» можно сравнить его с выходом Mihomo. Общий TUN сам по себе не доказывает, что запрос дошёл до сайта.']
+],
+[
+['macOS 14+ · Apple Silicon','Демон передаёт общему ядру Rust параметр independent и управляет группами VPN через закрытый Unix-сокет.'],
+['Окно и строка меню ⇄ XPC ⇄ системный демон','В варианте Slint панель использует AppKit и SwiftUI. Демон с правами root управляет сетью и запускает движки.'],
+['Маршруты и DNS в сборке Mihomo','OpenVPN передаёт данные туннеля для общего плана Rust. Системный DNS направлен на локальный адрес. Mihomo обслуживает FakeIP и трафик через виртуальный интерфейс utun. Сетевые ограничения задаёт фильтр PF.'],
+['Возврат отдельного VPN','После сна демон проверяет маршруты. Для подтверждения OpenVPN он ждёт свежий PUSH или рост входящих байтов. Смена DNS или utun требует защищённой замены плана.'],
+['Что проверить на Mac','Поочерёдно оборвать каждый VPN и оба вместе. Проверить DNS, IPv6, открытые TCP и UDP, сон, смену сети и остановку движка. Отдельно проверить ограничения PF для других процессов root.']
+],
+[
+['Потерян один VPN','Служба закрывает его выход, сохраняет правила и завершает затронутые соединения TCP и UDP. Направления с общим профилем блокируются вместе.'],
+['Ошибка DNS приложения','При SERVFAIL или ошибке обмена служба проверяет DNS только затронутого VPN. При обычном запуске достаточно проверки локальных путей. Постоянных внешних проб нет.'],
+['0 мс → 750 мс → 2 секунды','Служба отправляет запрос TXT. Если ответа ещё нет через 750 мс, отправляет второй на новое имя через тот же VPN. Оба делят две секунды. При быстром SERVFAIL второго запроса нет.'],
+['Успех → открыть · отказ → ждать 5 секунд','Подходит первый корректный ответ. При неудаче VPN остаётся закрытым до следующей успешной проверки. Старые ответы после отзыва доступа не принимаются.'],
+['Пробуждение Windows','На прежней сети прямой выход открывается после проверки маршрутов, VPN — по мере готовности каждого. На другой сети служба запускает сеанс заново под защитой WFP.']
+],
+[
+['1 · Выбрать направление по имени','При запросе IPv4 Коммутатор проверяет допустимость DNS. Для «Работы», «Личного» и «Напрямую» выделены разные позиции в пуле.'],
+['2 · Выдать виртуальный адрес','Mihomo использует сохранённую привязку или создаёт новую. Позиции других направлений пропускаются через служебные имена с запретом соединений.'],
+['3 · Вернуться к началу пула','Повторная выдача той же позиции разрешена только тому же направлению по имени. Имя может смениться. Для оборота пула перезагрузка компьютера не нужна.'],
+['4 · Сверить выход','При штатном перезапуске проверяется кеш. Реальный IP может быть общим у разных имён. Правила сетей могут уточнить выход после DNS, поэтому его сверяют по цепочке Mihomo.']
+],
+[
+['DNS → TCP → TLS','Выдача FakeIP подтверждает локальный ответ DNS. TCP до TUN ещё не подтверждает связь с сайтом. Для HTTPS браузер отдельно проверяет TLS. Кеш или открытое соединение могут исключить новый замер.'],
+['Ответ HTTP','Тест учитывает код после перенаправлений. При 401 или 503 HTTP-ответ получен, но проверка страницы не пройдена.'],
+['Полная загрузка','Нужны HTTP 2xx–3xx, готовность DOM и событие load до лимита. При тайм-ауте проверьте ресурсы, которые ждали от трёх секунд, и сравните с успешными открытиями.'],
+['Предупреждения Mihomo','Сравните имя, время и направление с журналом. Предупреждения включают повторные попытки и фоновые запросы. Ошибки DNS на выходе учитываются отдельно от входящих запросов.']
+]]
+let page=0
+function render(){
+const [,closed,note,unassigned]=scenarios[input.selectedIndex]
+el('outputs').innerHTML=['Работа','Напрямую','Личный'].map((name,i)=>{
+const off=closed.includes(i),direct=unassigned&&i===2
+return '<div class="cm-out '+(off?'cm-off':'')+'" style="--c:var(--'+['w','d','p'][direct?1:i]+')"><strong>'+(i+1)+' · '+name+'</strong><span>'+['mail.corp.ru · правило corp.ru','news.ru · правило .ru','video.example · остальное'][i]+'</span><b>'+(direct?'→ Напрямую':off?'× Доступ закрыт':['→ OpenVPN','→ Без VPN','→ AmneziaWG'][i])+'</b></div>'
+}).join('')
+el('result').textContent=note
+buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===page)))
+el('detail').innerHTML=pages[page].map(([a,b],i)=>'<div class="cm-step"><span class="cm-n">'+(i+1)+'</span><div><strong>'+a+'</strong>'+b+'</div></div>').join('')
+}
+function change(){render();window.openai?.setWidgetState?.({modelContent:{scenario:scenarios[input.selectedIndex][2],section:buttons[page].textContent},privateContent:{n:input.selectedIndex,page}})?.catch(()=>{})}
+function restore(s){const v=s?.privateContent;if(Number.isInteger(v?.n)&&scenarios[v.n])input.selectedIndex=v.n;if(Number.isInteger(v?.page)&&pages[v.page])page=v.page;render()}
+buttons.forEach((b,i)=>b.onclick=()=>{page=i;change()})
+input.onchange=change
+window.addEventListener('openai:set_globals',e=>restore(e.detail?.globals?.widgetState))
+restore(window.openai?.widgetState)
+})()
+</script>
+</div>
+<footer><a href="architecture.html#05-rules">Приоритет правил</a> · <a href="architecture.html#08-cycle">Цикл FakeIP</a> · <a href="architecture.html#09-diagnostics">Диагностика</a> · <a href="../README.md">Руководство</a> · <a href="../DEVELOP.md">Сборки</a> · <a href="domain-routing.md">Маршрутизация</a> · <a href="../Sources/VPNRouterCore/MihomoPlan.swift">План macOS</a><br>
+Документация · <a href="https://learn.microsoft.com/en-us/windows/win32/fwp/about-windows-filtering-platform">Microsoft WFP</a> · <a href="https://developer.apple.com/documentation/Foundation/NSXPCConnection">Apple XPC</a> · <a href="https://wiki.metacubex.one/en/config/dns/">Mihomo DNS</a></footer></body></html>
