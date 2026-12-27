@@ -434,10 +434,10 @@ export struct SpeedPoint { measured: bool, down: float, up: float, label: string
 export struct Reading { value: string, unit: string }
 export enum EventFilter { all, failures, normal }
 export enum LaneKind { other, work, direct, personal }
-export struct LaneRow { name: string, kind: LaneKind, down: string, up: string, activity: string, failed: string }
+export struct LaneRow { name: string, kind: LaneKind, down: string, up: string, activity: string, failed: string, level: LogLevel }
 export struct ProblemRow {
     lane: string, kind: LaneKind, title: string, host: string, time: string, count: int,
-    explanation: string, totals: string,
+    explanation: string, totals: string, domains: string, level: LogLevel,
 }
 
 global LaneStyle {
@@ -747,8 +747,6 @@ component LogCell inherits Text {
 // The tab order follows the views offered by the connected service.
 component DiagnosticTabs inherits FocusScope {
     in property <bool> monitor;
-    in property <bool> measuring;
-    in property <bool> recording;
     in property <string> monitor-status;
     in property <string> traffic-status;
     in property <int> current;
@@ -779,7 +777,6 @@ component DiagnosticTabs inherits FocusScope {
             private property <bool> active: index == root.current;
             private property <bool> graph: root.monitor && index == 1;
             private property <string> status: index == 0 ? "" : graph ? root.monitor-status : root.traffic-status;
-            private property <bool> live: index > 0 && (graph ? root.measuring : root.recording);
             accessible-role: AccessibleRole.tab;
             accessible-label: title;
             accessible-description: status;
@@ -791,21 +788,15 @@ component DiagnosticTabs inherits FocusScope {
             border-width: root.has-focus && self.active ? 1px : 0px;
             border-color: Ink.accent;
             background: self.active ? Ink.card : hit.has-hover ? Ink.row-hover : transparent;
-            HorizontalLayout {
-                alignment: center;
-                spacing: Metrics.compact-gap;
-                Text {
-                    text: title;
-                    font-size: Ink.windows ? Metrics.body-size : Metrics.secondary-size;
-                    color: tab.active ? Ink.accent : Ink.title;
-                    font-weight: tab.active ? FontWeight.semi-bold : FontWeight.normal;
-                    vertical-alignment: center;
-                }
-                if index > 0: Rectangle {
-                    width: 6px; height: self.width; border-radius: self.width / 2;
-                    y: (parent.height - self.height) / 2;
-                    background: tab.live ? Ink.accent : transparent;
-                }
+            Text {
+                text: title;
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-size: Ink.windows ? Metrics.body-size : Metrics.secondary-size;
+                color: tab.active ? Ink.accent : Ink.title;
+                font-weight: tab.active ? FontWeight.semi-bold : FontWeight.normal;
             }
             if index > 0: Tooltip { text: @markdown("\{tab.status}"); }
             hit := ActionArea { clicked => { root.focus(); root.select(index); } }
@@ -994,7 +985,7 @@ component LogEvents inherits FocusScope {
             for item[index] in root.events: VerticalLayout {
                 row := Rectangle {
                     height: root.row-height;
-                    private property <color> tone: item.level == LogLevel.info ? Ink.muted : Ink.log-color(item.level);
+                    private property <color> tone: Ink.log-color(item.level);
                     accessible-role: button;
                     accessible-label: item.summary;
                     accessible-description: item.label + " · " + item.local-date + " " + item.time;
@@ -1018,6 +1009,7 @@ component LogEvents inherits FocusScope {
                                 colorize: row.tone;
                                 source: item.level == LogLevel.success ? @image-url("check.svg")
                                     : item.level == LogLevel.warning ? @image-url("icons/warning.svg")
+                                    : item.level == LogLevel.error ? @image-url("icons/close.svg")
                                     : item.label == "Защита" ? @image-url("icons/lock.svg")
                                     : item.label == "Запуск" ? @image-url("icons/power.svg")
                                     : item.label == "VPN" ? Symbols.vpn
@@ -1028,8 +1020,9 @@ component LogEvents inherits FocusScope {
                             LogCell { text: item.label; color: row.tone; horizontal-stretch: 1; }
                         }
                         Text {
-                            text: item.summary; color: item.level == LogLevel.error ? Ink.error : Ink.title;
+                            text: item.summary; color: row.tone;
                             font-size: Metrics.body-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                            Tooltip { text: @markdown("\{item.summary}"); }
                         }
                         Image {
                             width: Metrics.arrow-size; height: Metrics.arrow-size;
@@ -1733,9 +1726,9 @@ component LaneLine inherits HorizontalLayout {
         if !root.header && root.failed: Rectangle {
             height: 24px; width: min(parent.width, failures.preferred-width + 2 * Metrics.related-gap);
             x: 0px; y: (parent.height - self.height) / 2; border-radius: Metrics.row-radius;
-            background: Ink.error.with-alpha(0.10);
+            background: Ink.log-color(root.lane.level).with-alpha(0.10);
             failures := InlineAction {
-                label: "Сбои · " + root.lane.name; caption: root.lane.failed + " ›"; tint: Ink.error;
+                label: "Сбои · " + root.lane.name; caption: root.lane.failed + " ›"; tint: Ink.log-color(root.lane.level);
                 centered: true;
                 help: root.lane.name + " · Неудачных попыток за сеанс: " + root.lane.failed;
                 clicked => { root.problems(); }
@@ -2248,7 +2241,7 @@ export component DesktopWindow inherits Window {
     in property <[SpeedPoint]> speeds;
     in property <[LaneRow]> lanes;
     in property <[ProblemRow]> problems;
-    in property <[ProblemRow]> dns-issues;
+    in property <[ProblemRow]> session-issues;
     callback monitor-changed();
     in property <[string]> exit-options: ["Все направления"];
     in property <[string]> app-options: ["Все приложения"];
@@ -3697,8 +3690,6 @@ export component DesktopWindow inherits Window {
                         spacing: diagnostics.narrow ? Metrics.compact-gap : Metrics.control-gap;
                         if root.engine-monitor || root.traffic-supported: DiagnosticTabs {
                             monitor: root.engine-monitor;
-                            measuring: root.monitor-active && root.monitor-fresh;
-                            recording: root.online && root.running && root.watching-traffic;
                             monitor-status: root.monitor-status;
                             traffic-status: root.traffic-status;
                             compact: diagnostics.tight;
@@ -3767,19 +3758,19 @@ export component DesktopWindow inherits Window {
                             }
                         }
                         if root.monitor-ready && root.online && root.show-problems: failures := VerticalLayout {
-                            private property <[ProblemRow]> dns: root.matching-problems(root.dns-issues, root.problem-lane);
-                            private property <bool> show-dns;
-                            private property <bool> summary: self.show-dns && self.dns.length > 0;
+                            private property <[ProblemRow]> session: root.matching-problems(root.session-issues, root.problem-lane);
+                            private property <bool> show-recent: root.watching-traffic;
+                            private property <bool> summary: self.session.length > 0 && (!self.show-recent || root.visible-problems.length == 0);
                             spacing: Metrics.related-gap;
                             HorizontalLayout {
                                 spacing: Metrics.control-gap;
                                 Heading {
                                     horizontal-stretch: 1; overflow: elide;
-                                    text: (failures.summary ? "Сводка DNS" : "Недавние сбои") + (root.problem-lane == "" ? "" : " · " + root.problem-lane);
+                                    text: (failures.summary ? "Сбои за сеанс" : "Недавние сбои") + (root.problem-lane == "" ? "" : " · " + root.problem-lane);
                                 }
-                                if failures.dns.length > 0: Button {
-                                    text: failures.summary ? "Недавние сбои" : "Сводка DNS";
-                                    clicked => { failures.show-dns = !failures.show-dns; }
+                                if failures.session.length > 0 && root.visible-problems.length > 0: Button {
+                                    text: failures.summary ? "Недавние сбои" : "За сеанс";
+                                    clicked => { failures.show-recent = !failures.show-recent; }
                                 }
                                 if root.problem-lane != "": ToolAction {
                                     label: "Все направления"; caption: self.label; tint: Ink.accent;
@@ -3787,13 +3778,13 @@ export component DesktopWindow inherits Window {
                                 }
                             }
                             Hint { text: failures.summary
-                                ? "Повтор — ещё один сбой для того же домена, направления и причины. TCP и UDP учитываются вместе."
+                                ? "Повторы учитываются по домену, направлению и причине. Номера доменов действуют внутри одной записи."
                                 : root.problem-hint + (root.problem-hint == "" ? "" : " · " + root.time-zone); }
                             DiagnosticCard {
                                 vertical-stretch: 1;
                                 if failures.summary: ListView {
-                                    for p[i] in failures.dns: Rectangle {
-                                        height: max(82px, summary-content.preferred-height + 2 * Metrics.control-gap);
+                                    for p[i] in failures.session: Rectangle {
+                                        height: max(48px, summary-content.preferred-height + 2 * Metrics.control-gap);
                                         if i > 0: Divider { y: 0px; }
                                         summary-content := VerticalLayout {
                                             alignment: center;
@@ -3805,12 +3796,14 @@ export component DesktopWindow inherits Window {
                                                 Heading {
                                                     horizontal-stretch: 1; font-size: Metrics.body-size; overflow: elide;
                                                     text: p.lane + " · " + p.title;
+                                                    color: Ink.log-color(p.level);
                                                     Tooltip { text: @markdown("\{p.lane} · \{p.title}"); }
                                                 }
-                                                Heading { text: "× " + p.count; color: Ink.warning; font-size: Metrics.body-size; }
+                                                Heading { text: "× " + p.count; color: Ink.log-color(p.level); font-size: Metrics.body-size; }
                                             }
-                                            Hint { text: p.explanation; }
-                                            Hint { text: p.totals; color: Ink.title; }
+                                            if p.explanation != "": Hint { text: p.explanation; }
+                                            if p.totals != "": Hint { text: p.totals; color: Ink.title; }
+                                            if p.domains != "": Hint { text: p.domains; color: Ink.title; }
                                         }
                                     }
                                 }
@@ -3836,10 +3829,10 @@ export component DesktopWindow inherits Window {
                                             VerticalLayout {
                                                 horizontal-stretch: 1;
                                                 alignment: center;
-                                                Heading { text: p.lane + " · " + p.title; font-size: Metrics.body-size; overflow: elide; Tooltip { text: @markdown("\{p.title}"); } }
+                                                Heading { text: p.lane + " · " + p.title; color: Ink.log-color(p.level); font-size: Metrics.body-size; overflow: elide; Tooltip { text: @markdown("\{p.title}"); } }
                                                 LogCell { text: p.host == "" ? "Без записи домена" : p.host; color: Ink.muted; }
                                             }
-                                            LogCell { width: 56px; text: "× " + p.count; color: Ink.warning; horizontal-alignment: right; }
+                                            LogCell { width: 56px; text: "× " + p.count; color: Ink.log-color(p.level); horizontal-alignment: right; }
                                             LogCell { width: Metrics.time-column; text: p.time; color: Ink.muted; }
                                             ToolAction {
                                                 width: diagnostics.narrow ? 34px : self.preferred-width; y: (parent.height - self.height)/2;
@@ -3853,7 +3846,7 @@ export component DesktopWindow inherits Window {
                             }
                             HorizontalLayout {
                                 Hint {
-                                    text: failures.summary ? "Здесь показаны сбои подключения. Запросы приложений к DNS учитываются отдельно."
+                                    text: failures.summary ? "Здесь учтены попытки подключения. Запросы приложений к DNS считаются отдельно."
                                         : "Неудачная попытка может не попасть в список соединений.";
                                     horizontal-stretch: 1;
                                 }

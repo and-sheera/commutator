@@ -2160,12 +2160,7 @@ impl Shell {
             let opened = usize::try_from(window.get_log_opened())
                 .ok()
                 .and_then(|index| previous.row_data(index))
-                .and_then(|old| {
-                    main.iter().position(|event| {
-                        event.stamp == old.stamp
-                            && event.raw.lines().next() == old.raw.lines().next()
-                    })
-                });
+                .and_then(|old| main.iter().position(|event| log::same_event(&old, event)));
             window.set_log_opened(opened.map_or(-1, |index| index as i32));
             window.set_main_events(model(main));
         }
@@ -6029,6 +6024,18 @@ mod tests {
             let tab = |label: &str| element(w, label, AccessibleRole::Tab);
             assert!(tab("Журнал").absolute_position().x < tab("Монитор").absolute_position().x);
             assert!(tab("Монитор").absolute_position().x < tab("Трафик").absolute_position().x);
+            for name in ["Журнал", "Монитор", "Трафик"] {
+                let cell = tab(name);
+                let label = element(w, name, AccessibleRole::Text);
+                assert_eq!(cell.size(), tab("Журнал").size());
+                assert!(
+                    (cell.absolute_position().x + cell.size().width / 2.
+                        - label.absolute_position().x
+                        - label.size().width / 2.)
+                        .abs()
+                        < 1.
+                );
+            }
             assert_eq!(request()["view_log"], true);
             assert_eq!(request()["view_monitor"], false);
             tab("Монитор").invoke_accessible_default_action();
@@ -6407,7 +6414,7 @@ mod tests {
             "listening":true,
             "problems":[{"lane":"Работа","reason":"DNS · нет IP-адреса","count":7}],
             "dns_issues":[
-                {"lane":"Работа","reason":"DNS · нет IP-адреса","count":7,"domains":2,"repeats":4,"unattributed":1},
+                {"lane":"Работа","reason":"DNS · нет IP-адреса","count":7,"domains":2,"repeats":4,"unattributed":1,"by_domain":"2:4,1:2"},
                 {"lane":"Личный","reason":"DNS · NODATA","count":2,"domains":1,"repeats":1,"unattributed":0}
             ]
         });
@@ -6418,23 +6425,30 @@ mod tests {
         w.set_show_monitor(true);
         w.set_monitoring(true);
         h.reply("poll", json!({"state":state}));
-        let groups = w.get_dns_issues();
+        let groups = w.get_session_issues();
         assert_eq!(groups.row_count(), 2);
+        assert_eq!(groups.row_data(0).unwrap().level, LogLevel::Warning);
+        assert_eq!(groups.row_data(1).unwrap().level, LogLevel::Info);
         assert_eq!(w.get_failed_count(), 9);
         assert_eq!(
             w.get_problems().row_data(0).unwrap().title,
             "Не удалось получить IP-адрес для подключения"
         );
         h.reply("poll", json!({"state":state}));
-        assert!(groups == w.get_dns_issues());
+        assert!(groups == w.get_session_issues());
         for (windows, width, height) in [(true, 740., 520.), (false, 1050., 650.)] {
             w.set_on_windows(windows);
             h.resize(slint::LogicalSize::new(width, height));
             button(w, "Сбои · Работа").invoke_accessible_default_action();
             settle();
-            assert_inside_window(w, button(w, "Сводка DNS"));
-            button(w, "Сводка DNS").invoke_accessible_default_action();
-            settle();
+            assert_inside_window(
+                w,
+                element(
+                    w,
+                    "Попытки по доменам с повторами · №2 ×4 · №1 ×2",
+                    AccessibleRole::Text,
+                ),
+            );
             let totals = "Уникальных доменов 2 · Повторов 4 · Без учёта 1";
             assert_inside_window(w, element(w, totals, AccessibleRole::Text));
             assert!(!exists(w, "Личный · DNS · NODATA", AccessibleRole::Text));
@@ -6455,8 +6469,10 @@ mod tests {
         state["monitor"]["dns_issues"][0]["count"] = json!(8);
         state["monitor"]["dns_issues"][0]["repeats"] = json!(5);
         h.reply("poll", json!({"state":state}));
+        assert_eq!(w.get_failed_count(), 10);
+        assert_eq!(w.get_lanes().row_data(0).unwrap().failed, "8");
         assert!(
-            w.get_dns_issues()
+            w.get_session_issues()
                 .row_data(0)
                 .unwrap()
                 .totals
@@ -6468,7 +6484,80 @@ mod tests {
             .unwrap()
             .remove("dns_issues");
         h.reply("poll", json!({"state":state}));
-        assert_eq!(w.get_dns_issues().row_count(), 0);
+        assert!(
+            w.get_session_issues()
+                .iter()
+                .all(|p| p.domains.is_empty() && p.totals.is_empty())
+        );
+    }
+
+    #[test]
+    fn diagnostic_monitor_counts_survive_cleared_traffic_without_names() {
+        let mut state = traffic_state(false, true, json!([]));
+        state["engine_monitor"] = json!(true);
+        state["monitor"] = json!({
+            "sample":{"generation":"first","stamp":1000,"valid":true,
+                "lanes":[{"name":"Напрямую","failed":11},{"name":"Личный","failed":16}]},
+            "listening":false,"problems":[],
+            "dns_issues":[
+                {"lane":"Напрямую","reason":"DNS · нет IP-адреса","count":10,"domains":1,"repeats":9,"unattributed":0,"by_domain":"1:10"},
+                {"lane":"Личный","reason":"DNS · NXDOMAIN","count":16,"domains":3,"repeats":13,"unattributed":0}
+            ],
+            "other_issues":[{"lane":"Напрямую","reason":"Нет ответа","count":1}]
+        });
+        let h = Harness::new(state.clone());
+        let w = &h.window;
+        w.show().unwrap();
+        h.resize(MIN_WINDOW);
+        w.set_page(4);
+        w.set_show_monitor(true);
+        w.set_monitoring(true);
+        h.reply("poll", json!({"state":state}));
+        w.set_monitoring(false);
+        h.reply("clear_traffic", json!({"state":state}));
+        assert_eq!(w.get_failed_count(), 27);
+        assert_eq!(w.get_session_issues().row_count(), 3);
+        assert_eq!(w.get_lanes().row_data(0).unwrap().level, LogLevel::Warning);
+        assert_eq!(w.get_lanes().row_data(1).unwrap().level, LogLevel::Info);
+        button(w, "Сбои · Напрямую").invoke_accessible_default_action();
+        settle();
+        assert_inside_window(w, element(w, "Напрямую · Нет ответа", AccessibleRole::Text));
+        assert!(exists(
+            w,
+            "Попытки по доменам с повторами · №1 ×10",
+            AccessibleRole::Text
+        ));
+        assert!(!exists(w, "Личный · DNS · NXDOMAIN", AccessibleRole::Text));
+        assert!(!exists(w, "Недавние сбои", AccessibleRole::Button));
+        assert!(!exists(
+            w,
+            "Нет недавних записей о сбоях",
+            AccessibleRole::Text
+        ));
+        button(w, "К графику").invoke_accessible_default_action();
+        settle();
+        button(w, "Сбои · Личный").invoke_accessible_default_action();
+        settle();
+        assert!(exists(w, "Личный · DNS · NXDOMAIN", AccessibleRole::Text));
+        assert!(!w.get_watching_traffic());
+        // The Mac sends its anonymous non-DNS totals in problems. They must
+        // survive a redraw of the frozen graph after traffic is cleared.
+        state["monitor"]["problems"] = state["monitor"]["other_issues"].take();
+        state["monitor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("other_issues");
+        w.set_monitoring(true);
+        h.reply("poll", json!({"state":state}));
+        w.set_monitoring(false);
+        h.reply("clear_traffic", json!({"state":state}));
+        w.invoke_monitor_changed();
+        assert!(
+            w.get_session_issues()
+                .iter()
+                .any(|p| p.title == "Нет ответа" && p.count == 1)
+        );
+        assert_eq!(w.get_problems().row_count(), 0);
     }
 
     #[test]
@@ -8306,6 +8395,45 @@ mod tests {
         assert!(title.ends_with("доменов=2 · повторов=10 · неучтено=1"));
         assert_eq!(report["lines"][4], dial);
         assert!(!report.to_string().contains("Уникальных доменов"));
+    }
+
+    #[test]
+    fn log_tab_mihomo_dial_levels_repeats_and_recovery() {
+        let row = "2026-12-22 16:44:21.000 UTC Сеанс 1 · Подключения Mihomo · lane-3 · DNS · NXDOMAIN · предупреждений TCP=4 UDP=2 · первое=2026-12-22 16:44:15.000 UTC · доменов=2 · повторов=4 · неучтено=0 · по-доменам=1:4,2:2";
+        let lines = [
+            row.to_string(),
+            row.replace("NXDOMAIN", "NODATA"),
+            row.replace("NXDOMAIN", "нет IP-адреса"),
+            row.replace("NXDOMAIN", "ошибка сервера (SERVFAIL)"),
+            row.replace("NXDOMAIN", "тайм-аут"),
+            "2026-12-22 16:44:22 UTC Сеанс 1 · Mihomo · направление заблокировано · lane-3 · SERVFAIL".into(),
+            "2026-12-22 16:44:23 UTC [router] Mihomo · сбой DNS, направление закрыто".into(),
+            "2026-12-22 16:44:24 UTC [router] Mihomo · DNS направления восстановлен".into(),
+        ];
+        let status = log::Status::default();
+        let (_, events) = log::selection(&lines, &status, "", 20, EventFilter::All);
+        use LogLevel::*;
+        assert_eq!(
+            events.iter().map(|e| e.level).collect::<Vec<_>>(),
+            [Info, Info, Warning, Warning, Warning, Error, Error, Success]
+        );
+        assert_eq!(events[5].summary, events[6].summary);
+        assert!(events[0].summary.contains("Повторов 4"));
+        assert!(events[0].raw.contains("№1 ×4 · №2 ×2"));
+        let (shown, _) = log::selection(&lines, &status, "", 20, EventFilter::Failures);
+        assert_eq!(shown, lines[2..7]);
+        let (shown, _) = log::selection(&lines, &status, "№2 ×2", 20, EventFilter::Normal);
+        assert_eq!(shown, lines[..2]);
+        let next = row
+            .replace("16:44:21", "16:44:28")
+            .replace("UDP=2", "UDP=3")
+            .replace("повторов=4", "повторов=5")
+            .replace("2:2", "2:3");
+        let (_, changed) = log::selection(&[next], &status, "", 20, EventFilter::All);
+        assert!(log::same_event(&events[0], &changed[0]));
+        assert!(!log::same_event(&events[1], &changed[0]));
+        assert!(log::dns_breakdown("0:3,2:1,20:30,wrong", 2, 3).is_empty());
+        assert!(log::dns_breakdown("1:2,1:2", 2, 3).ends_with("Остальных повторов 2"));
     }
 
     #[test]

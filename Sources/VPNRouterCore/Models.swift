@@ -576,13 +576,21 @@ public struct EngineMonitor: Codable, Sendable {
     public struct DNSIssue: Codable, Sendable {
         public let lane: String, reason: String
         public let count: Int, domains: Int, repeats: Int, unattributed: Int
-        public init(lane: String, reason: String, count: Int, domains: Int, repeats: Int, unattributed: Int) {
+        // Earlier daemons sent totals without the per-domain attempt counts.
+        public let byDomain: String?
+        private enum CodingKeys: String, CodingKey {
+            case lane, reason, count, domains, repeats, unattributed
+            case byDomain = "by_domain"
+        }
+        public init(lane: String, reason: String, count: Int, domains: Int, repeats: Int, unattributed: Int,
+                    byDomain: String = "") {
             self.lane = lane
             self.reason = reason
             self.count = count
             self.domains = domains
             self.repeats = repeats
             self.unattributed = unattributed
+            self.byDomain = byDomain
         }
     }
     public var sample: Sample
@@ -614,6 +622,38 @@ public struct Diagnostics: Codable, Sendable {
         self.daemonVersion = daemonVersion
         self.status = status
         self.physicalInterface = physicalInterface
+    }
+}
+
+/// The native log combines daemon messages and the current dial snapshot.
+/// A dial warning cannot by itself prove a DNS outage, even after many retries.
+public enum LogSeverity: Sendable, Equatable {
+    case information, success, warning, error
+
+    public static func classify(_ line: String) -> Self {
+        if line.contains(" · Подключения Mihomo · ") {
+            if line.contains(" · DNS · NXDOMAIN · ") || line.contains(" · DNS · NODATA · ") {
+                return .information
+            }
+            return .warning
+        }
+        if line.hasSuffix("[router] Mihomo · сбой DNS, направление закрыто")
+            || line.hasSuffix("[router] OpenVPN · направление закрыто")
+            || line.localizedCaseInsensitiveContains("ошибк") || line.contains("ERROR")
+            || line.contains(" AUTH_FAILED") || line.contains(" не работает: ") {
+            return .error
+        }
+        if line.hasSuffix("[router] Mihomo · DNS направления восстановлен")
+            || line.hasSuffix("[router] OpenVPN · направление открыто")
+            || line.contains("[router] Маршрутизация включена: ")
+            || line.contains(",CONNECTED,SUCCESS") {
+            return .success
+        }
+        if line.hasSuffix("[router] OpenVPN · ожидание обязательного DNS под защитой PF")
+            || line.contains(" WARNING:") || line.contains(": повтор через ") {
+            return .warning
+        }
+        return .information
     }
 }
 

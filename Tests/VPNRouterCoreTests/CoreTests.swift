@@ -502,6 +502,8 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     for (message, reason) in [
         ("lookup servfail.test: no such host", "DNS · имя не найдено"),
         ("lookup timeout.test: couldn't find ip", "DNS · нет IP-адреса"),
+        ("dns resolve failed: server failure: NXDOMAIN", "DNS · NXDOMAIN"),
+        ("lookup nodata.test: couldn't find ip", "DNS · нет IP-адреса"),
         ("dial tcp: lookup test: NXDOMAIN", "DNS · NXDOMAIN"),
         ("dial tcp: lookup test: i/o timeout", "DNS · тайм-аут"),
         ("dial tcp: lookup test: permission denied", "DNS · доступ запрещён"),
@@ -548,16 +550,19 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(groups.map(\.domains) == [1, 1, 2])
     #expect(groups.map(\.repeats) == [0, 0, 1])
     #expect(groups.map(\.unattributed) == [0, 0, 1])
+    #expect(groups.compactMap(\.byDomain) == ["", "", "1:2"])
     #expect(groups.map(\.lane) == ["Работа", "Личный", "Работа"])
     #expect(groups.map(\.reason) == ["DNS · NODATA", "DNS · нет IP-адреса", "DNS · нет IP-адреса"])
     let json = String(decoding: data, as: UTF8.self)
     #expect(json.contains(#""dns_issues""#))
+    #expect(json.contains(#""by_domain":"1:2""#))
     let report = counters.dialReport(session: 7)
     #expect(report.count == 3)
     let last = try #require(report.last)
     #expect(last.hasPrefix("1970-01-01 00:00:03.000 UTC Сеанс 7 · Подключения Mihomo · lane-0 · DNS · нет IP-адреса"))
     #expect(last.contains("предупреждений TCP=3 UDP=1 · первое=1970-01-01 00:00:00.000 UTC"))
-    #expect(last.hasSuffix(" · доменов=2 · повторов=1 · неучтено=1"))
+    #expect(last.hasSuffix(" · доменов=2 · повторов=1 · неучтено=1 · по-доменам=1:2"))
+    #expect(!report.dropLast().joined().contains("по-доменам="))
     for value in [".example", "192.0.2.1", "resolve failed", "fingerprint"] {
         #expect(!json.lowercased().contains(value))
         #expect(!report.joined().lowercased().contains(value))
@@ -568,6 +573,32 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(clean.sample.generation != sample.sample.generation)
     #expect(clean.dnsIssues?.isEmpty == true)
     #expect(next.dialReport(session: 8).isEmpty)
+}
+
+@Test func macDNSDialGroupsRankRepeatedNamesWithoutRenumbering() throws {
+    var counters = MihomoCounters()
+    func record(_ number: Int) throws {
+        let line = "[TCP] dial lane-0 test --> site\(number).example:443 error: dns resolve failed: NXDOMAIN"
+        counters.failed(name: "Работа", warning: try #require(MihomoSession.warning(line)))
+    }
+    for number in 1...10 { try record(number) }
+    for number in (1...10).reversed() { try record(number) }
+    let first = try #require(counters.dialReport(session: 1).first)
+    #expect(first.hasSuffix(" · по-доменам=1:2,2:2,3:2,4:2,5:2,6:2,7:2,8:2"))
+    try record(10)
+    try record(9)
+    try record(10)
+    let sample = counters.sample(.init(connections: []), names: ["lane-0": "Работа"], order: ["Работа"])
+    let group = try #require(sample.dnsIssues?.first)
+    #expect(group.count == 23)
+    #expect(group.domains == 10)
+    #expect(group.repeats == 13)
+    let breakdown = "10:4,9:3,1:2,2:2,3:2,4:2,5:2,6:2"
+    #expect(group.byDomain == breakdown)
+    let report = counters.dialReport(session: 1)
+    #expect(report.count == 1)
+    #expect(report.first?.hasSuffix(" · по-доменам=" + breakdown) == true)
+    #expect(!report.joined().contains(".example"))
 }
 
 @Test func macDNSDialGroupsAreBounded() throws {
@@ -589,6 +620,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(group.count == 1026 + invalid.count)
     #expect(group.domains == 1024)
     #expect(group.repeats == 1)
+    #expect(group.byDomain == "1:2")
     #expect(group.unattributed == 1 + invalid.count)
     for lane in 1...24 {
         let line = "[TCP] dial lane-\(lane) test --> site0.example:443 error: dns resolve failed: NODATA"
@@ -1312,9 +1344,30 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     let monitor = EngineMonitor(.init(generation: "legacy", stamp: 1))
     let old = try IPCCodec.encoder.encode(monitor)
     #expect(try IPCCodec.decoder.decode(EngineMonitor.self, from: old).dnsIssues == nil)
+    let totals = Data(#"{"lane":"Работа","reason":"DNS · тайм-аут","count":3,"domains":1,"repeats":2,"unattributed":0}"#.utf8)
+    let issue = try IPCCodec.decoder.decode(EngineMonitor.DNSIssue.self, from: totals)
+    #expect(issue.byDomain == nil)
+    #expect(issue.repeats == 2)
     let log = try IPCCodec.decoder.decode(LogChunk.self, from: Data(#"{"lines":[],"next":3}"#.utf8))
     #expect(log.dialReport == nil)
     #expect(log.next == 3)
+}
+
+@Test func macLogSeveritySeparatesDialWarningsFromDNSOutages() {
+    let prefix = "2026-12-27 12:34:56 Сеанс 1 · Подключения Mihomo · lane-0 · DNS · "
+    let suffix = " · предупреждений TCP=10 UDP=1 · доменов=1 · повторов=10 · неучтено=0 · по-доменам=1:11"
+    for code in ["NXDOMAIN", "NODATA"] {
+        #expect(LogSeverity.classify(prefix + code + suffix) == .information)
+    }
+    for reason in ["ошибка сервера (SERVFAIL)", "тайм-аут", "нет IP-адреса", "имя не найдено"] {
+        #expect(LogSeverity.classify(prefix + reason + suffix) == .warning)
+    }
+    let router = "2026-12-27 12:34:56 [router] "
+    #expect(LogSeverity.classify(router + "Mihomo · сбой DNS, направление закрыто") == .error)
+    #expect(LogSeverity.classify(router + "Mihomo · DNS направления восстановлен") == .success)
+    #expect(LogSeverity.classify(router + "OpenVPN · ожидание обязательного DNS под защитой PF") == .warning)
+    #expect(LogSeverity.classify(router + "Ошибка применения политики") == .error)
+    #expect(LogSeverity.classify(router + "Изменены направления") == .information)
 }
 
 @Test func settingsFromBeforeRoutesBecomeWorkDirectAndPersonal() throws {

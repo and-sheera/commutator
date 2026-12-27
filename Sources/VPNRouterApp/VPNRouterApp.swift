@@ -1869,11 +1869,13 @@ private struct LogView: View {
 /// The log as one text view: with a Text per line, a selection could never
 /// span more than one line.
 private struct LogText: NSViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
     let lines: [String]
     let follow: Bool
 
     final class Coordinator {
         var shown: [String]?
+        var scheme: ColorScheme?
         var follow = false
     }
 
@@ -1895,14 +1897,21 @@ private struct LogText: NSViewRepresentable {
         state.follow = follow
         // Replaced under a selection, the text would drop it every second, so
         // new lines wait until nothing is selected.
-        if lines != state.shown, text.selectedRange().length == 0 {
+        if lines != state.shown || colorScheme != state.scheme, text.selectedRange().length == 0 {
             state.shown = lines
+            state.scheme = colorScheme
+            let palette = PanelPalette(scheme: colorScheme)
             let font = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
             let log = NSMutableAttributedString()
             for line in lines {
-                let failed = line.localizedCaseInsensitiveContains("ошибк") || line.contains("ERROR")
+                let tone: Color = switch LogSeverity.classify(line) {
+                case .information: palette.information
+                case .success: palette.success
+                case .warning: palette.warning
+                case .error: palette.error
+                }
                 log.append(NSAttributedString(string: line + "\n", attributes: [
-                    .font: font, .foregroundColor: failed ? NSColor.systemRed : NSColor.textColor,
+                    .font: font, .foregroundColor: NSColor(tone),
                 ]))
             }
             text.textStorage?.setAttributedString(log)

@@ -46,6 +46,8 @@ export global Ink {
     out property <color> on-action: dark && windows ? #11151b : white;
     out property <color> selected: action.mix(card, dark ? 0.18 : 0.10);
     out property <color> success: colors.success;
+    // Event colours stay recognisable even with a red or grey system accent.
+    out property <color> information: dark ? #91caff : #185d9d;
     out property <color> work: dark ? #68d6c6 : #137874;
     out property <color> direct: colors.direct;
     out property <color> personal: dark ? #c4a4fd : #7954ac;
@@ -67,7 +69,7 @@ export global Ink {
     }
     public pure function log-color(level: LogLevel) -> color {
         return level == LogLevel.error ? error : level == LogLevel.warning ? warning
-            : level == LogLevel.success ? success : accent;
+            : level == LogLevel.success ? success : information;
     }
     public pure function direction-color(direct: bool, fallback: bool) -> color {
         return direct ? Ink.direct : fallback ? Ink.personal : work;

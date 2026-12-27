@@ -27,6 +27,7 @@ struct PanelPalette {
     var work: Color { Color(panelRGB: dark ? 0x68d6c6 : 0x137874) }
     var direct: Color { Color(panelRGB: dark ? 0x86c1fc : 0x346ca2) }
     var personal: Color { Color(panelRGB: dark ? 0xc4a4fd : 0x7954ac) }
+    var information: Color { Color(panelRGB: dark ? 0x91caff : 0x185d9d) }
     var success: Color { Color(panelRGB: dark ? 0x63dbae : 0x0a7751) }
     var warning: Color { Color(panelRGB: dark ? 0xffbd6d : 0x995000) }
     var error: Color { Color(panelRGB: dark ? 0xff8c90 : 0xbf313c) }

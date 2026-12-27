@@ -130,6 +130,7 @@ namespace Commutator
                 { server + "REFUSED", "DNS · запрос отклонён (REFUSED)" },
                 { server + "SERVFAIL", "DNS · ошибка сервера (SERVFAIL)" },
                 { server + "NXDOMAIN", "DNS · NXDOMAIN" },
+                { server + "NODATA", "DNS · NODATA" },
                 { resolve + "NODATA", "DNS · NODATA" },
                 { resolve + "couldn't find ip", "DNS · нет IP-адреса" },
                 { resolve + "context deadline exceeded", "DNS · тайм-аут" },
@@ -139,6 +140,7 @@ namespace Commutator
                 { "dial udp: lookup private.test: permission denied", "DNS · доступ запрещён" },
                 { "dial tcp: lookup private.test: connection refused", "DNS · соединение отклонено" },
                 { "lookup private.nxdomain", "DNS · причина не уточнена" },
+                { "lookup private.nodata", "DNS · причина не уточнена" },
                 { resolve + "lookup refused.test", "DNS · причина не уточнена" },
                 { resolve + "server failure: servfail.test", "DNS · причина не уточнена" },
                 { resolve + "read udp 127.0.0.1:53: i/o timeout", "DNS · тайм-аут" },
@@ -168,7 +170,7 @@ namespace Commutator
             if (!report[0].Contains("lane-1") || !report[0].Contains("TCP=1 UDP=0") ||
                 !report[0].EndsWith(" · доменов=1 · повторов=0 · неучтено=0", StringComparison.Ordinal) ||
                 !report[1].Contains("lane-0") || !report[1].Contains("TCP=2 UDP=1") ||
-                !report[1].EndsWith(" · доменов=2 · повторов=1 · неучтено=0", StringComparison.Ordinal) ||
+                !report[1].EndsWith(" · доменов=2 · повторов=1 · неучтено=0 · по-доменам=1:2", StringComparison.Ordinal) ||
                 report.Any(line => line.Contains(".test") || line.Contains("127.0.0.1") || line.Contains("secret") ||
                     line.Contains("Work") || line.Contains("Rest") || line.Contains("lane-9")))
                 throw new Exception("Wrong warning aggregation or private data in report");
@@ -182,7 +184,8 @@ namespace Commutator
                 (string)replies[1]["reason"] != "DNS · запрос отклонён (REFUSED)" ||
                 (int)replies[1]["count"] != 3 || (int)replies[1]["domains"] != 2 ||
                 (int)replies[1]["repeats"] != 1 || (int)replies[1]["unattributed"] != 0 ||
-                replies.Any(row => row.Count != 6 || !((string)row["reason"]).StartsWith("DNS · ", StringComparison.Ordinal)) ||
+                (string)replies[0]["by_domain"] != "" || (string)replies[1]["by_domain"] != "1:2" ||
+                replies.Any(row => row.Count != 7 || !((string)row["reason"]).StartsWith("DNS · ", StringComparison.Ordinal)) ||
                 json.Serialize(replies).Contains(".test"))
                 throw new Exception("Wrong DNS totals or per-site history exposed in DNS summary");
             monitor.Reset(2, false);
@@ -206,9 +209,22 @@ namespace Commutator
             var header = monitor.Reply(false, false)[2];
             var group = issues(header).Single();
             if (header.Contains(".test") || header.Contains("192.0.") || header.Contains("secret") ||
-                (int)group["domains"] != 1024 || (int)group["repeats"] != 2 ||
+                (int)group["domains"] != 1024 || (int)group["repeats"] != 2 || (string)group["by_domain"] != "1:3" ||
                 (int)group["unattributed"] != unknown.Length + 2 || (int)group["count"] != 1028 + unknown.Length)
                 throw new Exception("DNS domain normalization, bound, generation or privacy failed");
+
+            // Keep each ordinal when a later repeat changes the order. The
+            // breakdown is bounded, but every tracked repeat stays in the totals.
+            for (int i = 9; i > 0; i--) warn("other" + i + ".test");
+            if (!monitor.DialReport(7).Single().EndsWith(" · по-доменам=1:3,2:2,3:2,4:2,5:2,6:2,7:2,8:2",
+                StringComparison.Ordinal)) throw new Exception("DNS ties must use first appearance");
+            warn("other9.test");
+            warn("other9.test");
+            const string ranked = "10:4,1:3,2:2,3:2,4:2,5:2,6:2,7:2";
+            group = issues(monitor.Reply(false, false)[2]).Single();
+            if ((int)group["repeats"] != 13 || (string)group["by_domain"] != ranked ||
+                !monitor.DialReport(7).Single().EndsWith(" · по-доменам=" + ranked, StringComparison.Ordinal))
+                throw new Exception("DNS top domains lost a repeat or reused stale counts");
         }
 
         private static void CheckMihomoMonitor()
@@ -288,6 +304,10 @@ namespace Commutator
             var stale = monitor.Reply(true, false, 2);
             if (stale[2] != "null" || stale[3] != "[]") throw new Exception("Stale monitor epoch");
             monitor.Reset(2, false);
+            var cleared = monitor.Reply(false, false)[2];
+            if (!cleared.Contains("\"problems\":[]") || !cleared.Contains("\"other_issues\":[{") ||
+                !cleared.Contains("Нет ответа") || cleared.Contains("work.test"))
+                throw new Exception("Reset lost the anonymous reason behind the lifetime failure count");
             monitor.Accept(batch, sockets, true, 1);
             monitor.Failed("[TCP] dial lane-1 source --> private.test:443 error: refused");
             if (monitor.Reply(true, true)[3] != "[]" || monitor.Reply(false, false)[2].Contains(".test"))

@@ -252,7 +252,9 @@ impl<'a> Entry<'a> {
         let cause = dial_reason(rest).strip_prefix("DNS · ")?;
         let mut lines = Vec::new();
         if cause == "нет IP-адреса" {
-            lines.push("Mihomo не уточнил причину. По этой записи нельзя отличить отсутствие домена от ответа без подходящего адреса.".into());
+            lines.push("Mihomo не уточнил причину. Для этого подключения нет подходящего адреса. По одной записи нельзя судить о доступности DNS всего направления.".into());
+        } else if matches!(cause, "NXDOMAIN" | "NODATA") {
+            lines.push("Сервер DNS ответил. Это сообщение относится к запрошенному имени.".into());
         }
         // Older services have only TCP/UDP totals. They say nothing about
         // the number of different names or repeated attempts.
@@ -262,6 +264,10 @@ impl<'a> Entry<'a> {
             self.field("неучтено=").parse(),
         ) {
             lines.push(dns_counts(domains, repeats, unattributed));
+            let breakdown = dns_breakdown(self.field("по-доменам="), domains, repeats);
+            if !breakdown.is_empty() {
+                lines.push(breakdown);
+            }
             lines.push("Повтор — ещё одна неудачная попытка подключения к тому же домену в этом направлении по той же причине.".into());
             if unattributed > 0 {
                 lines.push("Без учёта — попытки, для которых не удалось определить домен или достигнут лимит учёта доменов.".into());
@@ -331,6 +337,67 @@ pub(super) fn dns_counts(domains: u64, repeats: u64, unattributed: u64) -> Strin
     text
 }
 
+// Numbers are local to a single reason and lane. Older services provide totals only.
+pub(super) fn dns_breakdown(value: &str, domains: u64, repeats: u64) -> String {
+    let mut groups = Vec::new();
+    let mut remaining = repeats;
+    for pair in value.split(',').take(8) {
+        let Some((id, hits)) = pair.split_once(':') else {
+            continue;
+        };
+        let (Ok(id), Ok(hits)) = (id.parse::<u64>(), hits.parse::<u64>()) else {
+            continue;
+        };
+        if id == 0
+            || id > domains
+            || hits < 2
+            || hits - 1 > remaining
+            || groups.iter().any(|&(n, _)| n == id)
+        {
+            continue;
+        }
+        remaining -= hits - 1;
+        groups.push((id, hits));
+    }
+    if groups.is_empty() {
+        return String::new();
+    }
+    let mut text = groups
+        .iter()
+        .map(|(id, hits)| format!("№{id} ×{hits}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if remaining > 0 {
+        text.push_str(&format!(" · Остальных повторов {remaining}"));
+    }
+    format!("Попытки по доменам с повторами · {text}")
+}
+
+pub(super) fn dial_level(reason: &str) -> LogLevel {
+    // An empty IP list alone cannot distinguish NXDOMAIN, NODATA or a filter.
+    match reason {
+        "DNS · NXDOMAIN" | "DNS · NODATA" => LogLevel::Info,
+        _ => LogLevel::Warning,
+    }
+}
+
+fn dns_withdrawal(message: &str) -> bool {
+    let Some((_, reason)) = message
+        .strip_prefix("направление заблокировано · lane-")
+        .and_then(|rest| rest.split_once(" · "))
+    else {
+        return false;
+    };
+    matches!(
+        reason,
+        "SERVFAIL"
+            | "тайм-аут"
+            | "нет связи с локальным DNS Mihomo"
+            | "ответ не соответствует запросу"
+            | "неполный или неверный ответ"
+    ) || reason.starts_with("RCODE=")
+}
+
 pub(super) fn dns_summary(reason: &str) -> &'static str {
     match reason {
         "DNS · нет IP-адреса" => "Не удалось получить IP-адрес для подключения",
@@ -353,6 +420,9 @@ pub(super) fn dns_summary(reason: &str) -> &'static str {
 // sessions. A historical lane-2 cannot be identified from today's route order.
 fn session_summary(message: &str) -> &str {
     let message = message.strip_prefix("Mihomo · ").unwrap_or(message);
+    if dns_withdrawal(message) {
+        return "DNS недоступен, направление заблокировано";
+    }
     let (action, rest) = message.split_once(" · ").unwrap_or((message, ""));
     match action {
         "Ручной запуск" => "Ручной запуск VPN",
@@ -449,6 +519,20 @@ fn session_summary(message: &str) -> &str {
 }
 
 fn router_summary(message: &str) -> &str {
+    match message {
+        "OpenVPN · направление закрыто" => return "Направление OpenVPN закрыто",
+        "OpenVPN · направление открыто" => return "Направление OpenVPN открыто",
+        "Mihomo · сбой DNS, направление закрыто" => {
+            return "DNS недоступен, направление заблокировано";
+        }
+        "Mihomo · DNS направления восстановлен" => {
+            return "DNS направления восстановлен";
+        }
+        "OpenVPN · ожидание обязательного DNS под защитой PF" => {
+            return "Ожидание обязательного DNS OpenVPN";
+        }
+        _ => {}
+    }
     let action = message.split(" · ").next().unwrap_or_default();
     match action.split(':').next().unwrap_or_default() {
         "Сеть" => "Определены настройки сети",
@@ -639,7 +723,13 @@ impl Group<'_> {
             }
             _ => &self.title,
         };
-        if self.count > 1 {
+        if self.first.stage == "Сеанс"
+            && self.first.body.contains(" · Подключения Mihomo · ")
+            && let Ok(repeats) = self.first.field("повторов=").parse::<u64>()
+            && repeats > 0
+        {
+            format!("{text} · Повторов {repeats}")
+        } else if self.count > 1 {
             format!("{text} ×{}", self.count)
         } else {
             text.to_owned()
@@ -681,6 +771,24 @@ impl Group<'_> {
             stamp: self.first.stamp.into(),
         }
     }
+}
+
+// Dial snapshots update both the UTC timestamp and the cumulative counts.
+// The first attempt, session, lane and reason stay stable for the group.
+pub(super) fn same_event(old: &LogEvent, event: &LogEvent) -> bool {
+    let first = old.raw.lines().next().unwrap_or_default();
+    let next = event.raw.lines().next().unwrap_or_default();
+    if old.stamp == event.stamp && first == next {
+        return true;
+    }
+    fn dial_key(line: &str) -> Option<(&str, &str)> {
+        let (_, body) = line.split_once(" UTC Сеанс ")?;
+        let (prefix, totals) = body.split_once(" · предупреждений ")?;
+        let stamp = totals.split_once(" · первое=")?.1.split(" · ").next()?;
+        (prefix.contains(" · Подключения Mihomo · ") && !stamp.is_empty())
+            .then_some((prefix, stamp))
+    }
+    dial_key(first).is_some_and(|key| dial_key(next) == Some(key))
 }
 
 impl LogLevel {
@@ -1329,7 +1437,43 @@ fn group_entries<'a>(entries: &'a [Entry<'a>], status: &Status) -> Vec<Group<'a>
             {
                 (Success, e.body.into())
             }
-            "Сеанс" if e.body.contains(" · Подключения Mihomo · ") => {
+            "Сеанс" if let Some((_, rest)) = e.body.split_once(" · Подключения Mihomo · ") => {
+                (dial_level(dial_reason(rest)), e.body.into())
+            }
+            "Сеанс"
+                if e.body
+                    .split_once(" · Mihomo · ")
+                    .is_some_and(|(_, msg)| dns_withdrawal(msg)) =>
+            {
+                (Error, e.body.into())
+            }
+            "Сеанс"
+                if e.body
+                    .contains(" · OpenVPN · новый PUSH без обязательного DNS · ") =>
+            {
+                (Warning, e.body.into())
+            }
+            "[router]"
+                if matches!(
+                    e.body,
+                    "[router] Mihomo · сбой DNS, направление закрыто"
+                        | "[router] OpenVPN · направление закрыто"
+                ) =>
+            {
+                (Error, e.body.into())
+            }
+            "[router]"
+                if matches!(
+                    e.body,
+                    "[router] Mihomo · DNS направления восстановлен"
+                        | "[router] OpenVPN · направление открыто"
+                ) =>
+            {
+                (Success, e.body.into())
+            }
+            "[router]"
+                if e.body == "[router] OpenVPN · ожидание обязательного DNS под защитой PF" =>
+            {
                 (Warning, e.body.into())
             }
             "Сеанс" if e.body.contains(" · ошибка чтения рукопожатия · ") => {

@@ -8,6 +8,15 @@ pub(super) struct State {
     listening: bool,
     problems: Vec<Failure>,
     dns_issues: Vec<DnsIssue>,
+    other_issues: Vec<SessionIssue>,
+}
+
+// Never keep domains or application data in the session summary.
+#[derive(Deserialize, PartialEq)]
+struct SessionIssue {
+    lane: String,
+    reason: String,
+    count: i32,
 }
 
 #[derive(Default, Deserialize)]
@@ -54,6 +63,8 @@ struct DnsIssue {
     domains: u64,
     repeats: u64,
     unattributed: u64,
+    #[serde(default)]
+    by_domain: String,
 }
 
 #[derive(Default)]
@@ -61,6 +72,7 @@ pub(super) struct History {
     samples: VecDeque<Sample>,
     problems: Vec<Failure>,
     dns_issues: Vec<DnsIssue>,
+    other_issues: Vec<SessionIssue>,
     listening: bool,
 }
 
@@ -175,12 +187,12 @@ impl History {
         w.set_monitor_fresh(false);
         w.set_chart_lane("".into());
         self.clear_recording(w);
-        w.set_dns_issues(ModelRc::default());
+        w.set_session_issues(ModelRc::default());
         w.set_lanes(ModelRc::default());
         w.set_speeds(ModelRc::default());
     }
 
-    pub(super) fn receive(&mut self, w: &DesktopWindow, state: State, colors_changed: bool) {
+    pub(super) fn receive(&mut self, w: &DesktopWindow, mut state: State, colors_changed: bool) {
         // After a pause the service can return an empty snapshot until its next tick.
         let Some(s) = state.sample else {
             w.set_monitor_fresh(false);
@@ -199,11 +211,30 @@ impl History {
         if fresh {
             w.set_monitor_fresh(true);
         }
+        // On macOS anonymous non-DNS counts arrive in problems. Take the
+        // snapshot here so clearing recorded names can't erase the reasons.
+        if state.other_issues.is_empty() {
+            state.other_issues.extend(
+                state
+                    .problems
+                    .iter()
+                    .filter(|p| {
+                        p.host.is_empty() && !p.reason.is_empty() && !p.reason.starts_with("DNS · ")
+                    })
+                    .map(|p| SessionIssue {
+                        lane: p.lane.clone(),
+                        reason: p.reason.clone(),
+                        count: p.count,
+                    }),
+            );
+        }
         let failures_changed = self.problems != state.problems
             || self.dns_issues != state.dns_issues
+            || self.other_issues != state.other_issues
             || self.listening != state.listening;
         self.problems = state.problems;
         self.dns_issues = state.dns_issues;
+        self.other_issues = state.other_issues;
         self.listening = state.listening;
 
         if w.get_monitor_open() {
@@ -332,33 +363,69 @@ impl History {
         let kinds = lane_kinds(w);
         let kind = |name: &str| kinds.get(name).copied().unwrap_or(LaneKind::Other);
         w.set_chart_kind(kind(w.get_chart_lane().as_str()));
-        // The retained groups may cover only the most recent part of the session.
+        // A dial may post between graph ticks. Counts and grouped reasons overlap,
+        // and a bounded list can be shorter than the full session counter.
+        let failed = |lane: &Lane| {
+            if s.lanes.iter().filter(|l| l.name == lane.name).count() != 1 {
+                return lane.failed;
+            }
+            let grouped = self
+                .dns_issues
+                .iter()
+                .filter(|p| p.lane == lane.name)
+                .map(|p| p.count)
+                .chain(
+                    self.other_issues
+                        .iter()
+                        .filter(|p| p.lane == lane.name)
+                        .map(|p| p.count),
+                )
+                .fold(0_i32, i32::saturating_add);
+            lane.failed.max(grouped)
+        };
         w.set_failed_count(
             s.lanes
                 .iter()
-                .fold(0_i32, |n, l| n.saturating_add(l.failed)),
+                .fold(0_i32, |n, l| n.saturating_add(failed(l))),
         );
         update_rows(
             w.get_lanes(),
-            s.lanes.iter().map(|l| LaneRow {
-                name: l.name.as_str().into(),
-                kind: kind(&l.name),
-                activity: format!("{} / {}", l.active, l.seen).into(),
-                down: if s.valid {
-                    speed(l.down).into()
-                } else {
-                    "—".into()
-                },
-                up: if s.valid {
-                    speed(l.up).into()
-                } else {
-                    "—".into()
-                },
-                failed: if self.listening || l.failed > 0 {
-                    l.failed.to_string().into()
-                } else {
-                    "—".into()
-                },
+            s.lanes.iter().map(|l| {
+                let count = failed(l);
+                LaneRow {
+                    name: l.name.as_str().into(),
+                    kind: kind(&l.name),
+                    level: if count > 0
+                        && self
+                            .dns_issues
+                            .iter()
+                            .filter(|p| {
+                                p.lane == l.name && log::dial_level(&p.reason) == LogLevel::Info
+                            })
+                            .fold(0_i32, |n, p| n.saturating_add(p.count))
+                            == count
+                    {
+                        LogLevel::Info
+                    } else {
+                        LogLevel::Warning
+                    },
+                    activity: format!("{} / {}", l.active, l.seen).into(),
+                    down: if s.valid {
+                        speed(l.down).into()
+                    } else {
+                        "—".into()
+                    },
+                    up: if s.valid {
+                        speed(l.up).into()
+                    } else {
+                        "—".into()
+                    },
+                    failed: if self.listening || count > 0 {
+                        count.to_string().into()
+                    } else {
+                        "—".into()
+                    },
+                }
             }),
             |rows| w.set_lanes(rows),
         );
@@ -368,6 +435,7 @@ impl History {
             .map(|p| ProblemRow {
                 lane: p.lane.as_str().into(),
                 kind: kind(&p.lane),
+                level: log::dial_level(&p.reason),
                 host: p.host.as_str().into(),
                 title: match p.reason.as_str() {
                     "DNS · нет IP-адреса" => log::dns_summary(&p.reason),
@@ -385,17 +453,49 @@ impl History {
         if !w.get_problems().iter().eq(problems.iter().cloned()) {
             w.set_problems(model(problems));
         }
-        let dns_issues = self.dns_issues.iter().map(|p| ProblemRow {
+        let mut totals: Vec<_> = self
+            .dns_issues
+            .iter()
+            .map(|p| ProblemRow {
+                lane: p.lane.as_str().into(),
+                kind: kind(&p.lane),
+                level: log::dial_level(&p.reason),
+                title: p.reason.as_str().into(),
+                explanation: log::dns_summary(&p.reason).into(),
+                totals: log::dns_counts(p.domains, p.repeats, p.unattributed).into(),
+                domains: log::dns_breakdown(&p.by_domain, p.domains, p.repeats).into(),
+                count: p.count,
+                ..Default::default()
+            })
+            .collect();
+        totals.extend(self.other_issues.iter().map(|p| ProblemRow {
             lane: p.lane.as_str().into(),
             kind: kind(&p.lane),
             title: p.reason.as_str().into(),
-            explanation: log::dns_summary(&p.reason).into(),
-            totals: log::dns_counts(p.domains, p.repeats, p.unattributed).into(),
             count: p.count,
+            level: LogLevel::Warning,
             ..Default::default()
-        });
-        if !w.get_dns_issues().iter().eq(dns_issues.clone()) {
-            w.set_dns_issues(model(dns_issues));
+        }));
+        // Missing history or a service without the new fields.
+        for lane in &s.lanes {
+            let missing = totals
+                .iter()
+                .filter(|p| p.lane == lane.name)
+                .fold(lane.failed, |n, p| n.saturating_sub(p.count));
+            if missing > 0 {
+                totals.push(ProblemRow {
+                    lane: lane.name.as_str().into(),
+                    kind: kind(&lane.name),
+                    title: "Прочие сбои подключения".into(),
+                    explanation: "Служба сохранила число попыток без подробностей.".into(),
+                    count: missing,
+                    level: LogLevel::Warning,
+                    ..Default::default()
+                });
+            }
+        }
+        if !w.get_session_issues().iter().eq(totals.iter().cloned()) {
+            w.set_session_issues(model(totals));
         }
         w.set_problem_hint(
             if self.listening {

@@ -538,20 +538,43 @@ struct MihomoCounters {
     private var dnsGroups = [DNSGroup]()
 
     private struct DNSGroup {
+        struct Domain {
+            let number: Int
+            var attempts = 1
+        }
+
         let lane: String
         let reason: String
         let first: Date
         var last: Date
         var tcp = 0, udp = 0, repeats = 0
-        var domains = Set<Int>()
+        var domains = [Int: Domain]()
+        var frequent = [Domain]()
         var unattributed: Int { tcp + udp - domains.count - repeats }
+        var byDomain: String {
+            frequent.map { "\($0.number):\($0.attempts)" }.joined(separator: ",")
+        }
 
         mutating func record(_ warning: MihomoSession.DialWarning, at now: Date) {
             last = now
             if warning.tcp { tcp += 1 } else { udp += 1 }
             guard let token = warning.fingerprint else { return }
-            if domains.contains(token) { repeats += 1 }
-            else if domains.count < 1024 { domains.insert(token) }
+            guard var domain = domains[token] else {
+                if domains.count < 1024 { domains[token] = Domain(number: domains.count + 1) }
+                return
+            }
+            repeats += 1
+            domain.attempts += 1
+            domains[token] = domain
+            // Only this domain can move up. Avoid sorting all names on every
+            // monitor poll. Ordinals are local to this lane and reason.
+            frequent.removeAll { $0.number == domain.number }
+            let index = frequent.firstIndex {
+                $0.attempts < domain.attempts || ($0.attempts == domain.attempts && $0.number > domain.number)
+            } ?? frequent.count
+            guard index < 8 else { return }
+            frequent.insert(domain, at: index)
+            if frequent.count > 8 { frequent.removeLast() }
         }
     }
 
@@ -577,7 +600,9 @@ struct MihomoCounters {
         return dnsGroups.map { group in
             let prefix = "\(clock.string(from: group.last)) Сеанс \(session) · Подключения Mihomo · \(group.lane) · \(group.reason)"
             let totals = " · предупреждений TCP=\(group.tcp) UDP=\(group.udp) · первое=\(clock.string(from: group.first))"
-            return prefix + totals + " · доменов=\(group.domains.count) · повторов=\(group.repeats) · неучтено=\(group.unattributed)"
+            let counts = " · доменов=\(group.domains.count) · повторов=\(group.repeats) · неучтено=\(group.unattributed)"
+            let byDomain = group.byDomain
+            return prefix + totals + counts + (byDomain.isEmpty ? "" : " · по-доменам=\(byDomain)")
         }
     }
 
@@ -620,7 +645,8 @@ struct MihomoCounters {
         monitor.dnsIssues = dnsGroups.compactMap { group in
             guard let name = names[group.lane] else { return nil }
             return EngineMonitor.DNSIssue(lane: name, reason: group.reason, count: group.tcp + group.udp,
-                                          domains: group.domains.count, repeats: group.repeats, unattributed: group.unattributed)
+                                          domains: group.domains.count, repeats: group.repeats, unattributed: group.unattributed,
+                                          byDomain: group.byDomain)
         }
         return monitor
     }

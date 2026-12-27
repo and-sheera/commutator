@@ -82,6 +82,7 @@ mod tests {
                 let signals = || {
                     [
                         ink.get_success(),
+                        ink.get_information(),
                         ink.get_warning(),
                         ink.get_error(),
                         ink.get_work(),
@@ -104,6 +105,14 @@ mod tests {
                     assert_eq!(accent, flyout.get_accent());
                     assert_eq!(ink.get_action(), flyout.get_action());
                     assert_eq!(signals(), stable);
+                    for level in [
+                        crate::LogLevel::Info,
+                        crate::LogLevel::Success,
+                        crate::LogLevel::Warning,
+                        crate::LogLevel::Error,
+                    ] {
+                        check_contrast(ink.invoke_log_color(level), ink.get_card(), 4.5);
+                    }
                     assert_ne!(ink.get_upload(), ink.get_download());
                     check_contrast(accent, ink.get_rail_selection(), 4.5);
                     check_contrast(accent, ink.get_card(), 4.5);

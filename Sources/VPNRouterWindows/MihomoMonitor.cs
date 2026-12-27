@@ -483,6 +483,11 @@ namespace Commutator
                 return dns ? "DNS · причина не уточнена" : "Не удалось подключиться";
             }
 
+            private sealed class DomainCount
+            {
+                internal int Number, Count = 1;
+            }
+
             // Independent of per-site recording. A repeat is another warning for
             // the same name, lane and reason, regardless of protocol or port.
             private sealed class DialGroup
@@ -490,9 +495,24 @@ namespace Commutator
                 internal string Lane, Reason;
                 internal DateTime First, Last;
                 internal int Tcp, Udp;
-                internal HashSet<ulong> Domains;
+                internal Dictionary<ulong, DomainCount> Domains;
                 internal int Repeats;
                 internal int Unattributed { get { return Tcp + Udp - Domains.Count - Repeats; } }
+
+                // Only expose group-local ordinals. Share the cached breakdown
+                // between the journal and monitor until a repeat changes it.
+                private string byDomain = "";
+                internal string ByDomain
+                {
+                    get
+                    {
+                        if (byDomain == null)
+                            byDomain = string.Join(",", Domains.Values.Where(d => d.Count > 1)
+                                .OrderByDescending(d => d.Count).ThenBy(d => d.Number).Take(8)
+                                .Select(d => string.Format(CultureInfo.InvariantCulture, "{0}:{1}", d.Number, d.Count)));
+                        return byDomain;
+                    }
+                }
 
                 internal void ObserveDomain(string target, byte[] key)
                 {
@@ -508,8 +528,15 @@ namespace Commutator
                     ulong id;
                     using (var hash = new HMACSHA256(key))
                         id = BitConverter.ToUInt64(hash.ComputeHash(Encoding.ASCII.GetBytes(target.ToLowerInvariant())), 0);
-                    if (Domains.Contains(id)) Repeats++;
-                    else if (Domains.Count < 1024) Domains.Add(id);
+                    DomainCount domain;
+                    if (Domains.TryGetValue(id, out domain))
+                    {
+                        domain.Count++;
+                        Repeats++;
+                        byDomain = null;
+                    }
+                    else if (Domains.Count < 1024)
+                        Domains.Add(id, new DomainCount { Number = Domains.Count + 1 });
                 }
             }
 
@@ -521,7 +548,8 @@ namespace Commutator
                         " · предупреждений TCP=" + g.Tcp + " UDP=" + g.Udp +
                         " · первое=" + g.First.ToString("yyyy-MM-dd HH:mm:ss.fff' UTC'", CultureInfo.InvariantCulture) +
                         (g.Domains == null ? "" : " · доменов=" + g.Domains.Count +
-                            " · повторов=" + g.Repeats + " · неучтено=" + g.Unattributed)).ToArray();
+                            " · повторов=" + g.Repeats + " · неучтено=" + g.Unattributed +
+                            (g.ByDomain.Length == 0 ? "" : " · по-доменам=" + g.ByDomain))).ToArray();
             }
 
             internal void Failed(string message)
@@ -542,7 +570,7 @@ namespace Commutator
                     var group = dialGroups.FirstOrDefault(g => g.Lane == lane && g.Reason == reason);
                     if (group != null) dialGroups.Remove(group);
                     else group = new DialGroup { Lane = lane, Reason = reason, First = now,
-                        Domains = reason.StartsWith("DNS · ", StringComparison.Ordinal) ? new HashSet<ulong>() : null };
+                        Domains = reason.StartsWith("DNS · ", StringComparison.Ordinal) ? new Dictionary<ulong, DomainCount>() : null };
                     group.Last = now;
                     if (match.Groups[1].Value == "TCP") group.Tcp++; else group.Udp++;
                     if (group.Domains != null) group.ObserveDomain(match.Groups[3].Value, domainKey);
@@ -748,9 +776,15 @@ namespace Commutator
                         return new[] { "monitor", watch ? "1" : "0", "null", "[]" };
                     state = new { sample = FreshSample(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp) ? snapshot : null,
                         listening, problems = problems.ToArray(),
+                        // The recent list is cleared with recording. Keep anonymous
+                        // reasons behind the lifetime counters, including non-DNS dials.
+                        other_issues = dialGroups.Where(g => g.Domains == null).Select(g => new {
+                            lane = Label(g.Lane), reason = g.Reason, count = g.Tcp + g.Udp
+                        }).ToArray(),
                         dns_issues = dialGroups.Where(g => g.Domains != null).Select(g => new {
                             lane = Label(g.Lane), reason = g.Reason, count = g.Tcp + g.Udp,
-                            domains = g.Domains.Count, repeats = g.Repeats, unattributed = g.Unattributed
+                            domains = g.Domains.Count, repeats = g.Repeats, unattributed = g.Unattributed,
+                            by_domain = g.ByDomain
                         }).ToArray() };
                     rows = detailed && watch ? history.ToArray() : new Row[0];
                 }
