@@ -534,7 +534,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     let plan = try MihomoPlan.compile([tap, rest], physical: "en0", device: "utun80",
                                       generation: 0, probe: "fixture.commutator.test", liveRoutes: true)
     let text = String(decoding: try api.configuration(plan), as: UTF8.self)
-    #expect(text.contains(#""external-controller-unix""#))
+    #expect(text.contains(#""external-controller-unix":"\#(socket)""#))
     #expect(text.contains(#""rule-set:work-domains""#))
     try api.replaceWorkRules(old, with: next)
     let saved = try String(contentsOf: dir.appendingPathComponent("work-domains.txt"), encoding: .utf8)
@@ -570,6 +570,13 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     defer { try? FileManager.default.removeItem(at: dir) }
     let api = MihomoControl(runner: .live, socket: dir.appendingPathComponent("api.sock").path)
     let file = dir.appendingPathComponent("fixture.json")
+    func validate(_ plan: MihomoPlan, _ scenario: String) throws {
+        try api.configuration(plan).write(to: file)
+        // Mihomo reports parse errors on stdout. Only these synthetic fixtures may log both streams.
+        let result = try CommandRunner.live.run(binary, ["-t", "-d", dir.path, "-f", file.path])
+        try #require(result.status == 0, "mihomo -t (\(scenario))\n\(result.stdout)\n\(result.stderr)")
+    }
+
     var personal = MihomoLane(domains: [], networks: [], dns: [])
     personal.kind = "wireguard"
     personal.source = """
@@ -602,14 +609,12 @@ private let work = UUID(), direct = UUID(), ai = UUID()
                                        generation: 0, probe: "fixture.commutator.test")
     #expect(split.config.contains("DOMAIN-SUFFIX,public.test,lane-1"))
     #expect(split.config.contains("MATCH,guard-lane-2"))
-    try api.configuration(split).write(to: file)
-    _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
+    try validate(split, "OpenVPN, direct, AmneziaWG")
     for live in [false, true] {
         let plan = try MihomoPlan.compile([tap, direct], physical: "en0", device: "utun80",
                                           generation: 0, probe: "fixture.commutator.test", liveRoutes: live)
         if live { try api.writeWorkRules(MihomoWorkRules(tap)) }
-        try api.configuration(plan).write(to: file)
-        _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
+        try validate(plan, "OpenVPN, liveRoutes=\(live)")
     }
     var local = MihomoLane(domains: ["lan"], networks: [], dns: ["192.0.2.53"])
     local.kind = "local"
@@ -622,8 +627,7 @@ private let work = UUID(), direct = UUID(), ai = UUID()
         #expect(plan.direct == directOn && plan.checks.isEmpty)
         #expect(plan.config.contains("DOMAIN-SUFFIX,work.test,REJECT"))
         #expect(plan.config.contains("MATCH,REJECT"))
-        try api.configuration(plan).write(to: file)
-        _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
+        try validate(plan, "idle, direct=\(directOn)")
     }
 }
 

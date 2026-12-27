@@ -49,7 +49,10 @@ struct MihomoControl: Sendable {
         guard plan.config.first == "{", plan.config.contains(#""external-controller":"""#),
               !plan.config.contains(#""external-controller-unix":"#),
               plan.config.contains(#""log-level":"silent""#) else { throw Self.failure }
-        let controller = try JSONEncoder().encode(["external-controller-unix": socket])
+        // Mihomo parses this JSON as YAML and rejects the JSON escape \/ in Unix paths.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let controller = try encoder.encode(["external-controller-unix": socket])
         var data = Data(controller.dropLast())
         data.append(44)
         data.append(contentsOf: plan.config.dropFirst().replacingOccurrences(
