@@ -755,7 +755,12 @@ private func networks(_ values: String...) -> [RoutingRule] { values.map { .init
     #expect(profile.staticRoutes == ["10.20.0.0/16"])
     #expect(profile.dangerousDirectives.isEmpty)
     #expect(!profile.sanitizedConfiguration.contains("redirect-gateway def1"))
-    #expect(profile.sanitizedConfiguration.contains("auth-user-pass\n<ca>\ntest\n</ca>\nroute-noexec\n"))
+    let tail = "route-noexec\npull-filter ignore redirect-gateway\nauth-retry interact\n"
+    #expect(profile.sanitizedConfiguration.hasSuffix("auth-user-pass\n<ca>\ntest\n</ca>\n" + tail))
+    let blocks = "<ca>\nfirst\nsecond\n</ca>\n<cert>\nthird\n</cert>\n"
+    let withoutLogin = try OpenVPNProfileParser.parse("client\ndev tun\nremote vpn.example\n" + blocks)
+    #expect(!withoutLogin.sanitizedConfiguration.contains("auth-user-pass"))
+    #expect(withoutLogin.sanitizedConfiguration.hasSuffix(blocks + tail))
     // Scripts and plugins refuse the import now, approved or not.
     for line in ["up /trusted/script", "--up /trusted/script", "config /tmp/other.conf", "route not-an-ip 255.255.255.0"] {
         #expect(throws: RouterErrorInfo.self) {

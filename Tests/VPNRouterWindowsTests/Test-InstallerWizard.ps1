@@ -59,8 +59,19 @@ public static class InstallerTestWindow
     public static void Enter(IntPtr wizard, string expected) {
         var info = new ThreadInfo { size = Marshal.SizeOf(typeof(ThreadInfo)) };
         int pid;
-        if (!GetGUIThreadInfo(GetWindowThreadProcessId(wizard, out pid), ref info) ||
-            info.focus == IntPtr.Zero || info.focus != Find(wizard, expected))
+        var thread = GetWindowThreadProcessId(wizard, out pid);
+        // The caption can be visible before Windows assigns the first keyboard focus.
+        // Never wait out a wrong initial selection or set the focus from the test.
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        while (true) {
+            if (thread == 0 || !GetGUIThreadInfo(thread, ref info))
+                throw new Exception("Cannot read focus for " + expected);
+            if (info.focus != IntPtr.Zero) break;
+            if (timer.ElapsedMilliseconds >= 1000)
+                throw new Exception("No initial focus for " + expected);
+            System.Threading.Thread.Sleep(20);
+        }
+        if (info.focus != Find(wizard, expected))
             throw new Exception("Initial focus must be on " + expected);
         PostMessage(info.focus, 0x0100, new IntPtr(13), IntPtr.Zero);
         PostMessage(info.focus, 0x0101, new IntPtr(13), IntPtr.Zero);

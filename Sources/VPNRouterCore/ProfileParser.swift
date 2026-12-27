@@ -109,9 +109,14 @@ public enum OpenVPNProfileParser {
             ([option[0]] + option.dropFirst().map { "\"\($0)\"" }).joined(separator: " ")
         }
         // The password, for the login or the private key, comes through the management link.
-        let trailer = (parsed.needsLogin ? ["auth-user-pass"] : [])
-            + parsed.blocks.flatMap { ["<\($0.tag)>"] + $0.lines + ["</\($0.tag)>"] }
-            + ["route-noexec", "pull-filter ignore redirect-gateway", "auth-retry interact"]
+        var trailer: [String] = []
+        if parsed.needsLogin { trailer.append("auth-user-pass") }
+        for block in parsed.blocks {
+            trailer.append("<\(block.tag)>")
+            trailer.append(contentsOf: block.lines)
+            trailer.append("</\(block.tag)>")
+        }
+        trailer.append(contentsOf: ["route-noexec", "pull-filter ignore redirect-gateway", "auth-retry interact"])
         let remotes = parsed.remotes.map { OpenVPNRemote(host: $0.host, port: $0.port, proto: $0.proto) }
         return OpenVPNProfile(
             sanitizedConfiguration: OpenVPNProfile.render(

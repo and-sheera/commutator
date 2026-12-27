@@ -160,3 +160,6 @@ function Get-DnsClientNrptPolicy([switch]$Effective) {
     }
 }
 '@ '<start>' 3
+
+# The final negative case leaves its expected failure in LASTEXITCODE, which CI propagates.
+exit 0
