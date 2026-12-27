@@ -231,6 +231,7 @@ export component HelpCenter inherits FocusScope {
     }
     VerticalLayout {
         if !root.home: HorizontalLayout {
+            padding-top: Metrics.page-start;
             padding-left: root.inset; padding-right: root.inset;
             spacing: Metrics.control-gap;
             ToolAction {

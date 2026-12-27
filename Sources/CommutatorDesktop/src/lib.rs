@@ -10027,6 +10027,12 @@ mod tests {
             ));
             let check = button(window, "Проверить сейчас");
             let remove = button(window, "Удалить Коммутатор…");
+            let apply = button(window, "Применить");
+            let agent = field(window, "User-Agent");
+            let right = |a: &ElementHandle| a.absolute_position().x + a.size().width;
+            assert!((right(&apply) - right(&check)).abs() < 1.);
+            assert!((apply.absolute_position().y - agent.absolute_position().y).abs() < 1.);
+            assert_eq!(apply.size().height, agent.size().height);
             assert_eq!(check.absolute_position().x, remove.absolute_position().x);
             assert_eq!(check.size(), remove.size());
             assert!(check.size().width < 240.);
@@ -11033,34 +11039,77 @@ mod tests {
         assert_eq!(harness.shell.notice.take(), None, "no change, no notice");
     }
 
+    fn cursor_over(
+        w: &DesktopWindow,
+        item: ElementHandle,
+    ) -> i_slint_core::cursor::MouseCursorInner {
+        use i_slint_backend_testing::testing_backend::TestingWindow;
+        use i_slint_core::{InternalToken, window::WindowInner};
+
+        let adapter = WindowInner::from_pub(w.window()).window_adapter();
+        let backend = (adapter.internal(InternalToken).unwrap() as &dyn std::any::Any)
+            .downcast_ref::<TestingWindow>()
+            .unwrap();
+        let pos = item.absolute_position();
+        let size = item.size();
+        w.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(
+                pos.x + size.width * 0.5,
+                pos.y + size.height * 0.5,
+            ),
+        });
+        settle();
+        backend.mouse_cursor()
+    }
+
+    #[test]
+    fn overview_actions_use_pointer_and_clear_inside_the_field() {
+        use i_slint_core::{cursor::MouseCursorInner, items::BuiltInMouseCursor};
+        let hand = MouseCursorInner::BuiltIn(BuiltInMouseCursor::Pointer);
+        for windows in [false, true] {
+            let mut snapshot = state(true, json!([]));
+            snapshot["checks_supported"] = json!(true);
+            let h = Harness::new(snapshot);
+            let w = &h.window;
+            w.set_on_windows(windows);
+            h.resize(DEFAULT_WINDOW);
+            assert_eq!(cursor_over(w, button(w, "Проверить")), hand);
+            assert_eq!(
+                cursor_over(w, button(w, "Проверить сайт")),
+                MouseCursorInner::default()
+            );
+            let input = field(w, "Сайт или IP");
+            let width = input.size().width;
+            input.set_accessible_value("example.org");
+            settle();
+            assert_eq!(input.size().width, width);
+            assert_eq!(cursor_over(w, button(w, "Проверить сайт")), hand);
+            let clear = button(w, "Очистить адрес");
+            assert_eq!(clear.size().width, clear.size().height);
+            let inset = clear.absolute_position().y - input.absolute_position().y;
+            assert!(inset >= 2.);
+            assert!((2. * inset + clear.size().height - input.size().height).abs() <= 1.);
+            assert_eq!(cursor_over(w, clear.clone()), hand);
+            clear.mock_single_click(slint::platform::PointerEventButton::Left);
+            settle();
+            assert_eq!(w.get_site_input(), "");
+            assert!(!exists(w, "Очистить адрес", AccessibleRole::Button));
+            assert_eq!(
+                cursor_over(w, input),
+                MouseCursorInner::BuiltIn(BuiltInMouseCursor::Text)
+            );
+        }
+    }
+
     #[test]
     fn route_shortcuts_use_pointer_and_leave_the_editor_cursor_alone() {
-        use i_slint_backend_testing::testing_backend::TestingWindow;
-        use i_slint_core::{
-            InternalToken, cursor::MouseCursorInner, items::BuiltInMouseCursor, window::WindowInner,
-        };
-
+        use i_slint_core::{cursor::MouseCursorInner, items::BuiltInMouseCursor};
         let h = Harness::new(fixed_snapshot());
         let w = &h.window;
         w.set_on_windows(true);
         h.resize(DEFAULT_WINDOW);
         h.open_routes(0);
-        let adapter = WindowInner::from_pub(w.window()).window_adapter();
-        let backend = (adapter.internal(InternalToken).unwrap() as &dyn std::any::Any)
-            .downcast_ref::<TestingWindow>()
-            .unwrap();
-        let hover = |item: ElementHandle| {
-            let pos = item.absolute_position();
-            let size = item.size();
-            w.window().dispatch_event(WindowEvent::PointerMoved {
-                position: slint::LogicalPosition::new(
-                    pos.x + size.width * 0.5,
-                    pos.y + size.height * 0.5,
-                ),
-            });
-            settle();
-            backend.mouse_cursor()
-        };
+        let hover = |item| cursor_over(w, item);
         let hand = MouseCursorInner::BuiltIn(BuiltInMouseCursor::Pointer);
         for label in [
             "Свернуть разделы",
@@ -11089,6 +11138,11 @@ mod tests {
                 w.set_on_windows(windows);
                 h.resize(size);
                 h.open_routes(0);
+                let right_edge = |label| {
+                    let action = button(w, label);
+                    action.absolute_position().x + action.size().width
+                };
+                assert!((right_edge("Применить") - right_edge("Действия с маршрутами")).abs() < 1.);
                 let list = element(w, "Направления", AccessibleRole::List);
                 let bottom = list.absolute_position().y + list.size().height;
                 let row = |name| element(w, name, AccessibleRole::ListItem);

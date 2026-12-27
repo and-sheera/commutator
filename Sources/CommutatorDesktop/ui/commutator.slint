@@ -1,8 +1,8 @@
-import { LogLevel, Symbols, Ink, Metrics, IconDisc, OrbitArtwork, PrimaryButton, Heading, SectionLabel, Hint, SectionBox, Divider, FormPage, ToolAction, ActionArea, MenuTrigger, DisclosureHeader, Limitation } from "common.slint";
+import { LogLevel, Symbols, Ink, Metrics, IconDisc, OrbitArtwork, Button, PrimaryButton, Heading, SectionLabel, Hint, SectionBox, Divider, FormPage, ToolAction, ActionArea, MenuTrigger, DisclosureHeader, Limitation } from "common.slint";
 export { Ink, LogLevel } from "common.slint";
 import { HelpCenter, HelpArticle } from "help.slint";
 export { HelpArticle } from "help.slint";
-import { AboutSlint, Button, ComboBox, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
+import { AboutSlint, ComboBox, LineEdit, ListView, ScrollView, Spinner, TextEdit } from "std-widgets.slint";
 
 export enum ProfileState { unknown, off, connected, connecting, reconnecting, checking, blocked, failed, dns, direct, mixed }
 
@@ -124,8 +124,8 @@ component ToggleControl inherits Rectangle {
     in property <bool> enabled: true;
     in-out property <bool> checked;
     out property <bool> focused: keys.has-focus;
-    out property <bool> hovered: hit.has-hover;
-    out property <bool> pressed: hit.pressed;
+    out property <bool> hovered: enabled && hit.has-hover;
+    out property <bool> pressed: enabled && hit.pressed;
     callback toggled();
     opacity: enabled ? 1 : 0.52;
     accessible-enabled: root.enabled;
@@ -352,7 +352,7 @@ component BusySpinner inherits Rectangle {
     }
 }
 
-// Size the native button from its idle content. Progress replaces the whole
+// Size the button from its idle content. Progress replaces the whole
 // icon/label group so neither the button nor the adjacent field moves.
 component CheckButton inherits Rectangle {
     in property <string> label;
@@ -369,9 +369,7 @@ component CheckButton inherits Rectangle {
         accessible-label: root.label;
         text: root.pending ? "" : root.repeat-check ? "Повторить" : root.label;
         icon: !root.pending && (root.refresh || root.repeat-check) ? @image-url("icons/refresh.svg") : @image-url("");
-        icon-size: Metrics.status-size;
-        colorize-icon: true;
-        enabled: root.enabled;
+        enabled: root.enabled && !root.pending;
         clicked => { root.clicked(); }
     }
     idle := Text {
@@ -1081,8 +1079,8 @@ component InlineAction inherits Rectangle {
         }
     }
     hit := ActionArea { enabled: root.available; clicked => { root.clicked(); } }
-    background: !link && hit.has-hover ? Ink.line : transparent;
-    if root.link && hit.has-hover: Rectangle {
+    background: available && !link && hit.has-hover ? Ink.line : transparent;
+    if root.available && root.link && hit.has-hover: Rectangle {
         x: title.x; y: (parent.height + title.preferred-height) / 2;
         width: min(title.width, title.preferred-width); height: 1px; background: root.tint;
     }
@@ -1306,7 +1304,7 @@ component OverviewRow inherits Rectangle {
     private property <color> marker: status == "Подключено" ? Ink.success : status == "Ошибка" ? Ink.error
         : problem || (item.fix-profile && online) ? Ink.warning : Ink.muted;
     min-height: max(small ? Metrics.compact-route-height : Metrics.route-height, content.min-height + 6px);
-    if hit.has-hover || focus.has-focus: Rectangle {
+    if root.can-open && (hit.has-hover || focus.has-focus): Rectangle {
         x: 5px; y: 3px; width: parent.width - 10px; height: parent.height - 6px;
         border-radius: Metrics.row-radius;
         background: Ink.line;
@@ -1325,7 +1323,11 @@ component OverviewRow inherits Rectangle {
             reject
         }
     }
-    hit := ActionArea { enabled: root.can-open; clicked => { root.open(); } }
+    // A disabled switch must not fall through to the row's navigation action.
+    hit := ActionArea {
+        x: 0px; width: direction-switch.x;
+        enabled: root.can-open; clicked => { root.open(); }
+    }
     content := HorizontalLayout {
         padding-left: Ink.windows ? 16px : 14px; padding-right: self.padding-left;
         spacing: Ink.windows ? 12px : 10px;
@@ -1371,7 +1373,7 @@ component OverviewRow inherits Rectangle {
                 }
             }
         }
-        SnapshotSwitch {
+        direction-switch := SnapshotSwitch {
             y: (parent.height - self.height) / 2;
             value: root.item.enabled;
             enabled: root.editable && !root.item.fix-profile;
@@ -2779,9 +2781,15 @@ export component DesktopWindow inherits Window {
                                                 accepted => { if site-button.enabled { site-button.clicked(); } }
                                             }
                                         }
-                                        if site.text != "": InlineAction {
-                                            width: 22px; caption: "×"; label: "Очистить адрес"; tint: Ink.muted;
-                                            clicked => { site.text = ""; root.clear-site(); site.focus(); }
+                                        Rectangle {
+                                            width: 22px;
+                                            if site.text != "": ToolAction {
+                                                compact: true; width: parent.width;
+                                                y: (parent.height - self.height) / 2;
+                                                symbol: @image-url("icons/close.svg");
+                                                label: "Очистить адрес"; tint: Ink.muted;
+                                                clicked => { site.text = ""; root.clear-site(); site.focus(); }
+                                            }
                                         }
                                     }
                                 }
@@ -2857,7 +2865,7 @@ export component DesktopWindow inherits Window {
                         Rectangle {
                             vertical-stretch: 1;
                             route-card := Rectangle {
-                                x: root.content-inset; y: Metrics.section-inset;
+                                x: root.content-inset; y: Metrics.page-start;
                                 width: parent.width - 2 * self.x;
                                 background: Ink.card; border-width: 1px; border-color: Ink.line;
                                 border-radius: Metrics.section-radius;
@@ -2865,8 +2873,10 @@ export component DesktopWindow inherits Window {
                                 private property <length> header: root.height < 600px ? 50px : 58px;
                                 private property <length> inset: self.split < 190px ? 6px : Metrics.control-gap;
                                 private property <length> row-height: root.height < 600px ? 56px : 62px;
-                                height: root.shows-custom-rules ? parent.height - 2 * Metrics.section-inset
-                                    : min(parent.height - 2 * Metrics.section-inset,
+                                private property <length> title-size: root.width < 900px ? Metrics.heading-size : Metrics.path-size;
+                                private property <length> available-height: parent.height - self.y - Metrics.section-inset;
+                                height: root.shows-custom-rules ? available-height
+                                    : min(available-height,
                                         self.header + max(root.routes.length * self.row-height + 2 * self.inset, editor.preferred-height) + 2px);
                                 Rectangle {
                                     x: 1px; y: 1px; width: route-card.split - 1px; height: parent.height - 2px;
@@ -2875,7 +2885,11 @@ export component DesktopWindow inherits Window {
                                     border-bottom-left-radius: Metrics.section-radius - 1px;
                                 }
                                 Rectangle { x: route-card.split; y: 1px; width: 1px; height: parent.height - 2px; background: Ink.line; }
-                                SectionLabel { x: Metrics.section-inset; y: 0px; height: route-card.header; text: "Направления"; }
+                                SectionLabel {
+                                    x: Metrics.section-inset; y: 0px; height: route-card.header;
+                                    width: route-card.split - 2 * self.x;
+                                    text: "Направления"; font-size: route-card.title-size;
+                                }
                                 if root.has-route: HorizontalLayout {
                                     x: route-card.split + 1px; y: 0px; width: parent.width - self.x - 1px;
                                     height: route-card.header;
@@ -2883,7 +2897,7 @@ export component DesktopWindow inherits Window {
                                     spacing: Metrics.control-gap;
                                     Heading {
                                         text: root.current.name; horizontal-stretch: 1;
-                                        font-size: root.width < 900px ? Metrics.heading-size : Metrics.path-size;
+                                        font-size: route-card.title-size;
                                         vertical-alignment: center; overflow: elide;
                                     }
                                     DotAccent {
@@ -3083,7 +3097,7 @@ export component DesktopWindow inherits Window {
                             padding-top: Metrics.panel-inset;
                             padding-bottom: Metrics.panel-inset;
                             padding-left: root.content-inset;
-                            padding-right: root.content-inset + Metrics.section-inset;
+                            padding-right: self.padding-left;
                             spacing: Metrics.control-gap;
                             if root.rules-error != "": Text {
                                 text: "Ошибка в правилах";
@@ -3098,7 +3112,7 @@ export component DesktopWindow inherits Window {
                                 horizontal-stretch: 1;
                             }
                             if !root.saving-routes && root.rules-error == "" && !root.dirty: Hint { text: root.routes-copied ? "Маршруты скопированы" : root.online ? "Маршруты применены" : root.status; horizontal-stretch: 1; }
-                            PrimaryButton { primary: false; text: "Отменить"; enabled: root.dirty && !root.busy; clicked => { root.discard-routes(); } }
+                            Button { text: "Отменить"; enabled: root.dirty && !root.busy; clicked => { root.discard-routes(); } }
                             PrimaryButton { text: "Применить"; enabled: root.can-apply; clicked => { root.save-routes(); } }
                         }
                     }
@@ -3407,7 +3421,7 @@ export component DesktopWindow inherits Window {
                                 alignment: center;
                                 width: root.on-windows ? 196px : 170px;
                                 browser-agent := DraftLineEdit {
-                                    min-width: 0px;
+                                    min-width: 0px; height: Metrics.button-height;
                                     accessible-description: "Если поле пустое, используется " + root.default-agent + ".";
                                     value: root.subscription-agent;
                                     placeholder-text: root.default-agent;
@@ -3419,7 +3433,7 @@ export component DesktopWindow inherits Window {
                             }
                             apply-agent := PrimaryButton {
                                 y: (parent.height - self.height)/2;
-                                height: Metrics.toolbar-height;
+                                height: browser-agent.height;
                                 text: "Применить";
                                 enabled: root.can-edit && root.trimmed(browser-agent.text) != root.subscription-agent;
                                 clicked => { root.set-subscription-agent(browser-agent.text); }
@@ -3492,7 +3506,7 @@ export component DesktopWindow inherits Window {
                     visible: root.page != 5;
                     padding-left: root.content-inset;
                     padding-right: root.content-inset;
-                    padding-top: self.short ? Metrics.compact-gap : Metrics.control-gap;
+                    padding-top: Metrics.page-start;
                     padding-bottom: self.short ? Metrics.toolbar-inset : Metrics.section-inset;
                     spacing: self.gap;
                     HorizontalLayout {
@@ -3526,7 +3540,6 @@ export component DesktopWindow inherits Window {
                                 width: min(self.preferred-width, diagnostics.narrow ? 98px : 136px);
                                 text: root.chart-paused ? "Продолжить" : "Пауза";
                                 icon: diagnostics.narrow ? @image-url("") : root.chart-paused ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
-                                colorize-icon: true;
                                 clicked => { root.chart-paused = !root.chart-paused; if !root.chart-paused { root.monitor-changed(); } }
                             }
                             if root.show-problems: Button {
