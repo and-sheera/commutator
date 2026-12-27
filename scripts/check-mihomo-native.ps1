@@ -31,7 +31,7 @@ try {
     & $engine -t -d $dir -f $darwin
     if ($LASTEXITCODE) {throw 'Darwin plan validation failed'}
     $pool = ($next | ConvertFrom-Json).dns.'fake-ip-range'
-    & node (Join-Path $root 'Tests/VPNRouterWindowsTests/MihomoNativeDns.mjs') $engine $dir $path $pool
+    & node (Join-Path $root 'Tests/VPNRouterWindowsTests/MihomoNativeDns.mjs') $engine $dir $path $pool $darwin
     if ($LASTEXITCODE) {throw 'Loopback check failed'}
 } finally {
     $rsa.Dispose()

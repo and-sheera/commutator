@@ -71,7 +71,7 @@ if [[ -n "$MISSING" ]]; then
     exit 1
 fi
 
-[[ "$OUTPUT" == "$ROOT/Build/$APP_NAME.app" || "$OUTPUT" == "$ROOT/Build/SingBoxNative/$APP_NAME.app" ]] || { print -u2 "Некорректный путь сборки"; exit 1; }
+[[ "$OUTPUT" == "$ROOT/Build/$APP_NAME.app" || "$OUTPUT" == "$ROOT/Build/SingBoxNative/$APP_NAME.app" || "$OUTPUT" == "$ROOT/Build/MihomoUnified/$APP_NAME.app" ]] || { print -u2 "Некорректный путь сборки"; exit 1; }
 rm -rf -- "$OUTPUT"
 mkdir -p "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Frameworks" "$OUTPUT/Contents/Resources/VPNTools" "$OUTPUT/Contents/Library/LaunchDaemons"
 cp "$ROOT/Config/AppInfo.plist" "$OUTPUT/Contents/Info.plist"
@@ -131,8 +131,18 @@ codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OU
 codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Resources/VPNTools/xray"
 codesign --force --options runtime --timestamp=none --entitlements "$ROOT/Config/OpenVPN.entitlements" --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Resources/VPNTools/openvpn"
 codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/MacOS/VPNRouterDaemon"
-codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT/Contents/Frameworks/libcommutator_desktop.dylib"
-codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$OUTPUT"
+SLINT_LIBRARY="$OUTPUT/Contents/Frameworks/libcommutator_desktop.dylib"
+codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$SLINT_LIBRARY"
+# A local certificate has no team to match against the embedded Slint library.
+# Check the actual signature too, in case the caller omitted TEAM_ID for a Developer ID.
+APP_FLAGS=()
+if [[ -z "$TEAM_ID" ]]; then
+    SIGNATURE="$(codesign -dv --verbose=4 "$SLINT_LIBRARY" 2>&1)"
+    if [[ "$SIGN_IDENTITY" == "-" || "$SIGNATURE" == *"TeamIdentifier=not set"* ]]; then
+        APP_FLAGS=(--entitlements "$ROOT/Config/LocalApp.entitlements")
+    fi
+fi
+codesign --force --options runtime --timestamp=none "${APP_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$OUTPUT"
 codesign --verify --deep --strict "$OUTPUT"
 
 print "Готово: $OUTPUT"

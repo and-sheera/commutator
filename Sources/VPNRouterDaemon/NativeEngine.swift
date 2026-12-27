@@ -4,6 +4,23 @@ import Foundation
 import VPNRouterCore
 
 extension CommandRunner {
+    // Keep the configuration off the filesystem namespace, even if writing or exec fails.
+    static func privateInput(_ data: Data, at url: URL) throws -> FileHandle {
+        let failure = RouterErrorInfo(.routingFailure, "Не удалось подготовить закрытую конфигурацию движка")
+        let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw failure }
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            guard Darwin.unlink(url.path) == 0 else { throw failure }
+            try input.write(contentsOf: data)
+            try input.seek(toOffset: 0)
+            return input
+        } catch {
+            try? input.close()
+            throw failure
+        }
+    }
+
     func launchNative(_ configuration: Data, warning: (@Sendable (String) -> Void)? = nil,
                       onExit: @escaping @Sendable () -> Void) throws -> Process {
         let process = Process()
@@ -23,11 +40,8 @@ extension CommandRunner {
         #endif
         // A pipe can fill with 500 rules. Unlink the private file before exec.
         let url = URL(fileURLWithPath: "/var/db/com.vpnrouter/native-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try configuration.write(to: url, options: .withoutOverwriting)
-        let input = try FileHandle(forReadingFrom: url)
+        let input = try Self.privateInput(configuration, at: url)
         defer { try? input.close() }
-        try FileManager.default.removeItem(at: url)
         process.standardInput = input
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -61,13 +75,47 @@ struct NativePoolCursor: Codable {
         } catch CocoaError.fileReadNoSuchFile {
             start = 0
         }
-        guard (0..<limit).contains(start) else {
+        guard (0...limit).contains(start) else {
+            throw RouterErrorInfo(.routingFailure, "Повреждён счётчик диапазонов FakeIP")
+        }
+        guard start < limit else {
             throw RouterErrorInfo(.routingFailure, "Исчерпаны диапазоны FakeIP. Для нового запуска перезагрузите Mac.")
         }
         try JSONEncoder().encode(Self(boot: boot, next: start + 1)).write(to: file, options: .atomic)
         return start
     }
 }
+
+#if MIHOMO_UNIFIED
+// RouterCoordinator serializes reserve/cancel. A daemon crash leaves the slot consumed.
+struct MihomoPoolReservation {
+    let slot: Int
+    private let boot: UUID
+    private let file: URL
+    private var returnable: Bool
+
+    init(boot: UUID, file: URL, replacing: Bool) throws {
+        self.boot = boot
+        self.file = file
+        returnable = !replacing
+        do {
+            slot = try NativePoolCursor.reserve(boot: boot, file: file, limit: 8)
+        } catch is DecodingError {
+            throw RouterErrorInfo(.routingFailure, "Повреждён счётчик диапазонов FakeIP")
+        }
+    }
+
+    mutating func publish() { returnable = false }
+
+    mutating func cancel() throws {
+        guard returnable else { return }
+        returnable = false
+        let current = try JSONDecoder().decode(NativePoolCursor.self, from: Data(contentsOf: file))
+        guard current.boot == boot, current.next == slot + 1 else { return }
+        try JSONEncoder().encode(NativePoolCursor(boot: boot, next: slot)).write(to: file, options: .atomic)
+    }
+}
+#endif
 
 #endif
 

@@ -40,6 +40,20 @@ fn valid(ip: &Ipv4Addr) -> bool {
         || matches!(ip.octets(), [198, 18 | 19, ..]))
 }
 
+// Mihomo 1.19 accepts ranges for headers, but only integers for sizes and
+// counts. Pick a stable value so rebuilding a plan keeps the same parameters.
+fn awg_number(key: &str, value: &str) -> Result<u32, &'static str> {
+    let parse = |s: &str| s.trim().parse::<u32>().map_err(|_| UNSUPPORTED);
+    let Some((low, high)) = value.split_once('-') else {
+        return parse(value);
+    };
+    let (low, high) = (parse(low)?, parse(high)?);
+    if low > high {
+        return Err(UNSUPPORTED);
+    }
+    Ok(if key == "Jmax" { high } else { low })
+}
+
 fn wg(source: &str, pin: Option<Ipv4Addr>) -> Result<(Value, Vec<Ipv4Addr>), &'static str> {
     let p = wireguard::parse_with_default_keepalive(source, 0).map_err(|_| UNSUPPORTED)?;
     if !p.allowed_ips.iter().any(|net| net == "0.0.0.0/0") {
@@ -70,7 +84,7 @@ fn wg(source: &str, pin: Option<Ipv4Addr>) -> Result<(Value, Vec<Ipv4Addr>), &'s
             "PublicKey" => out["public-key"] = json!(value),
             "PresharedKey" => out["pre-shared-key"] = json!(value),
             "Jc" | "Jmin" | "Jmax" | "S1" | "S2" | "S3" | "S4" => {
-                awg[key.to_lowercase()] = json!(value.parse::<u32>().map_err(|_| UNSUPPORTED)?)
+                awg[key.to_lowercase()] = json!(awg_number(&key, &value)?)
             }
             "H1" | "H2" | "H3" | "H4" | "I1" | "I2" | "I3" | "I4" | "I5" => {
                 awg[key.to_lowercase()] = json!(value)
@@ -79,6 +93,11 @@ fn wg(source: &str, pin: Option<Ipv4Addr>) -> Result<(Value, Vec<Ipv4Addr>), &'s
         }
     }
     if awg != json!({}) {
+        if let (Some(min), Some(max)) = (awg["jmin"].as_u64(), awg["jmax"].as_u64())
+            && min > max
+        {
+            return Err(UNSUPPORTED);
+        }
         out["amnezia-wg-option"] = awg;
     }
     Ok((out, servers))
@@ -847,6 +866,39 @@ mod tests {
     }
 
     const WG: &str = "[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.77.0.2/32\nDNS = 10.77.0.1\n[Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.42:51820\n";
+
+    #[test]
+    fn mihomo_awg_ranges_preserve_headers_and_use_integer_sizes() {
+        let source = WG.replace(
+            "[Peer]",
+            "Jc = 3-5\nJmin = 25-35\nJmax = 150-180\nS1 = 150-180\nS2 = 25-35\nH1 = 150-180\nH2 = 25-35\n[Peer]",
+        ) + "PersistentKeepalive = 15\nPersistentKeepalive = 25\n";
+        let imported = wireguard::parse(&source).unwrap();
+        assert!(
+            imported
+                .interface
+                .iter()
+                .any(|[k, v]| k == "S1" && v == "150-180")
+        );
+        assert!(
+            !imported
+                .peer
+                .iter()
+                .any(|[k, _]| k == "PersistentKeepalive")
+        );
+        let (proxy, _) = wg(&source, None).unwrap();
+        assert_eq!(proxy["persistent-keepalive"], 25);
+        assert_eq!(
+            proxy["amnezia-wg-option"],
+            json!({
+                "jc":3, "jmin":25, "jmax":180, "s1":150, "s2":25, "h1":"150-180", "h2":"25-35"
+            })
+        );
+        for bad in ["35-25", "0-", "-35", "1-2-3", "12-x", "2-4294967296"] {
+            assert!(wg(&source.replace("S2 = 25-35", &format!("S2 = {bad}")), None).is_err());
+        }
+        assert!(wg(&source.replace("Jmin = 25-35", "Jmin = 190-200"), None).is_err());
+    }
 
     #[test]
     fn mihomo_respects_wireguard_keepalive() {

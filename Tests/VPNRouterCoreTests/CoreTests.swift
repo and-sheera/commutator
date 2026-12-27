@@ -1,4 +1,5 @@
 import Compression
+import Darwin
 import Foundation
 import Testing
 @testable import VPNRouterCore
@@ -7,6 +8,58 @@ import Testing
 private let work = UUID(), direct = UUID(), ai = UUID()
 
 #if MIHOMO_UNIFIED
+@Test func macMihomoOnlyReturnsUnusedFirstPool() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let boot = UUID()
+    func reserve(replacing: Bool = false) throws -> MihomoPoolReservation {
+        try MihomoPoolReservation(boot: boot, file: file, replacing: replacing)
+    }
+    for _ in 0..<10 {
+        var failed = try reserve()
+        #expect(failed.slot == 0)
+        try failed.cancel()
+    }
+    var started = try reserve()
+    started.publish()
+    try started.cancel()
+    var replacement = try reserve(replacing: true)
+    #expect(replacement.slot == 1)
+    try replacement.cancel()
+    var stale = try reserve()
+    #expect(stale.slot == 2)
+    var current = try reserve()
+    try stale.cancel()
+    #expect(current.slot == 3)
+    try current.cancel()
+    for slot in 3..<8 {
+        #expect(try reserve().slot == slot)
+    }
+    #expect(throws: RouterErrorInfo.self) { try reserve() }
+    #expect(try MihomoPoolReservation(boot: UUID(), file: file, replacing: false).slot == 0)
+    for data in [Data([0]), try JSONEncoder().encode(NativePoolCursor(boot: boot, next: -1)),
+                 try JSONEncoder().encode(NativePoolCursor(boot: boot, next: 9))] {
+        try data.write(to: file)
+        #expect(throws: RouterErrorInfo.self) { try reserve() }
+        #expect(try Data(contentsOf: file) == data)
+    }
+}
+
+@Test func macMihomoConfigIsPrivateBeforeWriting() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let handle = try CommandRunner.privateInput(Data("fixture".utf8), at: file)
+    defer { try? handle.close() }
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    var info = stat()
+    #expect(fstat(handle.fileDescriptor, &info) == 0)
+    #expect(info.st_mode & 0o777 == 0o600)
+    #expect(try handle.readToEnd() == Data("fixture".utf8))
+    try Data([1]).write(to: file)
+    #expect(throws: RouterErrorInfo.self) { try CommandRunner.privateInput(Data(), at: file) }
+    #expect(try Data(contentsOf: file) == Data([1]))
+}
+
 @Test func mihomoRejectsOversizedMultipartPushWithoutCountingDuplicates() throws {
     var push = PushedOptions()
     let domains = (0..<500).map { "dhcp-option DOMAIN d\($0).test" }.joined(separator: ",")
@@ -377,6 +430,40 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     defer { try? FileManager.default.removeItem(at: dir) }
     let api = MihomoControl(runner: .live, socket: dir.appendingPathComponent("api.sock").path)
     let file = dir.appendingPathComponent("fixture.json")
+    var personal = MihomoLane(domains: [], networks: [], dns: [])
+    personal.kind = "wireguard"
+    personal.source = """
+        [Interface]
+        PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+        Address = 10.77.0.2/32
+        DNS = 10.77.0.1
+        Jc = 4
+        Jmin = 25-35
+        Jmax = 150-180
+        S1 = 150-180
+        S2 = 25-35
+        H1 = 150-180
+        H2 = 25-35
+        H3 = 103
+        H4 = 104
+        [Peer]
+        PublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+        Endpoint = 192.0.2.42:51820
+        AllowedIPs = 0.0.0.0/0
+        PersistentKeepalive = 15
+        PersistentKeepalive = 25
+        """
+    let imported = try AmneziaWGProfileParser.parse(personal.source)
+    #expect(imported.setConf.contains("S1 = 150-180"))
+    let keepalives = imported.setConf.split(separator: "\n").filter { $0.hasPrefix("PersistentKeepalive") }
+    #expect(keepalives == ["PersistentKeepalive = 25"])
+    let publicSites = MihomoLane(domains: ["public.test"], networks: [], dns: ["192.0.2.53"])
+    let split = try MihomoPlan.compile([tap, publicSites, personal], physical: "en0", device: "utun80",
+                                       generation: 1, probe: "fixture.commutator.test")
+    #expect(split.config.contains("DOMAIN-SUFFIX,public.test,lane-1"))
+    #expect(split.config.contains("MATCH,guard-lane-2"))
+    try api.configuration(split).write(to: file)
+    _ = try CommandRunner.live.checked(binary, ["-t", "-d", dir.path, "-f", file.path])
     for live in [false, true] {
         let plan = try MihomoPlan.compile([tap, direct], physical: "en0", device: "utun80",
                                           generation: 1, probe: "fixture.commutator.test", liveRoutes: live)

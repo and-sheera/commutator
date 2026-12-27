@@ -7,7 +7,7 @@ fn main() {
     io::stdin().read_to_string(&mut pem).unwrap();
     let ovpn = format!("client\ndev tun\nremote 192.0.2.41 1194 udp\ncipher AES-256-GCM\n{pem}");
     let wg = "[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.77.0.2/32\nDNS = 10.77.0.1\n[Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.42:51820\n";
-    let awg=wg.replace("[Peer]", "Jc = 4\nJmin = 40\nJmax = 80\nS1 = 21\nS2 = 22\nH1 = 101\nH2 = 102\nH3 = 103\nH4 = 104\n[Peer]");
+    let awg = wg.replace("[Peer]", "Jc = 4\nJmin = 25-35\nJmax = 150-180\nS1 = 150-180\nS2 = 25-35\nH1 = 150-180\nH2 = 25-35\nH3 = 103\nH4 = 104\n[Peer]");
     let lanes = [
         ("work.test", "10.55.0.1", "openvpn", ovpn.as_str()),
         ("private.work.test", "10.77.0.1", "wireguard", wg),
@@ -45,7 +45,8 @@ fn main() {
         json!({"kind":"local","domains":["lan","home.arpa"],"networks":[],"dns":[]}),
     );
     let request = json!({"physical":"test-uplink","device":if generation==0{"cmip-test"}else{"utun80"},
-        "port":53001,"generation":generation,"probe":"fixture.commutator.test","lanes":lanes});
+        "port":53001,"generation":generation,"independent":generation == 1,
+        "probe":"fixture.commutator.test","lanes":lanes});
     let reply: Value = serde_json::from_str(&commutator_routing::call(
         "mihomo_plan",
         &request.to_string(),

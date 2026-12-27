@@ -16,6 +16,7 @@ actor RouterCoordinator {
     #if MIHOMO_UNIFIED
     private var mihomo: Process?
     private var engineID = UUID()
+    private var mihomoPool: MihomoPoolReservation?
     private var session: MihomoSession?
     private var wakeTime: Date?
     private var sleeping = false
@@ -2297,16 +2298,23 @@ extension RouterCoordinator {
               let boot = UUID(uuidString: bootID.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw failure }
         let file = URL(fileURLWithPath: "/var/db/com.vpnrouter/mihomo-pool.json")
         let probe = UUID().uuidString.lowercased() + ".commutator.test"
-        let slot = try NativePoolCursor.reserve(boot: boot, file: file, limit: 8)
-        let useProviders = settings.activeDirections.first?.id == LegacyIDs.work &&
-            lanes.first?.kind == "openvpn_adapter" && owners[0] == settings.activeDirections.first.flatMap { self.plan(for: $0)?.id }
-        let workRules = useProviders ? try MihomoWorkRules(lanes[0]) : nil
+        let workRules: MihomoWorkRules?
+        if let work = settings.activeDirections.first, work.id == LegacyIDs.work,
+           let lane = lanes.first, lane.kind == "openvpn_adapter",
+           let owner = owners.first ?? nil, owner == self.plan(for: work)?.id {
+            workRules = try MihomoWorkRules(lane)
+        } else {
+            workRules = nil
+        }
         // OpenVPN without DNS can itself be the only VPN. Its rules still
         // reject traffic, and a later PUSH can restore the missing DNS.
         let idle = lanes.contains { $0.kind == "blocked" } &&
             lanes.allSatisfy { ["blocked", "local", "direct"].contains($0.kind) }
+        guard mihomoPool == nil else { throw failure }
+        let pool = try MihomoPoolReservation(boot: boot, file: file, replacing: previous != nil)
+        mihomoPool = pool
         let plan = try MihomoPlan.compile(lanes, physical: network.physicalInterface, device: device,
-                                          generation: slot, probe: probe, liveRoutes: useProviders, idle: idle)
+                                          generation: pool.slot, probe: probe, liveRoutes: workRules != nil, idle: idle)
         guard !plan.checks.isEmpty || idle else { throw failure }
         let endpoints = plan.servers + tapEndpoints
         var vpnDNS = [String: [String]]()
@@ -2338,16 +2346,16 @@ extension RouterCoordinator {
         mihomo = process
         let address = String(plan.pool.prefix { $0 != "/" })
         for _ in 0..<40 {
-            guard generation == started else { throw CancellationError() }
+            guard generation == started, engineID == instance else { throw CancellationError() }
             while sleeping {
                 try await Task.sleep(for: .milliseconds(200))
-                guard generation == started else { throw CancellationError() }
+                guard generation == started, engineID == instance else { throw CancellationError() }
             }
             guard process.isRunning, !tapFailedThisSession else { throw failure }
             let check = try runner.run("/sbin/ifconfig", [device])
             if check.status == 0 && check.stdout.contains("inet \(address) ") {
                 let local = try runner.run("/usr/bin/dig", ["@127.0.0.1", "+short", "+tries=1", "+time=1", probe, "A"])
-                if local.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "192.0.2.17" {
+                if local.status == 0, local.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "192.0.2.17" {
                     guard !sleeping, try NetworkSnapshot.capture(using: runner).routingIdentity == network.routingIdentity,
                           disconnectedTaps.isDisjoint(with: tapInstances.keys),
                           tapInstances.values.allSatisfy({ tapSupervisor?.hasExited($0) == false }),
@@ -2369,6 +2377,8 @@ extension RouterCoordinator {
                     guard process.isRunning, selected.stdout.split(separator: "\n").contains(where: {
                         $0.trimmingCharacters(in: .whitespaces) == "interface: \(device)"
                     }) else { throw failure }
+                    // Even a partially applied resolver change can expose an alias to clients.
+                    mihomoPool?.publish()
                     try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
                     var live = MihomoSession(control: api, device: device, address: address, endpoints: endpoints,
                                              dns: plan.direct || plan.local ? dns : [], direct: plan.direct,
@@ -2674,6 +2684,10 @@ extension RouterCoordinator {
         maintenance = nil
         session = nil
         defer {
+            // Only reuse an unpublished first launch after its listener has exited.
+            do { try mihomoPool?.cancel() }
+            catch { record("Mihomo · не удалось вернуть неиспользованный диапазон FakeIP") }
+            mihomoPool = nil
             if let control {
                 control.clearWorkRules()
                 try? FileManager.default.removeItem(atPath: control.socket)

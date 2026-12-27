@@ -1,4 +1,4 @@
-// Run only the DNS listener. Every peer terminates in this process on loopback.
+// Run DNS and a local SOCKS client path without a TUN. All peers stay on loopback.
 // The SOCKS fixtures return synthetic DNS frames and never forward a connection.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -8,7 +8,7 @@ import dgram from 'node:dgram';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const [engine, dir, file, nextPool] = process.argv.slice(2);
+const [engine, dir, file, nextPool, darwinFile] = process.argv.slice(2);
 const config = JSON.parse(fs.readFileSync(file, 'utf8'));
 const host = '127.0.0.1';
 const peers = [];
@@ -189,13 +189,76 @@ async function stop() {
         await closed;
     }
 }
+// Use the Darwin rules as generated, including the reserved-IP reject and
+// closed VPN selectors. The client only knows the FakeIP, never the domain.
+async function checkDarwinDirect() {
+    const plan = JSON.parse(fs.readFileSync(darwinFile,'utf8'));
+    assert.equal(plan.tun.device, 'utun80');
+    const name = 'local.test';
+    const direct = plan.proxies.find(p => p.name === 'lane-3');
+    assert.equal(direct.type, 'direct');
+    assert.equal(direct['interface-name'], 'test-uplink');
+    assert.deepEqual(plan.dns['nameserver-policy']['+.'+name], ['udp://192.0.2.53:53#lane-3']);
+    const echo = await listen(socket => {
+        socket.on('error', () => socket.destroy());
+        socket.pipe(socket);
+    });
+    const dns = await udp((packet,from) => {
+        const end = packet.indexOf(0,12)+5;
+        const reply = Buffer.from(packet.subarray(0,end));
+        assert.deepEqual(reply.subarray(12,end-4),Buffer.from('\x05local\x04test\0'));
+        assert.equal(reply.readUInt16BE(end-4),1);
+        reply.writeUInt16BE(0x8180,2);
+        reply.writeUInt16BE(1,6);
+        reply.writeUInt32BE(0,8);
+        dns.send(Buffer.concat([reply,Buffer.from('c00c000100010000000100047f000001','hex')]),from.port,host);
+    });
+    const denied = await listen(socket => {
+        socket.destroy();
+        assert.fail('Direct traffic reached a VPN');
+    });
+    plan.proxies = plan.proxies.map(p => p === direct ? {name:p.name,type:p.type,udp:true} :
+        {name:p.name,type:'socks5',server:host,port:denied});
+    plan.tun = {enable:false};
+    plan.dns.listen = host+':'+port;
+    plan.dns.nameserver = ['rcode://refused'];
+    plan.dns['default-nameserver'] = ['udp://127.0.0.1:9#REJECT'];
+    plan.dns['nameserver-policy'] = {['+.'+name]:['udp://'+host+':'+dns.address().port+'#lane-3']};
+    plan['socks-port'] = await listen(socket => socket.destroy());
+    await new Promise(resolve => peers.pop().close(resolve));
+    fs.writeFileSync(file, JSON.stringify(plan));
+    await start();
+    const alias = await ask(name,1);
+    assert.match(alias,/^198\.19\.64\./);
+    const client = net.createConnection(plan['socks-port'],host);
+    client.setTimeout(5000, () => client.destroy(new Error('Darwin direct TCP timeout')));
+    try {
+        await once(client,'connect');
+        client.write(Buffer.from([5,1,0]));
+        const [greeting] = await once(client,'data',{signal:AbortSignal.timeout(5000)});
+        assert.deepEqual(greeting,Buffer.from([5,0]));
+        client.write(Buffer.from([5,1,0,1,...alias.split('.').map(Number),echo>>8,echo&255]));
+        client.write('direct-ok');
+        let received = Buffer.alloc(0);
+        for await (const chunk of client) {
+            received = Buffer.concat([received,chunk]);
+            if (received.length >= 2) assert.equal(received[1],0);
+            if (received.subarray(-9).toString()==='direct-ok') break;
+        }
+        assert.equal(received.subarray(-9).toString(),'direct-ok');
+    } finally { client.destroy(); await stop(); }
+    console.log('OK: Darwin direct FakeIP TCP echo with closed VPN selectors');
+}
 try {
     const dest = await listen(socket=>{hits.push('bypass');socket.destroy();});
     port = await listen(socket=>socket.destroy());
     await new Promise(resolve=>peers.pop().close(resolve));
+    await checkDarwinDirect();
     const {dns}=config;
     assert.deepEqual(config.proxies.map(p=>p.type),['openvpn','wireguard','vless','direct','trojan','direct','wireguard']);
     assert.equal(config.proxies.at(-1)['amnezia-wg-option'].jc,4);
+    const options = config.proxies.at(-1)['amnezia-wg-option'];
+    assert.deepEqual([options.s1, options.s2, options.h1, options.h2], [150,25,'150-180','25-35']);
     assert.equal(config.profile['store-fake-ip'],false);
     assert.equal(config.rules.at(-1),'MATCH,REJECT');
     assert(config.rules.includes('IP-CIDR,10.55.0.0/16,lane-0'));
