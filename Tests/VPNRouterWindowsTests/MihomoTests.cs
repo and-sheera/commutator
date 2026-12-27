@@ -129,9 +129,18 @@ namespace Commutator
             foreach (var sample in new Dictionary<string, string> {
                 { server + "REFUSED", "DNS · запрос отклонён (REFUSED)" },
                 { server + "SERVFAIL", "DNS · ошибка сервера (SERVFAIL)" },
+                { server + "NXDOMAIN", "DNS · NXDOMAIN" },
+                { resolve + "NODATA", "DNS · NODATA" },
                 { resolve + "couldn't find ip", "DNS · нет IP-адреса" },
                 { resolve + "context deadline exceeded", "DNS · тайм-аут" },
                 { "lookup private.test: no such host", "DNS · имя не найдено" },
+                { "dial tcp: lookup private.test: no such host", "DNS · имя не найдено" },
+                { "dial tcp: lookup private.test: i/o timeout", "DNS · тайм-аут" },
+                { "dial udp: lookup private.test: permission denied", "DNS · доступ запрещён" },
+                { "dial tcp: lookup private.test: connection refused", "DNS · соединение отклонено" },
+                { "lookup private.nxdomain", "DNS · причина не уточнена" },
+                { resolve + "lookup refused.test", "DNS · причина не уточнена" },
+                { resolve + "server failure: servfail.test", "DNS · причина не уточнена" },
                 { resolve + "read udp 127.0.0.1:53: i/o timeout", "DNS · тайм-аут" },
                 { resolve + "dial udp: permission denied", "DNS · доступ запрещён" },
                 { resolve + "dial tcp: connection refused", "DNS · соединение отклонено" },
@@ -139,6 +148,7 @@ namespace Commutator
                 { "connectex: An attempt was made to access a socket in a way forbidden by its access permissions.",
                     "Доступ запрещён" },
                 { "dial tcp: connection refused", "Соединение отклонено" },
+                { "refused", "Соединение отклонено" },
                 { "dial tcp: i/o timeout", "Нет ответа" },
                 { "unknown secret", "Не удалось подключиться" }
             })
@@ -146,7 +156,8 @@ namespace Commutator
                 monitor.Failed(dial + sample.Key);
                 var line = monitor.DialReport(7).First();
                 if (!line.Contains(" UTC Сеанс 7 · Подключения Mihomo · lane-0 · " + sample.Value + " ·") ||
-                    !line.Contains(" · первое=") || line.Contains("WFP"))
+                    !line.Contains(" · первое=") || line.Contains("WFP") ||
+                    line.Contains("доменов=") != sample.Value.StartsWith("DNS · ", StringComparison.Ordinal))
                     throw new Exception("Wrong Mihomo warning category: " + line);
             }
             monitor.Failed(dial + server + "REFUSED");
@@ -155,13 +166,49 @@ namespace Commutator
             monitor.Failed("[UDP] dial lane-9 source --> private.test:53 error: " + server + "REFUSED");
             var report = monitor.DialReport(7);
             if (!report[0].Contains("lane-1") || !report[0].Contains("TCP=1 UDP=0") ||
+                !report[0].EndsWith(" · доменов=1 · повторов=0 · неучтено=0", StringComparison.Ordinal) ||
                 !report[1].Contains("lane-0") || !report[1].Contains("TCP=2 UDP=1") ||
+                !report[1].EndsWith(" · доменов=2 · повторов=1 · неучтено=0", StringComparison.Ordinal) ||
                 report.Any(line => line.Contains(".test") || line.Contains("127.0.0.1") || line.Contains("secret") ||
                     line.Contains("Work") || line.Contains("Rest") || line.Contains("lane-9")))
                 throw new Exception("Wrong warning aggregation or private data in report");
+
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            Func<string, Dictionary<string, object>[]> issues = payload =>
+                ((System.Collections.IEnumerable)json.Deserialize<Dictionary<string, object>>(payload)["dns_issues"])
+                    .Cast<Dictionary<string, object>>().ToArray();
+            var replies = issues(monitor.Reply(false, true)[2]);
+            if ((string)replies[0]["lane"] != "Rest" || (string)replies[1]["lane"] != "Work" ||
+                (string)replies[1]["reason"] != "DNS · запрос отклонён (REFUSED)" ||
+                (int)replies[1]["count"] != 3 || (int)replies[1]["domains"] != 2 ||
+                (int)replies[1]["repeats"] != 1 || (int)replies[1]["unattributed"] != 0 ||
+                replies.Any(row => row.Count != 6 || !((string)row["reason"]).StartsWith("DNS · ", StringComparison.Ordinal)) ||
+                json.Serialize(replies).Contains(".test"))
+                throw new Exception("Wrong DNS totals or per-site history exposed in DNS summary");
             monitor.Reset(2, false);
-            if (!report.SequenceEqual(monitor.DialReport(7)))
+            if (!report.SequenceEqual(monitor.DialReport(7)) ||
+                json.Serialize(replies) != json.Serialize(issues(monitor.Reply(false, false)[2])))
                 throw new Exception("Recording toggle changed anonymous counters");
+
+            // A new engine generation gets its own bounded set, even without site recording.
+            monitor = new SplitRoutingSession.EngineMonitor(lanes, policy);
+            monitor.Reset(3, false);
+            Action<string> warn = target => monitor.Failed(dial.Replace("private.test", target) + resolve + "couldn't find ip");
+            warn("private.test");
+            monitor.Failed("[UDP] dial lane-0 source --> PRIVATE.Test.:53 error: " + resolve + "couldn't find ip");
+            var unknown = new[] { "192.0.2.1", "[::1]", "", "-a.test", "a..test", "a.test..",
+                "secret@test", "a_.test", new string('x', 64) + ".test" };
+            foreach (var invalid in unknown) warn(invalid);
+            for (int i = 1; i < 1024; i++) warn("other" + i + ".test");
+            warn("overflow.test");
+            warn("overflow.test");
+            warn("private.test");
+            var header = monitor.Reply(false, false)[2];
+            var group = issues(header).Single();
+            if (header.Contains(".test") || header.Contains("192.0.") || header.Contains("secret") ||
+                (int)group["domains"] != 1024 || (int)group["repeats"] != 2 ||
+                (int)group["unattributed"] != unknown.Length + 2 || (int)group["count"] != 1028 + unknown.Length)
+                throw new Exception("DNS domain normalization, bound, generation or privacy failed");
         }
 
         private static void CheckMihomoMonitor()

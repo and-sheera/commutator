@@ -7,6 +7,7 @@ pub(super) struct State {
     sample: Option<Sample>,
     listening: bool,
     problems: Vec<Failure>,
+    dns_issues: Vec<DnsIssue>,
 }
 
 #[derive(Default, Deserialize)]
@@ -43,10 +44,23 @@ struct Failure {
     count: i32,
 }
 
+// Unlike the recent failures, a DNS group spans all observed ports and
+// transports for the same lane and reason, even when recording is off.
+#[derive(Deserialize, PartialEq)]
+struct DnsIssue {
+    lane: String,
+    reason: String,
+    count: i32,
+    domains: u64,
+    repeats: u64,
+    unattributed: u64,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     samples: VecDeque<Sample>,
     problems: Vec<Failure>,
+    dns_issues: Vec<DnsIssue>,
     listening: bool,
 }
 
@@ -161,6 +175,7 @@ impl History {
         w.set_monitor_fresh(false);
         w.set_chart_lane("".into());
         self.clear_recording(w);
+        w.set_dns_issues(ModelRc::default());
         w.set_lanes(ModelRc::default());
         w.set_speeds(ModelRc::default());
     }
@@ -184,8 +199,11 @@ impl History {
         if fresh {
             w.set_monitor_fresh(true);
         }
-        let failures_changed = self.problems != state.problems || self.listening != state.listening;
+        let failures_changed = self.problems != state.problems
+            || self.dns_issues != state.dns_issues
+            || self.listening != state.listening;
         self.problems = state.problems;
+        self.dns_issues = state.dns_issues;
         self.listening = state.listening;
 
         if w.get_monitor_open() {
@@ -351,14 +369,33 @@ impl History {
                 lane: p.lane.as_str().into(),
                 kind: kind(&p.lane),
                 host: p.host.as_str().into(),
-                title: p.reason.as_str().into(),
+                title: match p.reason.as_str() {
+                    "DNS · нет IP-адреса" => log::dns_summary(&p.reason),
+                    "DNS · NXDOMAIN" => "DNS · имя не найдено (NXDOMAIN)",
+                    "DNS · NODATA" => "DNS · нет записи нужного типа (NODATA)",
+                    reason => reason,
+                }
+                .into(),
                 time: p.time.as_str().into(),
                 count: p.count,
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         // The filtered list in Slint depends on the identity of this model.
         if !w.get_problems().iter().eq(problems.iter().cloned()) {
             w.set_problems(model(problems));
+        }
+        let dns_issues = self.dns_issues.iter().map(|p| ProblemRow {
+            lane: p.lane.as_str().into(),
+            kind: kind(&p.lane),
+            title: p.reason.as_str().into(),
+            explanation: log::dns_summary(&p.reason).into(),
+            totals: log::dns_counts(p.domains, p.repeats, p.unattributed).into(),
+            count: p.count,
+            ..Default::default()
+        });
+        if !w.get_dns_issues().iter().eq(dns_issues.clone()) {
+            w.set_dns_issues(model(dns_issues));
         }
         w.set_problem_hint(
             if self.listening {

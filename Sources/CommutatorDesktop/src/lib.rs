@@ -6398,6 +6398,80 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_monitor_separates_dns_domains_and_repeats_by_lane() {
+        let mut state = traffic_state(false, true, json!([]));
+        state["engine_monitor"] = json!(true);
+        state["monitor"] = json!({
+            "sample":{"generation":"first","stamp":1000,"valid":true,
+                "lanes":[{"name":"Работа","failed":7},{"name":"Личный","failed":2}]},
+            "listening":true,
+            "problems":[{"lane":"Работа","reason":"DNS · нет IP-адреса","count":7}],
+            "dns_issues":[
+                {"lane":"Работа","reason":"DNS · нет IP-адреса","count":7,"domains":2,"repeats":4,"unattributed":1},
+                {"lane":"Личный","reason":"DNS · NODATA","count":2,"domains":1,"repeats":1,"unattributed":0}
+            ]
+        });
+        let h = Harness::new(state.clone());
+        let w = &h.window;
+        w.show().unwrap();
+        w.set_page(4);
+        w.set_show_monitor(true);
+        w.set_monitoring(true);
+        h.reply("poll", json!({"state":state}));
+        let groups = w.get_dns_issues();
+        assert_eq!(groups.row_count(), 2);
+        assert_eq!(w.get_failed_count(), 9);
+        assert_eq!(
+            w.get_problems().row_data(0).unwrap().title,
+            "Не удалось получить IP-адрес для подключения"
+        );
+        h.reply("poll", json!({"state":state}));
+        assert!(groups == w.get_dns_issues());
+        for (windows, width, height) in [(true, 740., 520.), (false, 1050., 650.)] {
+            w.set_on_windows(windows);
+            h.resize(slint::LogicalSize::new(width, height));
+            button(w, "Сбои · Работа").invoke_accessible_default_action();
+            settle();
+            assert_inside_window(w, button(w, "Сводка DNS"));
+            button(w, "Сводка DNS").invoke_accessible_default_action();
+            settle();
+            let totals = "Уникальных доменов 2 · Повторов 4 · Без учёта 1";
+            assert_inside_window(w, element(w, totals, AccessibleRole::Text));
+            assert!(!exists(w, "Личный · DNS · NODATA", AccessibleRole::Text));
+            button(w, "Все направления").invoke_accessible_default_action();
+            settle();
+            assert!(exists(w, "Личный · DNS · NODATA", AccessibleRole::Text));
+            assert!(exists(
+                w,
+                "Уникальных доменов 1 · Повторов 1",
+                AccessibleRole::Text
+            ));
+            button(w, "Недавние сбои").invoke_accessible_default_action();
+            settle();
+            button(w, "К графику").invoke_accessible_default_action();
+            settle();
+        }
+        // A new warning can arrive between two chart samples.
+        state["monitor"]["dns_issues"][0]["count"] = json!(8);
+        state["monitor"]["dns_issues"][0]["repeats"] = json!(5);
+        h.reply("poll", json!({"state":state}));
+        assert!(
+            w.get_dns_issues()
+                .row_data(0)
+                .unwrap()
+                .totals
+                .contains("Повторов 5")
+        );
+        state["monitor"]["sample"]["generation"] = json!("next");
+        state["monitor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dns_issues");
+        h.reply("poll", json!({"state":state}));
+        assert_eq!(w.get_dns_issues().row_count(), 0);
+    }
+
+    #[test]
     fn diagnostic_monitor_reuses_unchanged_models() {
         let mut state = traffic_state(true, true, json!([]));
         state["engine_monitor"] = json!(true);
@@ -8154,8 +8228,13 @@ mod tests {
         assert_eq!(w.get_main_events().row_count(), 1);
         let warning = w.get_main_events().row_data(0).unwrap();
         assert_eq!(warning.level, LogLevel::Warning);
-        assert_eq!(warning.summary, "DNS не вернул IP-адрес для подключения");
+        assert_eq!(
+            warning.summary,
+            "Не удалось получить IP-адрес для подключения"
+        );
         assert!(warning.raw.contains("lane-3 · DNS · нет IP-адреса"));
+        assert!(warning.raw.contains("Mihomo не уточнил причину"));
+        assert!(!warning.raw.contains("Уникальных доменов"));
         let rows = w.get_log_events();
         assert_eq!(rows.row_count(), 2);
         assert!(
@@ -8165,6 +8244,106 @@ mod tests {
         assert!(log_shown(&h).contains(dial));
         w.invoke_copy_log(false);
         assert!(h.next_request().to_string().contains("TCP=12 UDP=1"));
+    }
+
+    #[test]
+    fn log_tab_mihomo_dial_counts_and_explicit_utc_among_mac_local_lines() {
+        let mut snapshot = state(true, json!([]));
+        snapshot["utc_offset"] = json!(10800);
+        let h = Harness::new(snapshot.clone());
+        let w = &h.window;
+        w.set_page(4);
+        let local = "2026-12-22 23:44:21 [router] Сеть · время UTC в сообщении";
+        let dial = "2026-12-22 23:44:21.000 UTC Сеанс 1 · Подключения Mihomo · lane-3 · DNS · нет IP-адреса · предупреждений TCP=12 UDP=1 · первое=2026-12-22 23:44:15.000 UTC · доменов=2 · повторов=10 · неучтено=1";
+        h.reply(
+            "poll",
+            json!({"state":snapshot, "log":{"summary":LOG_SUMMARY, "lines":[local, dial],
+            "utc":{"2026-12-22 23:44:21":"2026-12-22 20:44:21"}}}),
+        );
+        let rows = w.get_main_events();
+        assert_eq!(rows.row_count(), 2);
+        assert_eq!(rows.row_data(0).unwrap().time, "23:44:21");
+        let older = dial.replace("2026-12-22", "2026-12-21");
+        for (input, newest) in [
+            (vec![local.to_owned(), older.clone()], local),
+            (vec![local.to_owned(), dial.to_owned(), older], dial),
+        ] {
+            let (shown, _) = log::selection(
+                &input,
+                &h.shell.log_status.borrow(),
+                "",
+                1,
+                EventFilter::All,
+            );
+            assert_eq!(shown, [newest]);
+        }
+        let warning = rows.row_data(1).unwrap();
+        assert_eq!(warning.time, "02:44:21");
+        assert_eq!(warning.local_date, "2026-12-23");
+        assert_eq!(warning.raw.lines().next(), Some(dial));
+        button(w, warning.summary.as_str()).invoke_accessible_default_action();
+        settle();
+        let details = element(w, "Исходные записи", AccessibleRole::Text)
+            .accessible_value()
+            .unwrap();
+        assert!(details.contains("Уникальных доменов 2 · Повторов 10 · Без учёта 1"));
+        assert!(details.contains("к тому же домену"));
+        assert!(details.contains("лимит"));
+        for term in [
+            "02:44:21",
+            "уникальных доменов 2",
+            "повторов=10",
+            "без учёта 1",
+        ] {
+            field(w, "Поиск по журналу").set_accessible_value(term);
+            settle();
+            assert_eq!(log_shown(&h), dial, "{term}");
+        }
+        w.invoke_copy_log(true);
+        let report = h.next_request();
+        let title = report["lines"][1].as_str().unwrap();
+        assert!(title.starts_with("2026-12-22 23:44:21.000 [Внимание]"));
+        assert!(title.ends_with("доменов=2 · повторов=10 · неучтено=1"));
+        assert_eq!(report["lines"][4], dial);
+        assert!(!report.to_string().contains("Уникальных доменов"));
+    }
+
+    #[test]
+    fn log_tab_mihomo_dial_names_only_explicit_dns_causes() {
+        for (reason, summary) in [
+            ("DNS · NXDOMAIN", "DNS не нашёл запрошенное имя"),
+            ("DNS · NODATA", "В ответе DNS нет записи нужного типа"),
+            (
+                "DNS · ошибка сервера (SERVFAIL)",
+                "Ошибка сервера DNS при подключении",
+            ),
+            (
+                "DNS · запрос отклонён (REFUSED)",
+                "Сервер DNS отклонил запрос при подключении",
+            ),
+            (
+                "DNS · соединение отклонено",
+                "Соединение с сервером DNS отклонено",
+            ),
+            ("Соединение отклонено", "Сервер отклонил подключение"),
+        ] {
+            let mut line = format!(
+                "14:00:05 UTC Сеанс 1 · Подключения Mihomo · lane-2 · {reason} · предупреждений TCP=1 UDP=0"
+            );
+            let dns = reason.starts_with("DNS · ");
+            if dns {
+                line.push_str(" · доменов=1 · повторов=0 · неучтено=0");
+            }
+            let (_, rows) =
+                log::selection(&[line], &log::Status::default(), "", 10, EventFilter::All);
+            assert_eq!(rows[0].summary, summary);
+            assert_eq!(
+                rows[0].raw.contains("Уникальных доменов 1 · Повторов 0"),
+                dns
+            );
+            assert!(!rows[0].raw.contains("Без учёта"));
+            assert!(!rows[0].raw.contains("Mihomo не уточнил причину"));
+        }
     }
 
     #[test]

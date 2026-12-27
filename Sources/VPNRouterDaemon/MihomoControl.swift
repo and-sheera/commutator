@@ -1,4 +1,5 @@
 #if MIHOMO_UNIFIED
+import Darwin
 import Foundation
 import VPNRouterCore
 
@@ -451,33 +452,71 @@ struct MihomoSession {
         }
     }
 
-    // Only fixed classifications and generated lane identifiers leave the pipe.
-    static func warning(_ text: String) -> (String, String, Bool)? {
+    struct DialWarning: Sendable {
+        let lane: String
+        let reason: String
+        let check: Bool
+        let tcp: Bool
+        let fingerprint: Int?
+    }
+
+    // Neither the target nor the raw error may leave the pipe. Use the same
+    // name across ports and protocols, only within this engine instance.
+    private static func fingerprint(_ route: Substring, instance: UUID?) -> Int? {
+        guard let arrow = route.range(of: " --> ", options: .backwards) else { return nil }
+        let target = route[arrow.upperBound...]
+        guard let colon = target.lastIndex(of: ":") else { return nil }
+        let port = target[target.index(after: colon)...]
+        guard !port.isEmpty, port.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        var host = target[..<colon]
+        if host.last == "." { host.removeLast() }
+        guard (1...253).contains(host.utf8.count), host.contains(where: \.isLetter),
+              host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") })
+        else { return nil }
+        for label in host.split(separator: ".", omittingEmptySubsequences: false) {
+            guard (1...63).contains(label.count), label.first != "-", label.last != "-" else { return nil }
+        }
+        var ipv4 = in_addr()
+        guard inet_aton(String(host), &ipv4) == 0 else { return nil }
+        var hasher = Hasher()
+        hasher.combine(instance)
+        hasher.combine(host.lowercased())
+        return hasher.finalize()
+    }
+
+    static func warning(_ text: String, instance: UUID? = nil) -> DialWarning? {
         guard let range = text.range(of: #"\[(TCP|UDP)\] dial (guard-)?lane-[0-9]{1,3} "#, options: .regularExpression),
               let lane = text[range].range(of: #"lane-[0-9]+"#, options: .regularExpression),
               let error = text.range(of: " error: ", range: range.upperBound..<text.endIndex) else { return nil }
         let message = text[error.upperBound...].lowercased()
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"")))
-        let dns = message.contains("resolve failed") || message.contains("all dns requests failed") || message.hasPrefix("lookup ")
+        let probeContext = message.contains("resolve failed") || message.contains("all dns requests failed") || message.hasPrefix("lookup ")
+        let dns = probeContext || message.contains(": lookup ")
+        let dnsContext = dns || message.contains("server failure: ")
+        // A lookup target named "nxdomain" is not a DNS response code.
+        let code = dnsContext ? (message.components(separatedBy: ": ").last ?? "") : message
         let timeout = message == "timeout" || message.hasPrefix("timeout ") || message.hasSuffix(" timeout") ||
             message.contains("deadline exceeded") || message.contains("timed out")
         let reason: String
-        var check = false
-        if message.contains("server failure: servfail") {
-            reason = "DNS · ошибка сервера (SERVFAIL)"
-            check = true
-        } else if message.contains("server failure: refused") { reason = "DNS · запрос отклонён (REFUSED)" }
-        else if message.hasSuffix("nxdomain") || message.hasSuffix("no such host") { reason = "DNS · имя не найдено" }
+        // New diagnostic categories must not start additional connectivity checks.
+        var check = code == "servfail" && message.contains("server failure: servfail")
+        if code == "servfail" { reason = "DNS · ошибка сервера (SERVFAIL)" }
+        else if dnsContext && code == "refused" { reason = "DNS · запрос отклонён (REFUSED)" }
+        else if code == "nxdomain" { reason = "DNS · NXDOMAIN" }
+        else if code == "nodata" { reason = "DNS · NODATA" }
+        else if code == "no such host" { reason = "DNS · имя не найдено" }
         else if message.contains("couldn't find ip") { reason = "DNS · нет IP-адреса" }
         else if message.contains("permission denied") || message.contains("operation not permitted") {
             reason = dns ? "DNS · доступ запрещён" : "Доступ запрещён"
         } else if timeout {
             reason = dns ? "DNS · тайм-аут" : "Нет ответа"
-            check = dns
+            check = probeContext
         } else if message.contains("connection refused") || message == "refused" {
             reason = dns ? "DNS · соединение отклонено" : "Соединение отклонено"
         } else { reason = dns ? "DNS · причина не уточнена" : "Не удалось подключиться" }
-        return (String(text[lane]), reason, check)
+        let target = reason.hasPrefix("DNS · ") ? fingerprint(text[range.upperBound..<error.lowerBound], instance: instance) : nil
+        return DialWarning(lane: String(text[lane]), reason: reason, check: check,
+                           tcp: text[range].hasPrefix("[TCP]"), fingerprint: target)
     }
 
     static func dnsChange(_ old: [String], _ new: [String]) -> String {
@@ -496,11 +535,50 @@ struct MihomoCounters {
     private var last: Date?
     private var seen = [String: Int]()
     private var problems = [String: EngineMonitor.Problem]()
+    private var dnsGroups = [DNSGroup]()
 
-    mutating func failed(name: String, reason: String) {
-        let key = name + "|" + reason
-        problems[key] = .init(lane: name, reason: reason,
-            time: Date().formatted(date: .omitted, time: .standard), count: (problems[key]?.count ?? 0) + 1)
+    private struct DNSGroup {
+        let lane: String
+        let reason: String
+        let first: Date
+        var last: Date
+        var tcp = 0, udp = 0, repeats = 0
+        var domains = Set<Int>()
+        var unattributed: Int { tcp + udp - domains.count - repeats }
+
+        mutating func record(_ warning: MihomoSession.DialWarning, at now: Date) {
+            last = now
+            if warning.tcp { tcp += 1 } else { udp += 1 }
+            guard let token = warning.fingerprint else { return }
+            if domains.contains(token) { repeats += 1 }
+            else if domains.count < 1024 { domains.insert(token) }
+        }
+    }
+
+    mutating func failed(name: String, warning: MihomoSession.DialWarning, now: Date = Date()) {
+        let key = name + "|" + warning.reason
+        problems[key] = .init(lane: name, reason: warning.reason,
+            time: now.formatted(date: .omitted, time: .standard), count: (problems[key]?.count ?? 0) + 1)
+        guard warning.reason.hasPrefix("DNS · ") else { return }
+        let index = dnsGroups.firstIndex { $0.lane == warning.lane && $0.reason == warning.reason }
+        var group = index.map { dnsGroups.remove(at: $0) }
+            ?? DNSGroup(lane: warning.lane, reason: warning.reason, first: now, last: now)
+        group.record(warning, at: now)
+        dnsGroups.insert(group, at: 0)
+        if dnsGroups.count > 24 { dnsGroups.removeLast() }
+    }
+
+    func dialReport(session: Int) -> [String] {
+        guard !dnsGroups.isEmpty else { return [] }
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = .gmt
+        clock.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS' UTC'"
+        return dnsGroups.map { group in
+            let prefix = "\(clock.string(from: group.last)) Сеанс \(session) · Подключения Mihomo · \(group.lane) · \(group.reason)"
+            let totals = " · предупреждений TCP=\(group.tcp) UDP=\(group.udp) · первое=\(clock.string(from: group.first))"
+            return prefix + totals + " · доменов=\(group.domains.count) · повторов=\(group.repeats) · неучтено=\(group.unattributed)"
+        }
     }
 
     mutating func sample(_ snapshot: MihomoControl.Flows, names: [String: String], order: [String],
@@ -539,6 +617,11 @@ struct MihomoCounters {
         var monitor = EngineMonitor(result)
         monitor.listening = !problems.isEmpty
         monitor.problems = problems.values.sorted { $0.time > $1.time }
+        monitor.dnsIssues = dnsGroups.compactMap { group in
+            guard let name = names[group.lane] else { return nil }
+            return EngineMonitor.DNSIssue(lane: name, reason: group.reason, count: group.tcp + group.udp,
+                                          domains: group.domains.count, repeats: group.repeats, unattributed: group.unattributed)
+        }
         return monitor
     }
 }

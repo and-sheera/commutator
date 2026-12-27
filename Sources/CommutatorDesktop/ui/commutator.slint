@@ -435,7 +435,10 @@ export struct Reading { value: string, unit: string }
 export enum EventFilter { all, failures, normal }
 export enum LaneKind { other, work, direct, personal }
 export struct LaneRow { name: string, kind: LaneKind, down: string, up: string, activity: string, failed: string }
-export struct ProblemRow { lane: string, kind: LaneKind, title: string, host: string, time: string, count: int }
+export struct ProblemRow {
+    lane: string, kind: LaneKind, title: string, host: string, time: string, count: int,
+    explanation: string, totals: string,
+}
 
 global LaneStyle {
     public pure function tone(kind: LaneKind) -> color {
@@ -2245,6 +2248,7 @@ export component DesktopWindow inherits Window {
     in property <[SpeedPoint]> speeds;
     in property <[LaneRow]> lanes;
     in property <[ProblemRow]> problems;
+    in property <[ProblemRow]> dns-issues;
     callback monitor-changed();
     in property <[string]> exit-options: ["Все направления"];
     in property <[string]> app-options: ["Все приложения"];
@@ -3762,28 +3766,61 @@ export component DesktopWindow inherits Window {
                                     : "Данные появятся через несколько секунд.";
                             }
                         }
-                        if root.monitor-ready && root.online && root.show-problems: VerticalLayout {
+                        if root.monitor-ready && root.online && root.show-problems: failures := VerticalLayout {
+                            private property <[ProblemRow]> dns: root.matching-problems(root.dns-issues, root.problem-lane);
+                            private property <bool> show-dns;
+                            private property <bool> summary: self.show-dns && self.dns.length > 0;
                             spacing: Metrics.related-gap;
                             HorizontalLayout {
+                                spacing: Metrics.control-gap;
                                 Heading {
                                     horizontal-stretch: 1; overflow: elide;
-                                    text: "Недавние сбои" + (root.problem-lane == "" ? "" : " · " + root.problem-lane);
+                                    text: (failures.summary ? "Сводка DNS" : "Недавние сбои") + (root.problem-lane == "" ? "" : " · " + root.problem-lane);
+                                }
+                                if failures.dns.length > 0: Button {
+                                    text: failures.summary ? "Недавние сбои" : "Сводка DNS";
+                                    clicked => { failures.show-dns = !failures.show-dns; }
                                 }
                                 if root.problem-lane != "": ToolAction {
                                     label: "Все направления"; caption: self.label; tint: Ink.accent;
                                     symbol: @image-url("icons/left.svg"); clicked => { root.problem-lane = ""; }
                                 }
                             }
-                            Hint { text: root.problem-hint + (root.problem-hint == "" ? "" : " · " + root.time-zone); }
+                            Hint { text: failures.summary
+                                ? "Повтор — ещё один сбой для того же домена, направления и причины. TCP и UDP учитываются вместе."
+                                : root.problem-hint + (root.problem-hint == "" ? "" : " · " + root.time-zone); }
                             DiagnosticCard {
                                 vertical-stretch: 1;
-                                if root.visible-problems.length == 0: EmptyState {
+                                if failures.summary: ListView {
+                                    for p[i] in failures.dns: Rectangle {
+                                        height: max(82px, summary-content.preferred-height + 2 * Metrics.control-gap);
+                                        if i > 0: Divider { y: 0px; }
+                                        summary-content := VerticalLayout {
+                                            alignment: center;
+                                            padding-left: Metrics.panel-inset; padding-right: Metrics.panel-inset;
+                                            spacing: Metrics.compact-gap;
+                                            HorizontalLayout {
+                                                spacing: Metrics.control-gap;
+                                                Image { width: 17px; height: self.width; source: LaneStyle.icon(p.kind); colorize: LaneStyle.tone(p.kind); }
+                                                Heading {
+                                                    horizontal-stretch: 1; font-size: Metrics.body-size; overflow: elide;
+                                                    text: p.lane + " · " + p.title;
+                                                    Tooltip { text: @markdown("\{p.lane} · \{p.title}"); }
+                                                }
+                                                Heading { text: "× " + p.count; color: Ink.warning; font-size: Metrics.body-size; }
+                                            }
+                                            Hint { text: p.explanation; }
+                                            Hint { text: p.totals; color: Ink.title; }
+                                        }
+                                    }
+                                }
+                                if !failures.summary && root.visible-problems.length == 0: EmptyState {
                                     title: "Нет недавних записей о сбоях";
                                     detail: root.failed-count > 0
                                         ? "Счётчик учитывает весь сеанс. Здесь остаются только недавние записи."
                                         : "События VPN, сна и проверок DNS доступны в журнале.";
                                 }
-                                if root.visible-problems.length > 0: ListView {
+                                if !failures.summary && root.visible-problems.length > 0: ListView {
                                     for p[i] in root.visible-problems: Rectangle {
                                         height: 66px;
                                         if i > 0: Divider { y: 0px; }
@@ -3815,7 +3852,11 @@ export component DesktopWindow inherits Window {
                                 }
                             }
                             HorizontalLayout {
-                                Hint { text: "Неудачная попытка может не попасть в список соединений."; horizontal-stretch: 1; }
+                                Hint {
+                                    text: failures.summary ? "Здесь показаны сбои подключения. Запросы приложений к DNS учитываются отдельно."
+                                        : "Неудачная попытка может не попасть в список соединений.";
+                                    horizontal-stretch: 1;
+                                }
                                 Button { text: "К журналу"; clicked => { root.show-problems = false; root.show-monitor = false; root.load-log(); } }
                             }
                         }

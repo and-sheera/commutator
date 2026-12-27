@@ -207,6 +207,9 @@ impl<'a> Entry<'a> {
     fn parse(index: usize, line: &'a str, status: &'a Status) -> Self {
         let (stamp, body) = line
             .split_at_checked(19)
+            // macOS mixes local log lines with UTC dial summaries. A local
+            // timestamp can have the same first 19 characters as a UTC one.
+            .filter(|(_, body)| body.starts_with(' ') && !body.starts_with(" UTC "))
             .and_then(|(date, body)| {
                 status
                     .utc
@@ -239,6 +242,32 @@ impl<'a> Entry<'a> {
     fn local_dns<'s>(&self, status: &'s Status) -> Option<&'s str> {
         (self.body.starts_with(STARTUP_DNS) && !status.startup_dns.is_empty())
             .then_some(status.startup_dns.as_str())
+    }
+
+    fn dial_details(&self) -> Option<String> {
+        if self.stage != "Сеанс" {
+            return None;
+        }
+        let (_, rest) = self.body.split_once(" · Подключения Mihomo · ")?;
+        let cause = dial_reason(rest).strip_prefix("DNS · ")?;
+        let mut lines = Vec::new();
+        if cause == "нет IP-адреса" {
+            lines.push("Mihomo не уточнил причину. По этой записи нельзя отличить отсутствие домена от ответа без подходящего адреса.".into());
+        }
+        // Older services have only TCP/UDP totals. They say nothing about
+        // the number of different names or repeated attempts.
+        if let (Ok(domains), Ok(repeats), Ok(unattributed)) = (
+            self.field("доменов=").parse(),
+            self.field("повторов=").parse(),
+            self.field("неучтено=").parse(),
+        ) {
+            lines.push(dns_counts(domains, repeats, unattributed));
+            lines.push("Повтор — ещё одна неудачная попытка подключения к тому же домену в этом направлении по той же причине.".into());
+            if unattributed > 0 {
+                lines.push("Без учёта — попытки, для которых не удалось определить домен или достигнут лимит учёта доменов.".into());
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     fn date(&self) -> &'a str {
@@ -283,6 +312,41 @@ struct Group<'a> {
     title: String,
     level: LogLevel,
     count: u64,
+}
+
+fn dial_reason(rest: &str) -> &str {
+    let Some((_, reason)) = rest.split_once(" · ") else {
+        return "";
+    };
+    reason
+        .split_once(" · предупреждений ")
+        .map_or(reason, |(reason, _)| reason)
+}
+
+pub(super) fn dns_counts(domains: u64, repeats: u64, unattributed: u64) -> String {
+    let mut text = format!("Уникальных доменов {domains} · Повторов {repeats}");
+    if unattributed > 0 {
+        text.push_str(&format!(" · Без учёта {unattributed}"));
+    }
+    text
+}
+
+pub(super) fn dns_summary(reason: &str) -> &'static str {
+    match reason {
+        "DNS · нет IP-адреса" => "Не удалось получить IP-адрес для подключения",
+        "DNS · NXDOMAIN" | "DNS · имя не найдено" => "DNS не нашёл запрошенное имя",
+        "DNS · NODATA" => "В ответе DNS нет записи нужного типа",
+        "DNS · тайм-аут" => "DNS не ответил вовремя при подключении",
+        "DNS · доступ запрещён" => "При подключении нет доступа к DNS",
+        "DNS · соединение отклонено" => "Соединение с сервером DNS отклонено",
+        "DNS · запрос отклонён (REFUSED)" | "DNS · запрос отклонён" => {
+            "Сервер DNS отклонил запрос при подключении"
+        }
+        "DNS · ошибка сервера (SERVFAIL)" | "DNS · ошибка сервера" => {
+            "Ошибка сервера DNS при подключении"
+        }
+        _ => "Не удалось подключиться из-за сбоя DNS",
+    }
 }
 
 // Lane numbers belong to a particular engine plan and can change between
@@ -332,30 +396,8 @@ fn session_summary(message: &str) -> &str {
         "Проверка DNS" if rest.contains("нет ответа") => {
             "DNS не ответил на проверку"
         }
-        "Подключения Mihomo" => match rest
-            .split_once(" · ")
-            .map(|(_, reason)| reason)
-            .unwrap_or_default()
-        {
-            r if r.starts_with("DNS · нет IP-адреса") => {
-                "DNS не вернул IP-адрес для подключения"
-            }
-            r if r.starts_with("DNS · имя не найдено") => {
-                "DNS не нашёл запрошенное имя"
-            }
-            r if r.starts_with("DNS · тайм-аут") => {
-                "DNS не ответил вовремя при подключении"
-            }
-            r if r.starts_with("DNS · доступ запрещён") => {
-                "При подключении нет доступа к DNS"
-            }
-            r if r.starts_with("DNS · запрос отклонён") => {
-                "Сервер DNS отклонил запрос при подключении"
-            }
-            r if r.starts_with("DNS · ошибка сервера") => {
-                "Ошибка сервера DNS при подключении"
-            }
-            r if r.starts_with("DNS ·") => "Не удалось подключиться из-за сбоя DNS",
+        "Подключения Mihomo" => match dial_reason(rest) {
+            r if r.starts_with("DNS ·") => dns_summary(r),
             r if r.starts_with("Нет ответа") => "Сервер не ответил при подключении",
             r if r.starts_with("Доступ запрещён") => "Доступ к серверу запрещён",
             r if r.starts_with("Соединение отклонено") => {
@@ -608,7 +650,7 @@ impl Group<'_> {
         self.ids.sort_unstable();
         // The expanded row alone can show names. Reports use the public title
         // and original numbered lines, including when filtered by a local name.
-        let raw = match self.first.local_dns(status) {
+        let mut raw = match self.first.local_dns(status) {
             Some(details) => format!("Имена видны только здесь · время UTC\n{details}"),
             None => self
                 .ids
@@ -617,6 +659,11 @@ impl Group<'_> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
+        // Keep the first source line as the identity of the expanded event.
+        if let Some(details) = self.first.dial_details() {
+            raw.push('\n');
+            raw.push_str(&details);
+        }
         let (date, time) = local_stamp(self.first.stamp, status.offset);
         let title = if self.count > 1 {
             format!("{} ×{}", self.title, self.count)
@@ -655,10 +702,15 @@ pub fn selection(
     filter: super::EventFilter,
 ) -> (Vec<String>, Vec<LogEvent>) {
     let needle = query.trim().to_lowercase();
-    // macOS already streams its lines in order. With no filter it can skip the
-    // rest of its 10,000-line buffer. Windows has several independent queues.
+    // macOS appends an unordered snapshot of UTC dial groups to its ordered
+    // local log. Keep the entire snapshot until we can apply the time limit.
     let lines = if needle.is_empty() && !status.utc.is_empty() {
-        &lines[lines.len().saturating_sub(limit)..]
+        let summaries = lines
+            .iter()
+            .rev()
+            .take_while(|line| line.contains(" · Подключения Mihomo · "))
+            .count();
+        &lines[(lines.len() - summaries).saturating_sub(limit)..]
     } else {
         lines
     };
@@ -703,6 +755,10 @@ pub fn selection(
                 || group
                     .first
                     .local_dns(status)
+                    .is_some_and(|s| s.to_lowercase().contains(&needle))
+                || group
+                    .first
+                    .dial_details()
                     .is_some_and(|s| s.to_lowercase().contains(&needle))
                 || group.level.label().to_lowercase().contains(&needle)
                 || group.first.stamp.contains(&needle)

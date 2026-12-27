@@ -41,7 +41,8 @@ function Get-Summary {
     $stats=@{version=$rows[1];dial=@()}
     foreach($row in $rows) {
         # The diagnostic report uses cumulative counters for each engine lane and fixed reason.
-        if($row -match '^([0-9 :.\-]+ UTC) [^0-9]+(\d+) .+?Mihomo . (lane-\d+) . (.+?) . [^ ]+ TCP=(\d+) UDP=(\d+) . [^=]+=(.+ UTC)$'){
+        # Optional domain counters are cumulative too. Keep them out of the first timestamp (the delta key).
+        if($row -match '^([0-9 :.\-]+ UTC) [^0-9]+(\d+) .+?Mihomo . (lane-\d+) . (.+?) . [^ ]+ TCP=(\d+) UDP=(\d+) . [^=]+=([0-9 :.\-]+ UTC)(?:(?: . [^ =]+=\d+){3})?$'){
             $stats.dial+=@{session=$Matches[2];key=$Matches[3];reason=$Matches[4];tcp=[long]$Matches[5];udp=[long]$Matches[6];first=$Matches[7];last=$Matches[1]}
             continue
         }

@@ -232,7 +232,11 @@ actor RouterCoordinator {
                 return try response(payload.configuration)
             case .getLog:
                 let cursor: Int = try decodePayload(request)
-                return try response(TunnelLog.shared.lines(after: cursor))
+                var chunk = TunnelLog.shared.lines(after: cursor)
+                #if MIHOMO_UNIFIED
+                chunk.dialReport = session?.monitor.dialReport(session: generation)
+                #endif
+                return try response(chunk)
             case .getTraffic:
                 #if MIHOMO_UNIFIED
                 if settings.watchTraffic, let live = session, !live.paused {
@@ -2145,8 +2149,8 @@ extension RouterCoordinator {
         let launchPush = pushed
         let instance = engineID
         let process = try runner.launchNative(api.configuration(plan), warning: { [weak self] text in
-            guard let (lane, reason, check) = MihomoSession.warning(text) else { return }
-            Task { await self?.dialWarning(started, instance: instance, lane: lane, reason: reason, check: check) }
+            guard let warning = MihomoSession.warning(text, instance: instance) else { return }
+            Task { await self?.dialWarning(started, instance: instance, warning: warning) }
         }) { [weak self] in
             Task { await self?.mihomoExited(started, instance: instance) }
         }
@@ -2235,10 +2239,11 @@ extension RouterCoordinator {
         throw failure
     }
 
-    private func dialWarning(_ started: Int, instance: UUID, lane: String, reason: String, check: Bool) {
-        guard generation == started, instance == engineID, let live = session, !live.paused, let name = live.laneNames[lane] else { return }
-        session?.monitor.failed(name: name, reason: reason)
-        if check && live.retryDNS[lane] == nil { checkDNS(started, lane: lane) }
+    private func dialWarning(_ started: Int, instance: UUID, warning: MihomoSession.DialWarning) {
+        guard generation == started, instance == engineID, let live = session, !live.paused,
+              let name = live.laneNames[warning.lane] else { return }
+        session?.monitor.failed(name: name, warning: warning)
+        if warning.check && live.retryDNS[warning.lane] == nil { checkDNS(started, lane: warning.lane) }
     }
 
     // Only a client DNS timeout or SERVFAIL starts a private, lane-bound check.

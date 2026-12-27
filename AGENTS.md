@@ -46,6 +46,8 @@
 
 Для ошибок подключения Mihomo проверяйте `CheckDialWarnings` в `CheckMihomoMonitor`, `diagnostic_monitor` и `log_tab_mihomo_dial` в Slint. Отделяйте предупреждения движка с повторами от счётчиков входящего DNS. Не выводите в отчёт имена сайтов, адреса, названия выходов или исходные ошибки движка. По сообщению об отказе доступа нельзя определить правило WFP.
 
+В сводке DNS проверяйте уникальные домены и повторы в пределах выхода и причины, вместе для TCP и UDP. Учитывайте неизвестные цели и переполнение отдельно. Для `couldn't find ip` не подставляйте NXDOMAIN или NODATA без явного кода. На Mac запускайте `macReconnectAndDNSWarnings`, `macDNSDialGroupsCountDomainsAndRepeats`, `macDNSDialGroupsAreBounded` и `macDiagnosticsReadLegacyMessagesWithoutDNSGroups`. В Slint проверяйте `diagnostic_monitor_separates_dns_domains_and_repeats_by_lane`. Сохраняйте совместимость `scripts/overnight/sensor.ps1` со старыми строками журнала.
+
 В `CheckDialDropWindow` проверяйте серию тайм-аутов DNS прямого выхода, непересекающиеся интервалы и отсутствие чтения без диагностики. В `CheckResolverDrops` отделяйте отказы WFP для `mihomo.exe` к DNS обычной сети от других портов и адресов. Не включайте системный аудит и не отправляйте дополнительных запросов.
 
 Для тайм-аутов DNS в Independent проверяйте счётчики выхода на локальном Mihomo с молчащим UDP-сервером в `CheckMihomoMonitor`. Не смешивайте пробы с клиентским DNS, не запрашивайте снимок пробы вне диагностики и не задерживайте допуск. В Slint проверяйте прокрутку и сохранение раскрытой записи при сдвиге списка тестами `log_tab`.

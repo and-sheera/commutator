@@ -346,7 +346,8 @@ private final class DesktopBridge {
             }
             datedRevision = model.logRevision
         }
-        return LogData(summary: model.diagnostics, system: model.diagnosticsSystem, lines: model.logLines, utc: utcStamps)
+        let rows = model.dialReport.isEmpty ? model.logLines : model.logLines + model.dialReport
+        return LogData(summary: model.diagnostics, system: model.diagnosticsSystem, lines: rows, utc: utcStamps)
     }
 
     private func connection(_ value: String?) throws -> ConnectionSummary {

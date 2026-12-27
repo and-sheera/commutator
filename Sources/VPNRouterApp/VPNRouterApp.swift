@@ -1796,12 +1796,37 @@ private struct LogView: View {
     @State private var copied = false
     @State private var limit = 20
 
-    private var lines: [String] {
+    private var lines: (shown: [String], report: [String]) {
         let needle = query.trimmingCharacters(in: .whitespaces)
-        return (needle.isEmpty ? model.logLines : model.logLines.filter { $0.localizedCaseInsensitiveContains(needle) }).suffix(limit)
+        let lines = needle.isEmpty ? model.logLines : model.logLines.filter { $0.localizedCaseInsensitiveContains(needle) }
+        let tail = Array(lines.suffix(limit))
+        guard !model.dialReport.isEmpty else { return (tail, tail) }
+        // The current totals can predate the latest log entries. Merge by
+        // local time before applying the limit, retaining UTC for copying.
+        let utc = DateFormatter(), local = DateFormatter()
+        utc.locale = Locale(identifier: "en_US_POSIX")
+        utc.timeZone = .gmt
+        utc.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS' UTC'"
+        local.locale = utc.locale
+        local.timeZone = .current
+        local.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var rows = tail.map { (shown: $0, raw: $0) }
+        for raw in model.dialReport.reversed() {
+            var shown = raw
+            while let range = shown.range(of: #"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} UTC"#, options: .regularExpression),
+                  let date = utc.date(from: String(shown[range])) {
+                shown.replaceSubrange(range, with: local.string(from: date))
+            }
+            guard needle.isEmpty || shown.localizedCaseInsensitiveContains(needle) || raw.localizedCaseInsensitiveContains(needle) else { continue }
+            let index = rows.firstIndex { $0.shown.prefix(19) > shown.prefix(19) } ?? rows.count
+            rows.insert((shown, raw), at: index)
+        }
+        let selected = rows.suffix(limit)
+        return (selected.map { $0.shown }, selected.map { $0.raw })
     }
 
     var body: some View {
+        let visible = lines
         VStack(spacing: 0) {
             DiagnosticsBar {
                 Toggle("Прокручивать к новым", isOn: $follow).toggleStyle(.checkbox)
@@ -1813,7 +1838,7 @@ private struct LogView: View {
                 .fixedSize()
                 Spacer()
                 Button(copied ? "Скопировано" : "Скопировать") {
-                    model.copyDiagnostics(lines)
+                    model.copyDiagnostics(visible.report)
                     copied = true
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))
@@ -1829,7 +1854,7 @@ private struct LogView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
             Divider()
-            LogText(lines: lines, follow: follow)
+            LogText(lines: visible.shown, follow: follow)
         }
         .task {
             while !Task.isCancelled {

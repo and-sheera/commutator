@@ -573,9 +573,27 @@ public struct EngineMonitor: Codable, Sendable {
             self.count = count
         }
     }
+    public struct DNSIssue: Codable, Sendable {
+        public let lane: String, reason: String
+        public let count: Int, domains: Int, repeats: Int, unattributed: Int
+        public init(lane: String, reason: String, count: Int, domains: Int, repeats: Int, unattributed: Int) {
+            self.lane = lane
+            self.reason = reason
+            self.count = count
+            self.domains = domains
+            self.repeats = repeats
+            self.unattributed = unattributed
+        }
+    }
     public var sample: Sample
     public var listening = false
     public var problems = [Problem]()
+    // Older daemons only send the problem rows.
+    public var dnsIssues: [DNSIssue]?
+    private enum CodingKeys: String, CodingKey {
+        case sample, listening, problems
+        case dnsIssues = "dns_issues"
+    }
     public init(_ sample: Sample) { self.sample = sample }
 }
 
@@ -603,6 +621,8 @@ public struct Diagnostics: Codable, Sendable {
 public struct LogChunk: Codable, Sendable {
     public var lines: [String]
     public var next: Int
+    // A snapshot, not an addition to the cursor-based log.
+    public var dialReport: [String]?
 
     public init(lines: [String], next: Int) {
         self.lines = lines

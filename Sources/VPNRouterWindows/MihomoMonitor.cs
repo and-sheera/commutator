@@ -74,6 +74,7 @@ namespace Commutator
             private readonly List<Row> history = new List<Row>();
             private readonly List<Problem> problems = new List<Problem>();
             private readonly List<DialGroup> dialGroups = new List<DialGroup>();
+            private readonly byte[] domainKey = new byte[32];
             private int directDnsIssue;
             internal bool TakeDirectDnsIssue() { return Interlocked.Exchange(ref directDnsIssue, 0) != 0; }
             private Dictionary<string, long[]> previous = new Dictionary<string, long[]>();
@@ -95,6 +96,7 @@ namespace Commutator
             {
                 this.routes = new Dictionary<string, RoutingDirection>(routes);
                 this.policy = policy;
+                using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(domainKey);
             }
 
             internal string Configure(string config, int dns)
@@ -445,26 +447,34 @@ namespace Commutator
             }
 
             private static readonly Regex Dial = new Regex(
-                @"\A\[(TCP|UDP)\] dial (?:guard-)?(lane-[0-9]+) [^\r\n]*? --> ([a-zA-Z0-9._-]+):\d+ error: (.+)",
+                @"\A\[(TCP|UDP)\] dial (?:guard-)?(lane-[0-9]+) [^\r\n]*? --> (\S*):\d+ error: (.+)",
                 RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(25));
 
             private const string DnsTimeout = "DNS · тайм-аут";
             private const string DnsDenied = "DNS · доступ запрещён";
-            private static string DialReason(string error)
+            private static string DialReason(string error, out bool resolverFailure)
             {
                 // Only classify explicit evidence. Mihomo 1.19.35 reports both
                 // NXDOMAIN and a successful empty answer as "couldn't find ip".
-                bool dns = error.Contains("dns resolve failed") || error.Contains("all dns requests failed") ||
+                resolverFailure = error.Contains("all dns requests failed") ||
                     error.StartsWith("lookup ", StringComparison.Ordinal) || error.Contains("resolve failed");
+                // Nested lookups explain the dial failure, but need not have used
+                // the ordinary network resolver observed by the WFP diagnostics.
+                bool dns = resolverFailure || error.Contains(": lookup ");
                 bool denied = error.Contains("permission denied") || error.Contains("access is denied") ||
                     error.Contains("forbidden by its access permissions") || error.Contains("wsaeacces");
                 bool timeout = error == "timeout" || error.StartsWith("timeout ", StringComparison.Ordinal) ||
                     error.EndsWith(" timeout", StringComparison.Ordinal) || error.Contains("deadline exceeded") ||
                     error.Contains("timed out");
-                if (error.Contains("server failure: servfail")) return "DNS · ошибка сервера (SERVFAIL)";
-                if (error.Contains("server failure: refused")) return "DNS · запрос отклонён (REFUSED)";
-                if (error.EndsWith("nxdomain", StringComparison.Ordinal) || error.EndsWith("no such host", StringComparison.Ordinal))
-                    return "DNS · имя не найдено";
+                // Match the explicit error, never a hostname suffix or a TCP refusal.
+                bool dnsCode = dns || error.Contains("server failure: ");
+                int separator = error.LastIndexOf(": ", StringComparison.Ordinal);
+                string code = dnsCode && separator >= 0 ? error.Substring(separator + 2) : error;
+                if (code == "servfail") return "DNS · ошибка сервера (SERVFAIL)";
+                if (dnsCode && code == "refused") return "DNS · запрос отклонён (REFUSED)";
+                if (code == "nxdomain") return "DNS · NXDOMAIN";
+                if (code == "nodata") return "DNS · NODATA";
+                if (code == "no such host") return "DNS · имя не найдено";
                 if (error.Contains("couldn't find ip")) return "DNS · нет IP-адреса";
                 if (denied) return dns ? DnsDenied : "Доступ запрещён";
                 if (timeout) return dns ? DnsTimeout : "Нет ответа";
@@ -473,13 +483,34 @@ namespace Commutator
                 return dns ? "DNS · причина не уточнена" : "Не удалось подключиться";
             }
 
-            // Independent of the optional per-site history. Keep only generated
-            // lane IDs, fixed reasons and counts of warnings, including retries.
+            // Independent of per-site recording. A repeat is another warning for
+            // the same name, lane and reason, regardless of protocol or port.
             private sealed class DialGroup
             {
                 internal string Lane, Reason;
                 internal DateTime First, Last;
                 internal int Tcp, Udp;
+                internal HashSet<ulong> Domains;
+                internal int Repeats;
+                internal int Unattributed { get { return Tcp + Udp - Domains.Count - Repeats; } }
+
+                internal void ObserveDomain(string target, byte[] key)
+                {
+                    if (target.EndsWith(".", StringComparison.Ordinal))
+                        target = target.Substring(0, target.Length - 1);
+                    IPAddress ip;
+                    if (target.Length > 253 || !Regex.IsMatch(target, @"\A[A-Za-z0-9.-]+\z") ||
+                        !target.Any(Char.IsLetter) || IPAddress.TryParse(target, out ip) ||
+                        target.Split('.').Any(part => part.Length == 0 || part.Length > 63 ||
+                            part[0] == '-' || part[part.Length - 1] == '-')) return;
+
+                    // Store only non-exported fingerprints keyed to this engine generation.
+                    ulong id;
+                    using (var hash = new HMACSHA256(key))
+                        id = BitConverter.ToUInt64(hash.ComputeHash(Encoding.ASCII.GetBytes(target.ToLowerInvariant())), 0);
+                    if (Domains.Contains(id)) Repeats++;
+                    else if (Domains.Count < 1024) Domains.Add(id);
+                }
             }
 
             internal string[] DialReport(int session)
@@ -488,7 +519,9 @@ namespace Commutator
                     return dialGroups.Select(g => g.Last.ToString("yyyy-MM-dd HH:mm:ss.fff' UTC '", CultureInfo.InvariantCulture) +
                         "Сеанс " + session + " · Подключения Mihomo · " + g.Lane + " · " + g.Reason +
                         " · предупреждений TCP=" + g.Tcp + " UDP=" + g.Udp +
-                        " · первое=" + g.First.ToString("yyyy-MM-dd HH:mm:ss.fff' UTC'", CultureInfo.InvariantCulture)).ToArray();
+                        " · первое=" + g.First.ToString("yyyy-MM-dd HH:mm:ss.fff' UTC'", CultureInfo.InvariantCulture) +
+                        (g.Domains == null ? "" : " · доменов=" + g.Domains.Count +
+                            " · повторов=" + g.Repeats + " · неучтено=" + g.Unattributed)).ToArray();
             }
 
             internal void Failed(string message)
@@ -498,8 +531,9 @@ namespace Commutator
                 string lane = match.Groups[2].Value;
                 RoutingDirection route;
                 if (!routes.TryGetValue(lane, out route)) return;
-                string reason = DialReason(match.Groups[4].Value.ToLowerInvariant());
-                if ((route == null || route.Profile == RoutingDirections.Direct) &&
+                bool resolverFailure;
+                string reason = DialReason(match.Groups[4].Value.Trim().ToLowerInvariant(), out resolverFailure);
+                if (resolverFailure && (route == null || route.Profile == RoutingDirections.Direct) &&
                     (reason == DnsTimeout || reason == DnsDenied))
                     Interlocked.Exchange(ref directDnsIssue, 1);
                 lock (sync)
@@ -507,9 +541,11 @@ namespace Commutator
                     var now = DateTime.UtcNow;
                     var group = dialGroups.FirstOrDefault(g => g.Lane == lane && g.Reason == reason);
                     if (group != null) dialGroups.Remove(group);
-                    else group = new DialGroup { Lane = lane, Reason = reason, First = now };
+                    else group = new DialGroup { Lane = lane, Reason = reason, First = now,
+                        Domains = reason.StartsWith("DNS · ", StringComparison.Ordinal) ? new HashSet<ulong>() : null };
                     group.Last = now;
                     if (match.Groups[1].Value == "TCP") group.Tcp++; else group.Udp++;
+                    if (group.Domains != null) group.ObserveDomain(match.Groups[3].Value, domainKey);
                     dialGroups.Insert(0, group);
                     if (dialGroups.Count > 24) dialGroups.RemoveAt(24);
                     string host = recording ? Host(match.Groups[3].Value) : "";
@@ -711,7 +747,11 @@ namespace Commutator
                     if (version.HasValue && (version.Value != epoch || watch != recording))
                         return new[] { "monitor", watch ? "1" : "0", "null", "[]" };
                     state = new { sample = FreshSample(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp) ? snapshot : null,
-                        listening, problems = problems.ToArray() };
+                        listening, problems = problems.ToArray(),
+                        dns_issues = dialGroups.Where(g => g.Domains != null).Select(g => new {
+                            lane = Label(g.Lane), reason = g.Reason, count = g.Tcp + g.Udp,
+                            domains = g.Domains.Count, repeats = g.Repeats, unattributed = g.Unattributed
+                        }).ToArray() };
                     rows = detailed && watch ? history.ToArray() : new Row[0];
                 }
                 var json = Json();

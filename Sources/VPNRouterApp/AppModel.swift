@@ -92,6 +92,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var logLines: [String] = [] {
         didSet { logRevision &+= 1 }
     }
+    // Keep explicit UTC summaries separate from the local-clock log cursor.
+    @Published private(set) var dialReport: [String] = []
     private(set) var logRevision: UInt64 = 0
     private var logCursor = 0
     @Published private(set) var report: ConnectionReport?
@@ -915,6 +917,8 @@ final class AppModel: ObservableObject {
         // A restarted daemon counts from zero again and sends everything it kept.
         if chunk.next < logCursor { logLines.removeAll() }
         logCursor = chunk.next
+        let current = chunk.dialReport ?? []
+        if dialReport != current { dialReport = current }
         guard !chunk.lines.isEmpty else { return }
         logLines = Array((logLines + chunk.lines).suffix(10_000))
     }

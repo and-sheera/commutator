@@ -492,15 +492,113 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     new.dns = []
     #expect(!MihomoSession.samePolicy(old, new))
     let dns = MihomoSession.warning("[TCP] dial guard-lane-0 test --> example.test:443 error: dns resolve failed: i/o timeout")
-    #expect(dns?.0 == "lane-0" && dns?.2 == true)
+    #expect(dns?.lane == "lane-0" && dns?.check == true)
     let timeout = MihomoSession.warning("[UDP] dial lane-3 test --> example.test:443 error: i/o timeout")
-    #expect(timeout?.2 == false)
+    #expect(timeout?.check == false)
     let dial = "[TCP] dial guard-lane-0 test --> example.test:443 error: "
-    #expect(MihomoSession.warning(dial + "dns resolve failed: server failure: SERVFAIL")?.2 == true)
-    #expect(MihomoSession.warning(dial + "lookup servfail.test: no such host")?.2 == false)
-    #expect(MihomoSession.warning(dial + "lookup timeout.test: couldn't find ip")?.2 == false)
-    #expect(MihomoSession.warning(dial + "lookup test: i/o timeout\"")?.2 == true)
-    #expect(MihomoSession.warning("no lane")?.0 == nil)
+    #expect(MihomoSession.warning(dial + "dns resolve failed: server failure: SERVFAIL")?.check == true)
+    #expect(MihomoSession.warning(dial + "lookup test: i/o timeout\"")?.check == true)
+    #expect(MihomoSession.warning("no lane") == nil)
+    for (message, reason) in [
+        ("lookup servfail.test: no such host", "DNS · имя не найдено"),
+        ("lookup timeout.test: couldn't find ip", "DNS · нет IP-адреса"),
+        ("dial tcp: lookup test: NXDOMAIN", "DNS · NXDOMAIN"),
+        ("dial tcp: lookup test: i/o timeout", "DNS · тайм-аут"),
+        ("dial tcp: lookup test: permission denied", "DNS · доступ запрещён"),
+        ("dns resolve failed: NODATA", "DNS · NODATA"),
+        ("dns resolve failed: server failure: REFUSED", "DNS · запрос отклонён (REFUSED)"),
+        ("dns resolve failed: SERVFAIL", "DNS · ошибка сервера (SERVFAIL)"),
+        ("dns resolve failed: server failure: servfail.test", "DNS · причина не уточнена"),
+        ("lookup nxdomain", "DNS · причина не уточнена"),
+        ("lookup nxdomain.test: connection refused", "DNS · соединение отклонено"),
+        ("connect: connection refused", "Соединение отклонено")
+    ] {
+        let warning = MihomoSession.warning(dial + message)
+        #expect(warning?.reason == reason)
+        #expect(warning?.check == false)
+    }
+}
+
+@Test func macDNSDialGroupsCountDomainsAndRepeats() throws {
+    let instance = UUID()
+    let names = ["lane-0": "Работа", "lane-3": "Личный"]
+    let flows = MihomoControl.Flows(connections: [])
+    var counters = MihomoCounters()
+    func record(_ dial: String, _ seconds: TimeInterval, _ reason: String = "dns resolve failed: couldn't find ip") throws {
+        let warning = try #require(MihomoSession.warning(dial + " error: " + reason, instance: instance))
+        let name = try #require(names[warning.lane])
+        counters.failed(name: name, warning: warning, now: Date(timeIntervalSince1970: seconds))
+    }
+    let first = "[TCP] dial guard-lane-0 test --> Private.Example.:443"
+    try record(first, 0)
+    try record("[UDP] dial lane-0 test --> private.example:123", 1)
+    try record("[TCP] dial lane-0 test --> second.example:443", 2)
+    try record("[TCP] dial lane-0 test --> 192.0.2.1:443", 3)
+    try record("[TCP] dial lane-3 test --> private.example:443", 4)
+    try record(first, 5, "dns resolve failed: NODATA")
+    try record(first, 6, "connection refused")
+
+    let sample = counters.sample(flows, names: names, order: ["Работа", "Личный"])
+    #expect(sample.sample.lanes.map(\.failed) == [6, 1])
+    #expect(sample.problems.count == 4)
+    let data = try IPCCodec.encoder.encode(sample)
+    let decoded = try IPCCodec.decoder.decode(EngineMonitor.self, from: data)
+    let groups = try #require(decoded.dnsIssues)
+    #expect(groups.map(\.count) == [1, 1, 4])
+    #expect(groups.map(\.domains) == [1, 1, 2])
+    #expect(groups.map(\.repeats) == [0, 0, 1])
+    #expect(groups.map(\.unattributed) == [0, 0, 1])
+    #expect(groups.map(\.lane) == ["Работа", "Личный", "Работа"])
+    #expect(groups.map(\.reason) == ["DNS · NODATA", "DNS · нет IP-адреса", "DNS · нет IP-адреса"])
+    let json = String(decoding: data, as: UTF8.self)
+    #expect(json.contains(#""dns_issues""#))
+    let report = counters.dialReport(session: 7)
+    #expect(report.count == 3)
+    let last = try #require(report.last)
+    #expect(last.hasPrefix("1970-01-01 00:00:03.000 UTC Сеанс 7 · Подключения Mihomo · lane-0 · DNS · нет IP-адреса"))
+    #expect(last.contains("предупреждений TCP=3 UDP=1 · первое=1970-01-01 00:00:00.000 UTC"))
+    #expect(last.hasSuffix(" · доменов=2 · повторов=1 · неучтено=1"))
+    for value in [".example", "192.0.2.1", "resolve failed", "fingerprint"] {
+        #expect(!json.lowercased().contains(value))
+        #expect(!report.joined().lowercased().contains(value))
+    }
+    #expect(!report.joined().contains("Работа"))
+    var next = MihomoCounters()
+    let clean = next.sample(flows, names: names, order: ["Работа", "Личный"])
+    #expect(clean.sample.generation != sample.sample.generation)
+    #expect(clean.dnsIssues?.isEmpty == true)
+    #expect(next.dialReport(session: 8).isEmpty)
+}
+
+@Test func macDNSDialGroupsAreBounded() throws {
+    var counters = MihomoCounters()
+    func record(_ host: String) throws {
+        let line = "[TCP] dial lane-0 test --> \(host):443 error: dns resolve failed: couldn't find ip"
+        let warning = try #require(MihomoSession.warning(line))
+        counters.failed(name: "Работа", warning: warning)
+    }
+    let invalid = ["", "[::1]", "127.0.0.1", "0x7f.0.0.1", ".test", "a..test", "a.test..",
+                   "a_b.test", "-a.test", "a-.test", String(repeating: "a", count: 64) + ".test"]
+    for host in invalid { try record(host) }
+    let unknown = counters.sample(.init(connections: []), names: ["lane-0": "Работа"], order: ["Работа"])
+    #expect(unknown.dnsIssues?.first?.unattributed == invalid.count)
+    for i in 0...1024 { try record("site\(i).example") }
+    try record("site0.example")
+    let sample = counters.sample(.init(connections: []), names: ["lane-0": "Работа"], order: ["Работа"])
+    let group = try #require(sample.dnsIssues?.first)
+    #expect(group.count == 1026 + invalid.count)
+    #expect(group.domains == 1024)
+    #expect(group.repeats == 1)
+    #expect(group.unattributed == 1 + invalid.count)
+    for lane in 1...24 {
+        let line = "[TCP] dial lane-\(lane) test --> site0.example:443 error: dns resolve failed: NODATA"
+        let warning = try #require(MihomoSession.warning(line))
+        counters.failed(name: "Выход \(lane)", warning: warning)
+    }
+    let report = counters.dialReport(session: 1)
+    #expect(report.count == 24)
+    #expect(!report.joined().contains("lane-0"))
+    #expect(report.first?.contains("lane-24") == true)
 }
 
 @Test func macWorkProvidersKeepPriorityAndRequireAcknowledgement() throws {
@@ -1208,6 +1306,15 @@ private func makeAmneziaShareLink(container: String = "amnezia-awg", protoKey: S
     #expect(try !requested(.getDiagnostics, payload: Data("invalid".utf8)))
     #expect(try !requested(.getLog, payload: enabled))
     #expect(try !requested(.setEnabled, payload: enabled))
+}
+
+@Test func macDiagnosticsReadLegacyMessagesWithoutDNSGroups() throws {
+    let monitor = EngineMonitor(.init(generation: "legacy", stamp: 1))
+    let old = try IPCCodec.encoder.encode(monitor)
+    #expect(try IPCCodec.decoder.decode(EngineMonitor.self, from: old).dnsIssues == nil)
+    let log = try IPCCodec.decoder.decode(LogChunk.self, from: Data(#"{"lines":[],"next":3}"#.utf8))
+    #expect(log.dialReport == nil)
+    #expect(log.next == 3)
 }
 
 @Test func settingsFromBeforeRoutesBecomeWorkDirectAndPersonal() throws {
