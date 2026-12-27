@@ -2,7 +2,7 @@
 const fs=require('node:fs'),path=require('node:path');
 const {fields}=require('./diagnostics.cjs');
 const {lanes}=require('./plan.cjs');
-const {group,sum}=require('./metrics.cjs');
+const {group,sum,resultCode}=require('./metrics.cjs');
 const labels={dns:'DNS',tcp:'TCP',tls:'TLS',http:'HTTP 2xx–3xx',load:'Полная загрузка'};
 const meaning=new Map([
   ['DNS · нет IP-адреса','Движок не нашёл адрес. По этой записи нельзя отличить пустой ответ от отсутствующего имени.'],
@@ -17,6 +17,25 @@ const meaning=new Map([
   ['Доступ запрещён','ОС сообщила об отказе доступа. Определить правило фильтра по нему нельзя.'],
   ['DNS · доступ запрещён','ОС запретила обращение к DNS. Какое правило сработало, неизвестно.']
 ]);
+function accessView(a,{esc,fmt,label,pct,table}){
+  const {pages,byLane,stores,byStore}=a.summary;
+  const row=(caption,s)=>[caption,s.tries,s.network.response,s.network.failed,pct(s.network.rate),
+    s.network.cache,s.network.unknown,s.replies,s.loaded];
+  const network='<section id="access"><h2>Доступность по сети</h2>'+
+    table('Направление|Попытки|Ответ по сети|Сбой сети|Доля ответов|Кеш|Нет замера|Ответ HTTP|Загружено',
+      [row('Все страницы',pages),...lanes.map(l=>row(label(l),byLane[l]))])+
+    '<p class="note">Для исходного адреса доля ответов по сети учитывает полученные без кеша ответы, включая отказы сайта, и явные сбои DNS, соединения или TLS. Кеш, сервис-воркер и неопределённые результаты исключены. По одному тайм-ауту нельзя установить причину.</p>'+
+    '<p class="note">Два последних столбца относятся к конечному документу. Ответ HTTP включает коды 4xx и 5xx и ответы из кеша. Получение ответа ещё не подтверждает доступ к содержимому.</p></section>';
+  if(!Object.keys(byStore).length)return network;
+  const name=a.meta.storeBrowser==='edge'?'Edge':'Chrome';
+  const mode=a.meta.browserMode==='window'?'Обычное окно '+name:a.meta.browserMode==='headless'?'Браузер без окна':'Режим браузера не указан';
+  const line=(id,v)=>[id,v.tries,v.skipped,v.store,pct(v.rate),v.verification,v.access,v.login,v.unknown,v.unchecked];
+  return network+'<section id="stores"><h2>Доступ к витринам магазинов</h2>'+
+    table('Сайт|Попытки|Пропуски|Витрина|Доля|Проверка|Отказ в доступе|Вход|Не распознано|Без оценки',
+      [line('Всего',stores),...Object.entries(byStore).map(([id,v])=>line(esc(id),v))])+
+    '<p class="note">'+mode+'. Открытие витрины определяем по признакам страницы. Пропуски исключены из расчёта. Проверка посетителя или ограничение доступа возможны и при HTTP 200. Код 401 или 503 сам по себе не устанавливает причину отказа.</p>'+
+    '<p class="note">«Не распознано» означает, что признаков витрины недостаточно. «Без оценки» означает, что результат проверки содержимого не получен. В журнале стрелка показывает смену первого HTTP-кода магазина на конечный.</p></section>';
+}
 function sections(a,ui){
   if(!a.detail)return '';
   const {esc,fmt,name,label,time,pct,table,plot}=ui;
@@ -74,12 +93,17 @@ function sections(a,ui){
   const warnHosts=warnings.byDomain.slice(0,150).map(v=>[esc(v.host),esc(name(v.lane)),esc(v.reason),v.count,esc(v.last),esc((hostPages.get(v.host)||[]).join(', '))]);
   const n=warnings.tcp+warnings.udp;
   const detected=sum(lanes.map(l=>a.summary.engine[l].warnings||0));
+  const dnsRows=warnings.dnsGroups.map(v=>[v.group,esc(v.reason),v.domains,v.repeats,v.unattributed,
+    v.by_domain?v.by_domain.split(',').map(p=>'№'+p.replace(':',' × ')).join(', '):'—']);
   const warningView='<section id="warnings"><h2>Предупреждения Mihomo</h2>'+
     (warnings.snapshots?'<p>По группам причин за время теста — '+fmt(n)+'. Из них TCP — '+fmt(warnings.tcp)+', UDP — '+fmt(warnings.udp)+'. В счётчиках направлений — '+fmt(detected)+'.</p>':
       '<p>Служба не передала группы причин.</p>')+
     (warningRows.length?table('Причина|TCP|UDP|Всего|Первый замер|Последний замер',warningRows)+
       warnings.byReason.filter(w=>meaning.has(w.reason)).map(w=>'<p class="note"><b>'+esc(w.reason)+'</b> — '+esc(meaning.get(w.reason))+'</p>').join(''):'')+
     '<p class="note">Сравниваем накопительные счётчики с началом прогона и предыдущим замером. Служба хранит последние 24 группы. Повторы и трафик других программ входят в числа. Ошибки разрешения имён на выходе Mihomo возможны и после успешной выдачи FakeIP браузеру.</p>'+
+    (dnsRows.length?'<br><h3>Повторные подключения по доменам</h3>'+
+      table('Группа|Причина|Новые домены|Повторы|Без учёта|Попыток по домену',dnsRows,'scroll')+
+      '<p class="note">Отдельная группа для каждого сеанса, выхода и причины. Повтором считается следующая попытка TCP или UDP к тому же домену, даже если первая была до прогона. Это не число запросов DNS. Для новых групп показано до восьми доменов с повторами, включая первую попытку. Номера действуют только внутри группы. <a href="dns-groups.csv">Данные по группам</a></p>':'')+
     (warnHosts.length?'<br><h3>Совпадения по доменам теста</h3>'+table('Хост|Выход|Причина|Повторы и первые попытки|Последнее|Страницы',warnHosts,'scroll'):
       '<p class="note">Нет предупреждений, которые удалось сопоставить по домену с тестовой вкладкой.</p>')+
     '<p class="note">Совпадение домена — дополнительное свидетельство. Конкретный запрос и процесс-источник по нему подтвердить нельзя. Эти строки нельзя складывать с верхней таблицей. <a href="warnings.csv">Изменения по группам</a> · <a href="warning-hosts.csv">Совпадения по домену</a></p></section>';
@@ -101,7 +125,7 @@ function sections(a,ui){
     (sharedRows.length?'<details><summary>Совпадающие адреса по меткам</summary>'+
       table('Вид|Метка|Все имена|Из списка|Выходы доменов',sharedRows.slice(0,250),'scroll')+'</details>':'')+
     '<p class="note"><a href="addresses.csv">Адреса по меткам</a> · <a href="shared.csv">Все совпадения</a>. Для r-номеров учитываются и ресурсы, и перенаправления. Пропущенное соединение не даёт сведений о реальном IP.</p></section>';
-  return stages+resourceView+addr+warningView;
+  return accessView(a,ui)+stages+resourceView+addr+warningView;
 }
 // Deliberately separate local-only lookup. No third-party scripts, web fonts,
 // external requests or hyperlinks to the observed hosts.
@@ -131,8 +155,7 @@ function privatePage(a,{esc,name,fmt,time,table}){
     return table('Код|Домен|FakeIP|IP назначения|Выходы|'+(main?'Задание':'На страницах'),data,main?'':'scroll');
   }
   const siteResults=Object.entries(a.detail.bySite).map(([id,b])=>{
-    const errors=group(a.web.filter(v=>v.id===id&&v.category!=='ok'&&v.category!=='skipped'),
-      v=>v.status>=400?'HTTP '+v.status:v.error);
+    const errors=group(a.web.filter(v=>v.id===id&&v.category!=='ok'&&v.category!=='skipped'),resultCode);
     return [esc(id),host(id),...fields.map(k=>b[k].denom?b[k].ok+' / '+b[k].denom:'—'),
       show([...errors].map(([key,vs])=>esc(key)+' × '+vs.length))];
   });

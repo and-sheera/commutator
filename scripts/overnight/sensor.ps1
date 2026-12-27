@@ -42,8 +42,8 @@ function Get-Summary {
     foreach($row in $rows) {
         # The diagnostic report uses cumulative counters for each engine lane and fixed reason.
         # Optional domain counters are cumulative too. Keep them out of the first timestamp (the delta key).
-        if($row -match '^([0-9 :.\-]+ UTC) [^0-9]+(\d+) .+?Mihomo . (lane-\d+) . (.+?) . [^ ]+ TCP=(\d+) UDP=(\d+) . [^=]+=([0-9 :.\-]+ UTC)(?:(?: . [^ =]+=\d+){3})?$'){
-            $stats.dial+=@{session=$Matches[2];key=$Matches[3];reason=$Matches[4];tcp=[long]$Matches[5];udp=[long]$Matches[6];first=$Matches[7];last=$Matches[1]}
+        if($row -match '^([0-9 :.\-]+ UTC) [^0-9]+(\d+) .+?Mihomo . (lane-\d+) . (.+?) . [^ ]+ TCP=(\d+) UDP=(\d+) . [^=]+=([0-9 :.\-]+ UTC)(?: . [^ =]+=(\d+) . [^ =]+=(\d+) . [^ =]+=(\d+)(?: . [^ =]+=(\d+:\d+(?:,\d+:\d+){0,7}))?)?$'){
+            $stats.dial+=@{session=$Matches[2];key=$Matches[3];reason=$Matches[4];tcp=[long]$Matches[5];udp=[long]$Matches[6];first=$Matches[7];last=$Matches[1];domains=$Matches[8];repeats=$Matches[9];unattributed=$Matches[10];by_domain=$Matches[11]}
             continue
         }
         if($row -notmatch 'FakeIP .*?=(\d+)/(\d+) . [^=]+=(\d+) . [^=]+=(\d+) . DNS . [^=]+=(\d+) [^=]+=(\d+) [^=]+=(\d+) [^=]+=(\d+) [^=]+=(\d+)$'){continue}
@@ -98,6 +98,7 @@ function Invoke-Probe($req) {
             $watch=Read-Routing 'traffic.status'
             return @{state=Get-ProbeStatus;plans=$plans;watch=$watch[1];cores=[Environment]::ProcessorCount;summary=Get-Summary}
         }
+        'state' {return Get-ProbeStatus}
         'watch' {
             $status=Read-Routing 'traffic.status'
             if($status[1] -eq '0'){

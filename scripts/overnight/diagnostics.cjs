@@ -79,20 +79,46 @@ function resourceStats(rows,domainWarnings=[]){
   totals.alsoPendingOnSuccess=suspects.filter(r=>r.alsoPendingOnSuccess).length;
   return {totals,items};
 }
+// The service assigns domain numbers within one reason and exit. A ranking
+// observed before the test may be truncated, so do not difference its entries.
+function domainCounters(v){
+  if(!v.reason.startsWith('DNS · '))return null;
+  const keys=['domains','repeats','unattributed'];
+  if(!keys.every(k=>/^\d+$/.test(v[k])))return null;
+  const counts=Object.fromEntries(keys.map(k=>[k,Number(v[k])]));
+  if(sum(Object.values(counts))!==v.tcp+v.udp)return null;
+  return counts;
+}
+function domainRanking(text,counts){
+  if(typeof text!=='string'||!/^\d{1,4}:\d{1,10}(,\d{1,4}:\d{1,10}){0,7}$/.test(text))return '';
+  const rows=text.split(',').map(p=>p.split(':').map(Number));
+  if(new Set(rows.map(([id])=>id)).size!==rows.length||
+     rows.some(([id,n])=>!id||id>counts.domains||n<2)||sum(rows.map(([,n])=>n-1))>counts.repeats)return '';
+  return text;
+}
 // Use the report's stable group start time, not its position in the rolling
 // history. Never add cumulative counters from successive snapshots.
 function warnings(meta,samples){
-  const dial=[],domains=[],counters=new Map(),history=new Map();
+  const dial=[],domains=[],counters=new Map(),history=new Map(),dns=new Map();
   function observe(list,time,baseline){
     for(const v of list||[]){
       const key=[v.session,v.key,v.first,v.reason].join('|');
       const prev=counters.get(key);
       counters.set(key,v);
       if(baseline)continue;
-      if(!prev && !(Date.parse(v.first.replace(' UTC','Z').replace(' ','T'))>=meta.start))continue;
+      const newGroup=Date.parse(v.first.replace(' UTC','Z').replace(' ','T'))>=meta.start;
+      if(!prev&&!newGroup)continue;
       const tcp=v.tcp-(prev?.tcp||0),udp=v.udp-(prev?.udp||0);
       if(tcp<0||udp<0||!(tcp+udp))continue;
       dial.push({utc:iso(time),reason:v.reason,tcp,udp});
+      const now=domainCounters(v),before=prev&&domainCounters(prev);
+      if(!now||(prev&&!before))continue;
+      const keys=Object.keys(now);
+      if(keys.some(k=>now[k]<(before?.[k]||0)))continue;
+      const g=dns.get(key)||{group:dns.size+1,reason:v.reason,domains:0,repeats:0,unattributed:0};
+      for(const k of keys)g[k]+=now[k]-(before?.[k]||0);
+      g.by_domain=newGroup&&g.repeats===now.repeats?domainRanking(v.by_domain,now):'';
+      dns.set(key,g);
     }
   }
   observe(meta.dialBaseline,meta.start,true);
@@ -111,7 +137,7 @@ function warnings(meta,samples){
     first:vs[0].utc,last:vs.at(-1).utc})).sort((a,b)=>(b.tcp+b.udp)-(a.tcp+a.udp));
   const byDomain=[...group(domains,p=>[p.host,p.lane,p.reason].join('|'))].map(([,vs])=>({
     ...vs.at(-1),count:sum(vs.map(v=>v.count))})).sort((a,b)=>b.count-a.count);
-  return {dial,domains,byReason,byDomain,tcp:sum(dial.map(v=>v.tcp)),udp:sum(dial.map(v=>v.udp)),
+  return {dial,domains,byReason,byDomain,dnsGroups:[...dns.values()],tcp:sum(dial.map(v=>v.tcp)),udp:sum(dial.map(v=>v.udp)),
     named:sum(domains.map(p=>p.count)),snapshots:samples.filter(s=>Array.isArray(s.summary?.dial)).length};
 }
 function addressMap(meta,addresses,visits,flows){
@@ -161,7 +187,8 @@ function inspect(a,addresses,flows){
     return {unique,shared:shared.length,covered,mainCovered,sharedMain};
   }
   a.summary.diagnostics={breakdown,bySite,resources:resources.totals,
-    warnings:{tcp:warningsData.tcp,udp:warningsData.udp,named:warningsData.named,reasons:warningsData.byReason},
+    warnings:{tcp:warningsData.tcp,udp:warningsData.udp,named:warningsData.named,reasons:warningsData.byReason,
+      dnsGroups:warningsData.dnsGroups},
     real:coverage(mapping.real),fake:coverage(mapping.fake)};
   return {breakdown,bySite,resources,warnings:warningsData,mapping};
 }

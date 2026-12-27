@@ -1,11 +1,13 @@
 'use strict';
 const detailed=require('./detail-report.cjs');
 const fs=require('node:fs'),path=require('node:path');
-const {round,mean,sum,p95,max,stats,group,read,exportData}=require('./metrics.cjs');
+const {round,mean,sum,p95,max,stats,group,read,exportData,resultCode}=require('./metrics.cjs');
 const {lanes}=require('./plan.cjs');
 const title={work:'Работа',direct:'Напрямую',personal:'Личный',protection:'Защита',normal:'Обычный',active:'Активный',peak:'Пиковый',idle:'Простой',
   service:'Служба',mihomo:'Mihomo',openvpn:'OpenVPN',Commutator:'Клиент',CommutatorDesktop:'Интерфейс',
-  ok:'Успех',skipped:'Пропуск',tool:'Инструмент',page:'Загрузка',control:'Контроль IP',timeout:'Тайм-аут',network:'Сеть',other:'Прочее'};
+  ok:'Успех',skipped:'Пропуск',tool:'Инструмент',page:'Загрузка',control:'Контроль IP',timeout:'Тайм-аут',network:'Сеть',other:'Прочее',
+  store:'Витрина'};
+const storeText={store:'Подтверждена',verification:'Проверка',access:'Доступ ограничен',login:'Требуется вход',unknown:'Не подтверждена'};
 const palette={work:'#1665b5',direct:'#07806f',personal:'#9c55c1',service:'#1665b5',mihomo:'#07806f',openvpn:'#cd6621',Commutator:'#9c55c1',CommutatorDesktop:'#596f81'};
 const esc=v=>String(v??'').replace(/[<>"'&]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=(n,d=1)=>Number.isFinite(n)?Number(n.toFixed(d)).toLocaleString('ru-RU',{maximumFractionDigits:d}):'—';
@@ -64,6 +66,10 @@ function check(a){
   if(s.procGaps||s.faults||s.states!==s.samples||s.samples<Math.floor(s.duration/10)-1)
     flags.push('Есть пропуски телеметрии или ошибки наблюдения. Проверьте журнал событий.');
   if(h.skipped||(m.end&&h.total<m.planned))flags.push('Выполнены не все запланированные переходы.');
+  const restarts=a.events.filter(e=>e.code==='BROWSER_RESTART').length;
+  if(restarts)notes.push('Перезапусков браузера — '+restarts+'. После перезапуска у тестового профиля нет прежних cookies.');
+  if(a.events.some(e=>e.code==='CLOSE_ERROR'))flags.push('Не удалось подтвердить закрытие тестового браузера.');
+  if(a.rows.some(v=>v.category==='tool'))notes.push('Ошибки управления браузером учитываются отдельно от сетевых сбоев.');
   if(m.sites.some(q=>!q.enabled))flags.push('Часть адресов исключена предварительной проверкой правил.');
   const essential=s.processSummary.filter(p=>['service','openvpn','mihomo'].includes(p.name));
   if(essential.some(p=>p.added||p.samples<s.samples)||!essential.some(p=>p.name==='service')||!essential.some(p=>p.name==='mihomo'))
@@ -79,11 +85,16 @@ function check(a){
   if(missing.length)flags.push('Нет подтверждённых наблюдений для направлений «'+missing.map(name).join('», «')+'».');
   if(a.detail){
     const {breakdown:{all:b},resources,warnings,mapping}=a.detail;
-    const codes=[...group(a.web.filter(v=>v.status>=400),v=>v.status)].map(([code,vs])=>'HTTP '+code+' × '+vs.length);
-    notes.push('Из '+b.total+' открытий страниц ответ HTTP 2xx–3xx получили '+b.http.ok+
-      ', полностью загрузились '+b.load.ok+'. '+(codes.length?'Ответы с ошибкой — '+codes.join(', ')+'. ':'')+
+    const codes=[...group(a.web.filter(v=>v.category!=='skipped'&&v.status>=400),v=>v.status)].map(([code,vs])=>'HTTP '+code+' × '+vs.length);
+    notes.push('Из '+b.total+' попыток получено конечных ответов HTTP — '+s.pages.replies+
+      ', из них 2xx–3xx — '+b.http.ok+'. Загрузка документа завершилась в '+b.load.ok+' случаях. '+
+      (codes.length?'Ответы с ошибкой — '+codes.join(', ')+'. Сами по себе они не доказывают обрыв VPN. ':'')+
       (b.http.unknown?'Без результата HTTP — '+b.http.unknown+'. ':'')+
       (resources.totals.suspects?'Долгих запросов без завершения при тайм-ауте — '+resources.totals.suspects+'.':''));
+    const shop=s.stores;
+    if(Object.keys(s.byStore).length)notes.push('Открытие витрины подтверждено в '+shop.store+' из '+shop.tries+
+      ' попыток. Проверка посетителя — '+shop.verification+', доступ ограничен — '+shop.access+
+      ', требуется вход — '+shop.login+', содержимое не распознано — '+shop.unknown+', без оценки — '+shop.unchecked+'.');
     if(warnings.byReason.length){
       const top=warnings.byReason[0];
       notes.push('Предупреждений Mihomo по всему компьютеру — '+(warnings.tcp+warnings.udp)+
@@ -97,7 +108,8 @@ function check(a){
   if(s.byError.LOAD_TIMEOUT)notes.push('LOAD_TIMEOUT — сервер ответил, но страница не завершила загрузку до конца интервала.');
   if(!s.delta)flags.push('Нет двух последовательных замеров счётчиков DNS.');
   if(!s.samples || s.samples<Math.floor(s.duration/10)*.9)flags.push('Слишком мало замеров для оценки стабильности.');
-  if(!m.completed||m.mode==='night'&&s.duration<28795)notes.push('Полные восемь часов пока не измерены.');
+  if(m.mode==='night'&&(!m.completed||s.duration<28795))notes.push('Полные восемь часов пока не измерены.');
+  if(m.mode==='stores')notes.push('Точечная проверка магазинов не измеряет длительную стабильность VPN.');
   if(m.completed && m.mode==='night'){
     const ok=a.web.filter(v=>v.category==='ok'&&v.phase==='normal');
     const start=p95(ok.filter(v=>v.time<m.start+3600000).map(v=>v.response));
@@ -135,8 +147,8 @@ function render(a){
   const css=fs.readFileSync(path.join(__dirname,'report.css'),'utf8');
   const end=m.start+s.duration*1000;
   const {pages:w,total:h,delta:d}=s;
-  const statTable=map=>table('Группа|Попытки|HTTP 2xx–3xx|Успешно|Доля|Ошибки|Среднее, мс|P95, мс|DOM P95, мс|Load P95, мс',
-    Object.entries(map).map(([k,r])=>[palette[k]?label(k):name(k),r.tries,r.http,r.ok,pct(r.success),bad(r.errors),fmt(r.avg),fmt(r.p95),fmt(r.dom),fmt(r.load)]));
+  const statTable=map=>table('Группа|Попытки|Пропуски|Ответ HTTP|2xx–3xx|Загружено|Успех|Доля|Неуспех|Среднее, мс|P95, мс|DOM P95, мс|Load P95, мс',
+    Object.entries(map).map(([k,r])=>[palette[k]?label(k):name(k),r.tries,r.skipped,r.replies,r.http,r.loaded,r.ok,pct(r.success),bad(r.errors),fmt(r.avg),fmt(r.p95),fmt(r.dom),fmt(r.load)]));
   const box=(t,n,detail)=>'<div class="card"><span>'+t+'</span><b>'+n+'</b><small>'+detail+'</small></div>';
   const chart=(title,lines,unit)=>plot(title,lines,m.start,end,unit);
   const procGraph=(title,k,unit)=>chart(title,s.processSummary.map(p=>({
@@ -155,7 +167,7 @@ function render(a){
       tags.length?tags.reduce((n,x,i)=>n+(i&&x!==tags[i-1]?1:0),0):'—'];
   });
   const hourRows=periods(a);
-  const costs=group(rows.filter(r=>r.category!=='ok'),r=>r.status>=400?'HTTP_'+r.status:r.error);
+  const costs=group(rows.filter(r=>r.category!=='ok'),resultCode);
   const costsTable=table('Событие|Группа|Всего|Работа|Напрямую|Личный|Первое|Последнее',
     [...costs].map(([key,vs])=>[esc(key),esc(name(vs[0].category)),vs.length,...lanes.map(k=>vs.filter(v=>v.lane===k).length),time(vs[0].time),time(vs.at(-1).time)]));
   const missing=m.sites.filter(q=>!q.enabled).map(q=>esc(q.id)).join(', ');
@@ -164,40 +176,41 @@ function render(a){
     return [esc(site.id),label(site.lane),esc(name(site.plan)),r.tries,r.ok,pct(r.success),fmt(r.p95),r.known,
       bad(r.mismatch),bad(r.errors)];
   });
-  const cardDetails=w.tries?w.ok+' из '+w.tries+' загрузок':'Нет загрузок';
-  const low=m.mode==='pilot';
+  const cardDetails=w.tries?w.ok+' из '+w.tries+' попыток':'Нет попыток';
+  const low=m.mode!=='night';
   const peak=Math.max(0,...rows.map(v=>v.parallel||0));
   const byProcess=table('Процесс|CPU ср.|CPU макс.|Старт, МБ|Конец, МБ|Δ МБ|Пик, МБ|Потоки макс.|Дескр. макс.|Новые PID',
     s.processSummary.map(p=>[label(p.name),pct(p.avg),pct(p.max),fmt(p.first),fmt(p.end),delta(p.delta),fmt(p.peak),fmt(p.threads),fmt(p.handles),p.added]));
-  const issues=flags.length?'Проверить результаты':w.errors?'Есть ошибки загрузки':'Нет явных сбоев';
+  const issues=flags.length?'Проверить результаты':w.errors?'Не все открытия подтверждены':'Нет явных сбоев';
   const allErrors=events.filter(e=>/ERROR|UNAVAILABLE|RESTART|CHECK_/.test(e.code));
   const status=m.completed?'Завершён':m.end?'Прерван':'Промежуточный отчёт';
   const verdict=severe?'Есть расхождения или незавершённые сбои':issues;
   const observed=web.filter(v=>v.category==='ok');
   const urlLinks=['visits.csv','monitor.csv','processes.csv','outages.csv','summary.json'];
-  if(a.detail)urlLinks.push('stages.csv','resources.csv','warnings.csv','warning-hosts.csv','addresses.csv','shared.csv');
+  if(a.detail)urlLinks.push('stages.csv','resources.csv','warnings.csv','dns-groups.csv','warning-hosts.csv','addresses.csv','shared.csv');
   const body=[
     '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
     '<title>Коммутатор · '+date(m.start)+'</title><style>'+css+'</style><body><header><div class="shell">',
     '<div class="top"><div class="brand">КОММУТАТОР &nbsp; / &nbsp; WINDOWS</div><div>'+date(m.start)+' — '+time(end)+' · '+esc(Intl.DateTimeFormat().resolvedOptions().timeZone)+'</div></div>',
-    '<div class="heading"><h1>'+(low?'Пробный прогон':'Ночная проверка')+'</h1><span class="badge '+(severe?'bad':flags.length?'warn':'')+'">'+verdict+'</span></div>',
+    '<div class="heading"><h1>'+(m.mode==='stores'?'Проверка магазинов':low?'Пробный прогон':'Ночная проверка')+'</h1><span class="badge '+(severe?'bad':flags.length||w.errors?'warn':'')+'">'+verdict+'</span></div>',
     '<p>'+status+' · '+duration(s.duration)+' из '+duration(m.duration/1000)+' · Служба '+esc(m.version)+' · '+esc(m.browser)+'</p></div></header>',
     '<main><nav><a href="#review">Вывод</a>'+
-    (a.detail?'<a href="#stages">Этапы</a><a href="#requests">Ожидания</a><a href="#fake">FakeIP</a><a href="#warnings">Mihomo</a>':'')+
+    (a.detail?'<a href="#access">Сеть</a>'+(Object.keys(s.byStore).length?'<a href="#stores">Магазины</a>':'')+
+      '<a href="#stages">Этапы</a><a href="#requests">Ожидания</a><a href="#fake">FakeIP</a><a href="#warnings">Mihomo</a>':'')+
     '<a href="#pages">Страницы</a><a href="#paths">Маршруты</a><a href="#engine">Служба</a><a href="#resources">Процессы</a><a href="#journal">Журнал</a><button onclick="window.print()">Печать</button></nav>',
     '<div class="grid">',
-    box('Страницы открыты',pct(w.success),cardDetails),
-    box('Ответ · P95',fmt(w.p95)+' мс','Успешные загрузки страниц'),
+    box('Ответ HTTP',w.tries?pct(100*w.replies/w.tries):'—',w.replies+' из '+w.tries+', включая 4xx и 5xx'),
+    box('Успешные открытия',pct(w.success),cardDetails),
     box('Маршрут сопоставлен',h.known+' / '+h.tries,'Расхождений с заданием — '+h.mismatch),
     box('Сбои DNS',fmt(d?.failed),'Входящих запросов — '+fmt(d?.dns)),
     '</div><section id="review"><h2>Вывод по прогону</h2>',
     flags.length?'<div class="reason alert"><ul>'+flags.map(t=>'<li>'+esc(t)+'</li>').join('')+'</ul></div>':'',
     '<div class="reason">'+notes.map(t=>'<p>'+esc(t)+'</p>').join('')+'</div>',
-    '<div class="note">Запланировано переходов — '+m.planned+', записано — '+h.total+', пропущено в журнале — '+h.skipped+
-    '. Контрольные запросы учитываются отдельно от обычных страниц. '+(missing?'Не допущены по предварительному выбору — '+missing+'.':'')+'</div></section>',
+    '<div class="note">Запланировано переходов — '+m.planned+', попыток — '+h.tries+', пропущено или отменено — '+h.skipped+
+    ', без записи — '+Math.max(0,m.planned-h.total)+'. Пропуски исключены из долей успеха. Контрольные запросы учитываются отдельно от обычных страниц. '+(missing?'Не допущены по предварительному выбору — '+missing+'.':'')+'</div></section>',
     detailed.sections(a,helpers()),
     '<section id="pages"><h2>Страницы по направлениям</h2>',statTable(s.byLane),
-    '<p class="note">Успех требует ответа основного документа с HTTP 2xx–3xx, DOMContentLoaded и события load до конца интервала. Страница входа тоже может вернуть 200. Время ответа считается от навигации до заголовков с учётом перенаправлений. P95 — граница, в которую уложились 95 % успешных загрузок.</p>',
+    '<p class="note">Загрузка требует HTTP 2xx–3xx, готового DOM и события load. Для магазинов с проверкой содержимого успех дополнительно требует подтверждения витрины. Время ответа считается от навигации до заголовков с учётом перенаправлений. P95 — граница для 95 % успешных открытий.</p>',
     '<div class="split">',
     chart('Время до ответа, мс',lanes.map(l=>({text:name(l),color:palette[l],data:observed.filter(v=>v.lane===l).map(v=>[v.time,v.response])})),'мс'),
     chart('Ошибки и пропуски по интервалам',[{color:'#c05432',text:'Страницы и контрольные запросы',data:failures}],'шт.'),
@@ -235,13 +248,16 @@ function render(a){
     '<div class="split">',procGraph('Частная память, МБ','privateMB','МБ'),procGraph('Загрузка CPU, %','cpu','%'),procGraph('Открытые дескрипторы','handles','шт.'),procGraph('Потоки','threads','шт.'),'</div>',
     '<p class="note">CPU нормирован на '+fmt(m.cores)+' логических процессоров. Для каждого имени объединены запущенные экземпляры. Новый PID может быть дополнительным процессом. Выделение памяти не доказывает утечку. Ориентир для проверки — рост больше 32 МБ и 25 % либо более 200 дополнительных дескрипторов.</p>',
     '</section><section id="journal"><h2>Журнал открытий</h2><div class="controls"><select id="lane" aria-label="Направление"><option value="">Все направления</option>'+lanes.map(k=>'<option value="'+k+'">'+name(k)+'</option>').join('')+'</select>',
-    '<select id="result" aria-label="Результат"><option value="">Все результаты</option><option value="errors">Ошибки и пропуски</option><option value="unknown">Выход не подтверждён</option><option value="mismatch">Расхождения</option><option value="checks">Контрольные запросы</option></select>',
+    '<select id="result" aria-label="Результат"><option value="">Все результаты</option><option value="errors">Ошибки и пропуски</option><option value="stores">Магазины</option><option value="unknown">Выход не подтверждён</option><option value="mismatch">Расхождения</option><option value="checks">Контрольные запросы</option></select>',
     '<select id="site" aria-label="Сайт"><option value="">Все сайты</option>'+m.sites.map(q=>'<option>'+esc(q.id)+'</option>').join('')+'</select><span id="count"></span></div>',
-    table('Время|Сайт|Задание|По имени|Выход|HTTP|Ответ, мс|DOM, мс|Load, мс|Итог',[],'scroll'),
+    table('Время|Сайт|Задание|По имени|Выход|HTTP|Ответ, мс|DOM, мс|Load, мс|Итог|Витрина',[],'scroll'),
     '<p class="note">Идентификаторы w, d, p соответствуют порядку рабочих, прямых и личных сайтов в локальном списке. Цифра 0 обозначает проверку IP. Имена, IP, содержимое страниц и ключи в отчёт не записываются.</p>',
     '<details><summary>События наблюдения ('+allErrors.length+')</summary>',table('Время|Событие',events.map(e=>[time(e.time),esc(e.code)]),'scroll'),'</details></section>',
     '<footer>Сырые данные в UTC &nbsp; · &nbsp; '+urlLinks.map(l=>'<a href="./'+l+'">'+l+'</a>').join(' &nbsp; ')+'<br>Запись соединений до и после прогона — '+esc(m.watchBefore)+' / '+esc(m.watchAfter??'—')+'. 0 означает выключенную запись.</footer></main>',
-    '<script>const rows='+serialize(rows.map(v=>[time(v.time),v.id,v.lane,v.plan,v.via,v.status||'—',v.response??'—',v.dom??'—',v.load??'—',v.status>=400?'HTTP_'+v.status:v.error||'OK',v.route,v.control,v.policyMismatch]))+';const titles='+serialize(title)+';',
+    '<script>const rows='+serialize(rows.map(v=>[time(v.time),v.id,v.lane,v.plan,v.via,
+      v.storeFirstStatus&&v.storeFirstStatus!==v.status?v.storeFirstStatus+' → '+(v.status||'—'):v.status||'—',
+      v.response??'—',v.dom??'—',v.load??'—',resultCode(v),v.route,v.control,v.policyMismatch,
+      Object.hasOwn(s.byStore,v.id)?storeText[v.store]||'Без оценки':'']))+';const titles='+serialize(title)+';',
     fs.readFileSync(path.join(__dirname,'journal.js'),'utf8'),'</script></body></html>'];
   return body.join('\n');
 }
@@ -256,7 +272,7 @@ module.exports={render,build,check};
 if(require.main===module){
   const base=path.resolve(__dirname,'../../local/overnight');
   const arg=process.argv[2];
-  if(!/^(pilot|night)-[0-9TZ.-]+$/.test(arg||''))throw Error('Use run directory name');
+  if(!/^(pilot|night|stores)-[0-9TZ.-]+$/.test(arg||''))throw Error('Use run directory name');
   const dir=path.join(base,arg);
   if(fs.lstatSync(dir).isSymbolicLink())throw Error('Unexpected directory');
   console.log(build(dir).total);

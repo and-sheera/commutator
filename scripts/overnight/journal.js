@@ -10,8 +10,9 @@ function refresh(){
     if(result==='unknown'&&row[4])continue;
     if(result==='mismatch'&&row[10]!=='mismatch'&&!row[12])continue;
     if(result==='checks'&&!row[11])continue;
+    if(result==='stores'&&!row[13])continue;
     const tr=document.createElement('tr');
-    row.slice(0,10).forEach((value,i)=>{
+    row.slice(0,10).concat(row[13]||'—').forEach((value,i)=>{
       const td=document.createElement('td');
       td.textContent=i>=2&&i<=4?(titles[value]||'—'):value;
       if(i===9)td.className=value==='OK'?'ok':'fault';

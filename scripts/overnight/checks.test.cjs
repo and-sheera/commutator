@@ -25,6 +25,39 @@ for(const mode of ['night','pilot'])test('duration, phase boundaries, host coold
   assert.equal(phase(length/2/(mode==='night'?8:1),mode)[0],'active');
   assert.equal(phase(length-1000,mode)[0],'idle');
 });
+test('store visits keep site numbers and measure only the two configured storefronts',()=>{
+  const list=sites({direct:['other.test','komus.ru','ozon.ru','www.dns-shop.ru','dns-shop.ru'],controls:{direct:'https://check.test/ip'}});
+  const slots=schedule('stores',list);
+  assert.deepEqual(slots.map(s=>s.items.map(i=>[i.id,i.host,i.url,i.store])),[
+    [['d2','www.komus.ru','https://www.komus.ru/',true]],
+    [['d3','www.ozon.ru','https://www.ozon.ru/',true]]
+  ]);
+  assert.ok(slots[0].limit<slots[1].offset);
+  assert.ok(slots[1].offset+slots[1].limit<=presets.stores);
+  assert.throws(()=>sites({direct:['www.komus.ru','komus.ru']}));
+  assert.throws(()=>sites({direct:['www.ozon.ru','ozon.ru']}));
+  assert.throws(()=>sites({direct:['other.test'],storesOnly:['d1']}));
+  assert.deepEqual(list.map(i=>i.id),['d1','d2','d3','d0']);
+  const limited=sites({direct:['komus.ru','ozon.ru'],storesOnly:['d2']});
+  assert.equal(schedule('stores',limited).length,2);
+  for(const mode of ['pilot','night'])assert.ok(schedule(mode,limited).every(s=>s.items.every(i=>i.id==='d1')));
+  assert.equal(schedule('stores',sites({direct:['fake.komus.ru','www.dns-shop.ru.test']})).length,0);
+  const active=sites({direct:['www.dns-shop.ru','www.komus.ru'],exclude:['d1']});
+  assert.deepEqual(active.map(s=>s.id),['d2']);
+  for(const mode of Object.keys(presets)){
+    const planned=schedule(mode,active).flatMap(s=>s.items.map(i=>i.host));
+    assert.ok(planned.length>0&&planned.every(h=>h==='www.komus.ru'));
+  }
+});
+test('expanded public lists rotate through the full night and keep existing numbers',()=>{
+  const direct=Array.from({length:105},(_,i)=>'d'+i+'.test');
+  const personal=Array.from({length:105},(_,i)=>'p'+i+'.test');
+  const all=sites({direct,personal,work:['w.test'],exclude:['d13','p2']});
+  const each=schedule('night',all).flatMap(s=>s.items.map(i=>i.id));
+  assert.equal(new Set(each).size,209);
+  assert.ok(each.includes('d105')&&each.includes('p105')&&!each.includes('d13')&&!each.includes('p2'));
+  assert.throws(()=>sites({work:direct}));
+});
 test('only root hostnames and isolated HTTPS checks',()=>{
   for(const value of ['a.test:80','https://a.test','abc@a.test','127.0.0.1','a.test/abc','a.test?key=b','a.test#key']){
     assert.throws(()=>sites({work:[value]}));

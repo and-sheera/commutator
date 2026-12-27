@@ -34,17 +34,18 @@ function sensor(){
 }
 async function main(){
   const [mode,...flags]=process.argv.slice(2);
-  if(!Object.hasOwn(presets,mode)||flags.some(f=>!['--watch','--allow-work-mismatch','--local-addresses'].includes(f)))
-    throw Error('USE_pilot_OR_night');
+  if(!Object.hasOwn(presets,mode)||flags.some(f=>!['--watch','--allow-work-mismatch','--local-addresses','--headless-stores','--edge-stores'].includes(f)))
+    throw Error('USE_pilot_OR_night_OR_stores');
   const config=JSON.parse(fs.readFileSync(path.join(root,'sites.json'),'utf8').replace(/^\uFEFF/,''));
-  const all=sites(config);
+  const all=sites(config).filter(s=>mode==='stores'?s.store:!s.storesOnly);
+  if(!all.length)throw Error(mode==='stores'?'NO_STORES_CONFIGURED':'NO_SITES');
   const controller=new AbortController(),signal=controller.signal;
   require('node:events').setMaxListeners(30,signal);
   for(const name of ['SIGINT','SIGBREAK','SIGTERM'])process.on(name,()=>controller.abort());
   const worker=sensor();
   const id=mode+'-'+new Date().toISOString().replace(/[:.]/g,'-');
   const dir=path.join(root,id);
-  const meta={mode,duration:presets[mode],id,completed:false,revision:3,localAddresses:flags.includes('--local-addresses')};
+  const meta={mode,duration:presets[mode],id,completed:false,revision:4,localAddresses:flags.includes('--local-addresses')};
   function save(){
     const file=path.join(dir,'run.json');
     fs.writeFileSync(file+'.tmp',JSON.stringify(meta,null,2));
@@ -80,7 +81,7 @@ async function main(){
   function sanitize(summary){
     for(const g of summary?.dial||[])g.key=tag(g.key);
   }
-  let browser,poll,polling=false,tick,timer,watch=false,started=false,latest,failedPolls=0;
+  let browser,shops,poll,polling=false,tick,timer,watch=false,started=false,latest,failedPolls=0;
   function event(code){console.log(new Date().toISOString(),code);if(started)log('events',{time:Date.now(),code})}
   async function sample(){
     if(polling)return;
@@ -118,13 +119,22 @@ async function main(){
     const active=allowed(all,init.plans,flags.includes('--allow-work-mismatch'));
     if(!active.some(s=>!s.control))throw Error('NO_MATCHING_SITES');
     const slots=schedule(mode,active);
-    browser=await launch(signal);
+    const hasStores=active.some(s=>s.store);
+    const windowed=hasStores&&!flags.includes('--headless-stores');
+    const preferred=flags.includes('--edge-stores')?'edge':undefined;
+    const startShops=()=>launch(signal,false,windowed,preferred);
+    meta.browserMode=windowed?'window':'headless';
+    if(active.some(s=>!s.store))browser=await launch(signal);
+    if(hasStores){
+      shops=await startShops();
+      meta.storeBrowser=shops.engine;
+    }
     fs.mkdirSync(dir,{recursive:true});
     for(const [host,id] of names)remember(id,host);
     sanitize(init.summary);
     meta.dialBaseline=init.summary.dial;
-    Object.assign(meta,{browser:browser.version,cores:init.cores,version:init.summary.version,
-      watchBefore:init.watch,sites:all.map(({id,lane,control})=>({id,lane,control,plan:init.plans[id]||'',enabled:active.some(s=>s.id===id)})),
+    Object.assign(meta,{browser:(browser||shops).version,cores:init.cores,version:init.summary.version,
+      watchBefore:init.watch,sites:all.map(({id,lane,control,store})=>({id,lane,control,store,plan:init.plans[id]||'',enabled:active.some(s=>s.id===id)})),
       planned:slots.reduce((a,s)=>a+s.items.length,0)});
     if(flags.includes('--watch')){
       watch=true;
@@ -158,13 +168,17 @@ async function main(){
         const err=rateLimited.has(s.id)?'RATE_LIMITED':late>3500?'SLOT_MISSED':blocked?'PROTECTION_UNKNOWN':
           latest.state[s.lane]!=='Ready'?'LANE_UNAVAILABLE':'';
         const row=err?{time:Date.now(),id:s.id,control:s.control,lane:s.lane,error:err}:
-          await browser.visit(s,Math.max(1000,slot.limit-late),trace);
+          await (s.store?shops:browser).visit(s,Math.max(1000,slot.limit-late),trace);
         row.phase=slot.phase;row.slot=slot.offset;row.parallel=slot.items.length;
         if(row.status===429)rateLimited.add(s.id);
         log('visits',row);count++;return row;
       }));
-      if(rows.some(r=>r.closeFailed||r.error==='BROWSER_ERROR')&&!signal.aborted){
-        event('BROWSER_RESTART');await browser.close();browser=await launch(signal);
+      for(const shop of [false,true]){
+        if(signal.aborted||!rows.some((r,i)=>!!slot.items[i].store===shop&&(r.closeFailed||r.error==='BROWSER_ERROR')))continue;
+        event('BROWSER_RESTART');
+        await (shop?shops:browser).close();
+        if(shop)shops=await startShops();
+        else browser=await launch(signal);
       }
     }
     await wait(end-Date.now());
@@ -173,7 +187,7 @@ async function main(){
   }finally{
     clearTimeout(timer);clearInterval(tick);
     if(started)meta.end=Date.now();
-    const closing=browser?.close().catch(()=>event('CLOSE_ERROR'));
+    const closing=Promise.all([browser,shops].map(b=>b?.close().catch(()=>event('CLOSE_ERROR'))));
     try{
       await poll;
       if(started && meta.completed)await sample();
@@ -193,4 +207,5 @@ async function main(){
     }
   }
 }
-main().catch(e=>{console.error(/^[A-Z_0-9]+$/.test(e.message)?e.message:'RUN_FAILED',e.code||'');process.exitCode=1});
+if(require.main===module)main().catch(e=>{console.error(/^[A-Z_0-9]+$/.test(e.message)?e.message:'RUN_FAILED',e.code||'');process.exitCode=1});
+module.exports={sensor,root};

@@ -9,8 +9,9 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { performance } = require('node:perf_hooks');
 const now = () => performance.now();
 
-function browserPath() {
+function browserPath(preferred) {
   for (const app of ['Google/Chrome/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe']) {
+    if(preferred && !(preferred==='edge'?app.startsWith('Microsoft/'):app.startsWith('Google/')))continue;
     for (const root of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]) {
       if (root && fs.existsSync(path.join(root, app))) return path.join(root, app);
     }
@@ -79,16 +80,17 @@ function channel(ws) {
 // Isolate each visit's events. Never attach to the operator's browser.
 const {isIP}=require('node:net');
 const {networkLog}=require('./network.cjs');
+const {storeHosts}=require('./plan.cjs');
 const {createHmac,randomBytes}=require('node:crypto');
 const salt=randomBytes(32);
 function tag(text) {return createHmac('sha256',salt).update(text).digest('hex').slice(0,16)}
-async function launch(signal,offline=false) {
-  const exe=browserPath(), profile=fs.mkdtempSync(path.join(os.tmpdir(),'commutator-night-'));
-  const child=spawn(exe,['--user-data-dir='+profile,'--remote-debugging-port=0','--headless=new',
+async function launch(signal,offline=false,windowed=false,preferred) {
+  const exe=browserPath(preferred), profile=fs.mkdtempSync(path.join(os.tmpdir(),'commutator-night-'));
+  const child=spawn(exe,['--user-data-dir='+profile,'--remote-debugging-port=0',...(windowed?[]:['--headless=new']),
     '--disable-sync','--no-default-browser-check','--no-first-run','--disable-extensions',
     '--disable-background-mode','--disable-background-networking','--disable-component-update',
     '--auth-server-allowlist=invalid.invalid','--mute-audio','--disable-notifications',
-    '--disable-quic',...(offline?['--proxy-server=http://127.0.0.1:1','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']:[]),
+    '--disable-quic',...(offline?['--proxy-server=http://127.0.0.1:1','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE 127.0.0.2']:[]),
     'about:blank'],{stdio:'ignore',windowsHide:true});
   const done=once(child,'exit').catch(()=>{});
   let api;
@@ -109,14 +111,46 @@ async function launch(signal,offline=false) {
     api=await connect(profile,child,signal);
     await api.send('Browser.setDownloadBehavior',{behavior:'deny'});
     return {close,version:(await api.send('Browser.getVersion')).product,
-      visit:(site,ms,trace)=>visit(api,site,ms,signal,trace)};
+      engine:path.basename(exe).toLowerCase()==='msedge.exe'?'edge':'chrome',
+      visit:(site,ms,trace)=>visit(api,site,ms,signal,trace,offline,windowed)};
   } catch(e){await close();throw e}
 }
-async function visit(api,site,ms,signal,trace) {
+// Inspect only the active document's accessible controls. Never return page
+// text, account details, paths or challenge tokens to the measurement log.
+function pageState(nodes,store) {
+  let catalog=false,basket=false,search=false;
+  let title='',content=0,controls=0;
+  const words=[];
+  for(const node of nodes){
+    if(node.ignored)continue;
+    const role=node.role?.value,name=node.name?.value||'';
+    if(role==='RootWebArea')title=name;
+    if(role==='StaticText')content+=name.trim().length;
+    if(['RootWebArea','StaticText','heading','alert','button'].includes(role)&&words.length<200)words.push(name);
+    if(node.properties?.some(p=>p.name==='disabled'&&p.value?.value))continue;
+    if(['link','button','textbox','searchbox'].includes(role))controls++;
+    if(['link','button','menuitem','tab'].includes(role)){
+      if(/каталог/i.test(name))catalog=true;
+      if(/корзин[аеуы]/i.test(name))basket=true;
+    }
+    if(role==='searchbox'||(role==='textbox'&&/поиск|найти|искать/i.test(name)))search=true;
+  }
+  const text=words.join(' ').replace(/\s+/g,' ').slice(0,store?3000:600);
+  if(/доступ.{0,64}(?:ограничен|закрыт|запрещ[её]н|заблокирован)|access (?:denied|restricted|to [^ ]+ is forbidden)|запрос заблокирован/i.test(text))return 'access';
+  if(/провер(?:ка|яем|ьте) (?:вашего |ваш )?(?:браузера|браузер|безопасности)|подтвердите.{0,60}(?:робот|человек)|вы не робот|пройдите проверку|captcha|checking your browser|verify you are human/i.test(text))return 'verification';
+  if(/just a moment|одну минуту|are you a robot|подтвердите, что вы|before you continue|подтвердите возраст/i.test(title))return 'verification';
+  if(/^(войти |вход(?: |$)|авторизация|sign in|log ?in\b)|(?:log ?in|sign in|войти) (?:to |в )/i.test(title))return 'login';
+  if(store)return Number(catalog)+Number(basket)+Number(search)>=2?'store':'unknown';
+  if(/^(?:403|404|50[0234]|error\b|ошибка |forbidden|attention required|проверка доступа|страница недоступна)/i.test(title))return 'access';
+  return (content>=80||controls>=3||(content>=12&&controls>0))?'open':'empty';
+}
+async function visit(api,site,ms,signal,trace,offline,windowed) {
   const row={time:Date.now(),id:site.id,lane:site.lane,control:!!site.control,error:''};
   const network=networkLog(site,trace?.identify||(()=>site.id),tag,trace?.address||(()=>{}));
   row.limit=ms;
-  let targetId,sid,resolve,timer,start,request,loader,finished=false;
+  let targetId,sid,resolve,timer,start,request,loader,finished=false,approved=false,secure=false;
+  const store=site.store===true && !site.control;
+  const inspect=site.inspect===true&&!site.control;
   const wait=new Promise(r=>resolve=r);
   function finish(err='') {
     if(finished)return;
@@ -127,21 +161,74 @@ async function visit(api,site,ms,signal,trace) {
   const abort=()=>finish('STOPPED');
   const fail=reason=>finish(/^net::ERR_[A-Z0-9_]+$/.test(reason)?reason.slice(5):'NAVIGATION_FAILED');
   signal.addEventListener('abort',abort,{once:true});
-  timer=setTimeout(()=>finish(!row.status?'TIMEOUT':row.dom==null?'DOM_TIMEOUT':'LOAD_TIMEOUT'),ms);
+  function complete(){
+    if(store){
+      row.store??='unknown';
+      if(row.store==='unknown'&&[401,403,451].includes(row.status))row.store='access';
+    }
+    finish(row.status>=400?'HTTP_'+row.status:!row.status?'NO_HTTP':row.dom==null?'NO_DOM':
+      store&&row.store!=='store'?'STORE_'+row.store.toUpperCase():'');
+  }
+  timer=setTimeout(()=>{
+    if((store||inspect)&&row.load!=null)complete();
+    else finish(!row.status?'TIMEOUT':row.dom==null?'DOM_TIMEOUT':'LOAD_TIMEOUT');
+  },ms);
   try{
-    targetId=(await api.send('Target.createTarget',{url:'about:blank',background:true})).targetId;
+    targetId=(await api.send('Target.createTarget',{url:'about:blank',background:!windowed,
+      ...(windowed?{newWindow:true}:{})})).targetId;
     sid=(await api.send('Target.attachToTarget',{targetId,flatten:true})).sessionId;
     const send=(m,p)=>api.send(m,p,sid);
     await Promise.all([send('Page.enable'),send('Network.enable'),send('Page.setLifecycleEventsEnabled',{enabled:true})]);
+    // Apply exclusions before navigation, including redirects and subresources.
+    const blocked=['dns-shop.ru',...(inspect?site.blocked||[]:[])];
+    const patterns=blocked.flatMap(host=>[host,'*.'+host].flatMap(h=>['/',':*/'].map(suffix=>({
+      urlPattern:'*://'+h+suffix+'*',requestStage:'Request'
+    }))));
+    await send('Fetch.enable',{patterns});
     const frame=(await send('Page.getFrameTree')).frameTree.frame.id;
+    // A verification page may replace itself after load. Keep the original
+    // overall deadline, and discard results from any superseded document.
+    async function observe(id){
+      if((store?!approved:!secure)||row.status===429){complete();return}
+      let firstReady;
+      while(!finished && loader===id){
+        const tree=await send('Accessibility.getFullAXTree',{}).catch(()=>null);
+        if(finished||loader!==id)return;
+        const state=tree?.nodes?pageState(tree.nodes,store):'unknown';
+        if(!store){
+          row.page=state;
+          if(state==='open'||row.status>=400||now()-start-row.load>=2200){complete();return}
+        }else if(state==='store'&&row.status>=200&&row.status<300&&row.dom!=null){
+          firstReady??=now();
+          if(now()-firstReady>=600){
+            row.store='store';complete();return;
+          }
+        }else{
+          firstReady=undefined;
+          row.store=state==='store'?'unknown':state;
+        }
+        await sleep(350,null,{ref:false});
+      }
+    }
     start=now();
     if(signal.aborted || finished){finish('STOPPED');return row}
     api.listeners.set(sid,({method,params:p})=>{
+      if(method==='Fetch.requestPaused'){
+        send('Fetch.failRequest',{requestId:p.requestId,errorReason:'BlockedByClient'}).catch(()=>{});
+        return;
+      }
       if(finished)return;
       network.receive(method,p,frame);
       if(method==='Page.javascriptDialogOpening')send('Page.handleJavaScriptDialog',{accept:false}).catch(()=>{});
       if(method==='Network.requestWillBeSent' && p.type==='Document' && p.frameId===frame){
         const first=p.redirectResponse;
+        delete row.page;
+        secure=false;
+        if(store){
+          if(first)row.storeFirstStatus??=first.status;
+          delete row.store;
+          approved=false;
+        }
         if(request && !row.redirects && first && !first.fromDiskCache && !first.fromServiceWorker &&
            /^198\.(18|19)\./.test(first.remoteIPAddress||''))row.firstFake=tag(first.remoteIPAddress);
         if(request)row.redirects=(row.redirects||0)+1;
@@ -151,6 +238,14 @@ async function visit(api,site,ms,signal,trace) {
       }
       if(method==='Network.responseReceived' && p.type==='Document' && request===p.requestId) {
         const r=p.response,t=r.timing;
+        const dest=URL.parse(r.url),domain=site.host.replace(/^www\./,'');
+        secure=(offline&&site.host==='127.0.0.1')||(r.securityState==='secure'&&dest?.protocol==='https:'&&
+          (dest.hostname===domain||dest.hostname.endsWith('.'+domain)));
+        if(store){
+          row.storeFirstStatus??=r.status;
+          approved=dest?.hostname===site.host&&((offline&&site.host==='127.0.0.1')||
+            (storeHosts.has(site.host)&&dest.protocol==='https:'&&!dest.port&&r.securityState==='secure'));
+        }
         row.response=Math.round(now()-start);
         row.status=r.status;
         row.cached=!!(r.fromDiskCache||r.fromServiceWorker||r.fromPrefetchCache);
@@ -167,7 +262,8 @@ async function visit(api,site,ms,signal,trace) {
         if(p.name==='DOMContentLoaded')row.dom=Math.round(now()-start);
         if(p.name==='load'){
           row.load=Math.round(now()-start);
-          finish(row.status>=400?'HTTP_'+row.status:!row.status?'NO_HTTP':row.dom==null?'NO_DOM':'');
+          if(store||inspect)void observe(loader);
+          else complete();
         }
       }
     });
