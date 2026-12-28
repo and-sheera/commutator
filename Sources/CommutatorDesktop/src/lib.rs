@@ -7590,6 +7590,42 @@ mod tests {
         assert_eq!(w.get_summary(), "Остальной трафик заблокирован.");
     }
 
+    #[test]
+    fn mac_wake_recovery_keeps_the_restarting_direction_blocked() {
+        let mut ready = fixed_snapshot();
+        ready["running"] = json!(true);
+        ready["independent_switches"] = json!(true);
+        ready["phase"] = json!("protected");
+        ready["protection"] = json!({"mode":"mihomo_independent","result":"active"});
+        ready["choices"][0]["kind"] = json!("openvpn");
+        for route in ready["routes"].as_array_mut().unwrap() {
+            route["tunnel"] = json!({"phase":"connected"});
+        }
+        let h = Harness::new(ready.clone());
+        let w = &h.window;
+        w.set_on_windows(false);
+        h.reply("poll", json!({"state":ready}));
+        assert_eq!(h.overview(0).connected, "Подключено");
+        assert_eq!(macos::snapshot(w, &h.tray)["state"], "protected");
+
+        let mut closed = ready.clone();
+        closed["phase"] = json!("degraded");
+        closed["protection"]["result"] = json!("partial");
+        closed["routes"][0]["tunnel"] = json!({"phase":"reconnecting","outcome":"blocked"});
+        for recovering in [false, true, false] {
+            closed["protection"]["recovering_after_sleep"] = json!(recovering);
+            h.reply("poll", json!({"state":closed}));
+            assert_eq!(w.get_headline() == WAKE_RECOVERY, recovering);
+            assert_eq!(h.overview(0).connected, "Заблокировано");
+            assert_eq!(h.overview(2).connected, "Подключено");
+            let menu = macos::snapshot(w, &h.tray);
+            assert_eq!(menu["state"] == "transition", recovering);
+        }
+        h.reply("poll", json!({"state":ready}));
+        assert_eq!(h.overview(0).connected, "Подключено");
+        assert_eq!(macos::snapshot(w, &h.tray)["state"], "protected");
+    }
+
     #[cfg(windows)]
     #[test]
     fn overview_personal_recovery_keeps_tray_and_notice_distinct_from_a_block() {

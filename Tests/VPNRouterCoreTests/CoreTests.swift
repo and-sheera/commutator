@@ -66,6 +66,12 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     #expect(denied.shouldNotify(after: ready))
     #expect(!denied.shouldNotify(after: denied))
     #expect(ready.shouldNotify(after: denied))
+    var checking = denied
+    checking.checkingAfterWake = true
+    #expect(checking.desktopState(pending: nil).result == "blocked")
+    #expect(!checking.shouldNotify(after: ready))
+    #expect(!ready.shouldNotify(after: checking))
+    #expect(denied.shouldNotify(after: checking))
     denied.recoveringAfterSleep = true
     #expect(!denied.shouldNotify(after: ready))
     #expect(!ready.shouldNotify(after: denied))
@@ -324,21 +330,75 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     }
 }
 
-@Test func macOpenVPNNeedsNewEvidenceAfterEveryWake() {
-    var wake = MihomoWake()
-    wake.begin(["work", "other"])
-    wake.sample("work", incoming: 900)
-    wake.sample("work", incoming: 900)
-    #expect(wake.waiting("work"))
-    wake.begin(["work", "other"])
-    wake.sample("work", incoming: 1500)
-    #expect(wake.waiting("work"))
-    wake.sample("work", incoming: 5)
-    #expect(wake.waiting("work"))
-    wake.sample("work", incoming: 6)
-    #expect(!wake.waiting("work") && wake.waiting("other"))
-    wake.confirm("other")
-    #expect(!wake.waiting("other"))
+@Test func macOpenVPNRestartRequiresEstablishedConnection() {
+    let ping = "SIGUSR1[soft,ping-restart] received, process restarting"
+    let reset = "SIGUSR1[soft,connection-reset] received, process restarting"
+    let done = "Initialization Sequence Completed"
+    var process = OpenVPNRestart()
+    let first = process.consume(ping)
+    #expect(first == .reconnecting && !process.reconnecting)
+    let connected = process.consume(done)
+    #expect(connected == .connected && !process.reconnecting)
+    for signal in [ping, reset, "SIGHUP[hard,] received, process restarting"] {
+        let event = process.consume(signal)
+        #expect(event == .reconnecting && process.reconnecting)
+        _ = process.consume(reset)
+        _ = process.consume("PUSH: Received control message: 'PUSH_REPLY,route 10.1.0.0 255.255.0.0'")
+        #expect(process.reconnecting)
+        _ = process.consume(done)
+        #expect(!process.reconnecting)
+    }
+    _ = process.consume(ping)
+    _ = process.consume("SIGTERM[hard,] received, process exiting")
+    #expect(!process.reconnecting)
+    var replacement = OpenVPNRestart()
+    _ = replacement.consume(reset)
+    #expect(!replacement.reconnecting)
+}
+
+@Test func macWakeRecoveryRequiresOpenVPNRestart() {
+    let api = MihomoControl(runner: .init { _, _ in
+        throw RouterErrorInfo(.routingFailure, "Unexpected controller call")
+    }, socket: "/fixture.sock")
+    var live = MihomoSession(control: api, device: "utun80", address: "198.19.0.1",
+                             endpoints: [], dns: [], direct: true, vpnDNS: ["utun4": ["10.77.0.1"]],
+                             gates: ["utun4": "lane-0"], checks: ["lane-0"], initialPush: [:],
+                             laneNames: [:], order: [], tunnelByLane: ["lane-0": "work"], probe: "fixture.commutator.test")
+    let ready = TunnelStatus(phase: .connected, interfaceName: "utun4")
+    let before = RouterStatus(protection: .protected, tunnels: [work: ready, ai: ready], desiredEnabled: true)
+    var status = before
+    for elapsed in [0.0, 7.0, 0.0, 29.9] {
+        #expect(!live.recoveringAfterWake(status, elapsed: elapsed, restarting: []))
+    }
+    status.protection = .degraded
+    status.tunnels[work] = .init(phase: .reconnecting)
+    // A missing route alone can close this lane before OpenVPN decides to retry.
+    #expect(!live.recoveringAfterWake(status, elapsed: 1, restarting: []))
+    #expect(!live.recoveringAfterWake(status, elapsed: nil, restarting: [work]))
+    #expect(!live.recoveringAfterWake(status, elapsed: -1, restarting: [work]))
+    status.recoveringAfterSleep = live.recoveringAfterWake(status, elapsed: 7, restarting: [work])
+    #expect(status.recoveringAfterSleep == true && status.tunnels[work]?.confirmingAfterWake == nil)
+    #expect(!status.shouldNotify(after: before))
+    #expect(!before.shouldNotify(after: status))
+    #expect(live.recoveringAfterWake(status, elapsed: 29.9, restarting: [work]))
+    #expect(!live.recoveringAfterWake(status, elapsed: 30, restarting: [work]))
+    live.paused = true
+    #expect(!live.recoveringAfterWake(status, elapsed: 8, restarting: [work]))
+    live.paused = false
+    live.needsNewPlan = true
+    #expect(!live.recoveringAfterWake(status, elapsed: 8, restarting: [work]))
+    live.needsNewPlan = false
+    live.opening["work"] = MihomoOpening(now: 0, paused: false)
+    #expect(!live.recoveringAfterWake(status, elapsed: 8, restarting: [work]))
+    live.opening.removeAll()
+    live.retryDNS["lane-0"] = Date()
+    #expect(!live.recoveringAfterWake(status, elapsed: 8, restarting: [work]))
+    live.retryDNS.removeAll()
+    status.tunnels[ai] = .init(phase: .reconnecting)
+    #expect(!live.recoveringAfterWake(status, elapsed: 9, restarting: [work]))
+    #expect(live.recoveringAfterWake(status, elapsed: 9, restarting: [work, ai]))
+    status.tunnels[ai] = .init(phase: .error)
+    #expect(!live.recoveringAfterWake(status, elapsed: 9, restarting: [work]))
 }
 
 @Test func macPolicyWaitsForConnectedAndKeepsRequiredDNS() throws {

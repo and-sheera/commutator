@@ -3,6 +3,30 @@ import Foundation
 import Network
 import VPNRouterCore
 
+#if MIHOMO_UNIFIED
+/// One process, in pipe order. A retry during the first handshake also
+/// invalidates a pending PUSH, but it isn't recovery of an established VPN.
+struct OpenVPNRestart {
+    private var connectedOnce = false
+    private(set) var reconnecting = false
+
+    mutating func consume(_ line: String) -> TunnelPhase? {
+        if line.contains("Initialization Sequence Completed") || line.contains(",CONNECTED,SUCCESS") {
+            connectedOnce = true
+            reconnecting = false
+            return .connected
+        }
+        if line.contains("SIGTERM[") {
+            reconnecting = false
+        } else if (line.contains("SIGUSR1[") || line.contains("SIGHUP[")) && line.contains("restarting") {
+            reconnecting = connectedOnce
+            return .reconnecting
+        }
+        return nil
+    }
+}
+#endif
+
 /// Runs any number of tunnels side by side, each under an id the coordinator
 /// picks. Every callback names the tunnel it is about.
 final class TunnelSupervisor: @unchecked Sendable {
@@ -42,6 +66,7 @@ final class TunnelSupervisor: @unchecked Sendable {
         var managementBuffer = ""
         #if MIHOMO_UNIFIED
         var pendingPush = PushedOptions()
+        var restart = OpenVPNRestart()
         #endif
 
         init(id: String, title: String, slot: Int) {
@@ -310,6 +335,11 @@ final class TunnelSupervisor: @unchecked Sendable {
         guard let tunnel = lock.withLock({ tunnels[id] }), let process = tunnel.process else { return false }
         return !process.isRunning
     }
+
+    func isReconnecting(_ id: String) -> Bool {
+        guard let tunnel = lock.withLock({ tunnels[id] }), tunnel.process?.isRunning == true else { return false }
+        return tunnel.lock.withLock { tunnel.restart.reconnecting }
+    }
     #endif
 
     func stop(_ id: String) {
@@ -506,11 +536,14 @@ final class TunnelSupervisor: @unchecked Sendable {
             callbacks.note("«\(tunnel.title)» OpenVPN state: \(step)")
         }
         #if MIHOMO_UNIFIED
-        let restarting = line.contains("SIGUSR1[") && line.contains("restarting")
+        let phase = tunnel.lock.withLock { tunnel.restart.consume(line) }
+        let connected = phase == .connected
+        let restarting = phase == .reconnecting
         #else
+        let connected = line.contains(",CONNECTED,SUCCESS") || line.contains("Initialization Sequence Completed")
         let restarting = line.contains("RECONNECTING")
         #endif
-        if line.contains(",CONNECTED,SUCCESS") || line.contains("Initialization Sequence Completed") {
+        if connected {
             tunnel.connected = true
             callbacks.status(tunnel.id, .init(phase: .connected, interfaceName: tunnel.interface))
         } else if restarting {

@@ -265,30 +265,6 @@ struct MihomoDNSRound {
     }
 }
 
-/// A surviving utun proves a local path, not that the peer has replied since wake.
-struct MihomoWake {
-    private var pending = Set<String>()
-    private var baseline = [String: UInt64]()
-
-    mutating func begin(_ ids: Set<String>) {
-        pending = ids
-        baseline.removeAll()
-    }
-
-    func waiting(_ id: String) -> Bool { pending.contains(id) }
-
-    mutating func confirm(_ id: String) {
-        pending.remove(id)
-        baseline[id] = nil
-    }
-
-    mutating func sample(_ id: String, incoming: UInt64) {
-        guard pending.contains(id) else { return }
-        if let old = baseline[id], incoming > old { confirm(id) }
-        else { baseline[id] = incoming }
-    }
-}
-
 // Match the exact ordered plan, including pushed networks and unavailable
 // directions. Do not retain profile source, credentials or tracker history.
 struct MihomoTrafficPolicy: Sendable {
@@ -392,7 +368,6 @@ struct MihomoSession {
     var transport = [String: MihomoHistory]()
     var retryDNS = [String: Date]()
     var scheduledDNS = [String: MihomoDNSRound]()
-    var wake = MihomoWake()
     var closed = Set<String>()
     var paused = false
     var needsNewPlan = false
@@ -401,6 +376,15 @@ struct MihomoSession {
     var disabled = Set<String>()
     var opening = [String: MihomoOpening]()
     var unavailable: Set<String> { Set(closed.compactMap { gates[$0] }).union(retryDNS.keys).union(disabled) }
+
+    /// Only the summary gets a grace period. A closed direction stays blocked.
+    func recoveringAfterWake(_ status: RouterStatus, elapsed: TimeInterval?, restarting: Set<UUID>) -> Bool {
+        guard let elapsed, elapsed >= 0, elapsed < 30, status.protection == .degraded,
+              !paused, !needsNewPlan, opening.isEmpty, retryDNS.isEmpty, !restarting.isEmpty else { return false }
+        return status.tunnels.allSatisfy { id, tunnel in
+            tunnel.phase == .connected || (tunnel.phase == .reconnecting && restarting.contains(id))
+        }
+    }
 
     enum PushAction { case wait, unchanged, updateWork, replace }
 
@@ -438,7 +422,6 @@ struct MihomoSession {
     }
 
     mutating func disable(_ lane: String) {
-        if let id = tunnelByLane[lane] { wake.confirm(id) }
         disabled.insert(lane)
         scheduledDNS[lane] = nil
         retryDNS[lane] = nil

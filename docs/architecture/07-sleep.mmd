@@ -10,7 +10,7 @@ flowchart TB
   separate --> direct["Напрямую<br/>После проверки маршрутов"]
   separate --> v1["Работа · OpenVPN<br/>Проверить TAP или utun и путь к серверу"]
   separate --> v2["Личный · встроенный VPN<br/>Сверить маршрут и состояние DNS"]
-  v1 --> confirm["Windows · «Восстановление»<br/>только при переподключении OpenVPN<br/>Mac · новый PUSH или рост входящих байтов"]
+  v1 --> confirm["Статус «Восстановление соединения»<br/>только при переподключении OpenVPN"]
   v2 --> personal["Вернуть доступ по готовности<br/>Учитывать прежние запреты DNS"]
   class a,verify,newSession main
   class win,mac,wait guard

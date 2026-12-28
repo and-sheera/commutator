@@ -27,7 +27,8 @@ actor RouterCoordinator {
     private func publishDNS(_ live: MihomoSession) {
         mihomoPool?.publishDNS(unavailable: live.unavailable, paused: live.paused || live.needsNewPlan)
     }
-    private var wakeTime: Date?
+    private var wakeUptime: TimeInterval?
+    private var checkingWake = false
     private var sleeping = false
     // The supervisor echoes a unique process token. Queued PUSH/CONNECTED from a stopped
     // process must never open the gate of its replacement, even within the same session.
@@ -1332,19 +1333,23 @@ actor RouterCoordinator {
         #if MIHOMO_UNIFIED
         result.appliedDirections = settings.activeDirections.map(\.id)
         result.fallbackBlocked = settings.blocksPersonal && session != nil && status.desiredEnabled
+        result.recoveringAfterSleep = false
         if let live = session {
+            result.checkingAfterWake = live.paused && (sleeping || checkingWake)
+            let now = ProcessInfo.processInfo.systemUptime
+            var restarting = Set<UUID>()
             for direction in settings.activeDirections {
-                guard let id = plan(for: direction)?.id else { continue }
-                if !live.paused, live.wake.waiting(id), result.tunnels[direction.id]?.phase == .connected {
-                    result.tunnels[direction.id]?.phase = .reconnecting
-                    result.tunnels[direction.id]?.confirmingAfterWake = true
-                    if result.protection == .protected { result.protection = .degraded }
+                guard result.tunnels[direction.id]?.phase == .reconnecting,
+                      let id = plan(for: direction)?.id else { continue }
+                if live.opening[id]?.pending(at: now) == true {
+                    result.tunnels[direction.id]?.phase = .connecting
+                    result.tunnels[direction.id]?.opening = true
+                } else if let token = tapInstances[id], tapSupervisor?.isReconnecting(token) == true {
+                    restarting.insert(direction.id)
                 }
-                guard live.opening[id]?.pending(at: ProcessInfo.processInfo.systemUptime) == true,
-                      result.tunnels[direction.id]?.phase == .reconnecting else { continue }
-                result.tunnels[direction.id]?.phase = .connecting
-                result.tunnels[direction.id]?.opening = true
             }
+            result.recoveringAfterSleep = !sleeping && mihomo?.isRunning == true && live.recoveringAfterWake(
+                result, elapsed: wakeUptime.map { now - $0 }, restarting: restarting)
         }
         switch result.protection {
         case .protected: result.mihomoResult = session != nil && mihomo?.isRunning == true ? "active" : "unknown"
@@ -1353,10 +1358,6 @@ actor RouterCoordinator {
         case .starting: result.mihomoResult = "waiting"
         case .error: result.mihomoResult = "unknown"
         }
-        result.recoveringAfterSleep = !sleeping && result.protection == .degraded &&
-            session?.opening.isEmpty == true && session?.needsNewPlan == false &&
-            wakeTime.map { Date().timeIntervalSince($0) < 30 } == true &&
-            !result.tunnels.values.contains { $0.phase == .error }
         #endif
         result.connections = connections.compactMap(summary)
         return result
@@ -1714,7 +1715,6 @@ extension RouterCoordinator {
                         break
                     }
                 }
-                if session?.paused == false { session?.wake.sample(id, incoming: incoming) }
                 session?.transport[id, default: .init()].sample(incoming, outgoing, route: route)
             case let .state(_, value):
                 switch value.phase {
@@ -1772,7 +1772,6 @@ extension RouterCoordinator {
             case .unchanged: break
             case .wait: return
             }
-            if !sleeping { session?.wake.confirm(id) }
         }
         guard connected else { return }
         pendingTapPush[id] = nil
@@ -2208,10 +2207,7 @@ extension RouterCoordinator {
                     live.engineEndpoints = Set(plan.servers)
                     live.trafficPolicy = MihomoTrafficPolicy(lanes: lanes, exits: plan.exits, names: labels)
                     live.retryDNS = retry
-                    if let previous {
-                        live.wake = previous.wake
-                        live.transport = previous.transport
-                    }
+                    if let previous { live.transport = previous.transport }
                     try publishMihomo(live)
                     session = live
                     running = desiredTunnels()
@@ -2330,16 +2326,15 @@ extension RouterCoordinator {
     }
 
     func powerChanged(sleeping: Bool) async {
-        if !self.sleeping {
-            let ids = Set(tapInstances.keys.filter { tunnelStatus[$0]?.phase == .connected })
-            session?.wake.begin(ids)
-        }
         self.sleeping = sleeping
         if sleeping {
             pauseMihomo(generation)
         } else {
-            wakeTime = Date()
+            let wake = ProcessInfo.processInfo.systemUptime
+            wakeUptime = session == nil ? nil : wake
+            checkingWake = session?.paused == true
             await networkChanged()
+            if wakeUptime == wake { checkingWake = false }
         }
     }
 
@@ -2355,7 +2350,7 @@ extension RouterCoordinator {
             try live.control.closeAllFlows()
             session = live
             status.protection = .degraded
-            record(sleeping ? "Сон · трафик заблокирован PF" : "Восстановление соединения · проверка сети под защитой PF")
+            record(sleeping ? "Сон · трафик заблокирован PF" : "Проверка сети · трафик заблокирован PF")
         } catch { mihomoExited(started) }
     }
 
@@ -2418,8 +2413,8 @@ extension RouterCoordinator {
         let gap = Date().timeIntervalSince(live.lastTick)
         session?.lastTick = Date()
         if gap > 8 && !live.paused {
-            session?.wake.begin(Set(tapInstances.keys.filter { tunnelStatus[$0]?.phase == .connected }))
-            wakeTime = Date()
+            wakeUptime = ProcessInfo.processInfo.systemUptime
+            checkingWake = false
             pauseMihomo(started)
         }
         guard let current = try? NetworkSnapshot.capture(using: runner), current.ipv4Gateway != nil else {
@@ -2501,7 +2496,8 @@ extension RouterCoordinator {
         pendingTapPush.removeAll()
         tapPins.removeAll()
         restartTapAt.removeAll()
-        wakeTime = nil
+        wakeUptime = nil
+        checkingWake = false
         let previous = tapSupervisor
         tapSupervisor = nil
         previous?.stopAll()

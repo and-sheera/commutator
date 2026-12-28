@@ -97,6 +97,7 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     /// the corporate DNS, for OpenVPN only.
     public var probeAddress: String?
     public var opening: Bool?
+    /// Older daemons reported a separate per-tunnel wait for traffic after wake.
     public var confirmingAfterWake: Bool?
 
     public init(
@@ -182,6 +183,8 @@ public struct RouterStatus: Codable, Equatable, Sendable {
 
     public var mihomoResult: String?
     public var recoveringAfterSleep: Bool?
+    /// PF is closed for sleep or the initial network check. Suppress transient notices only.
+    public var checkingAfterWake: Bool?
     /// Present only on daemons that keep disabled routes in the Mihomo policy.
     public var fallbackBlocked: Bool?
     public var appliedDirections: [UUID]?

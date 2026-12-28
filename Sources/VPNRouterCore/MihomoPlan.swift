@@ -139,25 +139,29 @@ extension RouterSettings {
 }
 
 extension RouterStatus {
+    private var quietWakeTransition: Bool {
+        checkingAfterWake == true || recoveringAfterSleep == true
+    }
+
     /// An opening is not an outage. A removed outage is not a recovery.
     public func shouldNotify(after old: Self) -> Bool {
-        guard protection != .starting, recoveringAfterSleep != true else { return false }
+        guard protection != .starting, !quietWakeTransition else { return false }
         // PF may withdraw the entire session while individual tunnels
         // still report connected. This event is independent of lane loss.
         if mihomoResult == "blocked" {
-            return old.mihomoResult != "blocked" || old.recoveringAfterSleep == true
+            return old.mihomoResult != "blocked" || old.quietWakeTransition
         }
-        if old.mihomoResult == "blocked", old.recoveringAfterSleep != true {
+        if old.mihomoResult == "blocked", !old.quietWakeTransition {
             return true
         }
         let failed = Set(tunnels.filter { $0.value.phase != .connected && $0.value.opening != true && $0.value.confirmingAfterWake != true }.keys)
         let previous = Set(old.tunnels.filter { $0.value.phase != .connected && $0.value.opening != true && $0.value.confirmingAfterWake != true }.keys)
         if protection == .degraded {
-            return !failed.isEmpty && (old.recoveringAfterSleep == true || !failed.isSubset(of: previous) ||
+            return !failed.isEmpty && (old.quietWakeTransition || !failed.isSubset(of: previous) ||
                 old.protection != .degraded)
         }
         if protection == .protected && old.protection == .degraded {
-            return old.recoveringAfterSleep != true && previous.contains { tunnels[$0]?.phase == .connected }
+            return !old.quietWakeTransition && previous.contains { tunnels[$0]?.phase == .connected }
         }
         return protection != old.protection
     }

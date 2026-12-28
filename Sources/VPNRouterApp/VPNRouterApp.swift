@@ -197,6 +197,7 @@ extension RouterStatus {
             return "Сайты из направлений — по своим VPN, остальной трафик — через «\(rest.name)»"
         case .degraded:
             if mihomoResult == "blocked" { return "Доступ закрыт для всех направлений." }
+            if recoveringAfterSleep == true { return "Восстановление соединения" }
             let down = settings.activeDirections.filter { direction in
                 tunnels[direction.id].map { $0.phase != .connected && $0.opening != true && $0.confirmingAfterWake != true } ?? false
             }
