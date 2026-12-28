@@ -3781,7 +3781,10 @@ namespace Commutator
             var reader = new OpenVpnRuleReader(path, profile.Networks);
             try
             {
-                File.WriteAllText(path, "UDPv4 link remote: [AF_INET]203.0.113.40:1194\r\n" +
+                File.WriteAllText(path, TapRestart);
+                reader.Read();
+                if (reader.Reconnecting) throw new Exception("Initial connection retry reported as recovery");
+                File.AppendAllText(path, "UDPv4 link remote: [AF_INET]203.0.113.40:1194\r\n" +
                     "PUSH: Received control message: 'PUSH_REPLY,route 198.51.100.9,route-gateway 10.1.0.1,push-continuation 2'\r\n" +
                     "PUSH: Received control message: 'PUSH_REPLY,ifconfig 10.1.0.2 255.255.255.0,dhcp-option DOMAIN corp.test,auth-token hidden,push-continuation 1'\r\n" +
                     "Initialization Sequence Completed");
@@ -3797,7 +3800,7 @@ namespace Commutator
                 Equal("10.1.0.1", reader.TunnelGateway.ToString());
                 File.AppendAllText(path, "SIGUSR1[soft,ping-restart] received, process restarting\n");
                 reader.Read();
-                if (reader.Connected)
+                if (reader.Connected || !reader.Reconnecting)
                     throw new Exception("A restarting tunnel must become unavailable.");
                 if (reader.TunnelGateway != null)
                     throw new Exception("A restarting tunnel must forget the prior gateway.");
@@ -3807,12 +3810,20 @@ namespace Commutator
                 reader.Read();
                 Equal("new.test\n192.0.2.0/24", reader.Rules.ToString());
                 Equal("10.2.0.1", reader.TunnelGateway.ToString());
+                if (reader.Reconnecting) throw new Exception("Completed reconnect remained pending");
+                File.AppendAllText(path, "SIGHUP[hard,] received, process restarting\n");
+                reader.Read();
+                if (!reader.Reconnecting) throw new Exception("Missed OpenVPN restart");
                 File.AppendAllText(path, "VERIFY ERROR: depth=0, CN=private.example\nTLS Error: TLS handshake failed\n");
                 reader.Read();
+                if (reader.Reconnecting) throw new Exception("Reconnect hid a certificate error");
                 Equal("OpenVPN не прошёл проверку сертификата сервера. Проверьте дату и время Windows и актуальность профиля.", reader.FailureMessage);
                 File.AppendAllText(path, "Initialization Sequence Completed\n");
                 reader.Read();
                 Equal(null, reader.FailureMessage);
+                File.AppendAllText(path, "SIGTERM[hard,] received, process exiting\n");
+                reader.Read();
+                if (reader.Reconnecting) throw new Exception("OpenVPN termination reported as recovery");
                 File.AppendAllText(path, "AUTH: Received control message: AUTH_FAILED,Data channel cipher negotiation failed (no shared cipher)\n");
                 reader.Read();
                 Equal("OpenVPN и сервер не согласовали алгоритм шифрования. Запросите актуальный профиль у администратора VPN.", reader.FailureMessage);

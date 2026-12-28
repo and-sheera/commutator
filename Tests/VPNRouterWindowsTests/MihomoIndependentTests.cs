@@ -1073,6 +1073,8 @@ namespace Commutator
                 service.SetSuspended(false);
                 WaitUntil(() => active.Health.Values.All(h => h == DirectionHealth.Guarded));
                 blocked();
+                if (service.Dispatch(new[] { "directions.desktop-status" }, Alice).Contains("wake"))
+                    throw new Exception("No network was presented as an OpenVPN reconnect");
                 trial.Identity = "ethernet";
                 service.NetworkChanged();
                 WaitUntil(() => active.Health["home"] == DirectionHealth.Ready);
@@ -1102,6 +1104,7 @@ namespace Commutator
                 File.AppendAllText(log, TapPush.Substring(init));
                 active.RequestWakeCheck();
                 WaitUntil(() => report().Any(s => s.Contains("не подтверждён прежний адаптер TAP")));
+                if (recovering()) throw new Exception("OpenVPN recovery hid a TAP failure");
                 net.ReusedIndex = 0;
                 active.RequestWakeCheck();
                 WaitUntil(() => active.Health["work"] == DirectionHealth.Ready);
@@ -1119,10 +1122,16 @@ namespace Commutator
                 blocked();
                 service.SetSuspended(false);
                 WaitUntil(() => active.Health["home"] == DirectionHealth.Ready && original.MihomoPublished);
-                var wake = service.Dispatch(new[] { "directions.desktop-status" }, Alice);
-                if (active.Health["work"] == DirectionHealth.Ready || !wake.Contains("wake") ||
-                    !wake.Contains("Recovering") || !report()[2].Contains("восстановление соединения"))
-                    throw new Exception("Stale TAP reported connected on wake");
+                Action checkConnected = () =>
+                {
+                    var snapshot = service.Dispatch(new[] { "directions.desktop-status" }, Alice);
+                    if (!workAllowed || active.Health["work"] != DirectionHealth.Ready ||
+                        snapshot.Contains("wake") || snapshot.Contains("Recovering") ||
+                        !report()[2].StartsWith("Маршрутизация: подключена ·") ||
+                        report().Any(s => s.Contains("OpenVPN · восстановление соединения после сна")))
+                        throw new Exception("Wake alone reported a reconnect on a healthy OpenVPN tunnel");
+                };
+                checkConnected();
                 if (probes != 1 || runs != 1 || active.Session != original || dns.Current != binding)
                     throw new Exception("Replaced session or probed DNS on clean wake");
 
@@ -1136,11 +1145,30 @@ namespace Commutator
                 WaitUntil(() => active.Health["work"] == DirectionHealth.Ready);
                 if (recovering()) throw new Exception("Stale status after delayed ping-restart");
 
-                // Modern Standby can end without Suspend or any change to the network.
+                // A short lid close has no Suspend, new PUSH or traffic samples.
+                // Wait for a second pass so the first one has published any status change.
+                var confirm = active.ConfirmWake;
+                int checks = 0;
+                active.ConfirmWake = () => { Interlocked.Increment(ref checks); return confirm(); };
+                int priorGrants = grants;
                 service.EndModernStandby();
+                service.NetworkChanged();
+                WaitUntil(() => Volatile.Read(ref checks) > 0);
                 active.RequestWakeCheck();
-                WaitUntil(() => active.Health["work"] == DirectionHealth.Recovering);
-                if (!original.RecoveringAfterSleep || !workAllowed) throw new Exception("507 closed or confirmed the old TAP");
+                WaitUntil(() => Volatile.Read(ref checks) > 1);
+                active.ConfirmWake = confirm;
+                checkConnected();
+                if (grants != priorGrants || probes != 1 || runs != 1)
+                    throw new Exception("507 replaced a grant, probed DNS or restarted a healthy tunnel");
+
+                File.AppendAllText(log, TapRestart.Replace("ping-restart", "connection-reset"));
+                active.RequestWakeCheck();
+                WaitUntil(() => active.Health["work"] == DirectionHealth.Blocked);
+                if (workAllowed || !recovering()) throw new Exception("Missing real OpenVPN reconnect after 507");
+                File.AppendAllText(log, TapPush);
+                active.RequestWakeCheck();
+                WaitUntil(() => active.Health["work"] == DirectionHealth.Ready);
+                checkConnected();
                 trial.Identity = null;
                 service.NetworkChanged();
                 WaitUntil(() => !original.MihomoPublished && active.Health["home"] == DirectionHealth.Guarded);
@@ -1148,8 +1176,7 @@ namespace Commutator
                 service.NetworkChanged();
                 active.RequestWakeCheck();
                 WaitUntil(() => original.MihomoPublished && active.Health["home"] == DirectionHealth.Ready);
-                if (!original.RecoveringAfterSleep || active.Health["work"] != DirectionHealth.Recovering)
-                    throw new Exception("Returning gateway confirmed an old PUSH");
+                checkConnected();
 
                 // Only the OpenVPN server is unreachable. The physical gateway and TUN are healthy.
                 service.SetSuspended(true);
@@ -1179,7 +1206,7 @@ namespace Commutator
                 service.SetSuspended(true);
                 service.SetSuspended(false);
                 WaitUntil(() => original.MihomoPublished && active.Health["home"] == DirectionHealth.Ready);
-                if (!workAllowed || active.Health["work"] != DirectionHealth.Recovering)
+                if (!workAllowed || active.Health["work"] != DirectionHealth.Ready || recovering())
                     throw new Exception("Backup lookup denied the selected server after wake");
                 // A former backup becomes mandatory as soon as the engine uses it.
                 File.AppendAllText(log, TapRestart + link.Replace("192.0.2.8", "192.0.2.10") + TapPush);
@@ -1255,24 +1282,14 @@ namespace Commutator
                 blocked();
                 failProbe = false;
                 service.SetSuspended(false);
-                WaitUntil(() => original.MihomoPublished && active.Health["work"] == DirectionHealth.Recovering);
+                WaitUntil(() => original.MihomoPublished && active.Health["work"] == DirectionHealth.Ready);
                 if (recovering()) throw new Exception("Wake hid a DNS outage");
                 if (active.Health["home"] != DirectionHealth.Blocked || probes != 2 ||
                     active.Health["direct"] != DirectionHealth.Ready)
                     throw new Exception("Wake bypassed DNS quarantine or held back an unrelated exit");
                 if (!SpinWait.SpinUntil(() => active.Health["home"] == DirectionHealth.Ready, 8000) || probes != 3)
                     throw new Exception("Only the previously failed VPN should retry DNS");
-                // A stale status file must not cause a green flash. A fresh receive
-                // increment confirms a surviving connection without another PUSH.
-                string stats = Path.Combine(trial.Folder, "wake-status");
-                File.WriteAllText(stats, "OpenVPN STATISTICS\nUpdated,1\nTCP/UDP read bytes,123\nTCP/UDP write bytes,234\nEND\n");
-                tunnel.TestStatusFile(stats);
-                WaitUntil(() => tunnel.Traffic.Samples == 1);
-                if (active.Health["work"] != DirectionHealth.Recovering)
-                    throw new Exception("Old status confirmed a stale TAP");
-                File.WriteAllText(stats, "OpenVPN STATISTICS\nUpdated,2\nTCP/UDP read bytes,124\nTCP/UDP write bytes,234\nEND\n");
-                WaitUntil(() => active.Health["work"] == DirectionHealth.Ready);
-                if (runs != 1 || probes != 3 || recovering()) throw new Exception("Passive recovery affected the engines");
+                checkConnected();
                 trial.Identity = null;
                 service.NetworkChanged();
                 int beforeExit = report().Count(s => s.Contains("90 с до обрыва"));

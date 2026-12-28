@@ -12,8 +12,7 @@ namespace Commutator
     internal sealed partial class SplitRoutingSession
     {
         private volatile bool independentRunning;
-        // Presentation only. OpenVPN can report ping-restart several seconds
-        // after the initial publication on wake. Never extend a network deadline.
+        // A wake only bounds the time for showing a reconnect reported by OpenVPN.
         private volatile Stopwatch wakeClock;
         private volatile bool waitingForOpenVpn;
         private bool refreshWakeStatus;
@@ -31,7 +30,7 @@ namespace Commutator
             {
                 var since = wakeClock;
                 return independentRunning && !powerPaused && since != null && since.ElapsedMilliseconds < WakeStatusMs &&
-                    (access == null || waitingForOpenVpn);
+                    access != null && waitingForOpenVpn;
             }
         }
 
@@ -255,33 +254,6 @@ namespace Commutator
             }
         }
 
-        // A surviving TAP may still reflect the previous PUSH. Presentation only:
-        // do not hold traffic, initiate probes or ask the engine to reconnect.
-        private void ObserveWakeStatus(TapPath tap, OpenVpnSession.Tunnel tunnel)
-        {
-            if (powerPaused || !networkReady) return;
-            // A 507 can have no network change. Conversely, one wake can see
-            // several gateway losses. Only a new wake resets the byte baseline.
-            var wake = wakeClock;
-            if (tap.LastWake != wake)
-            {
-                tap.LastWake = wake;
-                tap.WakeSample = tunnel.Traffic.Samples;
-                tap.Confirming = tap.LastReadyPush == tunnel.PushRevision;
-                refreshWakeStatus = true;
-                if (tap.Confirming) tap.LastRevision = -1;
-            }
-            // The first status file read can still contain pre-sleep bytes.
-            if (tap.Confirming && (tap.LastReadyPush != tunnel.PushRevision ||
-                tunnel.Traffic.LastGrowthSample > tap.WakeSample + 1))
-            {
-                tap.Confirming = false;
-                refreshWakeStatus = true;
-                tap.LastRevision = -1;
-            }
-            tap.LastReadyPush = tunnel.PushRevision;
-        }
-
         private bool IndependentTapReady(string profile, bool repair, bool inspect, string lane,
             RoutingUpdates updates, Stopwatch clock)
         {
@@ -295,18 +267,17 @@ namespace Commutator
                 ? EndpointRouteFailure(repair, profile) : null;
             reason = reason ?? route;
             if (tunnel.HasExited && !tap.ExitObservedUtc.HasValue) tap.ExitObservedUtc = DateTime.UtcNow;
-            if (reason == null) ObserveWakeStatus(tap, tunnel);
             // A blocked lane may never have had a grant on this network. Report
             // its progress independently of access changes, once per transition.
             if (tap.WaitReason != reason || tap.LastRevision != tunnel.PushRevision)
             {
-                string state = reason == null && tap.Confirming ? "OpenVPN · восстановление соединения после сна" :
-                    reason == null ? "OpenVPN подключён · TAP и маршруты готовы" :
+                string state = reason == null ? "OpenVPN подключён · TAP и маршруты готовы" :
                     tunnel.HasExited ? "OpenVPN · процесс завершился" :
-                    (tunnel.OpenVpnWait == null ? "OpenVPN · " : "OpenVPN переподключается · ") + reason;
+                    (tunnel.WaitingForReconnect ? "OpenVPN переподключается · " : "OpenVPN · ") + reason;
                 if (reason != null && !tunnel.HasExited && tunnel.OpenVpnWait != null && tunnel.RestartReason != null)
                     state += " · последний перезапуск · " + tunnel.RestartReason;
-                if (reason != null && !tunnel.WaitingForReconnect) waitingForOpenVpn = false;
+                // A restart can begin or end while the TAP is already blocked.
+                refreshWakeStatus = true;
                 tap.WaitReason = reason;
                 tap.LastRevision = tunnel.PushRevision;
                 updates.Trace(state + " · " + lane + " · if=" + tap.Index + " · PUSH=" + tap.LastRevision +
@@ -757,10 +728,7 @@ namespace Commutator
             foreach (var direction in enabled)
             {
                 if (states[direction.Id] != DirectionHealth.Ready) continue;
-                TapPath tap;
-                if (taps.TryGetValue(direction.Profile, out tap) && tap.Confirming)
-                    states[direction.Id] = DirectionHealth.Recovering;
-                else if (personalLane != null && direction.Profile == personalProfile &&
+                if (personalLane != null && direction.Profile == personalProfile &&
                     active.Grant(direction).Recovering)
                 {
                     personalRecovering = true;
@@ -770,9 +738,10 @@ namespace Commutator
             updates.Degraded = states.Values.Any(value => value != DirectionHealth.Ready);
             waitingForOpenVpn = active != null && updates.Degraded && !personalRecovering && enabled.All(d =>
             {
-                if (states[d.Id] == DirectionHealth.Ready || states[d.Id] == DirectionHealth.Recovering) return true;
+                if (states[d.Id] == DirectionHealth.Ready) return true;
                 OpenVpnSession.Tunnel tunnel;
-                return !retry.ContainsKey(d.Profile) && tapProcesses.TryGetValue(d.Profile, out tunnel) &&
+                return states[d.Id] == DirectionHealth.Blocked && !retry.ContainsKey(d.Profile) &&
+                    tapProcesses.TryGetValue(d.Profile, out tunnel) &&
                     tunnel.WaitingForReconnect;
             });
             updates.Health = states;

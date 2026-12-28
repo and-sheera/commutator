@@ -324,8 +324,6 @@ namespace Commutator
             }
             internal DateTime? LastGrowth { get; private set; }
             internal DateTime? LastSample { get; private set; }
-            internal long Samples { get; private set; }
-            internal long LastGrowthSample { get; private set; }
 
             internal void Reset() { generation++; previous = null; LastGrowth = LastSample = null; }
 
@@ -352,12 +350,8 @@ namespace Commutator
                                     updated = stamp;
                                     if (previous != null && (received.Value < previous.Received ||
                                         sent.Value < previous.Sent || now < previous.At)) Reset();
-                                    Samples++;
                                     if (previous != null && received.Value > previous.Received)
-                                    {
                                         LastGrowth = now;
-                                        LastGrowthSample = Samples;
-                                    }
                                     previous = new SamplePoint { At = now, Received = received.Value,
                                         Sent = sent.Value, Generation = generation };
                                     while (samples.Count != 0 && (samples.Count >= 64 ||
@@ -390,15 +384,7 @@ namespace Commutator
             internal bool LogBusy { get { return ruleReader.LogBusy; } }
             internal bool PushComplete { get { return ruleReader.PushComplete; } }
             internal int PushRevision { get { return ruleReader.PushRevision; } }
-            private const string WaitingForAddress = "ожидание IPv4 TAP в состоянии Preferred";
-            internal bool WaitingForReconnect
-            {
-                get
-                {
-                    return ruleReader.ReconnectingAfterKeepalive &&
-                        (!ruleReader.Connected || TapWait == WaitingForAddress) && !HasExited;
-                }
-            }
+            internal bool WaitingForReconnect { get { return ruleReader.Reconnecting && !HasExited; } }
             internal readonly TransportHistory Traffic = new TransportHistory();
             internal DateTime RestartObservedUtc { get { return ruleReader.RestartObservedUtc; } }
             internal IPAddress CurrentPeer { get { return ruleReader.RemoteAddress; } }
@@ -440,7 +426,6 @@ namespace Commutator
             public override bool HasExited { get { return Finished != null && Finished.IsCompleted; } }
 
 #if MIHOMO_TEST
-            internal void TestStatusFile(string file) { statusFile = file; }
             internal void TestProcessExit() { Finished = Task.FromResult<string>(null); }
 
             internal Tunnel(OpenVpnRuleReader reader, uint testIndex)
@@ -591,7 +576,7 @@ namespace Commutator
                     entry.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
                     entry.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred).ToArray();
                 if (addresses.Length == 0)
-                    return PendingAdapter(WaitingForAddress);
+                    return PendingAdapter("ожидание IPv4 TAP в состоянии Preferred");
 
                 var routes = WindowsIPv4.ReadRoutes();
                 if (routes.Any(route => route.InterfaceIndex == Index && route.Mask == EntireIPv4))

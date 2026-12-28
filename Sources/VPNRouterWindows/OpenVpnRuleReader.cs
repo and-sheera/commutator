@@ -31,10 +31,10 @@ namespace Commutator
         private bool incomplete, received, initialized, readable;
         internal bool LogBusy { get; private set; }
         public bool Connected { get { return initialized && readable; } }
-        private bool keepaliveRestart;
-        internal bool ReconnectingAfterKeepalive
+        private bool connectedOnce, reconnecting;
+        internal bool Reconnecting
         {
-            get { return keepaliveRestart && readable && !incomplete && FailureMessage == null; }
+            get { return reconnecting && readable && !incomplete && FailureMessage == null; }
         }
         private const string LoginFailure = "Сервер OpenVPN отклонил вход. Проверьте учётные данные или запросите новый профиль.";
         private bool tlsError;
@@ -180,7 +180,8 @@ namespace Commutator
             else if (value == "Initialization Sequence Completed")
             {
                 PushedDns = servers.ToArray();
-                initialized = true;
+                initialized = connectedOnce = true;
+                reconnecting = false;
                 TerminalFailure = null;
                 LoginError = null;
                 tlsError = false;
@@ -194,8 +195,10 @@ namespace Commutator
                 value.StartsWith("SIGHUP[", StringComparison.Ordinal) || value.StartsWith("SIGTERM[", StringComparison.Ordinal))
             {
                 // OpenVPN decides whether a rejected token warrants a fresh login.
-                if (LoginError != null && value.StartsWith("SIGTERM[", StringComparison.Ordinal))
+                bool stopping = value.StartsWith("SIGTERM[", StringComparison.Ordinal);
+                if (LoginError != null && stopping)
                     TerminalFailure = LoginError;
+                reconnecting = connectedOnce && !stopping;
                 LoginError = null;
                 RestartObservedUtc = DateTime.UtcNow;
                 RestartCount++;
@@ -203,7 +206,6 @@ namespace Commutator
                 RemoteAddress = null;
                 lastPush = null;
                 // Expose a fixed reason only, never raw OpenVPN output.
-                keepaliveRestart = value.StartsWith("SIGUSR1[soft,ping-restart]", StringComparison.Ordinal);
                 LastRestart = value.Contains("ping-restart") ? "тайм-аут keepalive" :
                     value.Contains("auth-temp-failure") ? "временный отказ сервера" :
                     value.Contains("connection-reset") ? "соединение сброшено" :

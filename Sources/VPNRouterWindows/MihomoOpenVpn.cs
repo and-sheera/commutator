@@ -24,10 +24,6 @@ namespace Commutator
             internal DateTime? ExitObservedUtc;
             internal bool ExitReported;
             internal long NextTransportSample;
-            internal int LastReadyPush = -1;
-            internal System.Diagnostics.Stopwatch LastWake;
-            internal long WakeSample;
-            internal bool Confirming;
             internal readonly TransportWindow Routes = new TransportWindow();
             internal int LastRevision = -1, DnsRevision = -1;
         }
