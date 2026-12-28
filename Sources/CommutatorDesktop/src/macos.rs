@@ -111,7 +111,7 @@ pub(crate) fn snapshot(w: &DesktopWindow, t: &Tray) -> Value {
         "effect": if !row.enabled {
             "Включить направление"
         } else if w.get_independent_switches() && row.dedicated_work {
-            "OpenVPN остановится. Доступ к рабочим сайтам и сетям будет закрыт."
+            "OpenVPN остановится. Для рабочих сайтов и сетей будут действовать остальные правила."
         } else if w.get_independent_switches() && row.id == w.get_live_fallback() {
             "После выключения остальной трафик будет заблокирован."
         } else {

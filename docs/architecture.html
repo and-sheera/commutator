@@ -1116,7 +1116,7 @@ button,.icon{min-width:42px;height:44px;padding:0 7px}
 <script type="image/svg+xml" data-key="02-start" data-name="Запуск VPN">
 <svg xmlns="http://www.w3.org/2000/svg" id="cm2" width="1030" class="flowchart" height="1031" viewBox="0 0 1030 1031" role="img" aria-roledescription="flowchart-v2" aria-label="Запуск под защитой">
 <title>Запуск под защитой</title>
-<desc>После установки WFP служба настраивает WCM только при отсутствии параметра. Ошибка настройки не отменяет защиту. При первом запуске без DNS дополнительного OpenVPN возможен частичный режим с запретом его правил.</desc>
+<desc>После установки WFP служба настраивает WCM только при отсутствии параметра. Ошибка настройки не отменяет защиту. Правила отдельного OpenVPN «Работы» без DNS пропускаются.</desc>
 <rect width="100%" height="100%" fill="#fff"/>
 <g font-family="Arial,sans-serif">
 <text x="26" y="30" fill="#466790" font-size="14" font-weight="bold">КОММУТАТОР　/　02　　Windows · первый допуск</text>
@@ -1360,8 +1360,8 @@ button,.icon{min-width:42px;height:44px;padding:0 7px}
 <rect/>
 <g>
 <rect class="background" style="stroke: none"/>
-<text y="-10.1" style="fill:#882525 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Выключенные</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> VPN</tspan>
-</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Сохранить</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> запрет</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> по</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> их</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> правилам</tspan>
+<text y="-10.1" style="fill:#882525 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Если VPN выключен</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Пропустить правила «Работы»</tspan>
 </tspan></text>
 </g>
 </g>
@@ -1898,7 +1898,7 @@ button,.icon{min-width:42px;height:44px;padding:0 7px}
 <script type="image/svg+xml" data-key="05-rules" data-name="Приоритет правил">
 <svg xmlns="http://www.w3.org/2000/svg" id="cm5" width="878" class="flowchart" height="878" viewBox="0 0 878 878" role="img" aria-roledescription="flowchart-v2" aria-label="Какое правило победит">
 <title>Какое правило победит</title>
-<desc>Пример с отдельным рабочим OpenVPN. Выключение настроенного VPN сохраняет запрет по известным правилам. Приоритет сетей из PUSH и локальные исключения здесь упрощены.</desc>
+<desc>Пример с отдельным рабочим OpenVPN. При выключении или обрыве рабочего VPN действуют оставшиеся правила. Приоритет сетей из PUSH и локальные исключения здесь упрощены.</desc>
 <rect width="100%" height="100%" fill="#fff"/>
 <g font-family="Arial,sans-serif">
 <text x="26" y="30" fill="#466790" font-size="14" font-weight="bold">КОММУТАТОР　/　05　　Windows и macOS · Mihomo</text>
@@ -2064,8 +2064,8 @@ button,.icon{min-width:42px;height:44px;padding:0 7px}
 <rect/>
 <g>
 <rect class="background" style="stroke: none"/>
-<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">1</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> Есть</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> совпадение</tspan>
-</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">с</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> правилом</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> «Работы»?</tspan>
+<text y="-10.1" style=""><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">1 · «Работа» готова</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">и правило подходит?</tspan>
 </tspan></text>
 </g>
 </g>
@@ -2434,7 +2434,7 @@ button,.icon{min-width:42px;height:44px;padding:0 7px}
 <rect/>
 <g>
 <rect class="background" style="stroke: none"/>
-<text y="-10.1" style="fill:#724305 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Сохранить</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> запрет</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> до</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> включения</tspan>
+<text y="-10.1" style="fill:#724305 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Остановить выбранный выход</tspan>
 </tspan></text>
 </g>
 </g>
@@ -2545,8 +2545,8 @@ button,.icon{min-width:42px;height:44px;padding:0 7px}
 <rect/>
 <g>
 <rect class="background" style="stroke: none"/>
-<text y="-10.1" style="fill:#0a513f !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Правила</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> сохраняются</tspan>
-</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Остальные</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> исправные</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> выходы</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> работают</tspan>
+<text y="-10.1" style="fill:#0a513f !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Для отдельного OpenVPN «Работы»</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">применять остальные правила</tspan>
 </tspan></text>
 </g>
 </g>

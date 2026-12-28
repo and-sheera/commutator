@@ -187,6 +187,8 @@ public struct RouterStatus: Codable, Equatable, Sendable {
     public var checkingAfterWake: Bool?
     /// Present only on daemons that keep disabled routes in the Mihomo policy.
     public var fallbackBlocked: Bool?
+    /// Dedicated OpenVPN is unavailable and its rules are absent from the live plan.
+    public var workBypassed: Bool?
     public var appliedDirections: [UUID]?
     public var protection: ProtectionState
     /// The tunnel of each route that is on and has a VPN, by route id.

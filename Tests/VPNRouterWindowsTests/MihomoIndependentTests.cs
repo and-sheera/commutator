@@ -128,11 +128,11 @@ namespace Commutator
                 probe = "sample.commutator.test", independent = true, lanes
             });
             var config = (string)plan["config"];
-            if (settings.TunnelProfiles.Single() != "home.ovpn" || policy.ForName("mail.corp.test").Profile != "work.ovpn" ||
-                policy.ForName("pushed.test").Profile != "work.ovpn" ||
-                !config.Contains("DOMAIN-SUFFIX,corp.test,REJECT") || !config.Contains("DOMAIN-SUFFIX,pushed.test,REJECT") ||
-                !config.Contains("IP-CIDR,10.20.0.0/16,REJECT") || ((object[])plan["checks"]).Length != 1)
-                throw new Exception("Disabled Work fell through to another lane after a plan replacement");
+            if (settings.TunnelProfiles.Single() != "home.ovpn" || policy.ForName("mail.corp.test").Profile != "direct" ||
+                policy.ForName("pushed.test") != policy.Fallback || policy.ForAddress(IPAddress.Parse("10.20.1.1")) != policy.Fallback ||
+                !config.Contains("DOMAIN-SUFFIX,corp.test,lane-0") || config.Contains("pushed.test") ||
+                config.Contains("10.20.0.0/16") || ((object[])plan["checks"]).Length != 1)
+                throw new Exception("Disabled Work retained rules after a plan replacement");
         }
 
         internal void CheckServerPriority()
@@ -1329,7 +1329,9 @@ namespace Commutator
             using (var stop = new CancellationTokenSource(30000))
             {
                 var listener = new TestDns();
-                var updates = new RoutingUpdates(IndependentDirections()) {
+                var settings = IndependentDirections();
+                settings.Items[0] = new RoutingDirection("work", "Work", true, "work.ovpn", "work.test");
+                var updates = new RoutingUpdates(settings) {
                     Dns = new RoutingDns(listener, listener.Open), GuardConfirmed = true
                 };
                 var log = new List<string>();
@@ -1346,7 +1348,9 @@ namespace Commutator
                     var reader = new SplitRoutingSession.VirtualAdapter(session, null);
                     var path = Path.Combine(trial.Folder, "diagnostic-tap.log");
                     File.WriteAllText(path, TapPush);
-                    reader.BindTestOpenVpn(new OpenVpnSession.Tunnel(new OpenVpnRuleReader(path, Array.Empty<IPv4Network>()), 17));
+                    reader.BindTestOpenVpn(new OpenVpnSession.Tunnel(new OpenVpnRuleReader(path, Array.Empty<IPv4Network>()), 17), "work.ovpn");
+                    reader.TestBlockRoutes = delta => delegate { };
+                    reader.TestRoutes = delegate { };
                     reader.TestIndependentPublish = paths => delegate { };
                     reader.TestSelect = delegate { };
                     var calls = new int[2];
@@ -1397,6 +1401,7 @@ namespace Commutator
                             return;
                         }
                         bool opened = ++reports == 3;
+                        CheckPreliminaryRule(session, "work.test", "", opened ? "Work" : "Personal");
                         if (updates.Health["direct"] != DirectionHealth.Ready ||
                             (updates.Health["work"] == DirectionHealth.Ready) != opened ||
                             (updates.Health["home"] == DirectionHealth.Ready) != opened)
@@ -1484,7 +1489,7 @@ namespace Commutator
                 var session = trial.Session;
                 var updates = trial.Updates;
                 string path = Path.Combine(trial.Folder, "switch.log");
-                string push = TapPush.Replace("PUSH_REPLY,", "PUSH_REPLY,dhcp-option DOMAIN pushed.test,");
+                string push = TapPush.Replace("PUSH_REPLY,", "PUSH_REPLY,dhcp-option DOMAIN pushed.test,route 203.0.113.42 255.255.255.255,");
                 File.WriteAllText(path, push);
                 Func<OpenVpnSession.Tunnel> create = () =>
                     new OpenVpnSession.Tunnel(new OpenVpnRuleReader(path, Array.Empty<IPv4Network>()), 17);
@@ -1524,7 +1529,16 @@ namespace Commutator
                     else if (!allow || home) throw new Exception("Personal selector changed");
                     else home = true;
                 };
-                reader.TestRoutes = delegate { };
+                bool providers = true;
+                reader.TestRoutes = (before, after) =>
+                {
+                    if (tap || work || !home || providers != before.Domains.Contains("work.test"))
+                        throw new Exception("Unprotected work rule transition");
+                    providers = after.Domains.Contains("work.test");
+                    if (providers != after.Domains.Contains("pushed.test") ||
+                        providers != after.Networks.Any(n => n.ToString() == "203.0.113.42"))
+                        throw new Exception("Incomplete work providers");
+                };
                 reader.TestBlockRoutes = delta => delegate { };
                 var pending = new TaskCompletionSource<bool>();
                 reader.TestExchange = async packet =>
@@ -1546,9 +1560,11 @@ namespace Commutator
                         updates.Health["direct"] != DirectionHealth.Ready) throw new Exception("Wrong switch state");
                     foreach (var name in new[] { "work.test", "pushed.test", "direct.test", "other.test" })
                     {
-                        bool blocked = !enabled && (name == "work.test" || name == "pushed.test");
-                        if ((query(name).Result[3] & 15) != (blocked ? 2 : 0)) throw new Exception("Bad switch DNS " + name);
+                        if ((query(name).Result[3] & 15) != 0) throw new Exception("Bad switch DNS " + name);
                     }
+                    if (providers != enabled) throw new Exception("Work providers out of sync");
+                    CheckPreliminaryRule(session, "", "203.0.113.42", enabled ? "Work" : "Personal");
+                    CheckPreliminaryRule(session, "pushed.test", "", enabled ? "Work" : "Personal");
                 };
                 int step = 0;
                 reader.TestIndependent(updates, (status, rows) =>
@@ -1594,7 +1610,7 @@ namespace Commutator
                             break;
                         case 7:
                             expect(false);
-                            if (updates.Health["work"] != DirectionHealth.Blocked)
+                            if (updates.Health["work"] != DirectionHealth.OtherRules)
                                 throw new Exception("OpenVPN exit hidden by manual start");
                             updates.ApplyDirections(directions(false));
                             break;
@@ -1604,6 +1620,18 @@ namespace Commutator
                             break;
                         case 10:
                             expect(true);
+                            File.AppendAllText(path, TapRestart);
+                            updates.RequestWakeCheck();
+                            break;
+                        case 11:
+                            expect(false);
+                            if (updates.Health["work"] != DirectionHealth.OtherRules || stops != 3)
+                                throw new Exception("Unavailable TAP retained Work rules");
+                            File.AppendAllText(path, push);
+                            updates.RequestWakeCheck();
+                            break;
+                        case 12:
+                            expect(true);
                             reader.TestIndependentPublish = paths => { throw new GuardReadbackException(); };
                             updates.ApplyDirections(directions(false));
                             if (updates.GuardConfirmed || !revoked || updates.Current == settings || session.MihomoPublished)
@@ -1611,8 +1639,8 @@ namespace Commutator
                             break;
                     }
                 }, stop.Token).GetAwaiter().GetResult();
-                if (step != 10 || launches != 3) throw new Exception("Work switch replaced the monitor");
-                Console.WriteLine("Work: isolated stop, blocked DNS, fresh PUSH, rapid switch and guard failure passed.");
+                if (step != 12 || launches != 3) throw new Exception("Work switch replaced the monitor");
+                Console.WriteLine("Work: isolated stop, DNS and host fallback, fresh PUSH, rapid switch and guard failure passed.");
             }
         }
 
@@ -1869,7 +1897,7 @@ namespace Commutator
                 toggle(home, true);
                 WaitUntil(() => read()[4] == home && read()[6] == "Ready");
                 toggle(work, true);
-                WaitUntil(() => read()[6] == "Blocked");
+                WaitUntil(() => read()[6] == "OtherRules");
                 if (read()[9] != "Ready" || launches != 2 || runs != 1 || dns.Current != binding)
                     throw new Exception("Launch failure not isolated");
             }

@@ -413,9 +413,20 @@ private let work = UUID(), direct = UUID(), ai = UUID()
                       laneNames: [:], order: [], tunnelByLane: enabled ? ["lane-0": "work"] : [:], probe: "fixture.commutator.test")
     }
     var live = make(true)
-    var lane = MihomoLane(domains: push.domains, networks: [], dns: push.dns)
+    var lane = MihomoLane(domains: push.domains, networks: ["203.0.113.42/32"], dns: push.dns)
     lane.kind = "openvpn_adapter"
     live.workRules = try MihomoWorkRules(lane)
+    let active = live.workRules
+    #expect(live.requiredWorkRules == active)
+    live.disable("lane-0")
+    #expect(live.requiredWorkRules == MihomoWorkRules.empty)
+    live.workBypassed = true
+    live.disabled.remove("lane-0")
+    #expect(live.requiredWorkRules == MihomoWorkRules.empty)
+    live.closed.remove("utun4")
+    #expect(live.appliedWorkRules == MihomoWorkRules.empty)
+    #expect(live.requiredWorkRules == active)
+    live.workBypassed = false
     let changed = PushedOptions(dns: ["10.77.0.2"])
     #expect(live.pushAction("work", device: "utun4", received: changed, connected: false) == .wait)
     #expect(live.pushAction("work", device: "utun4", received: changed, connected: true) == .replace)
@@ -426,6 +437,8 @@ private let work = UUID(), direct = UUID(), ai = UUID()
     let empty = PushedOptions(domains: ["other.test"])
     let due = Date().addingTimeInterval(5)
     live.retryDNS["lane-0"] = due
+    #expect(live.requiredWorkRules == MihomoWorkRules.empty)
+    #expect(live.workRules == active)
     #expect(live.missingRequiredDNS("work", received: empty, fallback: []))
     #expect(!live.missingRequiredDNS("work", received: empty, fallback: push.dns))
     #expect(!live.missingRequiredDNS("work", received: changed, fallback: []))
@@ -715,6 +728,8 @@ private let work = UUID(), direct = UUID(), ai = UUID()
             output = #"{"connections":[{"id":"00000000-0000-4000-8000-000000000001","chains":[],"download":0,"upload":0,"metadata":{"host":"work.test"}},{"id":"00000000-0000-4000-8000-000000000002","chains":[],"download":0,"upload":0,"metadata":{"host":"other.test"}}]}"#
         } else if args.contains("DELETE") {
             #expect(args.contains("http://localhost/connections/00000000-0000-4000-8000-000000000001"))
+        } else if args.contains("http://localhost/cache/dns/flush") {
+            #expect(args.contains("POST"))
         } else {
             #expect(args.contains("PUT"))
         }

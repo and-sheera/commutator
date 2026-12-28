@@ -240,7 +240,7 @@
 <rect/>
 <g>
 <rect class="background" style="stroke: none"/>
-<text y="-10.1" style="fill:#724305 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Сохранить</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> запрет</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> до</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> включения</tspan>
+<text y="-10.1" style="fill:#724305 !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Остановить выбранный выход</tspan>
 </tspan></text>
 </g>
 </g>
@@ -351,8 +351,8 @@
 <rect/>
 <g>
 <rect class="background" style="stroke: none"/>
-<text y="-10.1" style="fill:#0a513f !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Правила</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> сохраняются</tspan>
-</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Остальные</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> исправные</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> выходы</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> работают</tspan>
+<text y="-10.1" style="fill:#0a513f !important"><tspan class="text-outer-tspan" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">Для отдельного OpenVPN «Работы»</tspan>
+</tspan><tspan class="text-outer-tspan" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">применять остальные правила</tspan>
 </tspan></text>
 </g>
 </g>

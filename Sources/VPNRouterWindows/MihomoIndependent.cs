@@ -311,16 +311,31 @@ namespace Commutator
                 tap.Rules.Networks6.SequenceEqual(rules.Networks6);
         }
 
-        private void UpdateLiveRules(TapPolicyChange change, VirtualAdapter reader, uint index,
-            RoutingUpdates updates, RoutingDirections settings, Action<string, string[]> status, CancellationToken stop)
+        // While Work is unavailable keep its last PUSH for recovery, but remove
+        // both providers from matching. Restore them only on verified admission.
+        private void UpdateLiveRules(VirtualAdapter reader, uint index, RoutingUpdates updates,
+            RoutingDirections settings, Action<string, string[]> status, CancellationToken stop,
+            TapPolicyChange change = null, bool disableWork = false)
         {
             var work = reader.Work;
-            var tap = change.Tap;
-            var rules = change.Tunnel.Upstream.ServerRules;
-            var next = new RoutingPolicy(engineSettings ?? settings, profile => profile == work.Profile ? rules :
+            var tap = taps[work.Profile];
+            var rules = change == null ? tap.Rules : change.Tunnel.Upstream.ServerRules;
+            if (change != null && !policy.EngineLanes.Contains(work))
+            {
+                // A fresh PUSH may precede a usable route or a successful DNS retry.
+                tap.Rules = rules;
+                tap.Revision = change.Tunnel.PushRevision;
+                tap.LastRevision = -1;
+                updates.ServerRules = taps.ToDictionary(p => p.Key, p => p.Value.Rules, StringComparer.OrdinalIgnoreCase);
+                return;
+            }
+            var plan = engineSettings ?? settings;
+            if (disableWork)
+                plan = new RoutingDirections(plan.Fallback, plan.Items.Where(d => d != work).ToArray());
+            var next = new RoutingPolicy(plan, profile => profile == work.Profile ? rules :
                 taps.ContainsKey(profile) ? taps[profile].Rules : DirectionRules.Empty);
-            var before = policy.EngineRules(work);
-            var after = next.EngineRules(work);
+            var before = policy.EngineLanes.Contains(work) ? policy.EngineRules(work) : DirectionRules.Empty;
+            var after = disableWork ? DirectionRules.Empty : next.EngineRules(work);
             var changed = before.Networks.Except(after.Networks).Concat(after.Networks.Except(before.Networks)).ToArray();
             bool domains = !new HashSet<string>(before.Domains, StringComparer.OrdinalIgnoreCase).SetEquals(after.Domains);
             var previous = policy;
@@ -329,7 +344,7 @@ namespace Commutator
             Action release;
             lock (gate)
             {
-                if (powerPaused || !networkReady || retired || protection == null) return;
+                if (retired || protection == null || (change != null && (powerPaused || !networkReady))) return;
                 if (domains)
                 {
                     changingDomains = moved;
@@ -354,24 +369,28 @@ namespace Commutator
                     return;
                 }
             }
-            reader.SelectIndependent("lane-0", false, stop);
+            if (change != null) reader.SelectIndependent("lane-0", false, stop);
             if (current != null && current.Grants.ContainsKey(work.Profile))
                 ReportIndependent(updates, settings, status, independentRetries);
             reader.UpdateWorkRules(before, after, domains ? moved : null, stop);
             lock (gate)
             {
                 if (retired || protection == null) return;
-                tap.Rules = rules;
-                if (tap.Revision == -1) tap.Revision = change.Tunnel.PushRevision;
-                tap.LastRevision = -1;
+                if (change != null)
+                {
+                    tap.Rules = rules;
+                    if (tap.Revision == -1) tap.Revision = change.Tunnel.PushRevision;
+                    tap.LastRevision = -1;
+                    updates.ServerRules = taps.ToDictionary(p => p.Key, p => p.Value.Rules, StringComparer.OrdinalIgnoreCase);
+                }
                 // The normal admission path must still recheck TAP, gateway and any DNS retry.
                 policy = next;
                 reader.Telemetry.UpdatePolicy(next);
                 changingDomains = null;
-                updates.ServerRules = taps.ToDictionary(p => p.Key, p => p.Value.Rules, StringComparer.OrdinalIgnoreCase);
                 release();
             }
-            updates.Trace("OpenVPN · новый PUSH · сетей с учётом правил=" + before.Networks.Length + "→" + after.Networks.Length +
+            updates.Trace("OpenVPN · " + (change == null ? "переключение" : "новый PUSH") +
+                " · сетей с учётом правил=" + before.Networks.Length + "→" + after.Networks.Length +
                 " · доменов=" + before.Domains.Length + "→" + after.Domains.Length +
                 " · правила обновлены без перезапуска Mihomo");
         }
@@ -716,7 +735,9 @@ namespace Commutator
                 enabled = settings.Visible.Items.Where(d => d.Enabled).ToArray();
                 states = enabled.ToDictionary(d => d.Id, d => active == null ? DirectionHealth.Guarded :
                     active.Grant(d) != null ? DirectionHealth.Ready :
-                    StillOpening(d, retry) ? DirectionHealth.Opening : DirectionHealth.Blocked);
+                    StillOpening(d, retry) ? DirectionHealth.Opening :
+                    d == settings.Visible.DedicatedWork && !policy.EngineLanes.Any(l => l.Id == d.Id)
+                        ? DirectionHealth.OtherRules : DirectionHealth.Blocked);
                 // Guarded is a temporary withdrawal of the whole publication on
                 // suspend. Only a live report can finish a manual start.
                 if (active != null)
@@ -740,7 +761,8 @@ namespace Commutator
             {
                 if (states[d.Id] == DirectionHealth.Ready) return true;
                 OpenVpnSession.Tunnel tunnel;
-                return states[d.Id] == DirectionHealth.Blocked && !retry.ContainsKey(d.Profile) &&
+                return (states[d.Id] == DirectionHealth.Blocked || states[d.Id] == DirectionHealth.OtherRules) &&
+                    !retry.ContainsKey(d.Profile) &&
                     tapProcesses.TryGetValue(d.Profile, out tunnel) &&
                     tunnel.WaitingForReconnect;
             });
@@ -750,13 +772,15 @@ namespace Commutator
                 enabled.Length == 0 ? "Все направления выключены" :
                 RoutingUpdates.OpeningDirections(states.Values) ? "Подключение направления" :
                 personalRecovering ? "Связь через основной VPN не подтверждена · защита сохранена" :
-                waitingForOpenVpn && RecoveringAfterSleep ? "Восстановление соединения" : updates.Degraded
+                waitingForOpenVpn && RecoveringAfterSleep ? "Восстановление соединения" :
+                states.Values.Contains(DirectionHealth.OtherRules) ? "«Работа» недоступна · действуют остальные правила" : updates.Degraded
                 ? "Маршрутизация работает частично · недоступные направления заблокированы"
                 : "Маршрутизация IPv4 включена · раздельная защита",
                 enabled.SelectMany(d => new[] { d.Id, states[d.Id] == DirectionHealth.Opening
                     ? "Подключение" : states[d.Id] == DirectionHealth.Recovering
                     ? "Восстановление соединения" : states[d.Id] == DirectionHealth.Ready
-                    ? "Подключён" : "Трафик заблокирован" }).ToArray());
+                    ? "Подключён" : states[d.Id] == DirectionHealth.OtherRules
+                    ? "Действуют остальные правила" : "Трафик заблокирован" }).ToArray());
         }
 
         private bool IndependentPathReady(VirtualAdapter reader, uint index, RoutingUpdates updates,
@@ -835,6 +859,13 @@ namespace Commutator
             Func<string, bool, bool, bool> tapReady = (profile, repair, inspect) =>
                 lanes[profile] != closedPersonalLane && IndependentTapReady(profile, repair, inspect, lanes[profile], updates, clock);
             var retry = independentRetries;
+            Action<bool> setWorkAvailable = available =>
+            {
+                var work = settings.Visible.DedicatedWork;
+                if (reader.Work != null && work != null && work.Id == reader.Work.Id &&
+                    policy.EngineLanes.Contains(reader.Work) != available)
+                    UpdateLiveRules(reader, index, updates, settings, status, stop, disableWork: !available);
+            };
             healthSnapshot = () => "Mihomo · сводка с запуска · проверок=0 · от запуска=" +
                 clock.ElapsedMilliseconds / 1000 + " с · " + reader.PoolUsage;
             int lastRevision = networkRevision;
@@ -857,7 +888,8 @@ namespace Commutator
                             retry.Remove(profile);
                             updates.RequiredTaps.Remove(profile);
                             await StopWorkTap(profile, updates);
-                            updates.Trace("OpenVPN · остановлен по команде · правила «Работы» заблокированы");
+                            setWorkAvailable(false);
+                            updates.Trace("OpenVPN · остановлен по команде");
                             ReportIndependent(updates, settings, status, retry);
                             continue;
                         }
@@ -936,7 +968,8 @@ namespace Commutator
                             foreach (var profile in lost)
                             {
                                 reader.SelectIndependent(lanes[profile], false, stop);
-                                updates.Trace("OpenVPN · направление заблокировано · " + lanes[profile] +
+                                if (reader.Work != null && profile == reader.Work.Profile) setWorkAvailable(false);
+                                updates.Trace("OpenVPN · направление недоступно · " + lanes[profile] +
                                     " · " + taps[profile].WaitReason);
                             }
                             ReportIndependent(updates, settings, status, retry);
@@ -970,7 +1003,10 @@ namespace Commutator
                         {
                             Func<IEnumerable<string>, bool> publish = opening =>
                             {
+                                bool workReady = reader.Work != null && allowed.Contains(reader.Work.Profile);
+                                if (workReady) setWorkAvailable(true);
                                 if (!PublishIndependent(reader, index, updates, settings, revision, allowed, stop)) return false;
+                                if (!workReady) setWorkAvailable(false);
                                 foreach (var profile in opening)
                                 {
                                     reader.SelectIndependent(lanes[profile], true, stop);
@@ -1073,7 +1109,7 @@ namespace Commutator
                         if (!CanUpdateWorkRules(change, reader.Work)) throw;
                         if (settings != updates.Current || updates.Stopping) return;
                         stop.ThrowIfCancellationRequested();
-                        UpdateLiveRules(change, reader, index, updates, settings, status, stop);
+                        UpdateLiveRules(reader, index, updates, settings, status, stop, change);
                         nextTap = nextNetwork = 0;
                     }
                 }

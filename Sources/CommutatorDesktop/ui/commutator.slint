@@ -2848,7 +2848,7 @@ export component DesktopWindow inherits Window {
                                         small: root.compact-directions;
                                         can-open: root.online || root.has-snapshot;
                                         effect: row.fix-profile ? "Сначала выберите VPN" : !row.enabled ? "Включить направление"
-                                            : row.dedicated-work && root.blocks-disabled ? "OpenVPN остановится. Доступ к рабочим сайтам и сетям будет закрыт."
+                                            : row.dedicated-work && root.blocks-disabled ? "OpenVPN остановится. Для рабочих сайтов и сетей будут действовать остальные правила."
                                             : self.fallback && root.blocks-disabled ? "После выключения остальной трафик будет заблокирован."
                                             : self.fallback ? "После выключения остальной трафик пойдёт напрямую, без VPN."
                                             : "После выключения путь определят оставшиеся правила.";
@@ -3238,7 +3238,7 @@ export component DesktopWindow inherits Window {
                                             color: Ink.warning;
                                             text: !root.shows-custom-rules && root.blocks-disabled && root.current.vpn != "" ? "Пока «Личный» выключен, остальной трафик заблокирован."
                                                 : !root.shows-custom-rules ? "Если направление выключено, остальной трафик идёт напрямую, без VPN."
-                                                : root.blocks-disabled && root.current.dedicated-work ? "Доступ к рабочим сайтам и сетям закрыт."
+                                                : root.blocks-disabled && root.current.dedicated-work ? "Для рабочих сайтов и сетей действуют остальные правила."
                                                 : root.blocks-disabled && root.current.vpn == "direct" && root.routes.length == 3 && !root.routes[2].enabled && root.routes[2].vpn != "" ? "При выключенном «Личном» трафик вне правил «Работы» заблокирован."
                                                 : "Правила выключенного направления не действуют. Если другие правила не совпадут, трафик пойдёт " +
                                                 (root.routes.length == 3 && root.routes[2].enabled ? "через «" + root.routes[2].name + "»." : "напрямую, без VPN.");

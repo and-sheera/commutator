@@ -4,7 +4,7 @@ flowchart TB
   lock -.-> wcm["WCM · только если параметра нет<br/>Задать EnableBadStateTracking = 0<br/>и сохранить маркер владения"]
   wcm -.-> undo["При снятии защиты удалить только<br/>свой ноль и маркер владения"]
   network --> ovpn["Для включённого OpenVPN<br/>дождаться TAP, адреса и PUSH"]
-  network --> off["Выключенные VPN<br/>Сохранить запрет по их правилам"]
+  network --> off["Если VPN выключен<br/>Пропустить правила «Работы»"]
   ovpn --> plan["Rust формирует план Mihomo<br/>Группы VPN закрыты до проверки"]
   off --> plan
   plan --> run["Запустить Mihomo и TUN<br/>Загрузить кеш FakeIP, если он проверен"]

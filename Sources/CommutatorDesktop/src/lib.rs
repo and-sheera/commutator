@@ -846,6 +846,20 @@ impl Snapshot {
         })
     }
 
+    fn dedicated_work(&self, data: &RouteData) -> bool {
+        self.fixed_routes
+            && data.id.eq_ignore_ascii_case(settings::legacy::WORK)
+            && data.id != self.fallback
+            && self
+                .choices
+                .iter()
+                .any(|p| p.id == data.vpn && p.kind == "openvpn")
+            && !self
+                .routes
+                .iter()
+                .any(|r| r.enabled && r.id != data.id && r.vpn == data.vpn)
+    }
+
     fn opening_direction(&self) -> bool {
         if !self.running
             || self.phase != Phase::Degraded
@@ -945,6 +959,7 @@ fn profile_state(phase: Phase, running: bool, row: &Row<'_>) -> ProfileState {
     };
     match tunnel.outcome {
         Outcome::Blocked => return ProfileState::Blocked,
+        Outcome::OtherRules => return ProfileState::Reconnecting,
         Outcome::Direct => return ProfileState::Direct,
         Outcome::DnsUnavailable => return ProfileState::Dns,
         Outcome::Unknown => {}
@@ -1007,17 +1022,7 @@ fn present(state: &Snapshot, clock: Clock) -> (Vec<Route>, String, String) {
             let (connected, connection_help) = overview::status(state, row, clock);
             Route {
                 profile_state: profile_state(state.phase, state.running, row),
-                dedicated_work: state.fixed_routes
-                    && data.id.eq_ignore_ascii_case(settings::legacy::WORK)
-                    && !row.fallback
-                    && state
-                        .choices
-                        .iter()
-                        .any(|p| p.id == data.vpn && p.kind == "openvpn")
-                    && !state
-                        .routes
-                        .iter()
-                        .any(|r| r.enabled && r.id != data.id && r.vpn == data.vpn),
+                dedicated_work: state.dedicated_work(data),
                 profile_line: profile_line.into(),
                 connected: connected.into(),
                 connection_help: connection_help.into(),
@@ -7564,9 +7569,10 @@ mod tests {
         assert!(w.get_independent_switches() && h.overview(0).dedicated_work);
         assert_eq!(
             macos::snapshot(w, &h.tray)["directions"][0]["effect"],
-            "OpenVPN остановится. Доступ к рабочим сайтам и сетям будет закрыт."
+            "OpenVPN остановится. Для рабочих сайтов и сетей будут действовать остальные правила."
         );
         assert_eq!(h.overview(0).connected, "Подключение");
+        assert!(w.get_summary().contains("остальные правила"));
         assert_eq!(macos::snapshot(w, &h.tray)["state"], "transition");
         assert_eq!(w.get_headline(), OPENING_DIRECTION);
         s["routes"][2]["enabled"] = json!(true);
@@ -7677,6 +7683,42 @@ mod tests {
         assert_eq!(h.overview(2).connected, "Подключено");
         assert_eq!(h.window.get_icon_state(), TrayState::Protected);
         assert_eq!(h.shell.notice.take().unwrap().title, "VPN восстановлен");
+    }
+
+    #[test]
+    fn overview_work_uses_remaining_rules_during_outage() {
+        let mut s = fixed_snapshot();
+        s["running"] = json!(true);
+        s["phase"] = json!("protected");
+        s["protection"] = json!({"mode":"mihomo_independent","result":"active"});
+        for route in s["routes"].as_array_mut().unwrap() {
+            route["tunnel"] = json!({"phase":"connected"});
+        }
+        let h = Harness::new(s.clone());
+        s["phase"] = json!("degraded");
+        s["protection"]["result"] = json!("partial");
+        s["routes"][0]["tunnel"] = json!({"phase":"reconnecting","outcome":"other_rules"});
+        h.reply("poll", json!({"state":s}));
+        assert_eq!(h.overview(0).connected, "Восстановление");
+        assert_eq!(
+            h.window.get_summary(),
+            "«Работа» недоступна. Действуют остальные правила."
+        );
+        assert!(
+            h.shell
+                .notice
+                .take()
+                .unwrap()
+                .body
+                .contains("остальные правила")
+        );
+        s["routes"][2]["tunnel"] = json!({"phase":"reconnecting","outcome":"blocked"});
+        h.reply("poll", json!({"state":s}));
+        assert!(
+            h.window
+                .get_summary()
+                .contains("через «Личный» заблокирован")
+        );
     }
 
     #[test]
@@ -7837,7 +7879,7 @@ mod tests {
         w.set_on_windows(true);
         let description = || switch(w, "Работа").accessible_description().unwrap();
         assert!(description().contains("OpenVPN остановится"));
-        assert!(description().contains("будет закрыт"));
+        assert!(description().contains("остальные правила"));
         s["routes"][2]["enabled"] = json!(true);
         h.reply("poll", json!({"state":s}));
         assert!(!description().contains("OpenVPN"));

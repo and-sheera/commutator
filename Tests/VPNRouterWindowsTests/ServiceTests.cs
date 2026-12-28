@@ -5853,10 +5853,16 @@ namespace Commutator
             var rules = new RoutingDirections("", new[] { work });
             using (var trial = new MihomoTrial(settings: rules))
             {
-                trial.Session.TestTapInputs(rules);
-                Equal(SplitRoutingSession.NoOpenVpnDns, trial.Session.CheckConnection(work, true));
-                trial.Expect(RoutingTrial.Work, null);
-                Equal("0", trial.Calls.ToString());
+                var lanes = trial.Session.TestTapInputs(rules);
+                var plan = (Dictionary<string, object>)RoutingCore.Call("mihomo_plan", new {
+                    physical = "Ethernet", device = "cmip-test", generation = 0, port = 1053,
+                    probe = "sample.commutator.test", independent = true, idle = true, lanes
+                });
+                if (((string)plan["config"]).Contains("work.test") || ((object[])plan["checks"]).Length != 0)
+                    throw new Exception("Unavailable Work retained a destination or probe");
+                Equal("Рабочий VPN недоступен. Действуют остальные правила.", trial.Session.CheckConnection(work, true));
+                trial.Expect(RoutingTrial.Work, "198.19.0.4");
+                Equal("1", trial.Calls.ToString());
                 trial.Expect(RoutingTrial.Direct, "198.19.0.4");
             }
             using (var trial = new RoutingTrial())

@@ -151,6 +151,9 @@ impl Status {
                 }
                 _ if state.phase == Phase::Blocked => (state.phase.title(), Error),
                 Some(t) if t.outcome == Outcome::Blocked => ("Трафик заблокирован", Error),
+                Some(t) if t.outcome == Outcome::OtherRules => {
+                    ("Действуют остальные правила", Warning)
+                }
                 Some(t) if t.outcome == Outcome::Direct => ("Напрямую при обрыве", Warning),
                 Some(t) if t.pending_routes => ("Проверка маршрутов", Warning),
                 Some(t) if t.phase == TunnelPhase::Error => ("Ошибка", Error),

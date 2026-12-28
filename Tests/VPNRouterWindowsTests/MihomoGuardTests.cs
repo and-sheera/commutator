@@ -288,18 +288,18 @@ namespace Commutator
 
         private static void CheckGuardPlans(GuardExamples examples)
         {
-            // Both the domain and the network overlap. A saved opt-out must not
-            // turn an unavailable OpenVPN into a physical exit.
+            // These shared core cases cover an ordinary VPN, including a denied
+            // exit. The dedicated Work exception is checked separately below.
             const string shared = "shared.test\n10.44.0.0/16";
             var directions = new Dictionary<string, RoutingDirection> {
-                { "work", new RoutingDirection("work", "Work", true, "work.ovpn", shared, false) },
+                { "work", new RoutingDirection("office", "Office", true, "work.ovpn", shared, false) },
                 { "direct", new RoutingDirection("direct", "Direct", true, "direct", shared) },
                 { "other", new RoutingDirection("other", "Other", true, "other.ovpn", "other.test") }
             };
             foreach (var example in examples.Plans)
             using (var trial = new RoutingTrial())
             {
-                var settings = new RoutingDirections(example.Order.Last(), example.Order.Select(id => directions[id]).ToArray());
+                var settings = new RoutingDirections(directions[example.Order.Last()].Id, example.Order.Select(id => directions[id]).ToArray());
                 bool blocked;
                 if (example.Target == null)
                 {
@@ -327,6 +327,23 @@ namespace Commutator
                 }
                 if (blocked != (example.Target == "REJECT"))
                     throw new Exception("System DNS and Mihomo disagree");
+            }
+            using (var trial = new RoutingTrial())
+            {
+                var settings = new RoutingDirections("other", new[] {
+                    new RoutingDirection("work", "Work", true, "work.ovpn", shared),
+                    directions["direct"], directions["other"]
+                });
+                bool blocked;
+                var lanes = trial.Session.GuardInputs(settings, false, out blocked);
+                var plan = (Dictionary<string, object>)RoutingCore.Call("mihomo_plan", new {
+                    physical = "Ethernet", device = "cmip-test", generation = 0, port = 53001,
+                    probe = "probe.commutator.test", independent = true, lanes
+                });
+                var config = (string)plan["config"];
+                if (blocked || !config.Contains("DOMAIN-SUFFIX,shared.test,lane-0") ||
+                    !config.Contains("IP-CIDR,10.44.0.0/16,lane-0") || !config.Contains("udp://192.0.2.53:53#lane-0"))
+                    throw new Exception("Unavailable Work did not release its overlapping Direct rules");
             }
             using (var trial = new RoutingTrial())
             {

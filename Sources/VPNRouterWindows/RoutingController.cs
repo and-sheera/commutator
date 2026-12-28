@@ -1655,6 +1655,7 @@ namespace Commutator
                 case DirectionHealth.Ready: return "подключён";
                 case DirectionHealth.DnsUnavailable: return "DNS недоступен";
                 case DirectionHealth.Blocked: return "трафик заблокирован";
+                case DirectionHealth.OtherRules: return "действуют остальные правила";
                 case DirectionHealth.DirectFallback: return "прямой выход при обрыве";
                 case DirectionHealth.Failed: return "ошибка маршрутизации";
                 default: return "подключается";
@@ -1683,7 +1684,8 @@ namespace Commutator
             if (RoutingUpdates.OpeningDirections(health) && activeSession != null && activeSession.MihomoPublished)
                 return RoutingHealth.Partial;
             // An implicit direct fallback has no row in the direction list.
-            if (health.Contains(DirectionHealth.Blocked) && reportedSettings.Visible.DisabledPersonal == null &&
+            if ((health.Contains(DirectionHealth.Blocked) || health.Contains(DirectionHealth.OtherRules)) &&
+                reportedSettings.Visible.DisabledPersonal == null &&
                 reportedSettings.FallbackProfile == RoutingDirections.Direct &&
                 activeSession != null && activeSession.MihomoPublished)
                 return RoutingHealth.Partial;

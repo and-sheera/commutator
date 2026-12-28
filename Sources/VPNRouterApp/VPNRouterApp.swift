@@ -205,7 +205,10 @@ extension RouterStatus {
             if down.isEmpty, tunnels.values.contains(where: { $0.opening == true }) { return "Подключение направления" }
             guard !down.isEmpty else { return "VPN подключены не полностью" }
             return down.map { direction in
-                "«\(direction.name)»: заблокировано"
+                if direction.id == LegacyIDs.work && workBypassed == true {
+                    return "«\(direction.name)» недоступна, действуют остальные правила"
+                }
+                return "«\(direction.name)»: заблокировано"
             }.joined(separator: ", ") + " — пока VPN не подключится"
         case .error:
             return desiredEnabled ? "Не удалось применить правила" : "Маршрутизация выключена из-за ошибки"

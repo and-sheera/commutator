@@ -51,21 +51,26 @@ namespace Commutator
             }
         }
 
-        internal RoutingDirection DisabledWork
+        internal RoutingDirection DedicatedWork
         {
             get
             {
                 var work = Items.FirstOrDefault();
-                return work != null && !work.Enabled && work.Id != Fallback &&
+                return work != null && work.Id != Fallback &&
                     (work.Id == "c0de0000-0000-4000-8000-000000000011" || work.Id == "work") &&
                     work.Profile.EndsWith(".ovpn", StringComparison.OrdinalIgnoreCase) &&
-                    !TunnelProfiles.Contains(work.Profile, StringComparer.OrdinalIgnoreCase) ? work : null;
+                    !Items.Any(d => d != work && d.Enabled &&
+                        string.Equals(d.Profile, work.Profile, StringComparison.OrdinalIgnoreCase)) ? work : null;
             }
         }
 
-        internal RoutingDirections WithBlockedRules()
+        internal RoutingDirection DisabledWork { get { return Items.Length != 0 && !Items[0].Enabled ? DedicatedWork : null; } }
+
+        // Compare both switches against the loaded plan, but only Personal
+        // keeps a deny rule when building a plan with the switch off.
+        internal RoutingDirections WithReservedLanes(bool includeWork)
         {
-            var work = DisabledWork;
+            var work = includeWork ? DisabledWork : null;
             var personal = DisabledPersonal;
             if (work == null && personal == null) return this;
             return new RoutingDirections(Fallback, Items.Select(d => d != work && d != personal ? d :
@@ -281,7 +286,7 @@ namespace Commutator
         }
     }
 
-    internal enum DirectionHealth { Connecting, Guarded, Pending, Ready, DnsUnavailable, Blocked, DirectFallback, Failed, Recovering, Opening }
+    internal enum DirectionHealth { Connecting, Guarded, Pending, Ready, DnsUnavailable, Blocked, DirectFallback, Failed, Recovering, Opening, OtherRules }
     internal enum RoutingHealth { Initial, Offline, Off, Starting, Connected, Partial, Disconnected, Stopping, Cleanup, Failed }
 
 #if MIHOMO_TEST
@@ -336,7 +341,7 @@ namespace Commutator
             lock (sessionGate)
             {
                 var previous = current.Visible;
-                bool sameRules = previous.WithBlockedRules().SameMihomoPlan(next.WithBlockedRules());
+                bool sameRules = previous.WithReservedLanes(true).SameMihomoPlan(next.WithReservedLanes(true));
                 if (previous.SameMihomoPlan(next) && sameRules)
                 {
                     previous.UpdateLabels(next);

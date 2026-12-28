@@ -9,6 +9,13 @@ struct MihomoWorkRules: Equatable, Sendable {
     let domains: Set<String>
     let networks: Set<CIDR>
 
+    static let empty = MihomoWorkRules()
+
+    private init() {
+        domains = []
+        networks = []
+    }
+
     init(_ lane: MihomoLane) throws {
         let invalid = RouterErrorInfo(.routingFailure, "Некорректные правила OpenVPN")
         guard lane.kind == "openvpn_adapter", lane.domains.count + lane.networks.count <= 1000 else { throw invalid }
@@ -96,6 +103,7 @@ struct MihomoControl: Sendable {
             _ = try request("providers/rules/" + name, method: "PUT")
         }
         try verifyWorkRules(next)
+        if old.domains != next.domains { _ = try request("cache/dns/flush", method: "POST") }
         // The coordinator holds PF closed during the switch. Retire only
         // connections whose assignment changed, including cached FakeIP names.
         let until = Date().addingTimeInterval(4)
@@ -358,6 +366,13 @@ struct MihomoSession {
     let checks: [String]
     var initialPush: [String: PushedOptions]
     var workRules: MihomoWorkRules? = nil
+    // Keep the accepted PUSH while the two live rule providers are empty.
+    var workBypassed = false
+    var appliedWorkRules: MihomoWorkRules? { workBypassed ? .empty : workRules }
+    var requiredWorkRules: MihomoWorkRules? {
+        guard let workRules else { return nil }
+        return unavailable.contains("lane-0") ? .empty : workRules
+    }
     let laneNames: [String: String]
     let order: [String]
     let tunnelByLane: [String: String]

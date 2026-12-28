@@ -14,9 +14,9 @@
 
 При ручном выключении настроенного «Личного» в Windows сохраняйте запрет остального трафика и DNS. Проверяйте переключение без замены Mihomo и OpenVPN, запоздалый DNS, запуск с выключенным «Личным» и отказ контроллера в `CheckPersonalSwitch`, TCP и UDP через локальный Mihomo в `CheckWorkRoutes`. В Slint проверяйте подтверждение блокировки тестом `mihomo_independent_disabled_personal_reports_the_confirmed_block`.
 
-При выключении «Работы» с отдельным OpenVPN сначала отзовите доступ этого TAP в WFP и DNS, затем закройте его соединения в Mihomo и остановите процесс OpenVPN. Сохраняйте приоритет рабочих правил и доступ других направлений. В `CheckWorkSwitch` проверяйте повторное включение со свежим PUSH, быстрый цикл выключения и включения, запоздалый DNS, запуск с выключенной «Работой» и отказ WFP.
+При выключении «Работы» с отдельным OpenVPN сначала отзовите доступ этого TAP в WFP и DNS, затем закройте его соединения в Mihomo и остановите процесс OpenVPN. При ручном выключении и недоступности отдельного OpenVPN «Работы» снимайте её правила доменов и сетей до подтверждения готовности. Проверяйте переход на «Напрямую» и «Личный», а также сохранение запрета выключенного «Личного». В `CheckWorkSwitch` проверяйте повторное включение со свежим PUSH, быстрый цикл выключения и включения, запоздалый DNS, запуск с выключенной «Работой» и отказ WFP.
 
-При повторном включении направления в действующем плане проверяйте `Opening` до допуска и `Blocked` при завершении OpenVPN в `CheckWorkSwitch`. Для Slint проверяйте уведомления и высоту строк тестами `overview_manual_switch_keeps_neighbours_and_notices_truthful` и `overview_rows_keep_height_for_traffic_errors_and_quota`.
+При повторном включении направления в действующем плане проверяйте `Opening` до допуска и `OtherRules` при завершении отдельного рабочего OpenVPN в `CheckWorkSwitch`. Для Slint проверяйте уведомления и высоту строк тестами `overview_manual_switch_keeps_neighbours_and_notices_truthful` и `overview_rows_keep_height_for_traffic_errors_and_quota`.
 
 В `CheckManualOpeningStatus` проверяйте единственный включаемый VPN, сон до PUSH и отказ запуска при работающем соседнем VPN. В Slint проверяйте выключение всех направлений, подсказку «Работы» и отсутствие ложного восстановления тестами `overview_idle_and_single_opening`, `overview_work_switch` и `notice_manual_disable`.
 
@@ -26,7 +26,7 @@
 
 Для macOS с Mihomo проверяйте отзыв разрешений клиентского DNS, общую блокировку, переходный щит, подтверждение автозапуска и сравнение выходов по [сценариям сверки с Windows](docs/macos-build.md#сверка-с-windows). Запись соединений включается отдельно от мониторинга. Имена и адреса из списка соединений не должны попадать в отчёт.
 
-При изменении переключателей macOS проверяйте `macIndependentSwitchesKeepTheirPolicy`, `macSwitchesExcludeSleepAndIgnoreStaleDNS`, `macOpeningAndManualRemovalAreNotOutages`, `macEngineAcceptsGeneratedPlan`, `darwin_idle_requires_explicit_denial_and_preserves_the_direct_list` и `mac_manual_switches_share_the_overview_and_menu_status`. Для отдельного OpenVPN сохраняйте блокировку рабочих правил до свежего PUSH. Для выключенного настроенного «Личного» сохраняйте отказ остального трафика и DNS. Изменение utun или DNS требует защищённой замены плана. Проверяйте PID, PF и пакеты на отдельном Mac.
+При изменении переключателей macOS проверяйте `macIndependentSwitchesKeepTheirPolicy`, `macSwitchesExcludeSleepAndIgnoreStaleDNS`, `macOpeningAndManualRemovalAreNotOutages`, `macEngineAcceptsGeneratedPlan`, `darwin_idle_requires_explicit_denial_and_preserves_the_direct_list` и `mac_manual_switches_share_the_overview_and_menu_status`. Для отдельного OpenVPN «Работы» до подтверждения готовности применяйте оставшиеся правила, включая DNS. Для выключенного настроенного «Личного» сохраняйте отказ остального трафика и DNS. Изменение utun или DNS требует защищённой замены плана. Проверяйте PID, PF и пакеты на отдельном Mac.
 
 Для пакета macOS с Mihomo используйте [инструкцию сборки](docs/macos-build.md) и make installer-mihomo. Проверьте фиксированный порядок, подтверждение селекторов через закрытый Unix-сокет, события сна, сохранение PF при отказе и реакцию на запоздалый результат DNS. Сборка на Windows не подтверждает работу macOS.
 
@@ -68,7 +68,7 @@
 
 В Windows проверяйте «DNS до готовности» через `CheckStartupDns` в `-Test` и `log_tab_startup_dns_names_are_local_only` в Slint. Имена допустимы только в памяти для раскрытия записи владельцем сеанса. В отчёте, включая исходные строки и поиск по домену, используйте номера имён. Не включайте системный аудит и дополнительные DNS-запросы.
 
-Для раздельной защиты Windows собирайте пакет Windows с `-Test` в `Build/WindowsMihomoIndependent`. Сохраняйте общий запуск под WFP, приоритет правил недоступного VPN и отдельные разрешения DNS. Проверяйте отказ каждого VPN и обоих, потерю TAP, запоздалый DNS, TCP и UDP на loopback, отказ контроллера. Проверки DNS входят в `scripts/check-mihomo-native.ps1`. Приёмка реальных пакетов — на [отдельном стенде](docs/domain-routing.md#раздельная-защита-в-windows).
+Для раздельной защиты Windows собирайте пакет Windows с `-Test` в `Build/WindowsMihomoIndependent`. Сохраняйте общий запуск под WFP, переход на оставшиеся правила при недоступности отдельного рабочего OpenVPN и отдельные разрешения DNS. Проверяйте отказ каждого VPN и обоих, потерю TAP, запоздалый DNS, TCP и UDP на loopback, отказ контроллера. Проверки DNS входят в `scripts/check-mihomo-native.ps1`. Приёмка реальных пакетов — на [отдельном стенде](docs/domain-routing.md#раздельная-защита-в-windows).
 
 Коммутатор распределяет трафик между несколькими VPN (OpenVPN, AmneziaWG, Xray) и прямым выходом по порядку направлений. Платформы — Windows x64 и macOS 14+ на Apple Silicon. Пользователи — не разработчики. Для Mac распространяется неподписанный .pkg через GitHub Releases без Apple Developer ID.
 

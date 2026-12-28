@@ -109,7 +109,7 @@ namespace Commutator
             ReportUnified(updates, updates.Current, true, (text, states) =>
             {
                 if (text.Contains("частично") != (reader.PushedDns.Length == 0) ||
-                    states.Contains(NoOpenVpnDns) != (reader.PushedDns.Length == 0))
+                    states.Contains("Действуют остальные правила") != (reader.PushedDns.Length == 0))
                     throw new Exception("Missing partial status");
             });
             return lanes;
@@ -923,11 +923,11 @@ namespace Commutator
                     input.physical, input.device, input.generation, input.port, input.probe, lanes
                 });
                 var text = (string)actual["config"];
-                if (!state.Degraded || state.Health["work"] != DirectionHealth.Blocked ||
+                if (!state.Degraded || state.Health["work"] != DirectionHealth.OtherRules ||
                     state.Health["other"] != DirectionHealth.Ready || state.Health["direct"] != DirectionHealth.Ready ||
-                    !text.Contains("DOMAIN-SUFFIX,corp.test,REJECT") || !text.Contains("IP-CIDR,10.44.0.0/16,REJECT") ||
+                    text.Contains("DOMAIN-SUFFIX,corp.test,") || text.Contains("IP-CIDR,10.44.0.0/16,") ||
                     !text.Contains("amnezia-wg-option") || text.Contains("192.0.2.11") ||
-                    !text.Contains("DOMAIN-SUFFIX,direct.test,lane-1") || !text.Contains("MATCH,lane-3"))
+                    !text.Contains("DOMAIN-SUFFIX,direct.test,lane-0") || !text.Contains("MATCH,lane-2"))
                     throw new Exception("Partial plan lost isolation");
                 int revision = reader.PushRevision;
                 File.AppendAllText(log, "SIGUSR1[soft,ping-restart]\n" + push +

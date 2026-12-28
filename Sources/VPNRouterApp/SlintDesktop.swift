@@ -505,8 +505,9 @@ private final class DesktopBridge {
             let blocked = direction.enabled && direction.path != .direct &&
                 model.status.protection == .degraded && status.phase != .connected &&
                 status.opening != true && status.confirmingAfterWake != true
+            let otherRules = direction.id == LegacyIDs.work && model.status.workBypassed == true
             return Tunnel(phase: status.phase.rawValue, message: status.message,
-                          since: Int(status.changedAt.timeIntervalSince1970), outcome: blocked ? "blocked" : nil,
+                          since: Int(status.changedAt.timeIntervalSince1970), outcome: blocked ? (otherRules ? "other_rules" : "blocked") : nil,
                           opening: status.opening == true,
                           traffic: status.confirmingAfterWake == true ? "Восстановление соединения" : nil)
         }

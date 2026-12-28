@@ -762,6 +762,7 @@ namespace Commutator
         internal string CheckConnection(RoutingDirection direction, bool published)
         {
             return !published ? "Ожидание Mihomo." :
+                WorkUsesOtherRules(direction) ? "Рабочий VPN недоступен. Действуют остальные правила." :
                 direction != null && blockedIds.Contains(direction.Id) ? NoOpenVpnDns :
                 direction != null && !DirectionAvailable(direction) ? "Направление заблокировано. Ожидание проверки VPN." :
                 direction == null || direction.Profile == RoutingDirections.Direct ? "Mihomo · прямой DNS отдельно не проверялся." :

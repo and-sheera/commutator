@@ -108,7 +108,17 @@ pub(super) fn degraded_summary(state: &Snapshot, rows: &[Row], original: String)
         .collect::<Vec<_>>()
         .join(", ");
     if state.opening_direction() {
-        let mut text = format!("До подключения VPN трафик через {opening} закрыт.");
+        let mut text = if state.routes.iter().any(|r| {
+            r.enabled
+                && state.dedicated_work(r)
+                && r.tunnel.as_ref().is_some_and(Tunnel::opening_direction)
+        }) {
+            format!(
+                "Подключение — {opening}. Пока «Работа» подключается, действуют остальные правила."
+            )
+        } else {
+            format!("До подключения VPN трафик через {opening} закрыт.")
+        };
         if state.fallback_blocked {
             text.push_str(" Остальной трафик заблокирован.");
         }
@@ -119,6 +129,22 @@ pub(super) fn degraded_summary(state: &Snapshot, rows: &[Row], original: String)
         .filter(|r| profile_state(state.phase, state.running, r) == ProfileState::Blocked)
         .map(|r| format!("«{}»", r.name))
         .collect::<Vec<_>>();
+    if rows.iter().any(|r| {
+        r.enabled
+            && r.tunnel
+                .is_some_and(|t| t.outcome == notice::Outcome::OtherRules)
+    }) {
+        let mut text = "«Работа» недоступна. Действуют остальные правила.".to_owned();
+        if !blocked.is_empty() {
+            text.push_str(&format!(
+                " Трафик через {} заблокирован.",
+                blocked.join(", ")
+            ));
+        } else if state.fallback_blocked {
+            text.push_str(" Остальной трафик заблокирован.");
+        }
+        return text;
+    }
     if blocked.is_empty() {
         // Windows can lose Internet reachability while the fallback still has its grant.
         #[cfg(windows)]

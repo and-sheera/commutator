@@ -762,7 +762,7 @@ actor RouterCoordinator {
         }
         let desired = desiredTunnels()
         #if MIHOMO_UNIFIED
-        let idlePlan = settings.blocksPersonal || blockedWork != nil
+        let idlePlan = settings.blocksPersonal || settings.dedicatedWork(openVPN: Set(openProfiles.keys))?.enabled == false
         #else
         let idlePlan = false
         #endif
@@ -996,17 +996,11 @@ actor RouterCoordinator {
     // MARK: - Rules, DNS and policy
 
     /// Each route's own rules, and for OpenVPN the domains its server sent.
-    private func ruleSetFor(_ settings: RouterSettings) throws -> RuleSet {
-        #if MIHOMO_UNIFIED
-        let work = settings.dedicatedWork(openVPN: Set(openProfiles.keys))
-        let directions = settings.directions.filter { $0.enabled || $0.id == work?.id }
-        #else
-        let directions = settings.activeDirections
-        #endif
+    private func ruleSetFor(_ settings: RouterSettings, bypassWork: Bool = false) throws -> RuleSet {
+        let directions = settings.activeDirections.filter { !bypassWork || $0.id != LegacyIDs.work }
         let lists = directions.map { direction -> (UUID, [RoutingRule]) in
             guard let plan = plan(for: direction), plan.isOpenVPN else { return (direction.id, direction.rules) }
-            // Previous PUSH is usable only for denying access to a disabled route.
-            let received = direction.enabled ? pushed[plan.id] : connection(plan.connection)?.pushed
+            let received = pushed[plan.id]
             return (direction.id, direction.rules + (received?.domains ?? []).map { .init(kind: .domain, value: $0) })
         }
         return try RuleSet(lists: lists, endpoints: endpointHosts())
@@ -1016,7 +1010,13 @@ actor RouterCoordinator {
     /// takes effect: new pushed domains, a subscription host flipping, routes
     /// edited.
     private func refreshEndpointRuleSet() {
-        do { ruleSet = try ruleSetFor(settings) }
+        do {
+            #if MIHOMO_UNIFIED
+            ruleSet = try ruleSetFor(settings, bypassWork: session?.workBypassed == true)
+            #else
+            ruleSet = try ruleSetFor(settings)
+            #endif
+        }
         catch {
             record("Домены отклонены: \((error as? RouterErrorInfo)?.code.rawValue ?? "internalError")")
         }
@@ -1333,6 +1333,7 @@ actor RouterCoordinator {
         #if MIHOMO_UNIFIED
         result.appliedDirections = settings.activeDirections.map(\.id)
         result.fallbackBlocked = settings.blocksPersonal && session != nil && status.desiredEnabled
+        result.workBypassed = session?.workBypassed == true && session?.paused == false
         result.recoveringAfterSleep = false
         if let live = session {
             result.checkingAfterWake = live.paused && (sleeping || checkingWake)
@@ -1580,11 +1581,6 @@ actor RouterCoordinator {
 
 #if MIHOMO_UNIFIED
 extension RouterCoordinator {
-    private var blockedWork: Direction? {
-        guard let work = settings.dedicatedWork(openVPN: Set(openProfiles.keys)), !work.enabled else { return nil }
-        return work
-    }
-
     private func switchInPlace(_ changes: [Direction], live: MihomoSession) -> Bool {
         guard mihomo?.isRunning == true, !live.needsNewPlan, let network = snapshot else { return false }
         if changes.isEmpty { return true }
@@ -1641,6 +1637,7 @@ extension RouterCoordinator {
                 }
                 record("Mihomo · направление включено · \(lane)")
             }
+            try syncWorkRules(&next)
             session = next
             updateProtectionState()
         } catch { mihomoExited(generation) }
@@ -1765,7 +1762,7 @@ extension RouterCoordinator {
             case .replace:
                 if let plan = running[id], live.missingRequiredDNS(id, received: value, fallback: openProfiles[plan.connection]?.staticDNS ?? []) {
                     tunnelStatus[id] = .init(phase: .error, message: "OpenVPN без обязательного DNS")
-                    record("OpenVPN · ожидание обязательного DNS под защитой PF")
+                    record("OpenVPN · нет обязательного DNS · обновление правил под защитой PF")
                 }
                 markNewPlan(started)
             case .updateWork: try updateWorkPush(id, original, value)
@@ -1776,7 +1773,7 @@ extension RouterCoordinator {
         guard connected else { return }
         pendingTapPush[id] = nil
         pushed[id] = value
-        // Preserve deny rules across a cold start with Work switched off.
+        // Keep the last PUSH for display. Only active directions contribute rules.
         if let index = connections.firstIndex(where: { $0.id.uuidString == id }),
            connections[index].pushed.map({ MihomoSession.samePolicy($0, value) }) != true {
             var updated = connections
@@ -1792,7 +1789,7 @@ extension RouterCoordinator {
         guard old.dns == next.dns, let network = snapshot, let service = systemDNSService(),
               let work = settings.activeDirections.first, work.id == LegacyIDs.work,
               let plan = plan(for: work), plan.id == id, let device = tapDevices[id],
-              var live = session, live.gates[device] == "lane-0", let before = live.workRules else { throw failure }
+              var live = session, live.gates[device] == "lane-0", let before = live.appliedWorkRules else { throw failure }
         // Keep the transport alive. While two providers are replaced, no application
         // may reach a fallback under a mixture of the old and new policies.
         mihomoPool?.publishDNS(unavailable: [], paused: true)
@@ -1809,19 +1806,43 @@ extension RouterCoordinator {
             lane.domains = next.domains
             lane.networks = (plan.staticRoutes + next.routes).filter { !$0.contains(":") }
         }
-        let after = try MihomoWorkRules(lane)
+        live.workRules = try MihomoWorkRules(lane)
+        if live.workBypassed { ruleSet = try ruleSetFor(settings, bypassWork: true) }
+        let after = live.appliedWorkRules ?? .empty
         try live.control.replaceWorkRules(before, with: after)
         mihomoPool?.updateWork(after.domains)
         if before.domains != after.domains {
             try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
         }
-        live.workRules = after
         live.trafficPolicy.updateWork(after)
         live.initialPush[id] = next
         if !live.paused { try verifyCapture(live) }
         try publishMihomo(live)
         session = live
         record("OpenVPN · правила обновлены без перезапуска Mihomo")
+    }
+
+    // Change the two providers under PF, including cached FakeIP connections.
+    // A closed selector stays closed. Matching continues at Direct and Personal.
+    private func syncWorkRules(_ live: inout MihomoSession) throws {
+        guard let work = settings.dedicatedWork(openVPN: Set(openProfiles.keys)),
+              let plan = plan(for: work), live.tunnelByLane["lane-0"] == plan.id,
+              let before = live.appliedWorkRules, let after = live.requiredWorkRules else { return }
+        let bypass = live.unavailable.contains("lane-0")
+        guard bypass != live.workBypassed else { return }
+        guard let network = snapshot, let service = systemDNSService() else {
+            throw RouterErrorInfo(.routingFailure, "Не удалось обновить правила «Работы»")
+        }
+        mihomoPool?.publishDNS(unavailable: [], paused: true)
+        try pf.applyMihomo(physical: network.physicalInterface, dns: [], endpoints: live.endpoints)
+        try live.control.replaceWorkRules(before, with: after)
+        mihomoPool?.updateWork(after.domains)
+        live.trafficPolicy.updateWork(after)
+        live.workBypassed = bypass
+        ruleSet = try ruleSetFor(settings, bypassWork: bypass)
+        try resolvers.apply(suffixes: ruleSet.domainSuffixes, port: 53, systemDNSService: service)
+        if !live.paused { try verifyCapture(live) }
+        try publishMihomo(live)
     }
 
     private func closeTap(_ id: String, failed: Bool, routeOnly: Bool = false) throws {
@@ -1846,6 +1867,7 @@ extension RouterCoordinator {
             try publishMihomo(live)
             try live.control.select(lane, open: false)
             try live.control.closeFlows([lane])
+            try syncWorkRules(&live)
             session = live
             if let network = snapshot {
                 try routes.bindMihomo(Set(live.allowedDNS.keys), endpoints: live.endpoints, network: network)
@@ -1870,6 +1892,7 @@ extension RouterCoordinator {
         if live.retryDNS[lane] == nil { try live.control.select(lane, open: true) }
         live.closed.remove(device)
         live.opening[id] = nil
+        try syncWorkRules(&live)
         try publishMihomo(live)
         session = live
         guard live.retryDNS[lane] == nil else { return }
@@ -2009,9 +2032,10 @@ extension RouterCoordinator {
               let current = try? NetworkSnapshot.capture(using: runner), current.ipv4Gateway != nil,
               current.routingIdentity == network.routingIdentity else { return }
         let taps = desiredTunnels().values.filter(\.isOpenVPN)
+        let work = settings.dedicatedWork(openVPN: Set(openProfiles.keys))?.connection
         guard taps.allSatisfy({ plan in
             guard let token = tapInstances[plan.id], let device = tapDevices[plan.id],
-                  let received = pushed[plan.id], !live.missingRequiredDNS(plan.id, received: received,
+                  let received = pushed[plan.id], plan.connection == work || !live.missingRequiredDNS(plan.id, received: received,
                       fallback: openProfiles[plan.connection]?.staticDNS ?? []) else { return false }
             return tapSupervisor?.hasExited(token) == false && !disconnectedTaps.contains(plan.id)
                 && tapLinkUp(device)
@@ -2068,12 +2092,12 @@ extension RouterCoordinator {
             labels.append(direction?.name ?? label)
             owners.append(direction.flatMap { self.plan(for: $0)?.id })
         }
-        if let work = blockedWork, let profile = work.connection {
-            let suffixes = ruleSet.domainsByDirection[work.id] ?? []
-            let networks = ruleSet.explicitNetworks.filter { $0.1 == work.id && $0.0.address.family == .v4 }
-                .map { "\($0.0.address)/\($0.0.prefixLength)" }
-            let denied = (openProfiles[profile]?.staticRoutes ?? []) + (connection(profile)?.pushed?.routes ?? [])
-            append(MihomoPlan.blocked(domains: suffixes, networks: networks + denied.filter { !$0.contains(":") }), work, label: "")
+        var workWithoutDNS = false
+        // A plan with no active VPN needs an explicit idle marker. It must not
+        // claim any Work destinations, even if a previous PUSH is on disk.
+        if desiredTunnels().isEmpty && !settings.blocksPersonal &&
+            settings.dedicatedWork(openVPN: Set(openProfiles.keys))?.enabled == false {
+            append(MihomoPlan.blocked(), nil, label: "Работа")
         }
         for direction in settings.activeDirections {
             if direction.id == fallback?.id {
@@ -2087,9 +2111,17 @@ extension RouterCoordinator {
                     append(server, direction, label: "")
                 }
             } else {
-                append(try mihomoLane(direction, dns: dns), direction, label: "")
+                let lane = try mihomoLane(direction, dns: dns)
+                if lane.kind == "blocked" && direction.id == settings.dedicatedWork(openVPN: Set(openProfiles.keys))?.id {
+                    // Keep the idle-plan sentinel only. A future PUSH with DNS rebuilds the plan.
+                    workWithoutDNS = true
+                    append(MihomoPlan.blocked(), direction, label: "")
+                } else {
+                    append(lane, direction, label: "")
+                }
             }
         }
+        if workWithoutDNS { ruleSet = try ruleSetFor(settings, bypassWork: true) }
         var local = MihomoLane(domains: try EngineLane.localDomains(), networks: [], dns: dns)
         local.kind = "local"
         append(local, nil, label: "Локальные имена")
@@ -2112,8 +2144,7 @@ extension RouterCoordinator {
         } else {
             workRules = nil
         }
-        // OpenVPN without DNS can itself be the only VPN. Its rules still
-        // reject traffic, and a later PUSH can restore the missing DNS.
+        // An empty Work marker allows Direct to remain available without a VPN.
         let idle = lanes.contains { $0.kind == "blocked" } &&
             lanes.allSatisfy { ["blocked", "local", "direct"].contains($0.kind) }
         guard mihomoPool == nil else { throw failure }
@@ -2207,15 +2238,17 @@ extension RouterCoordinator {
                     live.engineEndpoints = Set(plan.servers)
                     live.trafficPolicy = MihomoTrafficPolicy(lanes: lanes, exits: plan.exits, names: labels)
                     live.retryDNS = retry
+                    live.workBypassed = workWithoutDNS
+                    try syncWorkRules(&live)
                     if let previous { live.transport = previous.transport }
                     try publishMihomo(live)
                     session = live
                     running = desiredTunnels()
                     for id in running.keys {
                         if pending[id] != nil {
-                            tunnelStatus[id] = .init(phase: .error, message: "DNS недоступен, направление заблокировано")
+                            tunnelStatus[id] = .init(phase: .error, message: "DNS направления недоступен")
                         } else if let tap = tapDevices[id], vpnDNS[tap] == nil {
-                            tunnelStatus[id] = .init(phase: .error, message: "OpenVPN без DNS, трафик заблокирован")
+                            tunnelStatus[id] = .init(phase: .error, message: "OpenVPN без DNS")
                         } else {
                             tunnelStatus[id] = .init(phase: .connected, interfaceName: tapDevices[id] ?? device)
                         }
@@ -2305,8 +2338,12 @@ extension RouterCoordinator {
                 guard live.retryDNS[lane] == nil else { return }
                 try live.control.select(lane, open: false)
                 try live.control.closeFlows([lane])
-                tunnelStatus[id] = .init(phase: .error, message: "DNS недоступен, направление заблокировано")
+                tunnelStatus[id] = .init(phase: .error, message: "DNS направления недоступен")
                 record("Mihomo · сбой DNS, направление закрыто")
+            }
+            if var current = session {
+                try syncWorkRules(&current)
+                session = current
             }
             updateProtectionState()
         } catch { mihomoExited(started) }
@@ -2386,6 +2423,7 @@ extension RouterCoordinator {
                 try live.control.select(lane, open: true)
             }
             live.paused = false
+            try syncWorkRules(&live)
             live.lastTick = Date()
             for id in Array(live.opening.keys) { live.opening[id]?.resume(at: ProcessInfo.processInfo.systemUptime) }
             try publishMihomo(live)

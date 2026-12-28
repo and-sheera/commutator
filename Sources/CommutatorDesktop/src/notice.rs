@@ -13,6 +13,7 @@ pub struct Notice {
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Blocked,
+    OtherRules,
     Direct,
     DnsUnavailable,
     #[default]
@@ -38,6 +39,7 @@ impl Outage {
         }
         match self.outcome {
             Outcome::Blocked => format!("🔒 «{name}» — трафик заблокирован"),
+            Outcome::OtherRules => format!("«{name}» — VPN недоступен"),
             Outcome::Direct => format!("⚠ «{name}» — выход без VPN разрешён"),
             Outcome::DnsUnavailable => format!("«{name}» — DNS недоступен"),
             Outcome::Unknown => format!("«{name}» — путь не подтверждён"),
@@ -111,6 +113,7 @@ impl Status {
         let mut lines = Vec::new();
         for (outcome, label) in [
             (Outcome::Blocked, "🔒 Заблокировано"),
+            (Outcome::OtherRules, "Действуют остальные правила"),
             (Outcome::Direct, "⚠ Разрешено без VPN"),
             (Outcome::DnsUnavailable, "DNS недоступен"),
             (Outcome::Unknown, "Путь не подтверждён"),
@@ -205,6 +208,9 @@ impl Status {
                             "VPN недоступен. Доступ закрыт до восстановления связи."
                         }
                         Outcome::Direct => "VPN недоступен. Сайты могут открываться напрямую.",
+                        Outcome::OtherRules => {
+                            "Действуют остальные правила. Возможен выход без рабочего VPN."
+                        }
                         Outcome::DnsUnavailable => "Не удалось проверить DNS этого направления.",
                         Outcome::Unknown => "Проверьте состояние направления на «Обзоре».",
                     }

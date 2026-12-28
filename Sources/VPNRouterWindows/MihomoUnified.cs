@@ -401,27 +401,43 @@ namespace Commutator
 
         private RoutingDirections engineSettings;
         private RoutingDirection blockedFallback;
+        private bool idleWorkPlan;
+
+        private bool WorkUsesOtherRules(RoutingDirection direction)
+        {
+            var work = configured == null ? null : configured.Visible.DedicatedWork;
+            return direction != null && work != null && work.Id == direction.Id && policy != null &&
+                !policy.EngineLanes.Any(d => d.Id == direction.Id);
+        }
 
         private object[] Inputs(VpnProfiles profiles, RoutingDirections settings, CancellationToken stop, RoutingUpdates updates = null)
         {
-            if (settings.Unassigned != null || !settings.TunnelProfiles.Any())
+            if (settings.Unassigned != null || (!settings.TunnelProfiles.Any() && settings.DisabledWork == null))
                 throw new MihomoPlanException("Выберите VPN для включённых направлений.");
             configured = settings;
-            // After a common restart there is no TAP for disabled Work. Keep its
-            // saved rules and any PUSH still known in this session ahead of MATCH.
             var visible = settings.Visible;
-            engineSettings = visible.WithBlockedRules();
-            var blockedWork = visible.DisabledWork;
+            engineSettings = visible.WithReservedLanes(false);
+            var work = visible.DedicatedWork;
+            TapPath workTap;
+            if (work != null && work.Enabled && taps.TryGetValue(work.Profile, out workTap) && workTap.Dns.Length == 0)
+            {
+                // Keep watching this TAP for a usable PUSH without claiming its destinations.
+                engineSettings = new RoutingDirections(engineSettings.Fallback,
+                    engineSettings.Items.Where(d => d != work).ToArray());
+            }
             var blockedPersonal = visible.DisabledPersonal;
             policy = new RoutingPolicy(engineSettings, profile =>
-            {
-                DirectionRules saved;
-                if (blockedWork != null && profile == blockedWork.Profile)
-                    return updates != null && updates.ServerRules.TryGetValue(profile, out saved) ? saved : DirectionRules.Empty;
-                return taps.ContainsKey(profile) ? taps[profile].Rules : DirectionRules.Empty;
-            });
+                taps.ContainsKey(profile) ? taps[profile].Rules : DirectionRules.Empty);
             blockedFallback = blockedPersonal == null ? null : policy.Fallback;
             var result = new List<object>();
+            idleWorkPlan = work != null && !visible.TunnelProfiles.Any(p => engineSettings.TunnelProfiles.Contains(p));
+            if (idleWorkPlan && blockedPersonal == null)
+            {
+                // The core requires explicit denial of the unavailable exit in an idle
+                // plan. This marker has no matches, so Direct remains usable.
+                monitorRoutes["lane-0"] = work;
+                result.Add(new { kind = "blocked", domains = Array.Empty<string>(), networks = Array.Empty<string>(), dns = Array.Empty<string>() });
+            }
             var prepared = new Dictionary<string, PreparedMihomoProfile>();
             personalEndpoint = null;
             var subscriptions = new Dictionary<string, XraySubscription>();
@@ -445,8 +461,7 @@ namespace Commutator
                 if (profile == RoutingDirections.Direct && lane != policy.Fallback && domains.Length + networks.Length == 0) continue;
                 string key = "lane-" + result.Count;
                 monitorRoutes[key] = lane;
-                if (lane != null && ((blockedWork != null && lane.Id == blockedWork.Id) ||
-                    (blockedPersonal != null && lane.Id == blockedPersonal.Id)))
+                if (lane != null && blockedPersonal != null && lane.Id == blockedPersonal.Id)
                 {
                     result.Add(new { kind = "blocked", domains, networks, dns = Array.Empty<string>() });
                     continue;
@@ -522,7 +537,9 @@ namespace Commutator
 
         internal bool LostTapDns(RoutingUpdates updates)
         {
-            return taps.Any(p => p.Value.Dns.Length == 0 && updates.RequiredTaps.Contains(p.Key));
+            var work = updates.Current.Visible.DedicatedWork;
+            return taps.Any(p => p.Value.Dns.Length == 0 && updates.RequiredTaps.Contains(p.Key) &&
+                (work == null || work.Profile != p.Key));
         }
 
         // The old counter retires whole /18s. If an older version has run
@@ -623,7 +640,7 @@ namespace Commutator
                             tap.Dns.Length != 0 && owner.monitorRoutes.Values.Count(d => d != null && d.Profile == first.Profile) == 1)
                             Work = first;
                         var plan = (Dictionary<string, object>)RoutingCore.Call("mihomo_plan", new {
-                            independent = true, live_routes = Work != null,
+                            independent = true, live_routes = Work != null, idle = owner.idleWorkPlan,
                             lanes, physical = physicalAdapter.Name, device = name, probe = ProbeHost(name), port = dnsPort,
                             stable_pool = true, legacy_order = legacyOrder, generation = startBlock / 8, block = startBlock % 8 });
                         unifiedPlan = (string)plan["config"];
@@ -642,7 +659,7 @@ namespace Commutator
                                 .Where(a => SystemNetwork.PreferredIPv4(a.Address, a.DuplicateAddressDetectionState))
                                 .Select(a => new IPPrefix(a.Address, checked((byte)a.PrefixLength)))
                                 .Where(LeakProtection.PrivateLan).Distinct().ToArray();
-                        if (checks.Length == 0 || !IPPrefix.TryParse((string)plan["pool"], out activePool))
+                        if ((checks.Length == 0 && !owner.idleWorkPlan) || !IPPrefix.TryParse((string)plan["pool"], out activePool))
                             throw new MihomoPlanException("Нет активного VPN с правилами или маршрутом для остального трафика.");
                         capacity = PoolCapacity(startBlock, activePool, legacyOrder);
                         if (!unifiedPlan.Contains("\"store-fake-ip\":true") ||
@@ -1163,14 +1180,17 @@ namespace Commutator
         {
             updates.ReportedSwitches = settings.Switches;
             var enabled = (updates.ReportedSwitches ?? settings).Items.Where(d => d.Enabled).ToArray();
-            updates.Degraded = !ready || blockedIds.Count != 0;
+            var work = settings.Visible.DedicatedWork;
+            bool bypass = ready && work != null && work.Enabled && WorkUsesOtherRules(work);
+            updates.Degraded = !ready || blockedIds.Count != 0 || bypass;
             updates.Health = enabled.ToDictionary(d => d.Id, d => blockedIds.Contains(d.Id)
-                ? DirectionHealth.Blocked : ready ? DirectionHealth.Ready :
+                ? DirectionHealth.Blocked : bypass && d == work ? DirectionHealth.OtherRules : ready ? DirectionHealth.Ready :
                 unavailableDns.Contains(d.Profile) ? DirectionHealth.DnsUnavailable : DirectionHealth.Guarded);
             if (ready) updates.Applied = settings;
-            status(!ready ? "Проверка Mihomo · трафик заблокирован" : blockedIds.Count != 0
+            status(!ready ? "Проверка Mihomo · трафик заблокирован" : bypass
+                ? "Маршрутизация работает частично · действуют остальные правила" : blockedIds.Count != 0
                 ? "Маршрутизация работает частично · " + NoOpenVpnDns : "Маршрутизация IPv4 включена · Mihomo",
-                enabled.SelectMany(d => new[] { d.Id, blockedIds.Contains(d.Id) ? NoOpenVpnDns :
+                enabled.SelectMany(d => new[] { d.Id, bypass && d == work ? "Действуют остальные правила" : blockedIds.Contains(d.Id) ? NoOpenVpnDns :
                     ready ? "Подключён" : unavailableDns.Contains(d.Profile)
                         ? "Проверка DNS не прошла · трафик заблокирован" : "Подключение · трафик заблокирован" }).ToArray());
         }
